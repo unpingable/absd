@@ -1,0 +1,12 @@
+status 0
+--- stdout
+--- stderr
+--- files
+file in.aa 6
+b
+a
+a
+file in.ab 6
+c
+c
+c

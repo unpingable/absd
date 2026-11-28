@@ -217,7 +217,7 @@ mod tests {
     extern crate std;
     use super::*;
     use std::vec::Vec;
-    const HELLO: &[u8] = include_bytes!(env!("ABSD_USER_HELLO_A_ELF"));
+    const HELLO: &[u8] = include_bytes!(env!("ABSD_USER_HELLO_B_ELF"));
     const EXIT7: &[u8] = include_bytes!(env!("ABSD_USER_EXIT7_ELF"));
     #[test]
     fn parses_the_separately_built_static_user_programs() {

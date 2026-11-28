@@ -35,9 +35,19 @@ def frames(text):
 
 
 class StorageOracle(unittest.TestCase):
-    def start(self, serial):
+    def start(self, serial, accounted=False):
         """Run start() through its real storage assertion, without a guest."""
-        target = ssh_absd.AbsdTarget.__new__(ssh_absd.AbsdTarget)
+        cls = ssh_absd.AbsdTarget
+        if accounted:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('userland_matrix', ROOT / 'scripts/userland-matrix.py')
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            cls = module.UserlandTarget
+        target = cls.__new__(cls)
+        if accounted:
+            target.fsd_accounted = '1'
+            target.fsd_slots = 0
         target.root = ROOT
         target.kernel = ROOT
         target.work = Path('/unused-startup-oracle')
@@ -51,6 +61,9 @@ class StorageOracle(unittest.TestCase):
         target.output = lambda: ssh_absd.captured(serial)
         target.serial = lambda: 'FSD HOST KEY PRESENT \nFSD READY\n'
         target.host_public_from_image = lambda: PUBLIC
+        if accounted:
+            target.host_public_from_image = lambda: re.search(
+                r'SSH HOST KEY (?:GENERATED|LOADED) (ssh-ed25519 \S+)', target.output()).group(1)
         with patch.object(ssh_absd.subprocess, 'Popen', return_value=Mock()), \
              patch.object(ssh_absd, 'end_boots_on_signal'), \
              patch.object(ssh_absd, 'wait_rx_setup'), \
@@ -66,6 +79,13 @@ class StorageOracle(unittest.TestCase):
         self.assertEqual(result['public'], PUBLIC)
         self.assertEqual(result['entropy'], 'ok')
         self.assertFalse(result['image_changed'])
+
+    def test_accounted_r2_boot_transcript(self):
+        serial = (ROOT / 'scripts/fixtures/userland-accounted-r2-boot.serial.log').read_bytes()
+        result = self.start(serial, accounted=True)
+        self.assertEqual(result['entropy'], 'ok')
+        with self.assertRaisesRegex(ssh_absd.Failed, "^sshd storage is not the file server's:"):
+            self.start(serial)
 
     def test_inexact_storage_refused(self):
         stale = MOUNTS.replace('/var/log/journal:ro,/var/log/journal-health:ro,', '')

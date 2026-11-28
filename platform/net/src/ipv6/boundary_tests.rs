@@ -20,6 +20,9 @@ impl Link for LocalLink {
         0
     }
     fn pause(&self, _: u64) {}
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 fn peer() -> Address {
     let mut ip = [0; 16];

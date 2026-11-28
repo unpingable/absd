@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """The opt-in CPU profile for the served operator image and launcher."""
 import os
+from pathlib import Path
 import shlex
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 def profile(env=None):

@@ -47,17 +47,18 @@ venv=${ABSD_PICOLIBC_VENV:-$camp/venv}   # overridden only to exercise the venv 
 field() { awk -F '\t' -v n="$1" -v f="$2" '$1 == n { print $f }' "$pin"; }
 die() { echo "build-picolibc: $*" >&2; exit 1; }
 check_sha() {   # file, expected
-    got=$(sha256sum "$1" | cut -d' ' -f1)
+    got=$(sha256sum "$1") || { printf '%s\n' "$got" >&2; exit 1; }
+    got=${got%% *}
     [ "$got" = "$2" ] || die "$1: sha256 $got, PIN says $2"
 }
 
 # -- meson and ninja --------------------------------------------------------
 meson_version=$(field meson 2); ninja_version=$(field ninja 2)
 [ -n "$meson_version" ] && [ -n "$ninja_version" ] || die "PIN has no meson/ninja lines"
-[ -x "$venv/bin/python3" ] || python3 -m venv "$venv"
+[ -x "$venv/bin/python3" ] || python3 -I -m venv "$venv"
 # The installed distribution's version (the ninja binary's own --version
 # carries a build suffix, e.g. 1.13.0.git.kitware...).
-installed() { "$venv/bin/python3" -I -c "import importlib.metadata as m; print(m.version('$1'))" 2>/dev/null || true; }
+installed() { "$venv/bin/python3" -I -c "import importlib.metadata as m; print(m.version('$1'))" 2>/dev/null; }
 if [ "$(installed meson)" != "$meson_version" ] || [ "$(installed ninja)" != "$ninja_version" ] ||
    ! [ -x "$venv/bin/meson" ] || ! [ -x "$venv/bin/ninja" ]; then
     mkdir -p "$venv/dl"
@@ -72,9 +73,12 @@ if [ "$(installed meson)" != "$meson_version" ] || [ "$(installed ninja)" != "$n
         "$venv/bin/pip" install --no-index --no-deps "$1"
     done
 fi
-[ "$(installed meson)" = "$meson_version" ] && [ "$("$venv/bin/meson" --version)" = "$meson_version" ] ||
+installed_meson=$(installed meson) || die "venv meson is not $meson_version"
+meson_output=$("$venv/bin/meson" --version) || die "venv meson is not $meson_version"
+[ "$installed_meson" = "$meson_version" ] && [ "$meson_output" = "$meson_version" ] ||
     die "venv meson is not $meson_version"
-[ "$(installed ninja)" = "$ninja_version" ] || die "venv ninja is not $ninja_version"
+installed_ninja=$(installed ninja) || die "venv ninja is not $ninja_version"
+[ "$installed_ninja" = "$ninja_version" ] || die "venv ninja is not $ninja_version"
 
 # -- the source -------------------------------------------------------------
 version=$(field picolibc 2); want=$(field picolibc 3); url=$(field picolibc 4)

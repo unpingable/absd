@@ -2,9 +2,13 @@
 //! clients receive a dedicated pipe session, never a NIC or socket number.
 //! See docs/NATIVE-UDP.md for authority, bounds and replacement semantics.
 
+#[cfg(feature = "smoltcp")]
 use super::*;
+#[cfg(feature = "smoltcp")]
 use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "smoltcp")]
 use smoltcp::socket::udp;
+#[cfg(feature = "smoltcp")]
 use smoltcp::wire::IpEndpoint;
 
 pub const MAX_DATAGRAM: usize = 1472;
@@ -22,6 +26,7 @@ pub struct Address {
     pub port: u16,
 }
 
+#[cfg(feature = "smoltcp")]
 impl Address {
     fn wire(self) -> IpEndpoint {
         IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from(self.ip)), self.port)
@@ -91,6 +96,7 @@ pub struct Endpoint {
     epoch: u64,
 }
 
+#[cfg(feature = "smoltcp")]
 struct Entry {
     socket: Option<SocketHandle>,
     grant: Grant,
@@ -99,14 +105,17 @@ struct Entry {
     terminal: Option<Error>,
 }
 
+#[cfg(feature = "smoltcp")]
 pub(super) struct Endpoints {
     instance: u64,
     entries: Vec<Entry>,
     next_epoch: u64,
 }
 
+#[cfg(feature = "smoltcp")]
 static INSTANCE: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(feature = "smoltcp")]
 impl Endpoints {
     pub(super) fn active(&self) -> bool {
         self.entries.iter().any(|e| e.socket.is_some())
@@ -149,6 +158,7 @@ impl Endpoints {
 
 /// A single observed reading; disabled-device status takes precedence over
 /// carrier loss. This helper neither polls nor grants any endpoint.
+#[cfg(feature = "smoltcp")]
 pub(super) fn link_error(reading: Option<crate::LinkReading>) -> Option<Error> {
     match reading {
         None => Some(Error::LinkUnknown),
@@ -158,6 +168,7 @@ pub(super) fn link_error(reading: Option<crate::LinkReading>) -> Option<Error> {
     }
 }
 
+#[cfg(feature = "smoltcp")]
 impl<L: Link> Stack<L> {
     /// Called by the NIC holder, never by untrusted request bytes.
     pub fn datagram_bind(&mut self, grant: Grant) -> Result<Endpoint, Error> {
@@ -381,13 +392,13 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn grant<L: Link>(stack: &mut Stack<L>, grant: Grant) -> Result<Self, Error> {
+    pub fn grant<S: Service>(stack: &mut S, grant: Grant) -> Result<Self, Error> {
         Ok(Self {
             endpoint: stack.datagram_bind(grant)?,
         })
     }
 
-    pub fn revoke<L: Link>(&mut self, stack: &mut Stack<L>) {
+    pub fn revoke<S: Service>(&mut self, stack: &mut S) {
         let _ = stack.datagram_close(self.endpoint);
     }
 
@@ -396,9 +407,9 @@ impl Session {
     /// Reply: version, opcode, status, reserved, peer, port, length BE,
     /// data (successful RECEIVE only). Other replies are exactly 12 bytes.
     /// Malformed messages never execute an operation.
-    pub fn request<L: Link>(
+    pub fn request<S: Service>(
         &mut self,
-        stack: &mut Stack<L>,
+        stack: &mut S,
         request: &[u8],
         reply: &mut [u8; MAX_MESSAGE],
     ) -> usize {
@@ -476,3 +487,6 @@ impl Session {
 }
 
 pub mod channel;
+
+mod service;
+pub use service::Service;

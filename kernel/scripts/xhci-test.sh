@@ -167,10 +167,12 @@ if want empty; then
 	passed=$((passed + 1))
 fi
 
-# 4. Not probed unless asked: the default ISO never touches the controller.
+# 4. Not probed unless asked: the suite boot never touches the controller.
+# #185: the no-option production ISO is the interactive shell, so this
+# control uses the explicit test-init suite ISO.
 if want default; then
 	status=0
-	timeout 120s $qemu -cdrom build/absd-kernel.iso $common -serial "file:$work/default.log" \
+	timeout 120s $qemu -cdrom build/absd-suite.iso $common -serial "file:$work/default.log" \
 		-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 >/dev/null 2>&1 || status=$?
 	test "$status" -eq 3 || die "default: QEMU exited $status, not 3"
 	settled "$work/default.log"
@@ -293,7 +295,7 @@ fi
 # 12. Detach and re-attach (QEMU monitor device_del/device_add): the slot is
 # disabled and the new full-speed device enumerated afresh.
 if want hotplug; then
-	timeout 180s python3 scripts/xhci-hotplug.py "$work/hotplug" "$work/hotplug.log" \
+	timeout 180s python3 -I scripts/xhci-hotplug.py "$work/hotplug" "$work/hotplug.log" \
 		$qemu -cdrom build/absd-xhci-hotplug.iso $common
 	log=$work/hotplug.log
 	settled "$log"
@@ -390,7 +392,7 @@ observe_boot() {
 	log=$work/$name.log
 	status=0
 	# shellcheck disable=SC2086
-	timeout 200s python3 scripts/xhci-observe.py "$work/$name-qmp" "$log" "$work/$name.obs" \
+	timeout 200s python3 -I scripts/xhci-observe.py "$work/$name-qmp" "$log" "$work/$name.obs" \
 		$qemu -cdrom "build/absd-xhci-$iso.iso" $common "$@" >/dev/null 2>&1 || status=$?
 	test "$status" -eq 3 || die "$name: observed boot exited $status, not 3"
 	settled "$log"

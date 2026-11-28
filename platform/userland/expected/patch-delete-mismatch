@@ -1,0 +1,5 @@
+status 1
+--- stdout
+removing pt-old.c
+--- stderr
+/bin/patch: not removing "pt-old.c": content remains after the hunks

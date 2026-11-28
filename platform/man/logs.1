@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 5, 2026
+.Dd November 20, 2026
 .Dt LOGS 1
 .Os ABSD
 .Sh NAME
@@ -8,6 +8,7 @@
 .Sh SYNOPSIS
 .Nm
 .Op Fl -volatile
+.Op Fl -jsonl
 .Op Fl -list-boots | Fl -sources | Fl -health
 .Op Fl b Ar 0 | -1 | all | boot
 .Op Fl u Ar source
@@ -98,8 +99,15 @@ time (the volatile view uses zero for unknown producer ticks).
 Ticks are not wall-clock seconds and sequences do not establish a perfect
 order between independent kernel and service producers.
 .Fl f
-polls every 250 ticks, prints each newly observed retained sequence once,
-and reports retention gaps when no source/priority filter hides records.
+polls every 250 ticks and prints each newly observed retained sequence once.
+Retained record views report missing sequence ranges on standard error,
+including missing initial records in each selected boot.
+Source and priority filters, time selection and the recent-display limit
+do not hide these notices, even when no records match.
+Continuity is checked against retained records after
+.Fl -after ,
+before display filtering; present but filtered-out records are not gaps.
+Notices contain sequence ranges, without filtered source names or messages.
 A blocked reader does not own or stall collection.
 .Fl -export
 prints all selected retained records as ordinary escaped text, suitable for
@@ -135,6 +143,60 @@ application text cannot choose them.
 Control bytes, non-ASCII bytes and backslashes are written as
 .Li \exHH .
 The terminal never interprets application escape sequences.
+.Pp
+.Fl -jsonl
+selects one JSON object per record, followed by a newline, with no header.
+It works with the default recent display, record filters, follow,
+export and the volatile view. An empty selection emits no objects.
+Health, boot/source summaries and raw-file export refuse this flag
+with status two before acquiring history.
+.Pp
+Every complete record has
+.Li v=1 ,
+.Li valid=true ,
+and the fields
+.Li boot , sequence , ticks , source , severity , kernel_sequence , flags ,
+.Li message
+and
+.Li message_escaped .
+Each object of the volatile view also ends with
+.Li ring_end ,
+the sequence the next kernel log record will take, and
+.Li producer_dropped ,
+the running count of bytes or complete emit attempts dropped under producer
+contention. Both come from the read that returned that entry. Retained-history objects do not have them.
+Ticks are monotonic, severity and flags are the original numeric values,
+and source is the recorded attribution, including its service prefix.
+Unknown source, absent kernel sequence and unknown volatile ticks are JSON
+.Li null .
+Retained acquisition-time ticks retain their value and flag.
+.Li message
+contains decoded UTF-8, or null if the producer bytes are not valid UTF-8.
+.Li message_escaped
+always preserves the original reversible J1 byte representation.
+JSON strings escape quotes, backslashes, control characters and DEL;
+other Unicode characters remain UTF-8.
+.Pp
+Malformed retained entries and incomplete tails emit
+.Li valid=false
+with null record fields and an
+.Li error
+of
+.Li invalid_record
+or
+.Li partial_record .
+Their
+.Li file , offset
+and reversible J1
+.Li raw_escaped
+identify the original bytes, including a terminating newline when present.
+These diagnostics precede selected records and are outside record filters
+and the recent-record cap because their metadata cannot be trusted.
+Follow emits a diagnostic again if its bytes or location change or it
+reappears. A syntactically valid record with producer damage/loss flags
+remains a record with those flags; valid does not assert undamaged input.
+Gap and truncation notices remain on standard error.
+.Pp
 .Fl -raw-file
 creates a new named file containing decoded retained message bytes, including
 trusted message prefixes and any truncation/suppression notices.
@@ -158,15 +220,16 @@ The existing fsd and sshd text projections each keep their existing two
 Each journal message retains at most 320 producer bytes, with explicit
 truncation. The collector keeps at most 64 KiB of recent encoded records
 in memory, at most one quarter per source, and at most 16 distinct sources.
-Six of those entries reserve admission for
+Seven of those entries reserve admission for
 .Ql kernel ,
 .Ql unknown ,
 .Ql collector ,
 .Ql service.sshd ,
 .Ql service.fsd ,
+.Ql service.logd ,
 and
-.Ql service.logd ;
-other typed labels share the remaining ten entries.
+.Ql service.svcmgr ;
+other typed labels share the remaining nine entries.
 A reserved name appears in the source listing only after a record is retained.
 Unambiguous inferred kernel first-word hints are grouped under
 .Ql kernel ;
@@ -184,9 +247,11 @@ Unacknowledged memory evictions count as unconfirmed sink loss; retry attempts
 do not. The independent volatile route remains available. Full, read-only and unavailable sinks are not
 reported as durable. A damaged FSD mount follows the existing service
 failure and maintenance policy. The collector performs at most eight ring
-reads per pass; ordinary filesystem requests have a 100-tick total transport bound;
-COMMIT and the logger handshake allow 1000 ticks within the caller's remaining
-deadline. A complete
+reads per pass; ordinary filesystem requests have a 100-tick transport bound;
+CLOSE, COMMIT and the logger handshake allow 1000 ticks within the caller's remaining
+deadline. An ordinary reply later than 100 ticks is collected on the same exchange
+until 1000 ticks after the request, never past that deadline; a reply still
+missing then, or a broken exchange, makes the outcome uncertain. A complete
 logd pass has a 4000-tick deadline below the 5000-tick liveness threshold. There is no reader-owned collection queue.
 .Pp
 Init reaps the exact collector process before handing its private channel to
@@ -249,9 +314,21 @@ unconfirmed: reopening reconciles complete journal records before retrying.
 The retained health file is a sample, not collector liveness;
 .Fl Fl health
 labels its persistence state at the sample and reports liveness unknown.
-After startup, changed journal data is synced at most once per 1000 ticks.
+Health publication checks changed journal data at most once per 1000 ticks.
 Idle collection does not sync or rewrite health merely to advance time.
 Changed health counters produce a separately flushed receipt.
+After a poll attempts sshd text projection, logd also syncs and emits
+.Cm LOGD PROJECTED
+with boot identity, collector PID, recovered-start and attempted-through
+watermarks. This receipt is retained in logd's output records, available with
+.Dl logs -u logd --export
+It covers only this collector generation's contiguous records strictly after
+the recovered-start watermark through attempted-through. Recovered journal
+history is not proof that this generation attempted its text projection.
+The receipt confirms completed projection attempts and a successful sync,
+not successful text append; readers must still check the text itself.
+Only sshd projection progress triggers this additional sync and notice.
+Retaining logd's own output does not trigger another notice.
 Orderly shutdown closes the collector control pipe, drains at most 128 ring
 records within a 1000-tick absolute filesystem deadline,
 then attempts one sync and reports flushed, partial, unconfirmed or failed.
@@ -304,6 +381,7 @@ print usage to standard output and return zero without acquiring history.
 .Sh EXAMPLES
 .Dl logs --list-boots
 .Dl logs -u sshd -p 4 -n 20
+.Dl logs --jsonl -u sshd -n 20
 .Dl logs -b -1 --export
 .Dl logs -u fsd -f
 .Dl logs --volatile --health

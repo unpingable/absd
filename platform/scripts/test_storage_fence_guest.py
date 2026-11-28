@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Refusal-oracle controls only; these synthetic logs are not guest evidence."""
 import unittest
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import storage_fence_guest as guest
 
 

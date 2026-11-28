@@ -1,5 +1,6 @@
 //! Actual smoltcp pair plus bounded pipe controls. Runtime execution is separate.
 use super::*;
+use crate::datagram::channel::Pipe;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -45,6 +46,9 @@ impl Link for End {
     fn read(&self) -> Option<LinkReading> {
         self.wire.borrow_mut().read_calls += 1;
         self.wire.borrow().link
+    }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
     }
 }
 fn ip(n: u8) -> [u8; 16] {
@@ -315,7 +319,7 @@ fn wrong_source_syn_cannot_occupy_then_exact_client_connects() {
             .sockets
             .get::<tcp::Socket>(p.server.ipv6_streams.entries[s.slot].socket.unwrap())
             .state(),
-        TcpState::Listen
+        smoltcp::socket::tcp::State::Listen
     );
     assert!(
         !p.wire.borrow().frames[0]
@@ -1002,8 +1006,8 @@ impl LiveBridge {
         }
     }
     fn network_step(&mut self) {
-        if let Some(remote) = self.remote {
-            if !self.to_send.is_empty() {
+        if let Some(remote) = self.remote
+            && !self.to_send.is_empty() {
                 let bytes: Vec<u8> = self.to_send.iter().take(511).copied().collect();
                 match self.pair.client.ipv6_stream_write(remote, &bytes) {
                     Ok(n) => {
@@ -1017,7 +1021,6 @@ impl LiveBridge {
                     self.remote_shutdown = true;
                 }
             }
-        }
         self.pair.step();
         if let Some(remote) = self.remote {
             let mut bytes = [0; 511];
@@ -1055,7 +1058,7 @@ fn actual_client_single_close_ack_survives_fin_ack_and_socket_removal() {
     let bridge = Rc::new(RefCell::new(LiveBridge::new()));
     let mut client = Client::new(LivePipe(bridge.clone()), peer(2, 42030), |_| {});
     client.accept(10000).unwrap();
-    let data: Vec<u8> = (0..3072).map(|i| (i * 131 ^ (i >> 7)) as u8).collect();
+    let data: Vec<u8> = (0..3072).map(|i| ((i * 131) ^ (i >> 7)) as u8).collect();
     bridge.borrow_mut().to_send.extend(data.iter().copied());
     let mut received = vec![];
     loop {

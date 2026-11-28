@@ -1,7 +1,67 @@
 //! Bounded idle-wait selection and quiet-time policy for the serving loop.
 pub const MAX_HANDLES: usize = 11;
+pub const TRANSFER_BYTES: usize = 256;
+pub const MAX_TURN_TRANSFERS: usize = 64;
+
+/// Logger grace cannot turn unresolved lease custody into a clean stop.
+pub fn stop_ready(logger_done:bool,pending_leases:usize,elapsed:u64)->Result<bool,i64>{
+    if pending_leases!=0{return if elapsed>=2000{Err(-110)}else{Ok(false)};}
+    Ok(logger_done || elapsed>=2000)
+}
+
+/// One reply turn. The writer must make one non-waiting attempt; EAGAIN
+/// leaves all unsent bytes owned by the channel for a later turn.
+pub fn reply_turn(
+    output: &[u8], sent: &mut usize, transfers: &mut usize,
+    mut budget: impl FnMut() -> bool,
+    mut write: impl FnMut(&[u8]) -> Result<usize, i64>,
+) -> Result<bool, i64> {
+    if *sent > output.len() { return Err(-5); }
+    let mut progress = false;
+    while *sent < output.len() && *transfers < MAX_TURN_TRANSFERS && budget() {
+        *transfers += 1;
+        let end = (*sent + TRANSFER_BYTES).min(output.len());
+        let chunk = &output[*sent..end];
+        match write(chunk) {
+            Ok(0) | Err(-11) => break,
+            Ok(count) if count <= chunk.len() => { *sent += count; progress = true; }
+            Ok(_) => return Err(-5),
+            Err(code) => return Err(code),
+        }
+    }
+    Ok(progress)
+}
+
 /// Kernel argument 1 expires after up to two delivered ticks plus scheduling.
 pub const IDLE_TICKS: u64 = 1;
+
+/// One timed write's worth of a reply: the kernel pipe's whole capacity.
+pub const DRAIN_BYTES: usize = 1024;
+
+/// The idle wait of a pass in which a reply stopped at a full pipe. Waiting
+/// on requests alone refills that pipe once per `IDLE_TICKS` wait, two
+/// ticks a KiB however fast the client reads. `write` is instead one timed
+/// write of the next bytes, at most `IDLE_TICKS` long, which the kernel
+/// completes the moment the client reads; FSD holds no service state here
+/// and would have slept as long. It may move as little as one byte, so it
+/// bounds no rate. A request arriving on another channel after that
+/// channel's poll does not end it early: that request is seen on the next
+/// pass, up to two delivered ticks plus scheduling later. What holds is one
+/// wait per idle pass, as before. A wait that moves nothing marks the reply
+/// `stalled`: a client that is not reading costs one such wait, then the
+/// loop waits on requests again until a ready-only transfer moves (the
+/// caller clears the mark). Every failure is left for `reply_turn` to judge.
+pub fn drain_wait(
+    output: &[u8], sent: &mut usize, stalled: &mut bool,
+    write: impl FnOnce(&[u8]) -> Result<usize, i64>,
+) -> bool {
+    if *stalled || *sent >= output.len() { return false; }
+    let chunk = &output[*sent..(*sent + DRAIN_BYTES).min(output.len())];
+    match write(chunk) {
+        Ok(count) if count > 0 && count <= chunk.len() => { *sent += count; true }
+        _ => { *stalled = true; false }
+    }
+}
 
 pub fn round_robin(start: usize, channels: usize) -> impl Iterator<Item = usize> {
     assert!(channels != 0 && start < channels);

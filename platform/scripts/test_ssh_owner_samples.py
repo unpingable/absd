@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Exact owner-sample comparison rule; other image changes still count."""
 import pathlib
+import sys
 import types
 import unittest
 from unittest.mock import patch
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import agent_warm
 import cports_warm
 import ssh_absd

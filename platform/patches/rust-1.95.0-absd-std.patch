@@ -137,21 +137,26 @@ index 0000000..95a4dcf
 +pub mod process;
 diff --git a/library/std/src/os/absd/process.rs b/library/std/src/os/absd/process.rs
 new file mode 100644
-index 0000000..34bb4af
+index 0000000..88b74de
 --- /dev/null
 +++ b/library/std/src/os/absd/process.rs
-@@ -0,0 +1,37 @@
-+//! The kernel handles of a child's piped standard streams.
+@@ -0,0 +1,206 @@
++//! The kernel handles of a child's piped standard streams, and how a child
++//! faulted.
 +//!
 +//! A single-threaded program that multiplexes several children (a server
 +//! bridging each to a connection) needs to wait on a pipe with a bound; the
 +//! kernel's `transfer` does that on the handle. The handle stays owned by
 +//! the `ChildStdin`/`ChildStdout`/`ChildStderr` and is closed with it.
++//!
++//! A child that faulted has no exit code (`ExitStatus::code` is `None`);
++//! [`ExitStatusExt::fault`] gives the kernel's facts about the fault.
 +
 +#![unstable(feature = "absd_fs_ext", issue = "none")]
 +
-+use crate::process::{ChildStderr, ChildStdin, ChildStdout};
-+use crate::sys::AsInner;
++use crate::process::{Child, ChildStderr, ChildStdin, ChildStdout, ExitStatus};
++use crate::io;
++use crate::sys::{AsInner, AsInnerMut, FromInner};
 +
 +/// A kernel handle number.
 +pub type RawHandle = u64;
@@ -176,6 +181,170 @@ index 0000000..34bb4af
 +impl AsRawHandle for ChildStderr {
 +    fn as_raw_handle(&self) -> RawHandle {
 +        self.as_inner().handle()
++    }
++}
++
++/// How a child faulted, from the kernel's outcome record.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Fault {
++    vector: u64,
++    detail: Option<(u64, u64)>,
++    pc: Option<u64>,
++}
++
++impl Fault {
++    /// The x86 exception vector (14 page fault, 6 invalid opcode, 0 divide
++    /// error, ...) or, on AArch64, the exception class of ESR_EL1.
++    pub fn vector(&self) -> u64 {
++        self.vector
++    }
++
++    /// The faulting data address for a page fault (AArch64: data or
++    /// instruction abort), else the address of the faulting instruction.
++    /// `None` when only the vector reached this process: a child started
++    /// through init's broker, whose EXITED reply carries the vector alone.
++    pub fn address(&self) -> Option<u64> {
++        self.detail.map(|(address, _)| address)
++    }
++
++    /// The x86 error code the exception pushed (0 when it pushes none) or
++    /// the AArch64 syndrome (ESR_EL1). `None` as for [`Fault::address`].
++    pub fn error_code(&self) -> Option<u64> {
++        self.detail.map(|(_, error)| error)
++    }
++
++    /// The address of the faulting instruction (x86: for traps 1, 3 and 4,
++    /// the instruction after the trap). For a fault other than a page fault
++    /// or abort it equals [`Fault::address`]. `None` when the kernel
++    /// predates `wait_outcome_pc` (#231) or the child was brokered.
++    pub fn pc(&self) -> Option<u64> {
++        self.pc
++    }
++}
++
++/// ABSD extensions to [`ExitStatus`].
++pub trait ExitStatusExt: crate::sealed::Sealed {
++    /// How the child faulted; `None` when it exited or was killed.
++    fn fault(&self) -> Option<Fault>;
++}
++
++impl ExitStatusExt for ExitStatus {
++    fn fault(&self) -> Option<Fault> {
++        self.as_inner().fault().map(|(vector, detail, pc)| Fault { vector, detail, pc })
++    }
++}
++
++/// ABSD cleanup operations for an owned image child.
++/// These methods never read or forward its standard streams.
++pub trait ChildExt: crate::sealed::Sealed {
++    /// Submit negotiated bound-child end intent; refuse unsupported or unbound kernels.
++    fn request_end(&mut self) -> io::Result<()>;
++    /// Observe/reap with the existing bounded kernel wait and no stream EOF wait.
++    /// Captured streams remain owned by their existing Rust objects.
++    fn try_reap(&mut self) -> io::Result<Option<ExitStatus>>;
++}
++impl ChildExt for Child {
++    fn request_end(&mut self) -> io::Result<()> { self.handle.request_end() }
++    fn try_reap(&mut self) -> io::Result<Option<ExitStatus>> {
++        self.handle.try_reap().map(|status| status.map(ExitStatus::from_inner))
++    }
++}
++
++/// #234, experimental: an unstable ABSD extension behind
++/// `feature(absd_spawn_pending)`, not a supported interface; it may change
++/// or go away without notice.
++///
++/// Start a child without holding this process's event loop. The
++/// construction's waits (its file-server reads and the startup record)
++/// happen in later [`PendingChild::poll`] calls, each of which returns
++/// without waiting. One construction exists per process; a second
++/// `spawn_pending` while one is unretired is refused (`WouldBlock`) and
++/// spends nothing. Only piped, null, inherited and parent-output streams
++/// are accepted: a caller's pipe end is never held across polls.
++#[unstable(feature = "absd_spawn_pending", issue = "none")]
++pub trait CommandExt: crate::sealed::Sealed {
++    /// `ticks` bounds the whole construction, not each exchange.
++    fn spawn_pending(&mut self, ticks: u64) -> io::Result<PendingChild>;
++}
++
++#[unstable(feature = "absd_spawn_pending", issue = "none")]
++impl CommandExt for crate::process::Command {
++    fn spawn_pending(&mut self, ticks: u64) -> io::Result<PendingChild> {
++        self.as_inner_mut().spawn_pending(ticks).map(|inner| PendingChild { inner })
++    }
++}
++
++/// A construction in progress. Dropping it initiates retirement; it never
++/// waits and never means the partial child was reclaimed.
++#[unstable(feature = "absd_spawn_pending", issue = "none")]
++pub struct PendingChild {
++    inner: crate::sys::process::PendingImage,
++}
++
++/// [`PendingChild::poll`].
++#[unstable(feature = "absd_spawn_pending", issue = "none")]
++pub enum PendingPoll {
++    Pending { moved: bool },
++    Ready,
++    /// Refused; its retirement continues ([`PendingChild::retirement`]).
++    Failed(io::Error),
++}
++
++/// How a cancelled or refused construction is retired. Only the evidence
++/// each names permits reuse of what it held.
++#[unstable(feature = "absd_spawn_pending", issue = "none")]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Retirement {
++    /// Requests are still in flight; poll [`PendingChild::retirement`].
++    Retiring,
++    NothingStarted,
++    /// The staging was aborted and the image handle closed.
++    Aborted,
++    /// A file-server request is unanswered past its deadline; new
++    /// construction stays refused until its reply is read.
++    Unreconciled,
++    /// The child exists and is in failed-start custody.
++    PublishedFailedStart,
++    /// The file-server channel fenced while it might still hold a handle
++    /// or a request's effect; release is unconfirmed.
++    FencedUnconfirmed,
++}
++
++fn retirement(code: i64) -> Option<Retirement> {
++    match code {
++        0 => Some(Retirement::Retiring),
++        1 => Some(Retirement::NothingStarted),
++        2 => Some(Retirement::Aborted),
++        3 => Some(Retirement::Unreconciled),
++        4 => Some(Retirement::PublishedFailedStart),
++        5 => Some(Retirement::FencedUnconfirmed),
++        _ => None,
++    }
++}
++
++#[unstable(feature = "absd_spawn_pending", issue = "none")]
++impl PendingChild {
++    /// Advance without waiting.
++    pub fn poll(&mut self) -> PendingPoll {
++        match self.inner.poll() {
++            crate::sys::process::PendingState::Pending(moved) => PendingPoll::Pending { moved },
++            crate::sys::process::PendingState::Ready => PendingPoll::Ready,
++            crate::sys::process::PendingState::Failed(error) => PendingPoll::Failed(error),
++        }
++    }
++    /// After [`PendingPoll::Ready`]: the child, with the same stream
++    /// ownership as `Command::spawn`.
++    pub fn complete(self) -> io::Result<Child> {
++        self.inner.complete().map(Child::from_inner)
++    }
++    /// Initiate retirement (idempotent). `None` once the runtime's job is
++    /// gone (retired and released, or never this handle's).
++    pub fn cancel(&mut self) -> Option<Retirement> {
++        retirement(self.inner.cancel())
++    }
++    /// The retirement state, advancing it without waiting.
++    pub fn retirement(&self) -> Option<Retirement> {
++        retirement(self.inner.retirement())
 +    }
 +}
 diff --git a/library/std/src/os/mod.rs b/library/std/src/os/mod.rs
@@ -1142,14 +1311,13 @@ new file mode 100644
 index 0000000..227ab98
 --- /dev/null
 +++ b/library/std/src/sys/pal/absd/os.rs
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,89 @@
 +//! ABSD: the working directory lives in the runtime (process memory, set
 +//! from the startup record and by `chdir`); the kernel has none. The PID is
-+//! the kernel's. Everything else is upstream's unsupported implementation.
++//! the kernel's. PATH splitting follows Unix colon-separated byte semantics.
 +
 +use super::unsupported;
 +use crate::ffi::{OsStr, OsString};
-+use crate::marker::PhantomData;
 +use crate::path::{self, PathBuf};
 +use crate::{fmt, io};
 +
@@ -1182,16 +1350,20 @@ index 0000000..227ab98
 +    }
 +}
 +
-+pub struct SplitPaths<'a>(!, PhantomData<&'a ()>);
++pub struct SplitPaths<'a>(crate::slice::Split<'a, u8, fn(&u8) -> bool>);
 +
-+pub fn split_paths(_unparsed: &OsStr) -> SplitPaths<'_> {
-+    panic!("unsupported")
++pub fn split_paths(unparsed: &OsStr) -> SplitPaths<'_> {
++    SplitPaths(unparsed.as_encoded_bytes().split(|byte| *byte == b':'))
 +}
 +
 +impl<'a> Iterator for SplitPaths<'a> {
 +    type Item = PathBuf;
 +    fn next(&mut self) -> Option<PathBuf> {
-+        self.0
++        self.0.next().map(|bytes| {
++            // SAFETY: splitting OsStr encoded bytes at an ASCII colon preserves
++            // valid encoding boundaries; every returned field came from unparsed.
++            PathBuf::from(unsafe { OsStr::from_encoded_bytes_unchecked(bytes) })
++        })
 +    }
 +}
 +
@@ -1219,7 +1391,7 @@ index 0000000..227ab98
 +}
 +
 +pub fn temp_dir() -> PathBuf {
-+    panic!("no filesystem on this platform")
++    crate::env::var_os("TMPDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
 +}
 +
 +pub fn home_dir() -> Option<PathBuf> {
@@ -1259,10 +1431,10 @@ index 611d250..ca1d816 100644
          path.has_root() && path.prefix().is_some()
 diff --git a/library/std/src/sys/process/absd.rs b/library/std/src/sys/process/absd.rs
 new file mode 100644
-index 0000000..cee455d
+index 0000000..c79f915
 --- /dev/null
 +++ b/library/std/src/sys/process/absd.rs
-@@ -0,0 +1,859 @@
+@@ -0,0 +1,1035 @@
 +//! ABSD: `std::process` two ways (the kernel's `docs/PROCESS-STARTUP.md`).
 +//!
 +//! **From a file.** A process that holds the kernel's spawn right and no
@@ -1324,10 +1496,17 @@ index 0000000..cee455d
 +        argc: usize,
 +        out: *mut [u64; 5],
 +    ) -> i64;
-+    fn __absd_std_process_wait(slot: u64, nonblocking: u64, value: *mut i64) -> i64;
++    fn __absd_std_process_wait_outcome_pc(slot: u64, nonblocking: u64, value: *mut i64, record: *mut [u64; 5]) -> i64;
 +    fn __absd_std_process_brokered() -> u64;
 +    fn __absd_std_process_spawn_image(request: *const RawSpawn, out: *mut [u64; 5]) -> i64;
++    fn __absd_std_process_spawn_pending_begin(request: *const RawSpawn, ticks: u64) -> i64;
++    fn __absd_std_process_spawn_pending_poll(generation: u64) -> i64;
++    fn __absd_std_process_spawn_pending_complete(generation: u64, out: *mut [u64; 5]) -> i64;
++    fn __absd_std_process_spawn_pending_cancel(generation: u64) -> i64;
++    fn __absd_std_process_spawn_pending_retirement(generation: u64) -> i64;
++    fn __absd_std_process_spawn_pending_drop(generation: u64);
 +    fn __absd_std_process_kill(token: u64) -> i64;
++    fn __absd_std_process_end_intent(token: u64) -> i64;
 +    fn __absd_std_handle_read(handle: u64, bytes: *mut u8, length: usize, timeout: u64) -> isize;
 +    fn __absd_std_handle_write(handle: u64, bytes: *const u8, length: usize) -> isize;
 +    fn __absd_std_handle_close(handle: u64) -> i64;
@@ -1542,6 +1721,29 @@ index 0000000..cee455d
 +        default: Stdio,
 +        needs_stdin: bool,
 +    ) -> io::Result<(Process, StdioPipes)> {
++        let (modes, handles) = self.image_modes(default, needs_stdin)?;
++        let mut out = [0u64; 5];
++        let result = self.with_request(modes, handles, |request| unsafe {
++            __absd_std_process_spawn_image(request, &mut out)
++        })?;
++        if result < 0 {
++            // A refused spawn consumes nothing: the pipe ends stay ours.
++            return Err(error(result));
++        }
++        // The child holds its own copies of any pipe ends we gave it; ours
++        // close now (dropping each `ChildPipe`), not when the `Command` is
++        // dropped, so a reader sees EOF and a writer a broken pipe exactly
++        // when the children that hold the other end are done.
++        for slot in [&mut self.stdin, &mut self.stdout, &mut self.stderr] {
++            if matches!(slot, Some(Stdio::Handle(_))) {
++                *slot = Some(Stdio::Consumed);
++            }
++        }
++        Ok(adopt(out, modes))
++    }
++
++    /// The stream sources `spawn_image` passes, and the caller's pipe ends.
++    fn image_modes(&self, default: Stdio, needs_stdin: bool) -> io::Result<([u32; 3], [u64; 3])> {
 +        let null = Stdio::Null;
 +        let stdin = self.stdin.as_ref().unwrap_or(if needs_stdin { &default } else { &null });
 +        let mut handles = [0u64; 3];
@@ -1580,6 +1782,16 @@ index 0000000..cee455d
 +        let stderr_mode =
 +            output_source(self.stderr.as_ref().unwrap_or(&default), &mut handles[2])?;
 +
++        Ok(([stdin_mode, stdout_mode, stderr_mode], handles))
++    }
++
++    /// The runtime's request record for this command, valid during `f`.
++    fn with_request<R>(
++        &self,
++        modes: [u32; 3],
++        handles: [u64; 3],
++        f: impl FnOnce(&RawSpawn) -> R,
++    ) -> io::Result<R> {
 +        let path = self.program.as_encoded_bytes();
 +        let args: Vec<[usize; 2]> = self.args[1..]
 +            .iter()
@@ -1612,51 +1824,29 @@ index 0000000..cee455d
 +            envc: env.len(),
 +            cwd: cwd.as_ptr(),
 +            cwd_length: cwd.len(),
-+            stdio: [stdin_mode, stdout_mode, stderr_mode],
++            stdio: modes,
 +            handles,
 +        };
-+        let mut out = [0u64; 5];
-+        let result = unsafe { __absd_std_process_spawn_image(&request, &mut out) };
-+        if result < 0 {
-+            // A refused spawn consumes nothing: the pipe ends stay ours.
-+            return Err(error(result));
++        Ok(f(&request))
++    }
++
++    /// #234: start this command as a resumable construction; see
++    /// `os::absd::process::CommandExt::spawn_pending`.
++    pub fn spawn_pending(&mut self, ticks: u64) -> io::Result<PendingImage> {
++        if unsafe { __absd_std_process_brokered() } != 0 {
++            return Err(unsupported("a pending spawn needs the kernel's spawn right, not init's broker"));
 +        }
-+        // The child holds its own copies of any pipe ends we gave it; ours
-+        // close now (dropping each `ChildPipe`), not when the `Command` is
-+        // dropped, so a reader sees EOF and a writer a broken pipe exactly
-+        // when the children that hold the other end are done.
-+        for slot in [&mut self.stdin, &mut self.stdout, &mut self.stderr] {
-+            if matches!(slot, Some(Stdio::Handle(_))) {
-+                *slot = Some(Stdio::Consumed);
-+            }
++        let (modes, handles) = self.image_modes(Stdio::Inherit, true)?;
++        if handles.iter().any(|&handle| handle != 0) {
++            return Err(unsupported("a pending spawn takes no caller pipe end"));
 +        }
-+        let [token, pid, stdin_handle, stdout_handle, stderr_handle] = out;
-+        let mut pipes = StdioPipes { stdin: None, stdout: None, stderr: None };
-+        let mut drains = [None, None];
-+        if stdin_handle != 0 {
-+            pipes.stdin = Some(ChildPipe { handle: stdin_handle });
++        let generation = self.with_request(modes, handles, |request| unsafe {
++            __absd_std_process_spawn_pending_begin(request, ticks)
++        })?;
++        if generation <= 0 {
++            return Err(error(generation));
 +        }
-+        // A pipe end this process holds but the caller did not ask for is
-+        // drained while it waits: discarded for null, else copied.
-+        for (index, (handle, mode, inherit)) in
-+            [(stdout_handle, stdout_mode, Sink::Stdout), (stderr_handle, stderr_mode, Sink::Stderr)]
-+                .into_iter()
-+                .enumerate()
-+        {
-+            if handle == 0 {
-+                continue;
-+            }
-+            let pipe = ChildPipe { handle };
-+            match mode {
-+                STDIO_PIPE if index == 0 => pipes.stdout = Some(pipe),
-+                STDIO_PIPE => pipes.stderr = Some(pipe),
-+                STDIO_NULL => drains[index] = Some((pipe, Sink::Discard)),
-+                STDIO_PARENT_STDOUT => drains[index] = Some((pipe, Sink::Stdout)),
-+                STDIO_PARENT_STDERR => drains[index] = Some((pipe, Sink::Stderr)),
-+                _ => drains[index] = Some((pipe, inherit)),
-+            }
-+        }
-+        Ok((Process { slot: token, pid, status: None, drains }, pipes))
++        Ok(PendingImage { generation: generation as u64, modes, open: true, settled: crate::cell::Cell::new(None) })
 +    }
 +
 +    fn spawn_brokered(
@@ -1722,6 +1912,106 @@ index 0000000..cee455d
 +            Output::Drain(sink) => drains[1] = Some((stderr_pipe, sink)),
 +        }
 +        Ok((Process { slot, pid, status: None, drains }, pipes))
++    }
++}
++
++/// The parent's ends of a started image child, as `spawn_image` returns them.
++fn adopt(out: [u64; 5], modes: [u32; 3]) -> (Process, StdioPipes) {
++    let [token, pid, stdin_handle, stdout_handle, stderr_handle] = out;
++    let mut pipes = StdioPipes { stdin: None, stdout: None, stderr: None };
++    let mut drains = [None, None];
++    if stdin_handle != 0 {
++        pipes.stdin = Some(ChildPipe { handle: stdin_handle });
++    }
++    // A pipe end this process holds but the caller did not ask for is
++    // drained while it waits: discarded for null, else copied.
++    for (index, (handle, mode, inherit)) in
++        [(stdout_handle, modes[1], Sink::Stdout), (stderr_handle, modes[2], Sink::Stderr)]
++            .into_iter()
++            .enumerate()
++    {
++        if handle == 0 {
++            continue;
++        }
++        let pipe = ChildPipe { handle };
++        match mode {
++            STDIO_PIPE if index == 0 => pipes.stdout = Some(pipe),
++            STDIO_PIPE => pipes.stderr = Some(pipe),
++            STDIO_NULL => drains[index] = Some((pipe, Sink::Discard)),
++            STDIO_PARENT_STDOUT => drains[index] = Some((pipe, Sink::Stdout)),
++            STDIO_PARENT_STDERR => drains[index] = Some((pipe, Sink::Stderr)),
++            _ => drains[index] = Some((pipe, inherit)),
++        }
++    }
++    (Process { slot: token, pid, status: None, drains }, pipes)
++}
++
++/// #234: one resumable construction in the runtime's single slot.
++pub struct PendingImage {
++    generation: u64,
++    modes: [u32; 3],
++    open: bool,
++    /// The final retirement word, once seen. The runtime frees its slot on
++    /// the query that observes a settled retirement, so every later query
++    /// is answered from here: an observer never takes the evidence away.
++    settled: crate::cell::Cell<Option<i64>>,
++}
++
++/// `PendingImage::poll`: still pending (and whether anything moved),
++/// ready to complete, or refused (retirement continues in the runtime).
++pub enum PendingState {
++    Pending(bool),
++    Ready,
++    Failed(io::Error),
++}
++
++impl PendingImage {
++    pub fn poll(&mut self) -> PendingState {
++        match unsafe { __absd_std_process_spawn_pending_poll(self.generation) } {
++            0 => PendingState::Pending(false),
++            1 => PendingState::Pending(true),
++            2 => PendingState::Ready,
++            code => PendingState::Failed(error(code)),
++        }
++    }
++    pub fn complete(mut self) -> io::Result<(Process, StdioPipes)> {
++        let mut out = [0u64; 5];
++        let result = unsafe { __absd_std_process_spawn_pending_complete(self.generation, &mut out) };
++        if result < 0 {
++            return Err(error(result));
++        }
++        self.open = false;
++        Ok(adopt(out, self.modes))
++    }
++    /// The runtime's retirement word (`runtime/src/pending_spawn.rs`).
++    pub fn cancel(&mut self) -> i64 {
++        let generation = self.generation;
++        self.word(|| unsafe { __absd_std_process_spawn_pending_cancel(generation) })
++    }
++    pub fn retirement(&self) -> i64 {
++        let generation = self.generation;
++        self.word(|| unsafe { __absd_std_process_spawn_pending_retirement(generation) })
++    }
++    /// 1 nothing started, 2 aborted, 4 failed-start custody and 5 fenced
++    /// are final; 0 retiring and 3 unreconciled still change.
++    fn word(&self, ask: impl FnOnce() -> i64) -> i64 {
++        if let Some(code) = self.settled.get() {
++            return code;
++        }
++        let code = ask();
++        if matches!(code, 1 | 2 | 4 | 5) {
++            self.settled.set(Some(code));
++        }
++        code
++    }
++}
++
++impl Drop for PendingImage {
++    /// Initiates retirement without waiting; never exchanges with a wait.
++    fn drop(&mut self) {
++        if self.open {
++            unsafe { __absd_std_process_spawn_pending_drop(self.generation) };
++        }
 +    }
 +}
 +
@@ -1811,50 +2101,82 @@ index 0000000..cee455d
 +// Exit status
 +////////////////////////////////////////////////////////////////////////////////
 +
-+/// Init's EXITED value: the exit status; a fault is `-1000 - vector`;
-+/// killed is `-1`.
++/// The outcome value (init's EXITED encoding): the exit status; a fault is
++/// `-1000 - vector`; killed is `-1`. A child this process waited on
++/// directly also leaves its fault address and error code from the
++/// kernel's outcome record (`os::absd::process::ExitStatusExt::fault`); a
++/// brokered child's fault is known by its vector alone.
 +#[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
-+pub struct ExitStatus(i64);
++pub struct ExitStatus {
++    value: i64,
++    /// Fault address and error code, when the kernel's record was seen.
++    detail: Option<(u64, u64)>,
++    /// The faulting PC, when the kernel's record carried one (#231).
++    pc: Option<u64>,
++}
++
++/// The runtime's `wait_outcome` record kind of a fault.
++const OUTCOME_FAULTED: u64 = 2;
 +
 +impl ExitStatus {
++    /// From the runtime's `wait_outcome_pc` result (1: the kernel's record
++    /// with the PC, 3: the kernel's record without it (an older kernel), 2:
++    /// rebuilt from init's EXITED value), the outcome value and the record.
++    fn from_outcome(result: i64, value: i64, record: [u64; 5]) -> ExitStatus {
++        let faulted = (result == 1 || result == 3) && record[0] == OUTCOME_FAULTED && value <= -1000;
++        let detail = faulted.then_some((record[2], record[3]));
++        let pc = (faulted && result == 1).then_some(record[4]);
++        ExitStatus { value, detail, pc }
++    }
++
 +    pub fn exit_ok(&self) -> Result<(), ExitStatusError> {
-+        match NonZero::new(self.0) {
-+            None => Ok(()),
-+            Some(value) => Err(ExitStatusError(value)),
-+        }
++        if self.value == 0 { Ok(()) } else { Err(ExitStatusError(*self)) }
 +    }
 +
 +    /// The exit status when the child exited with a non-negative one;
 +    /// `None` when it faulted or was killed (and for negative statuses,
 +    /// which the outcome encoding cannot tell apart from those).
 +    pub fn code(&self) -> Option<i32> {
-+        if (0..=i32::MAX as i64).contains(&self.0) { Some(self.0 as i32) } else { None }
++        if (0..=i32::MAX as i64).contains(&self.value) { Some(self.value as i32) } else { None }
++    }
++
++    /// A fault's vector (x86) or exception class (AArch64), with its
++    /// address and error code, and its PC, when they are known.
++    pub fn fault(&self) -> Option<(u64, Option<(u64, u64)>, Option<u64>)> {
++        (self.value <= -1000).then(|| ((-1000 - self.value) as u64, self.detail, self.pc))
 +    }
 +}
 +
 +impl fmt::Display for ExitStatus {
 +    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-+        match self.0 {
++        match self.value {
 +            value if value >= 0 => write!(f, "exit status: {value}"),
 +            -1 => write!(f, "killed"),
-+            value if value <= -1000 => write!(f, "fault: vector {}", -1000 - value),
++            value if value <= -1000 => {
++                write!(f, "fault: vector {}", -1000 - value)?;
++                match self.detail {
++                    Some((address, error)) => write!(f, " at {address:#x} (error {error:#x})"),
++                    None => Ok(()),
++                }
++            }
 +            value => write!(f, "exit value: {value}"),
 +        }
 +    }
 +}
 +
++/// A non-zero [`ExitStatus`].
 +#[derive(PartialEq, Eq, Clone, Copy, Debug)]
-+pub struct ExitStatusError(NonZero<i64>);
++pub struct ExitStatusError(ExitStatus);
 +
 +impl Into<ExitStatus> for ExitStatusError {
 +    fn into(self) -> ExitStatus {
-+        ExitStatus(self.0.get())
++        self.0
 +    }
 +}
 +
 +impl ExitStatusError {
 +    pub fn code(self) -> Option<NonZero<i32>> {
-+        ExitStatus(self.0.get()).code().and_then(NonZero::new)
++        self.0.code().and_then(NonZero::new)
 +    }
 +}
 +
@@ -1910,6 +2232,17 @@ index 0000000..cee455d
 +        self.pid as u32
 +    }
 +
++    /// Submit end intent without reading streams or waiting for exit.
++    pub fn request_end(&mut self) -> io::Result<()> {
++        if self.slot & IMAGE_CHILD == 0 {
++            return Err(unsupported("end intent requires an owned image child"));
++        }
++        if self.status.is_some() { return Ok(()); }
++        match unsafe { __absd_std_process_end_intent(self.slot) } {
++            0 => Ok(()), code => Err(error(code)),
++        }
++    }
++
 +    pub fn kill(&mut self) -> io::Result<()> {
 +        if self.slot & IMAGE_CHILD == 0 {
 +            return Err(unsupported("ABSD's broker has no kill request"));
@@ -1962,14 +2295,29 @@ index 0000000..cee455d
 +        // The child is the only writer left on a drained stream, so these
 +        // end when it exits (or closes them).
 +        self.drain_to_end()?;
-+        let mut value = 0i64;
-+        let result = unsafe { __absd_std_process_wait(self.slot, 0, &mut value) };
++        let (mut value, mut record) = (0i64, [0u64; 5]);
++        let result = unsafe { __absd_std_process_wait_outcome_pc(self.slot, 0, &mut value, &mut record) };
 +        if result < 0 {
 +            return Err(error(result));
 +        }
-+        let status = ExitStatus(value);
++        let status = ExitStatus::from_outcome(result, value, record);
 +        self.status = Some(status);
 +        Ok(status)
++    }
++
++    /// Bounded exit observation/reap with no pipe pump or EOF drain.
++    pub fn try_reap(&mut self) -> io::Result<Option<ExitStatus>> {
++        if let Some(status) = self.status { return Ok(Some(status)); }
++        if self.slot & IMAGE_CHILD == 0 {
++            return Err(unsupported("exit-only reap requires an owned image child"));
++        }
++        let (mut value, mut record) = (0i64, [0u64; 5]);
++        let result = unsafe { __absd_std_process_wait_outcome_pc(self.slot, 1, &mut value, &mut record) };
++        if result < 0 { return Err(error(result)); }
++        if result == 0 { return Ok(None); }
++        let status = ExitStatus::from_outcome(result, value, record);
++        self.status = Some(status);
++        Ok(Some(status))
 +    }
 +
 +    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -1977,8 +2325,8 @@ index 0000000..cee455d
 +            return Ok(Some(status));
 +        }
 +        self.pump(1)?;
-+        let mut value = 0i64;
-+        let result = unsafe { __absd_std_process_wait(self.slot, 1, &mut value) };
++        let (mut value, mut record) = (0i64, [0u64; 5]);
++        let result = unsafe { __absd_std_process_wait_outcome_pc(self.slot, 1, &mut value, &mut record) };
 +        if result < 0 {
 +            return Err(error(result));
 +        }
@@ -1987,7 +2335,7 @@ index 0000000..cee455d
 +        }
 +        // Exited: nothing more can be written, so the rest is finite.
 +        self.drain_to_end()?;
-+        let status = ExitStatus(value);
++        let status = ExitStatus::from_outcome(result, value, record);
 +        self.status = Some(status);
 +        Ok(Some(status))
 +    }
@@ -2137,26 +2485,44 @@ index 121d3bc..b8ac5d5 100644
      _ => {
          mod unsupported;
          use unsupported as imp;
+@@ -84,3 +88,5 @@ pub fn output(cmd: &mut Command) -> crate::io::Result<(ExitStatus, Vec<u8>, Vec<
+     target_os = "motor"
+ )))]
+ pub use imp::output;
++#[cfg(target_os = "absd")]
++pub use imp::{PendingImage, PendingState};
+diff --git a/library/std/src/sys/random/absd.rs b/library/std/src/sys/random/absd.rs
+new file mode 100644
+--- /dev/null
++++ b/library/std/src/sys/random/absd.rs
+@@ -0,0 +1,11 @@
++unsafe extern "C" {
++    fn __absd_std_random_fill(bytes: *mut u8, length: usize) -> i32;
++}
++
++pub fn fill_bytes(bytes: &mut [u8]) {
++    // The runtime reports the backend reason without logging generated bytes.
++    // Failure (including partial fill) terminates this process through SYS_EXIT.
++    if unsafe { __absd_std_random_fill(bytes.as_mut_ptr(), bytes.len()) } != 0 {
++        crate::sys::pal::abort_internal();
++    }
++}
 diff --git a/library/std/src/sys/random/mod.rs b/library/std/src/sys/random/mod.rs
-index 91f72d0..fd2c609 100644
 --- a/library/std/src/sys/random/mod.rs
 +++ b/library/std/src/sys/random/mod.rs
-@@ -106,6 +106,7 @@ cfg_select! {
-         all(target_family = "wasm", target_os = "unknown"),
-         target_os = "xous",
-         target_os = "vexos",
-+        target_os = "absd",
-     ) => {
-         // FIXME: finally remove std support for wasm32-unknown-unknown
-         // FIXME: add random data generation to xous
-@@ -122,6 +123,7 @@ cfg_select! {
-     all(target_os = "wasi", not(target_env = "p1")),
-     target_os = "xous",
-     target_os = "vexos",
+@@ -1,2 +1,8 @@
+ cfg_select! {
++    target_os = "absd" => {
++        mod absd;
++        pub use absd::fill_bytes;
++        mod unsupported;
++        pub use unsupported::hashmap_random_keys;
++    }
+     // Tier 1
+@@ -118,2 +124,3 @@
+ #[cfg(not(any(
 +    target_os = "absd",
- )))]
- pub fn hashmap_random_keys() -> (u64, u64) {
-     let mut buf = [0; 16];
+     target_os = "linux",
 diff --git a/library/std/src/sys/stdio/absd.rs b/library/std/src/sys/stdio/absd.rs
 new file mode 100644
 index 0000000..4356861

@@ -1,0 +1,5 @@
+status 2
+--- stdout
+patching bin.dat
+--- stderr
+/bin/patch: bin.dat: binary data (NUL byte) is not supported

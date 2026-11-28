@@ -35,10 +35,11 @@ mkdir -p "$linux"
 absd_stage_input NQ-NG "$nq" "$commit" "$tree" "$linux"
 (cd "$linux" && env -u RUSTFLAGS cargo build --locked --offline -p nq-app --bin nq)
 (cd "$linux" && env -u RUSTFLAGS cargo build --locked --offline -p nq-host-helper)
-digest=$(cat "$linux"/target/debug/build/nq-profiles-*/output |
+digest_raw=$(cat "$linux"/target/debug/build/nq-profiles-*/output) || { printf '%s\n' "$digest_raw" >&2; exit 1; }
+digest=$(printf '%s\n' "$digest_raw" |
     sed -n 's/^cargo:rustc-env=NQ_PROFILES_SOURCE_DIGEST=//p' | sort -u)
 test "$(printf '%s\n' "$digest" | wc -l)" -eq 1
-python3 "$root/scripts/nq_fixture.py" make --nq "$linux/target/debug/nq" \
+python3 -I "$root/scripts/nq_fixture.py" make --nq "$linux/target/debug/nq" \
     --helper "$linux/target/debug/nq-host-helper" --work "$work" --out "$out" \
     --nq-commit "$commit" --nq-tree "$tree" --profile-digest "$digest"
 rm -rf "${work:?}" "${linux:?}"

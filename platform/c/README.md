@@ -160,8 +160,10 @@ program observes changes the contract in the same commit.
   `docs/c-ecosystem-20261010/c-kit/receipts/picolibc-buildoptions.json`
   (Stage 0's, before `-fdebug-compilation-dir=.`, is in `receipts/stage0/`).
 - Host toolchain: clang 18.1.3, gcc 13.3.0, ld.lld-17, Rust 1.95.0.
-- Kernel for the gate's boots: the commit `kernel_commit=` in
-  `scripts/check-all.sh` names (5a29fba at this writing).
+- Kernel for the gate's boots: the paired kernel commit, passed as
+  `ABSD_KERNEL_COMMIT` (top-level README, "Source pair and where to start";
+  the `kernel_commit=` default in `scripts/check-all.sh` is ABI-compatible, not
+  necessarily the exact pair).
 
 **Picolibc options change only with a contract amendment.** The options
 decide TLS, errno, locking, the allocator, stdio and the C library's

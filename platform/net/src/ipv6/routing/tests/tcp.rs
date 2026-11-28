@@ -3,6 +3,7 @@
 use super::*;
 use crate::ipv6::{dns_tcp, stream};
 use smoltcp::socket::{tcp, udp};
+use smoltcp::socket::tcp::State as SocketState;
 
 fn tcp_grant() -> stream::Grant {
     stream::Grant {
@@ -268,6 +269,9 @@ impl Link for RoutedEnd {
         }
         Ok(())
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 struct Pair {
     wire: Rc<RefCell<RoutedWire>>,
@@ -351,10 +355,7 @@ impl Pair {
         let owner = make(0);
         let mut server = make(1);
         // This is a controlled passive engine fixture, not a new server API.
-        let mut tcp = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; 8192]),
-            tcp::SocketBuffer::new(vec![0; 8192]),
-        );
+        let mut tcp = server.tcp_socket(8192, 8192);
         tcp.listen((Ipv6Address::from(host_ip(1)), 53)).unwrap();
         let tcp = server.sockets.add(tcp);
         let mut udp = udp::Socket::new(
@@ -419,7 +420,7 @@ impl Pair {
             let n = tcp.send_slice(&contiguous).unwrap();
             self.response.drain(..n);
         }
-        if tcp.state() == TcpState::CloseWait {
+        if tcp.state() == SocketState::CloseWait {
             tcp.close();
         }
         self.wire.borrow_mut().now += 1;
@@ -581,10 +582,7 @@ fn routed_engine_mtu_controls_syn_mss_and_bidirectional_full_size_data_segments(
     // Public grant/pipe behavior is covered by the separate DNS consumer test.
     for mtu in [1280, 1500] {
         let mut p = Pair::with_ip_mtu(mtu);
-        let mut client = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; 8192]),
-            tcp::SocketBuffer::new(vec![0; 8192]),
-        );
+        let mut client = p.owner.tcp_socket(8192, 8192);
         client
             .connect(
                 p.owner.iface.context(),
@@ -607,7 +605,7 @@ fn routed_engine_mtu_controls_syn_mss_and_bidirectional_full_size_data_segments(
             p.server.poll();
             let a = p.owner.sockets.get_mut::<tcp::Socket>(client);
             let b = p.server.sockets.get_mut::<tcp::Socket>(p.tcp);
-            if !queued && a.state() == TcpState::Established && b.state() == TcpState::Established {
+            if !queued && a.state() == SocketState::Established && b.state() == SocketState::Established {
                 assert_eq!(a.send_slice(&left).unwrap(), left.len());
                 assert_eq!(b.send_slice(&right).unwrap(), right.len());
                 queued = true;

@@ -134,14 +134,53 @@ impl Lease {
     }
 }
 
+/// Admission and active ownership shared by the native issuer and host tests.
+pub struct Issuer<A> {
+    active: Option<A>,
+    port_cursor: u16,
+}
+impl<A> Default for Issuer<A> {
+    fn default() -> Self {
+        Self {
+            active: None,
+            port_cursor: 0,
+        }
+    }
+}
+impl<A> Issuer<A> {
+    pub fn idle(&self) -> bool {
+        self.active.is_none()
+    }
+    pub fn prepare_with<T>(
+        &self,
+        allowed: bool,
+        prepare: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        if !allowed {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "https-document temporarily unavailable during configuration transition",
+            ));
+        }
+        if !self.idle() {
+            return Err(io::Error::other("https-document is already active"));
+        }
+        prepare()
+    }
+    pub fn attach_active(&mut self, active: A) {
+        assert!(self.idle());
+        self.active = Some(active);
+    }
+}
+
 #[cfg(target_os = "absd")]
 pub mod native {
+    use std::os::absd::process::ChildExt;
     use super::*;
     use absd_net::datagram::channel::Pipe;
     use absd_net::{
-        NicLink, Stack,
         datagram::Address,
-        stream::{Grant, channel::Channel},
+        stream::{Grant, Service, channel::Channel},
     };
     use std::process::{Child, ChildStdin, ChildStdout};
     use std::{cell::RefCell, io::Read, os::absd::process::AsRawHandle, rc::Rc};
@@ -152,6 +191,9 @@ pub mod native {
         exit: Option<conn::Exit>,
     }
     pub struct Ticket(Rc<RefCell<State>>);
+    /// Outcome metadata only; the SSH cohort keeps the original process handle.
+    pub struct Completion(Rc<RefCell<State>>);
+    impl Completion{pub fn finished(self,exit:conn::Exit){self.0.borrow_mut().exit=Some(exit);}}
     impl Ticket {
         pub fn cancel(&self) {
             self.0.borrow_mut().cancel = true;
@@ -186,8 +228,8 @@ pub mod native {
             absd_runtime::boot_millis()
         }
     }
-    struct Active {
-        child: Child,
+    pub struct Active {
+        child: Option<Child>,
         protocol: Option<Protocol>,
         channel: Option<Channel>,
         state: Rc<RefCell<State>>,
@@ -195,30 +237,32 @@ pub mod native {
         lease: Lease,
         started: bool,
         killed: bool,
-        _binding: crate::absd::Binding,
+        _binding: Option<crate::absd::Binding>,
     }
-    #[derive(Default)]
-    pub struct Issuer {
-        active: Option<Active>,
-        port_cursor: u16,
-    }
+    pub type Issuer = super::Issuer<Active>;
     impl Issuer {
-        pub fn idle(&self) -> bool {
-            self.active.is_none()
+        pub fn take_cancelled(&mut self,stack:&mut impl Service)->Option<(Child,crate::absd::Binding,Completion)>{
+            if !absd_runtime::fsd::private_channel_active(){return None;}
+            let active=self.active.as_mut()?;
+            if !active.state.borrow().cancel || active.child.is_none() || active._binding.is_none(){return None;}
+            if let Some(channel)=active.channel.as_mut(){channel.revoke(stack);}
+            active.channel=None;active.protocol=None;
+            let child=active.child.take().expect("checked Document child");
+            let binding=active._binding.take().expect("checked Document binding");
+            Some((child,binding,Completion(active.state.clone())))
         }
-        pub fn prepare(&self) -> io::Result<(Address, u64)> {
-            if !self.idle() {
-                return Err(io::Error::other("https-document is already active"));
-            }
-            let mut bytes = Vec::new();
-            std::fs::File::open("/etc/https-document.conf")?
-                .take(4097)
-                .read_to_end(&mut bytes)?;
-            let (ip, port) = peer(&bytes)?;
-            let until = absd_runtime::boot_millis()
-                .checked_add(15_000)
-                .ok_or_else(invalid)?;
-            Ok((Address { ip, port }, until))
+        pub fn prepare(&self, allowed: bool) -> io::Result<(Address, u64)> {
+            self.prepare_with(allowed, || {
+                let mut bytes = Vec::new();
+                std::fs::File::open("/etc/https-document.conf")?
+                    .take(4097)
+                    .read_to_end(&mut bytes)?;
+                let (ip, port) = peer(&bytes)?;
+                let until = absd_runtime::boot_millis()
+                    .checked_add(15_000)
+                    .ok_or_else(invalid)?;
+                Ok((Address { ip, port }, until))
+            })
         }
         pub fn attach(
             &mut self,
@@ -236,8 +280,8 @@ pub mod native {
                 cancel: protocol.is_none(),
                 exit: None,
             }));
-            self.active = Some(Active {
-                child,
+            self.attach_active(Active {
+                child:Some(child),
                 protocol,
                 channel: None,
                 state: state.clone(),
@@ -245,16 +289,21 @@ pub mod native {
                 lease: Lease::new(absd_runtime::boot_millis(), until),
                 started: false,
                 killed: false,
-                _binding: binding,
+                _binding: Some(binding),
             });
             Ticket(state)
         }
         /// One bounded pipe operation per server pass. EOF revokes networking,
         /// but leaves the child time to publish through its existing FSD scope.
-        pub fn step(&mut self, stack: &mut Stack<NicLink>, allowed: bool) {
+        pub fn step(&mut self, stack: &mut impl Service, allowed: bool) {
             let Some(active) = self.active.as_mut() else {
                 return;
             };
+            if active.child.is_none(){
+                let done=active.state.borrow().exit.is_some();
+                if done{self.active=None;}
+                return;
+            }
             let now = absd_runtime::boot_millis();
             let mut cancel = !active
                 .lease
@@ -301,21 +350,22 @@ pub mod native {
                 }
                 active.channel = None;
                 active.protocol = None;
+                // The existing SSH ender submits all cancelled roots before
+                // any reap. Keep custody here until it takes this exact child.
+                if absd_runtime::fsd::private_channel_active(){return;}
                 if !active.killed {
-                    active.killed = active.child.kill().is_ok();
+                    active.killed=active.child.as_mut().expect("Document child before handoff").kill().is_ok();
                 }
             }
-            match active.child.try_wait() {
+            let child=active.child.as_mut().expect("Document child before handoff");
+            let outcome=if absd_runtime::fsd::private_channel_active(){child.try_reap()}else{child.try_wait()};
+            match outcome {
                 Ok(Some(status)) => {
                     if let Some(channel) = active.channel.as_mut() {
                         channel.revoke(stack);
                     }
                     active.protocol = None;
-                    active.state.borrow_mut().exit = Some(
-                        status
-                            .code()
-                            .map_or(conn::Exit::Abnormal, |n| conn::Exit::Code(n as u32)),
-                    );
+                    active.state.borrow_mut().exit = Some(crate::absd::session_exit(status));
                     self.active = None;
                 }
                 Ok(None) => {}

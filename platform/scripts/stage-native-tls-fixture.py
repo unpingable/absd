@@ -10,6 +10,8 @@ import tarfile
 
 ROOT = Path(__file__).resolve().parent.parent
 PREFIX = "index.crates.io-1949cf8c6b5b557f"
+# What tls/Cargo.toml names, and what those crates name by relative path.
+TREE_CRATES = ("net", "runtime", "broker", "fs", "fsd", "release")
 
 
 def file_manifest(directory):
@@ -20,6 +22,28 @@ def file_manifest(directory):
         if path.is_file():
             files[path.relative_to(directory).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
     return files
+
+
+def link_tree(root):
+    """Make tls/tree/<crate> -> ../../<crate> for the crates tls/Cargo.toml
+    reaches, so that Cargo hashes their paths relative to the workspace and
+    the build does not depend on where the tree is checked out. Each link
+    must resolve to this tree's own crate directory."""
+    tree = root / "tls/tree"
+    if tree.is_symlink():
+        raise SystemExit("tls/tree is a symlink; the crate links must be made in this tree")
+    tree.mkdir(exist_ok=True)
+    for crate in TREE_CRATES:
+        alias, target = tree / crate, "../../" + crate
+        if alias.is_symlink():
+            if os.readlink(alias) != target:
+                alias.unlink()
+        elif alias.exists():
+            raise SystemExit(f"tls/tree/{crate} is not the expected link")
+        if not alias.is_symlink():
+            alias.symlink_to(target, target_is_directory=True)
+        if alias.resolve() != root / crate or not (root / crate / "Cargo.toml").is_file():
+            raise SystemExit(f"tls/tree/{crate} does not resolve to this tree's {crate}")
 
 
 def stage(destination, cargo_home):
@@ -63,8 +87,8 @@ def stage(destination, cargo_home):
     for patch in reversed(patches):
         subprocess.run(["git", "apply", "--reverse", "--check", str(patch)], cwd=destination / "ring",
                        env={**os.environ, "GIT_CEILING_DIRECTORIES": str(destination)}, check=True)
+    link_tree(ROOT)
     link = ROOT / "tls/tree/ring"
-    link.parent.mkdir(exist_ok=True)
     if link.is_symlink():
         if link.resolve() != destination / "ring":
             raise SystemExit("TLS ring link names another staging path; do not replace it")

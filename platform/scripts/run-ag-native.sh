@@ -26,7 +26,7 @@ if [ "${ABSD_SKIP_BUILD:-0}" != 1 ]; then
     "$root/scripts/prepare-and-build.sh"
 fi
 rm -rf "${work:?}"
-python3 "$root/scripts/ag-native-matrix.py" --kernel "$kernel" \
+python3 -I "$root/scripts/ag-native-matrix.py" --kernel "$kernel" \
     --importer "$root/fixture-import.elf" --init "$root/ag-loopctl-init.elf" \
     --record "$root/ag-loopctl-record-proposal.elf" --resolver "$root/nightshift-ag-resolver.elf" \
     --resolver-short-ttl "$root/nightshift-ag-resolver-short-ttl.elf" \

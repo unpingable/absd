@@ -8,7 +8,7 @@
 # baseline (perf/baseline.json) and its --min-factor gate were recorded
 # under TCG, so a KVM run compares against TCG figures: use it with
 # ABSD_PERF_RECORD to measure, not as the gate (docs/hardware/
-# EXECUTION_HOST-KVM-ORACLE.md in the kernel repository has the procedure).
+# BOBCEPHALA-KVM-ORACLE.md in the kernel repository has the procedure).
 # The selection (scripts/perf-accel.sh, self-test scripts/test-perf-accel.sh)
 # refuses before any work: an unknown value, an accelerator named in
 # ABSD_QEMU, or kvm without a KVM that answers KVM_GET_API_VERSION.
@@ -39,7 +39,7 @@ fi
 # so a failed run is a failure even when tee succeeds (and with
 # ABSD_PERF_RECORD, where no OK line is grepped, it is the only signal).
 { status=0
-  python3 "$root/scripts/perf-matrix.py" --work "$work" "$@" --kernel "$kernel" --shell "$root/commands/absd-sh" \
+  python3 -I "$root/scripts/perf-matrix.py" --work "$work" "$@" --kernel "$kernel" --shell "$root/commands/absd-sh" \
       --qemu "$qemu" || status=$?
   echo "$status" > "$work.status"; } | tee "$work.log"
 status=$(cat "$work.status")

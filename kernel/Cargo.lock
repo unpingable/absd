@@ -23,4 +23,5 @@ name = "absd-user"
 version = "0.1.0"
 dependencies = [
  "absd-abi",
+ "absd-fbcon",
 ]

@@ -22,7 +22,8 @@ class BuildFlags(unittest.TestCase):
         self.base = Path(self.temp.name)
         self.root = self.base / "checkout = one"
         (self.root / "scripts").mkdir(parents=True)
-        for name in ["kernel-cargo.sh", "build-user.sh", "rust-source-map.sh", "rust-build-flags.py"]:
+        for name in ["kernel-cargo.sh", "build-user.sh", "rust-source-map.sh", "rust-build-flags.py",
+                     "check-init-profile.py"]:
             shutil.copyfile(ROOT / "scripts" / name, self.root / "scripts" / name)
         (self.root / "user").mkdir()
         shutil.copyfile(ROOT / "user/Cargo.toml", self.root / "user/Cargo.toml")
@@ -45,7 +46,8 @@ if '--manifest-path' in sys.argv:
     target=pathlib.Path(sys.argv[sys.argv.index('--target-dir')+1])/'x86_64-unknown-linux-gnu/release'
     target.mkdir(parents=True,exist_ok=True)
     for item in tomllib.loads(manifest.read_text())['bin']:
-        (target/item['name']).write_bytes(b'fixture')
+        (target/item['name']).write_bytes(pathlib.Path(os.environ['FAKE_INIT_ELF']).read_bytes()
+                                        if item['name'] == 'init' else b'fixture')
 ''')
         cargo.chmod(0o755)
         self.record = self.base / "record.json"
@@ -54,6 +56,14 @@ if '--manifest-path' in sys.argv:
             self.env.pop(name, None)
         self.env.update(PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         RUSTC=str(compiler), FAKE_SYSROOT=str(self.sysroot), RECORD=str(self.record))
+        # Cargo remains observable, but the profile boundary consumes a real ELF.
+        assembly = self.base / 'init.s'
+        assembly.write_text('.global _start\n.text\n_start: ret\n'
+                            '.section .absd_init_profile,"a"\n'
+                            '.asciz "ABSD_INIT_PRODUCTION_V1"\n')
+        image = self.base / 'init.elf'
+        subprocess.run(['cc', '-nostdlib', '-no-pie', str(assembly), '-o', str(image)], check=True)
+        self.env['FAKE_INIT_ELF'] = str(image)
 
     def kernel(self, extra=None, arguments=None, root=None):
         environment = dict(self.env, **(extra or {}))

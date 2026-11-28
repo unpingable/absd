@@ -142,9 +142,9 @@ def allocation(roots):
 
 
 IPV6_PINS = {
-    'native-quic-ipv6-wire.py': '68a6d5cfb85420896c6a22748d22c2a09ee04748f21fa145adf9970b0a15b776',
-    'native-ipv6-accounting.py': '22d5f091c23c0d436be538d3695b43b3ed52b48ec5b4b30668be215a08001ad3',
-    'native-ipv6-reason-accounting.py': '8155af1e25c73b1eb67636955a8e350c881cdd869c6cc73e70038bca06e0a827',
+    'native-quic-ipv6-wire.py': 'd48f71c347e49615d1741d19c2f9727666040ae229da24c65823f23cb742fcfd',
+    'native-ipv6-accounting.py': '36d5dac51169831831c5247dd2afb708039bfd5a984017d2487d01c135d0802c',
+    'native-ipv6-reason-accounting.py': '0cf0ca8c1d35e872ce4927bfa125c375644abd6459e9e1ef19e5d78ddd22af5b',
 }
 
 

@@ -91,6 +91,11 @@ mod tests {
         fn pause(&self, ms: u64) {
             self.0.borrow_mut().now += ms;
         }
+        fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+            // PREDICTABLE: this host test link has no entropy source.
+            bytes.fill(0x5a);
+            Ok(())
+        }
     }
 
     // A checksum-valid literal Linux UDP4443 -> native7807 frame, also used

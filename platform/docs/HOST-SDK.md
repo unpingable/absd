@@ -102,7 +102,7 @@ A test operator image can be booted locally under QEMU using its supplied
 launcher or the documented image instructions. Its SSH forward must bind
 loopback; `127.0.0.1` always means the computer running QEMU. On a headless
 remote host, use its established authenticated access path. Neither a path
-on build_host nor build_host's loopback address is a client endpoint.
+on the VM host nor its loopback address is a client endpoint.
 
 ## Optional C++0
 

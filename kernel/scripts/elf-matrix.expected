@@ -83,7 +83,7 @@ ELF x-segment-kernel refused=-8
 ELF x-segment-identity-map refused=-8
 ELF late-overlap refused=-8
 ELF late-past-window refused=-8
-ELF image-exactly-max exit=42
+ELF image-heap-window exit=42
 ELF image-max-plus-1 refused=-22
 ELF sentinel state=2 outcome=exit=42
 ELF MATRIX OK cases=87

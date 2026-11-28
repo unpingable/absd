@@ -109,9 +109,108 @@ fn charge(image: &elf::Image, full_windows: bool) -> Option<usize> {
     Some(pages + tables + 2 + directories + layout::KERNEL_STACK_PAGES)
 }
 
+/// The declared minimum served operating environment (docs/FRAME-ADMISSION-
+/// V0-INTERFACE.md: 256 MiB guest RAM, the default geometry). A headroom
+/// budget is admissible only from measurements taken there.
+pub const DECLARED_MINIMUM_RAM_MIB: u64 = 256;
+
+/// E24 development profile: served init's measured frame ownership and the
+/// headroom derived from it (budgets/served-init-headroom.toml). All counts
+/// are frames charged to init's reservation, from the kernel census.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InitHeadroomRecord {
+    /// Guest RAM of the measured boot.
+    pub ram_mib: u64,
+    /// Init's ownership when it admitted itself.
+    pub admitted_used: u64,
+    /// Peak ownership from admission until the services were ready.
+    pub startup_peak: u64,
+    /// Peak ownership from readiness until the shutdown request.
+    pub steady_peak: u64,
+    /// Peak ownership over init's whole life, shutdown included.
+    pub life_peak: u64,
+    /// Frames added above the measured growth.
+    pub margin: u64,
+    /// The headroom the record declares; must equal its derivation.
+    pub headroom: u64,
+}
+
+/// Recomputes the record's headroom (measured growth plus margin) and refuses
+/// any record that cannot support the declared minimum environment.
+pub fn derive_init_headroom(record: &InitHeadroomRecord) -> Result<u64, &'static str> {
+    if cfg!(feature = "builder-profile") {
+        return Err("the headroom record is measured for the default geometry only");
+    }
+    if record.ram_mib != DECLARED_MINIMUM_RAM_MIB {
+        return Err("measured outside the declared minimum operating environment");
+    }
+    if record.startup_peak < record.admitted_used
+        || record.steady_peak < record.admitted_used
+        || record.life_peak < record.startup_peak.max(record.steady_peak)
+    {
+        return Err("inconsistent measurement");
+    }
+    let growth = record.life_peak - record.admitted_used;
+    if record.margin == 0 {
+        return Err("a zero margin leaves no allowance for unmeasured paths");
+    }
+    let derived = growth
+        .checked_add(record.margin)
+        .ok_or("headroom overflows")?;
+    if derived != record.headroom {
+        return Err("record headroom is not its derivation");
+    }
+    if record.admitted_used + derived > SERVED_INIT_FRAMES as u64 {
+        return Err("headroom exceeds the fixed served-init commitment");
+    }
+    Ok(derived)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(not(feature = "builder-profile"))]
+    fn headroom_records_that_cannot_support_the_minimum_are_refused() {
+        let good = InitHeadroomRecord {
+            ram_mib: 256,
+            admitted_used: 58,
+            startup_peak: 61,
+            steady_peak: 62,
+            life_peak: 63,
+            margin: 10,
+            headroom: 15,
+        };
+        assert_eq!(derive_init_headroom(&good), Ok(15));
+        let refused = |change: fn(&mut InitHeadroomRecord), why: &str| {
+            let mut record = good;
+            change(&mut record);
+            assert_eq!(derive_init_headroom(&record), Err(why), "{record:?}");
+        };
+        let env = "measured outside the declared minimum operating environment";
+        refused(|r| r.ram_mib = 512, env);
+        refused(|r| r.ram_mib = 128, env);
+        refused(|r| r.headroom = 14, "record headroom is not its derivation");
+        refused(|r| r.headroom = 16, "record headroom is not its derivation");
+        refused(|r| r.life_peak = 61, "inconsistent measurement");
+        refused(|r| r.startup_peak = 57, "inconsistent measurement");
+        refused(
+            |r| r.margin = 0,
+            "a zero margin leaves no allowance for unmeasured paths",
+        );
+        let bound = "headroom exceeds the fixed served-init commitment";
+        refused(
+            |r| {
+                r.margin = 16427 - 63 + 1;
+                r.headroom = 16427 - 58 + 1;
+            },
+            bound,
+        );
+        let mut at_bound = good;
+        at_bound.margin = 16427 - 63;
+        at_bound.headroom = 16427 - 58;
+        assert_eq!(derive_init_headroom(&at_bound), Ok(16427 - 58));
+    }
     #[test]
     fn kernel_stack_is_charged_at_its_allocated_size() {
         let mut image = elf::Image {

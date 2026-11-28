@@ -102,9 +102,13 @@ class OperatorCpus(unittest.TestCase):
                             self.assertEqual((out / operator_image.IMAGE).read_bytes(), b'untouched disk')
 
     def test_build_binds_only_the_final_iso_and_keeps_importers_up(self):
-        for count, options in (('1', 'net fsd served'), ('2', 'net fsd served smp-operator=2'),
-                               ('4', 'net fsd served smp-operator=4'), ('6', 'net fsd served smp-operator=6')):
-            with self.subTest(count=count), tempfile.TemporaryDirectory() as directory:
+        for count, options, poweroff in (
+                ('1', 'net fsd served acpi-poweroff', True), ('2', 'net fsd served acpi-poweroff smp-operator=2', True),
+                ('4', 'net fsd served acpi-poweroff smp-operator=4', True),
+                ('6', 'net fsd served acpi-poweroff smp-operator=6', True),
+                # --no-acpi-poweroff: the halt-only line.
+                ('1', 'net fsd served', False), ('2', 'net fsd served smp-operator=2', False)):
+            with self.subTest(count=count, poweroff=poweroff), tempfile.TemporaryDirectory() as directory:
                 root = pathlib.Path(directory)
                 commands = []
 
@@ -114,6 +118,8 @@ class OperatorCpus(unittest.TestCase):
                     target = root / 'kernel/build/durable' / f'absd-durable-{step}.iso'
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(('iso for step ' + step).encode())
+                    pathlib.Path(str(target) + '.kernel.debug').write_bytes(('full for step ' + step).encode())
+                    pathlib.Path(str(target) + '.kernel.json').write_text('{"fixture": "CPU profile producer"}')
                     process = mock.MagicMock()
                     process.__enter__.return_value = process
                     process.stdout = io.BytesIO()
@@ -126,7 +132,7 @@ class OperatorCpus(unittest.TestCase):
                     stack.enter_context(mock.patch.dict(os.environ, {'ABSD_OPERATOR_CPUS': count}))
                     for owner, name, value in (
                             (operator_image, 'IMAGE_BYTES', 4096),
-                            (operator_image, 'system_files', lambda root: [('/bin/example', b'example')]),
+                            (operator_image, 'system_files', lambda root, private_https_fetch_receipt=None: [('/bin/example', b'example')]),
                             (operator_image, 'etc_files', lambda *args: []),
                             (operator_image, 'verify', lambda *args: None),
                             (operator_image, 'check_successor_headroom', lambda *args: {'peak_extra_blocks': 1, 'free_blocks': 2}),
@@ -137,7 +143,8 @@ class OperatorCpus(unittest.TestCase):
                             (operator_image.subprocess, 'Popen', make)):
                         stack.enter_context(mock.patch.object(owner, name, value))
                     operator_image.build(root / 'kernel', root / 'out', keys, root=root,
-                                         release_id='dev', log=lambda line: None)
+                                         release_id='dev', log=lambda line: None,
+                                         **({} if poweroff else {'acpi_poweroff': False}))
                 self.assertGreaterEqual(len(commands), 3)
                 for command in commands[:-1]:
                     self.assertNotIn('--operator-smp', command)
@@ -148,6 +155,7 @@ class OperatorCpus(unittest.TestCase):
                 self.assertIn('DURABLE_OPTIONS=' + options, final)
                 self.assertEqual('--operator-smp' in final, count != '1')
                 self.assertEqual((root / 'out' / operator_image.ISO).read_bytes(), b'iso for step 0')
+                self.assertEqual((root / 'out' / (operator_image.ISO + '.kernel.debug')).read_bytes(), b'full for step 0')
                 self.assertTrue((root / 'out/MANIFEST').is_file())
 
     def test_invalid_build_inputs_refuse_before_output_creation(self):
@@ -169,7 +177,7 @@ class OperatorCpus(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             pathlib.Path(directory, 'Makefile').write_text('durable-iso:\n\t@echo "$(EXTERNAL_KERNEL_FEATURES)"\n')
             for flag, expected in (([], 'frame-admission-v0'), (['--operator-smp'], 'frame-admission-v0,smp-operator')):
-                run = subprocess.run([*served_kernel.kernel_make(), *flag, '-e', '-C', directory, '--no-print-directory', 'durable-iso'], capture_output=True, text=True, env=dict(os.environ, EXTERNAL_KERNEL_FEATURES='other'))
+                run = subprocess.run([*served_kernel.kernel_make(release=True), *flag, '-e', '-C', directory, '--no-print-directory', 'durable-iso'], capture_output=True, text=True, env=dict(os.environ, EXTERNAL_KERNEL_FEATURES='other'))
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertEqual(run.stdout.strip(), expected)
             run = subprocess.run([*served_kernel.kernel_make(), '--operator-smp', 'EXTERNAL_KERNEL_FEATURES=other'], capture_output=True)

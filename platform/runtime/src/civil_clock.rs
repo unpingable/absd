@@ -192,6 +192,8 @@ pub fn decode(b: &[u8; INFO_BYTES]) -> Result<Info, i64> {
         attempt_peer_port: attempt_port,
     })
 }
+// Shared module included by several harnesses; this one does not use the item.
+#[allow(dead_code)]
 pub fn info() -> Result<Info, i64> {
     let mut b = [0; INFO_BYTES];
     let r = unsafe { crate::syscall3(0x7fb0, b.as_mut_ptr() as u64, 0, 0) };
@@ -223,6 +225,8 @@ pub fn set_request(
     b
 }
 
+// Shared module included by several harnesses; this one does not use the item.
+#[allow(dead_code)]
 pub fn set_sample(
     unix_ns: u64,
     sample_tick: u64,
@@ -243,6 +247,8 @@ pub fn set_sample(
     );
     apply(&b)
 }
+// Shared module included by several harnesses; this one does not use the item.
+#[allow(dead_code)]
 pub fn failure(peer: [u8; 4], peer_port: u16, error: i64) -> Result<(), i64> {
     let mut b = [0; 64];
     b[..4].copy_from_slice(&1u32.to_le_bytes());
@@ -253,6 +259,8 @@ pub fn failure(peer: [u8; 4], peer_port: u16, error: i64) -> Result<(), i64> {
     b[56..58].copy_from_slice(&peer_port.to_le_bytes());
     apply(&b)
 }
+// Shared module included by several harnesses; this one does not use the item.
+#[allow(dead_code)]
 fn apply(b: &[u8; 64]) -> Result<(), i64> {
     let r = unsafe { crate::syscall3(0x7fb1, crate::clock_owner_handle(), b.as_ptr() as u64, 0) };
     if r < 0 { Err(r) } else { Ok(()) }

@@ -66,18 +66,29 @@ use core::sync::atomic::{Ordering, fence};
 
 use absd_kernel::xhci_legacy::{
     self as legacy, CapabilitySpace, ContentRefusal, HandoffError, LegacyAccess, WalkError,
-    model::Firmware,
 };
 use absd_kernel::xhci_ring::{
-    self as rules, COMMAND_RING_TRBS, Consumer, DescriptorError, DeviceDescriptor, EVENT_RING_TRBS,
-    Event, Layout, LayoutError, Malformed, Producer, TRANSFER_RING_TRBS, Verdict, Wait,
+    self as rules, COMMAND_RING_TRBS, DescriptorError, DeviceDescriptor, EVENT_RING_TRBS, Event,
+    Layout, LayoutError, Malformed, Producer, TRANSFER_RING_TRBS, Verdict, Wait,
 };
 use absd_kernel::xhci_scratch::{
     self as scratch, AddressError, PageSizeError, Pool, PoolError, PoolState, Quiescence,
 };
 
+#[cfg(feature = "test-init")]
 pub use absd_kernel::xhci_legacy::model::Behaviour;
+#[cfg(feature = "test-init")]
+use absd_kernel::xhci_legacy::model::Firmware;
+/// #188 U1b: what the firmware model saw; the model is test-init only, so a
+/// production report is uninhabited and every slot is provably empty.
+#[cfg(feature = "test-init")]
+type ModelReport = Firmware;
+#[cfg(not(feature = "test-init"))]
+#[derive(Clone, Copy, Debug)]
+enum ModelReport {}
 
+#[path = "xhci_events.rs"]
+mod events;
 #[path = "xhci_keyboard.rs"]
 mod keyboard;
 
@@ -87,6 +98,18 @@ pub enum KeyboardRecoveryTest {
     LateEntry,
     ResetTimeout,
     EnumerationHold,
+}
+
+impl KeyboardRecoveryTest {
+    /// #188 slice 3: the selected substitution, constant None outside the
+    /// fault-qualification build so every fixture branch compiles out.
+    pub const fn active(self) -> Self {
+        if cfg!(feature = "fault-qualification") {
+            self
+        } else {
+            Self::None
+        }
+    }
 }
 
 pub fn initialize_keyboard(
@@ -136,13 +159,11 @@ const OP_PORTS: u64 = 0x400;
 /// Qualification only: where the firmware model's capability is placed,
 /// inside the operational block's reserved span (0x3C..0x3FF), which no
 /// driver access touches.
+#[cfg(feature = "test-init")]
 const OP_MODEL: u64 = 0x100;
 
 const IR_IMAN: u64 = 0x00;
 const IR_IMOD: u64 = 0x04;
-const IR_ERSTSZ: u64 = 0x08;
-const IR_ERSTBA: u64 = 0x10;
-const IR_ERDP: u64 = 0x18;
 const ERDP_EHB: u64 = 1 << 3;
 
 const USBCMD_RUN: u32 = 1;
@@ -195,53 +216,93 @@ const NOOPS: u32 = 40;
 const REREADS: u32 = 6;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// #188 U1 and slice 3: every injected kind is qualification-only;
+// MaskedVector also serves the fault-qualification USB keyboard.
 pub enum Fault {
     None,
     MaskedVector,
+    #[cfg(feature = "test-init")]
     InterruptStorm,
+    #[cfg(feature = "test-init")]
     LateMsi,
     /// Pretend BAR0 decodes only 64 bytes.
+    #[cfg(feature = "test-init")]
     BarBounds,
     /// Never set Run/Stop, then wait for the controller to run.
+    #[cfg(feature = "test-init")]
     RunTimeout,
     /// Submit a no-op command without ringing the doorbell.
+    #[cfg(feature = "test-init")]
     CommandTimeout,
     /// Substitute a Command Completion event for a TRB never submitted.
+    #[cfg(feature = "test-init")]
     ForeignEvent,
     /// Substitute a TRB whose type is not an event.
+    #[cfg(feature = "test-init")]
     MalformedEvent,
     /// Address a device slot that was never enabled.
+    #[cfg(feature = "test-init")]
     BadSlot,
     /// Substitute a Command Completion for the previous, already completed
     /// command (a stale or duplicate completion).
+    #[cfg(feature = "test-init")]
     StaleEvent,
     /// Ask for a 64-byte device descriptor, which the device answers with
     /// 18: a real short data stage, which must be refused by name.
+    #[cfg(feature = "test-init")]
     ShortRead,
     /// In round 1 only, the scratchpad page halfway through the array fails
     /// its DMA check: preparation must be rolled back before the controller
     /// sees any of it.
+    #[cfg(feature = "test-init")]
     ScratchpadAlloc,
     /// While the controller runs with scratchpads installed, ask the pool
     /// to reclaim them: the pool must refuse.
+    #[cfg(feature = "test-init")]
     EarlyReclaim,
 }
 
 impl Fault {
+    /// #188 slice 3: a masked MSI-X vector is requested only by the qualification
+    /// builds; constant false in production.
+    const fn masked(self) -> bool {
+        cfg!(any(feature = "test-init", feature = "fault-qualification"))
+            && matches!(self, Self::MaskedVector)
+    }
+
+    #[cfg(not(any(feature = "test-init", feature = "fault-qualification")))]
+    pub fn parse(_name: &[u8]) -> Option<Self> {
+        None
+    }
+
+    #[cfg(any(feature = "test-init", feature = "fault-qualification"))]
     pub fn parse(name: &[u8]) -> Option<Self> {
         Some(match name {
+            #[cfg(any(feature = "test-init", feature = "fault-qualification"))]
             b"masked-vector" => Self::MaskedVector,
+            #[cfg(feature = "test-init")]
             b"interrupt-storm" => Self::InterruptStorm,
+            #[cfg(feature = "test-init")]
             b"late-msi" => Self::LateMsi,
+            #[cfg(feature = "test-init")]
             b"bar-bounds" => Self::BarBounds,
+            #[cfg(feature = "test-init")]
             b"run-timeout" => Self::RunTimeout,
+            #[cfg(feature = "test-init")]
             b"command-timeout" => Self::CommandTimeout,
+            #[cfg(feature = "test-init")]
             b"foreign-event" => Self::ForeignEvent,
+            #[cfg(feature = "test-init")]
             b"malformed-event" => Self::MalformedEvent,
+            #[cfg(feature = "test-init")]
             b"bad-slot" => Self::BadSlot,
+            #[cfg(feature = "test-init")]
             b"stale-event" => Self::StaleEvent,
+            #[cfg(feature = "test-init")]
             b"short-read" => Self::ShortRead,
+            #[cfg(feature = "test-init")]
             b"scratchpad-alloc" => Self::ScratchpadAlloc,
+            #[cfg(feature = "test-init")]
             b"early-reclaim" => Self::EarlyReclaim,
             _ => return None,
         })
@@ -259,16 +320,44 @@ pub struct Plan {
     pub hotplug: bool,
     /// Qualification only: a modeled firmware owning the controller through
     /// a USB Legacy Support capability spliced into the list at read time.
+    #[cfg(feature = "test-init")]
     pub firmware: Option<Behaviour>,
     /// Qualification only: Max Scratchpad Buffers substituted into
     /// HCSPARAMS2 as it is read.
+    #[cfg(feature = "test-init")]
     pub scratchpads: Option<u32>,
     /// Qualification only: a PAGESIZE value substituted as it is read.
+    #[cfg(feature = "test-init")]
     pub pagesize: Option<u32>,
     /// Qualification only: after Run/Stop, announce the controller's
     /// structures and keep it running for `OBSERVE_TICKS` so the host can
     /// read them from guest memory and the device.
     pub observe: bool,
+}
+
+/// #188 U1b: capability-value substitutions are test-init only; production
+/// always reads the controller's own values.
+impl Plan {
+    fn scratchpad_substitute(&self) -> Option<u32> {
+        #[cfg(feature = "test-init")]
+        {
+            self.scratchpads
+        }
+        #[cfg(not(feature = "test-init"))]
+        {
+            None
+        }
+    }
+    fn pagesize_substitute(&self) -> Option<u32> {
+        #[cfg(feature = "test-init")]
+        {
+            self.pagesize
+        }
+        #[cfg(not(feature = "test-init"))]
+        {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -356,8 +445,6 @@ struct Page([u8; 4096]);
 
 static mut DCBAA: Page = Page([0; 4096]);
 static mut COMMAND_RING: Page = Page([0; 4096]);
-static mut EVENT_RING: Page = Page([0; 4096]);
-static mut ERST: Page = Page([0; 4096]);
 static mut INPUT_CONTEXT: Page = Page([0; 4096]);
 static mut DEVICE_CONTEXT: Page = Page([0; 4096]);
 static mut EP0_RING: Page = Page([0; 4096]);
@@ -374,19 +461,52 @@ fn page(which: *mut Page) -> u64 {
     which as u64
 }
 
-fn pages() -> [*mut Page; 11] {
+/// A driver page: this module's by pointer, or one of `events`' by opaque
+/// handle (no address of the event ring or its segment table leaves it).
+#[derive(Clone, Copy)]
+enum DriverPage {
+    Own(*mut Page),
+    Events(events::RingPage),
+}
+
+impl DriverPage {
+    fn clear(self) {
+        match self {
+            Self::Own(which) => zero(which),
+            Self::Events(which) => which.clear(),
+        }
+    }
+
+    fn check(
+        self,
+        index: u32,
+        owned: (u64, u64),
+        addresses_64: bool,
+    ) -> Result<(), scratch::AddressError> {
+        match self {
+            Self::Own(which) => {
+                scratch::check_page(index, page(which), 4096, 4096, owned, addresses_64)
+            }
+            Self::Events(which) => which.check(index, owned, addresses_64),
+        }
+    }
+}
+
+/// Every driver page, in a fixed order: the first eight are cleared on each
+/// controller start.
+fn pages() -> [DriverPage; 11] {
     [
-        core::ptr::addr_of_mut!(DCBAA),
-        core::ptr::addr_of_mut!(COMMAND_RING),
-        core::ptr::addr_of_mut!(EVENT_RING),
-        core::ptr::addr_of_mut!(ERST),
-        core::ptr::addr_of_mut!(INPUT_CONTEXT),
-        core::ptr::addr_of_mut!(DEVICE_CONTEXT),
-        core::ptr::addr_of_mut!(EP0_RING),
-        core::ptr::addr_of_mut!(DATA),
-        core::ptr::addr_of_mut!(SCRATCHPAD_ARRAY),
-        core::ptr::addr_of_mut!(KEYBOARD_RING),
-        core::ptr::addr_of_mut!(KEYBOARD_REPORT),
+        DriverPage::Own(core::ptr::addr_of_mut!(DCBAA)),
+        DriverPage::Own(core::ptr::addr_of_mut!(COMMAND_RING)),
+        DriverPage::Events(events::RING),
+        DriverPage::Events(events::SEGMENT_TABLE),
+        DriverPage::Own(core::ptr::addr_of_mut!(INPUT_CONTEXT)),
+        DriverPage::Own(core::ptr::addr_of_mut!(DEVICE_CONTEXT)),
+        DriverPage::Own(core::ptr::addr_of_mut!(EP0_RING)),
+        DriverPage::Own(core::ptr::addr_of_mut!(DATA)),
+        DriverPage::Own(core::ptr::addr_of_mut!(SCRATCHPAD_ARRAY)),
+        DriverPage::Own(core::ptr::addr_of_mut!(KEYBOARD_RING)),
+        DriverPage::Own(core::ptr::addr_of_mut!(KEYBOARD_REPORT)),
     ]
 }
 
@@ -451,11 +571,16 @@ fn ticks() -> u64 {
     crate::timer_ticks.load(Ordering::Relaxed)
 }
 
-/// Sleeps until the next interrupt (the ~1 kHz PIT at the latest). The
-/// bring-up runs before the kernel lock is active, on the bootstrap CPU.
-fn wait_tick() {
+/// Bring-up runs before the kernel lock is active, on the BSP. A failed
+/// clock wait cannot count as a successful delay or quiet interval.
+fn wait_tick() -> Result<(), XhciError> {
     assert!(!crate::kernel_lock::active());
-    unsafe { core::arch::asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+    if crate::device_wait::tick() {
+        Ok(())
+    } else {
+        crate::device_wait::report_stall();
+        Err(XhciError::Timeout("clock stalled"))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -466,6 +591,7 @@ struct Ports {
 
 /// Qualification only: the firmware model and where its capability sits.
 #[derive(Clone, Copy, Debug)]
+#[cfg(feature = "test-init")]
 struct Model {
     firmware: Firmware,
     /// BAR offset of the modeled USBLEGSUP (a second, duplicate capability
@@ -475,6 +601,7 @@ struct Model {
     spliced: bool,
 }
 
+#[cfg(feature = "test-init")]
 impl Model {
     fn duplicate(&self) -> bool {
         self.firmware.behaviour == Behaviour::Duplicate
@@ -506,6 +633,7 @@ struct Controller {
     /// The USB Legacy Support capability (real or modeled), if any.
     legacy: Option<u64>,
     /// Qualification only (interior mutability: register reads advance it).
+    #[cfg(feature = "test-init")]
     model: Cell<Option<Model>>,
     /// Max Scratchpad Buffers, and the pool that provides them.
     scratchpads: u32,
@@ -519,13 +647,15 @@ struct Controller {
     round: u32,
     observe: bool,
     command: Producer,
-    events: Consumer,
+    events: events::EventRing,
     ep0: Producer,
     failed: bool,
     /// Qualification only: the next event the controller writes is read as
     /// this TRB instead (its cycle bit kept), standing in for a controller
     /// that wrote a wrong event at that position.
+    #[cfg(feature = "test-init")]
     substitute: Option<[u32; 4]>,
+    #[cfg(feature = "test-init")]
     fault: Fault,
     /// The residual a Short Packet event reported for the data stage of the
     /// control transfer in flight.
@@ -534,8 +664,15 @@ struct Controller {
     last_command: u64,
     commands: u64,
     transfers: u64,
-    events_seen: u64,
     port_events: u64,
+}
+
+/// One credited look at the event ring.
+enum Next {
+    Event(Event),
+    Empty,
+    /// A valid TRB awaits interrupt credit within IRQ_WAIT_TICKS.
+    Uncredited,
 }
 
 impl Controller {
@@ -548,6 +685,10 @@ impl Controller {
     }
     fn read32(&self, offset: u64) -> u32 {
         assert!(offset.is_multiple_of(4) && offset + 4 <= self.layout.bar_bytes);
+        assert!(
+            !events::ring_register(self, offset),
+            "xHCI event-ring register read outside the event ring"
+        );
         if let Some(value) = self.model_read(offset) {
             return value;
         }
@@ -556,6 +697,10 @@ impl Controller {
 
     fn write32(&self, offset: u64, value: u32) {
         assert!(offset.is_multiple_of(4) && offset + 4 <= self.layout.bar_bytes);
+        assert!(
+            !events::ring_register(self, offset),
+            "xHCI event-ring register written outside the event ring"
+        );
         if self.model_write(offset, value) {
             return;
         }
@@ -567,6 +712,7 @@ impl Controller {
     /// this way, so firmware's byte is never part of the store.
     fn write8(&self, offset: u64, value: u8) {
         assert!(offset < self.layout.bar_bytes);
+        #[cfg(feature = "test-init")]
         if let Some(mut model) = self.model.get()
             && let Some(byte) = offset.checked_sub(model.offset)
             && byte < 4
@@ -580,6 +726,12 @@ impl Controller {
     }
 
     /// Qualification only: the modeled capability's registers.
+    #[cfg(not(feature = "test-init"))]
+    fn model_read(&self, _offset: u64) -> Option<u32> {
+        None
+    }
+
+    #[cfg(feature = "test-init")]
     fn model_read(&self, offset: u64) -> Option<u32> {
         let mut model = self.model.get()?;
         let at = offset.checked_sub(model.offset)?;
@@ -594,6 +746,12 @@ impl Controller {
         Some(value)
     }
 
+    #[cfg(not(feature = "test-init"))]
+    fn model_write(&self, _offset: u64, _value: u32) -> bool {
+        false
+    }
+
+    #[cfg(feature = "test-init")]
     fn model_write(&self, offset: u64, value: u32) -> bool {
         let Some(mut model) = self.model.get() else {
             return false;
@@ -611,10 +769,23 @@ impl Controller {
     /// Every change ABSD makes to the controller (a register write, a PCI
     /// command change) passes here first; the firmware model, when present,
     /// records it as a violation unless the OS owns the controller.
+    #[cfg_attr(not(feature = "test-init"), allow(unused_variables))]
     fn changing(&self, what: &'static str, offset: u64) {
+        #[cfg(feature = "test-init")]
         if let Some(mut model) = self.model.get() {
             model.firmware.controller_write(what, offset, ticks());
             self.model.set(Some(model));
+        }
+    }
+
+    fn model_report(&self) -> Option<ModelReport> {
+        #[cfg(feature = "test-init")]
+        {
+            self.model.get().map(|model| model.firmware)
+        }
+        #[cfg(not(feature = "test-init"))]
+        {
+            None
         }
     }
 
@@ -674,7 +845,9 @@ impl Controller {
         let mut built = Ok(());
         for index in 0..required {
             let buffer = scratchpad(index as usize);
+            #[cfg_attr(not(feature = "test-init"), allow(unused_mut))]
             let mut address = page(buffer);
+            #[cfg(feature = "test-init")]
             if self.fault == Fault::ScratchpadAlloc && self.round == 1 && index == required / 2 {
                 serial::write("XHCI FAULT INJECTED scratchpad-alloc\n");
                 // Stand in for a page that is not ABSD's identity-mapped
@@ -790,7 +963,7 @@ impl Controller {
             if ticks().wrapping_sub(start) > limit {
                 return Err(XhciError::Timeout(what));
             }
-            wait_tick();
+            wait_tick()?;
         }
     }
 
@@ -832,7 +1005,7 @@ impl Controller {
         }
         let start = ticks();
         while ticks().wrapping_sub(start) <= PORT_POWER_TICKS {
-            wait_tick();
+            wait_tick()?;
         }
         Ok(())
     }
@@ -898,10 +1071,10 @@ impl Controller {
         self.bus_master_on()?;
         self.power_ports(port_local)?;
         for which in &pages()[..8] {
-            zero(*which);
+            which.clear();
         }
         self.command = Producer::new(COMMAND_RING_TRBS);
-        self.events = Consumer::new(EVENT_RING_TRBS);
+        self.events.reset();
         self.ep0 = Producer::new(TRANSFER_RING_TRBS);
         let command_ring = core::ptr::addr_of_mut!(COMMAND_RING);
         write_trb(
@@ -932,21 +1105,12 @@ impl Controller {
         self.write64(self.operational(OP_DCBAAP), page(dcbaa));
         // Ring Cycle State 1, matching the producer's first cycle.
         self.write64(self.operational(OP_CRCR), page(command_ring) | 1);
-        let events = page(core::ptr::addr_of_mut!(EVENT_RING));
-        let erst = core::ptr::addr_of_mut!(ERST);
-        unsafe {
-            core::ptr::write_volatile(word(erst, 0), events as u32);
-            core::ptr::write_volatile(word(erst, 4), (events >> 32) as u32);
-            core::ptr::write_volatile(word(erst, 8), EVENT_RING_TRBS as u32);
-        }
-        fence(Ordering::SeqCst);
+        events::write_segment_table();
         // The probe stays polled; the controller mode arms MSI-X only after
         // all DMA structures exist and ownership has been rechecked.
         self.write32(self.interrupter0(IR_IMAN), 1);
         self.write32(self.interrupter0(IR_IMOD), 0);
-        self.write32(self.interrupter0(IR_ERSTSZ), 1);
-        self.write64(self.interrupter0(IR_ERDP), events);
-        self.write64(self.interrupter0(IR_ERSTBA), page(erst));
+        events::program_registers(self);
         self.ownership_holds()?;
         if self.interrupt.is_some() {
             self.changing("msix configure", 0);
@@ -960,7 +1124,7 @@ impl Controller {
             self.interrupt
                 .as_mut()
                 .unwrap()
-                .enable(fault == Fault::MaskedVector)
+                .enable(fault.masked())
                 .map_err(XhciError::Interrupt)?;
             self.ownership_holds()?;
             self.write32(self.operational(OP_USBSTS), USBSTS_EINT);
@@ -970,7 +1134,11 @@ impl Controller {
             }
         }
         self.ownership_holds()?;
-        if fault != Fault::RunTimeout {
+        #[cfg(feature = "test-init")]
+        let run = fault != Fault::RunTimeout;
+        #[cfg(not(feature = "test-init"))]
+        let run = true;
+        if run {
             self.write32(
                 self.operational(OP_USBCMD),
                 USBCMD_RUN
@@ -990,13 +1158,7 @@ impl Controller {
     }
 
     fn event_available(&self) -> bool {
-        let ring = core::ptr::addr_of_mut!(EVENT_RING);
-        self.events.owned(unsafe {
-            core::ptr::read_volatile(word(
-                ring,
-                self.events.dequeue() as u64 * rules::TRB_BYTES + 12,
-            ))
-        })
+        events::available(self)
     }
 
     fn shutdown_interrupts(&mut self) -> Result<bool, XhciError> {
@@ -1022,7 +1184,7 @@ impl Controller {
             {
                 return Err(XhciError::Interrupt(xhci_irq::Error::Drain));
             }
-            wait_tick();
+            wait_tick()?;
         }
         if !interrupt_off || !controller_off || !dma_off {
             return Err(XhciError::Interrupt(xhci_irq::Error::Readback));
@@ -1031,8 +1193,7 @@ impl Controller {
         let seen = xhci_interrupt::STATE.snapshot();
         serial::write("XHCI IRQ DRAINED generation=");
         serial::decimal(seen.generation);
-        serial::write(" count=");
-        serial::decimal(seen.count);
+        let _ = write!(serial::Serial, " count={}", seen.delivered());
         serial::write(" late=");
         serial::decimal(seen.late);
         serial::write("\n");
@@ -1041,6 +1202,7 @@ impl Controller {
 
     /// Leave a real device MSI pending in IRR while IF is clear. Retirement
     /// then drains that delivery through the retained ISR as a late IRQ.
+    #[cfg(feature = "test-init")]
     fn post_late_msi(&mut self) -> Result<(), XhciError> {
         let ring = core::ptr::addr_of_mut!(COMMAND_RING);
         let slot = self.command.claim();
@@ -1074,7 +1236,9 @@ impl Controller {
         let before = xhci_interrupt::STATE.snapshot();
         let start = ticks();
         while ticks().wrapping_sub(start) < 20 {
-            wait_tick();
+            if wait_tick().is_err() {
+                return false;
+            }
         }
         let after = xhci_interrupt::STATE.snapshot();
         let pending = self.interrupt.as_ref().is_some_and(|route| route.pending());
@@ -1091,50 +1255,20 @@ impl Controller {
         quiet
     }
 
-    /// Consumes and decodes the event at the dequeue position, if the
-    /// controller has written one. A TRB that is not an event fails the
-    /// controller.
-    fn take_event(&mut self) -> Result<Option<Event>, XhciError> {
-        let ring = core::ptr::addr_of_mut!(EVENT_RING);
-        let base = self.events.dequeue() as u64 * rules::TRB_BYTES;
-        let control = unsafe { core::ptr::read_volatile(word(ring, base + 12)) };
-        if !self.events.owned(control) {
-            return Ok(None);
-        }
-        // The cycle bit is read first; the rest is read after it.
-        fence(Ordering::SeqCst);
-        let mut trb = [0u32; 4];
-        for (at, value) in trb.iter_mut().take(3).enumerate() {
-            *value = unsafe { core::ptr::read_volatile(word(ring, base + 4 * at as u64)) };
-        }
-        trb[3] = control;
-        if let Some(substitute) = self.substitute.take() {
-            trb = [
-                substitute[0],
-                substitute[1],
-                substitute[2],
-                with_cycle(substitute[3], control & rules::TRB_CYCLE != 0),
-            ];
-        }
-        self.events.advance();
-        let next = page(ring) + self.events.dequeue() as u64 * rules::TRB_BYTES;
-        if self.interrupt.is_some() {
-            self.write32(self.operational(OP_USBSTS), USBSTS_EINT);
-            self.write32(self.interrupter0(IR_IMAN), 3);
-        }
-        if self.interrupt.is_some() {
-            xhci_interrupt::STATE.acknowledge();
-        }
-        self.write64(self.interrupter0(IR_ERDP), next | ERDP_EHB);
-        self.events_seen += 1;
-        match rules::decode(trb) {
-            Ok(event) => Ok(Some(event)),
-            Err(malformed) => self.fail(XhciError::Malformed(malformed)),
-        }
+    /// The credited event consumer; see `events::next`.
+    fn next_event(&mut self) -> Result<Next, XhciError> {
+        events::next(self)
+    }
+
+    /// See `events::route_proven`.
+    fn route_proven(&self) -> Result<(), XhciError> {
+        events::route_proven(self)
     }
 
     /// Consumes events until the one answering `wait` arrives. Returns its
-    /// completion code and slot ID.
+    /// completion code and slot ID. Interrupt credit is `next_event`'s: a
+    /// valid event at the rescan after a re-arm needs no second edge; any
+    /// other uncredited event has a bounded wait and a final rescan.
     fn wait_event(
         &mut self,
         wait: Wait,
@@ -1146,48 +1280,46 @@ impl Controller {
         let start = ticks();
         let mut spins = 0u32;
         let mut consumed = 0u32;
-        let irq_start = if self.interrupt.is_some() {
-            let count = xhci_interrupt::STATE.credit_baseline();
-            if self.fault == Fault::InterruptStorm {
-                serial::write("XHCI FAULT INJECTED interrupt-storm source=software-entry\n");
-                xhci_interrupt::inject_storm();
-            }
-            Some(count)
-        } else {
-            None
-        };
+        #[cfg(feature = "test-init")]
+        if self.interrupt.is_some() && self.fault == Fault::InterruptStorm {
+            serial::write("XHCI FAULT INJECTED interrupt-storm source=software-entry\n");
+            xhci_interrupt::inject_storm();
+        }
         loop {
-            if let Some(before) = irq_start {
-                if let Err(error) = xhci_interrupt::STATE.check() {
-                    return self.fail(XhciError::Interrupt(error));
-                }
-                if self.event_available() && xhci_interrupt::STATE.snapshot().count == before {
-                    let irq_start = ticks();
-                    while xhci_interrupt::STATE.snapshot().count == before {
-                        wait_tick();
-                        if let Err(error) = xhci_interrupt::STATE.check() {
-                            return self.fail(XhciError::Interrupt(error));
-                        }
-                        if ticks().wrapping_sub(irq_start) > IRQ_WAIT_TICKS {
-                            return self.fail(XhciError::Interrupt(
-                                xhci_irq::Error::CompletedWithoutInterrupt,
-                            ));
+            if self.interrupt.is_some()
+                && let Err(error) = xhci_interrupt::STATE.check()
+            {
+                return self.fail(XhciError::Interrupt(error));
+            }
+            let next = match self.next_event() {
+                Ok(next) => next,
+                Err(error @ XhciError::Interrupt(_)) => return self.fail(error),
+                Err(error) => return Err(error),
+            };
+            match next {
+                Next::Event(event) => {
+                    consumed += 1;
+                    if consumed > EVENT_BUDGET {
+                        return self.fail(XhciError::EventStorm);
+                    }
+                    match rules::judge(event, wait, (ep0, ep0_end)) {
+                        Verdict::Complete { code, slot, .. } => return Ok((code, slot)),
+                        Verdict::PortChange { .. } => self.port_events += 1,
+                        Verdict::Short { residual } => self.short = Some(residual),
+                        Verdict::Unexpected(event) => {
+                            return self.fail(XhciError::Unexpected(event));
                         }
                     }
+                    continue;
                 }
-            }
-            if let Some(event) = self.take_event()? {
-                consumed += 1;
-                if consumed > EVENT_BUDGET {
-                    return self.fail(XhciError::EventStorm);
+                // Bounded by the gate's IRQ_WAIT_TICKS, then its final rescan.
+                Next::Uncredited => {
+                    if let Err(error) = wait_tick() {
+                        return self.fail(error);
+                    }
+                    continue;
                 }
-                match rules::judge(event, wait, (ep0, ep0_end)) {
-                    Verdict::Complete { code, slot, .. } => return Ok((code, slot)),
-                    Verdict::PortChange { .. } => self.port_events += 1,
-                    Verdict::Short { residual } => self.short = Some(residual),
-                    Verdict::Unexpected(event) => return self.fail(XhciError::Unexpected(event)),
-                }
-                continue;
+                Next::Empty => {}
             }
             let status = self.status();
             if status & (USBSTS_HOST_SYSTEM_ERROR | USBSTS_HOST_CONTROLLER_ERROR) != 0 {
@@ -1201,7 +1333,9 @@ impl Controller {
             if ticks().wrapping_sub(start) > limit {
                 return self.fail(XhciError::Timeout(what));
             }
-            wait_tick();
+            if let Err(error) = wait_tick() {
+                return self.fail(error);
+            }
         }
     }
 
@@ -1209,10 +1343,9 @@ impl Controller {
     /// outstanding: only port status changes may be there.
     fn drain(&mut self) -> Result<(), XhciError> {
         for _ in 0..EVENT_BUDGET {
-            match self.take_event()? {
+            match events::drain_port_change(self)? {
                 None => return Ok(()),
-                Some(Event::PortStatusChange { .. }) => self.port_events += 1,
-                Some(event) => return self.fail(XhciError::Unexpected(event)),
+                Some(_) => self.port_events += 1,
             }
         }
         self.fail(XhciError::EventStorm)
@@ -1456,6 +1589,7 @@ impl Controller {
             serial::decimal(u64::from(max_packet));
             serial::write("\n");
         }
+        #[cfg(feature = "test-init")]
         if self.fault == Fault::ShortRead {
             serial::write("XHCI FAULT INJECTED short-read\n");
             let setup = rules::get_descriptor_setup(rules::DESCRIPTOR_DEVICE, 0, 64);
@@ -1578,7 +1712,7 @@ impl Controller {
                     "detach"
                 }));
             }
-            wait_tick();
+            wait_tick()?;
         }
     }
 
@@ -1596,8 +1730,9 @@ impl Controller {
         }
         line("XHCI RUNNING round=", round, "");
         if self.observe {
-            self.observed(round);
+            self.observed(round)?;
         }
+        #[cfg(feature = "test-init")]
         if plan.fault == Fault::EarlyReclaim {
             serial::write("XHCI FAULT INJECTED early-reclaim\n");
             let seen = self.quiescence(false);
@@ -1618,6 +1753,7 @@ impl Controller {
             }
         }
         let noop = [0, 0, 0, rules::control(rules::TRB_NOOP_COMMAND)];
+        #[cfg(feature = "test-init")]
         match plan.fault {
             Fault::CommandTimeout => {
                 serial::write("XHCI FAULT INJECTED command-timeout\n");
@@ -1647,6 +1783,9 @@ impl Controller {
         for _ in 0..NOOPS {
             self.command(noop, true)?;
         }
+        if let Err(error) = self.route_proven() {
+            return self.fail(error);
+        }
         serial::write("XHCI COMMAND RING OK round=");
         serial::decimal(u64::from(round));
         serial::write(" noops=");
@@ -1656,6 +1795,7 @@ impl Controller {
         serial::write(" event_ring_wraps=");
         serial::decimal(self.events.wraps());
         serial::write("\n");
+        #[cfg(feature = "test-init")]
         if plan.fault == Fault::StaleEvent {
             serial::write("XHCI FAULT INJECTED stale-event\n");
             self.drain()?;
@@ -1668,6 +1808,7 @@ impl Controller {
             ]);
             self.command(noop, true)?;
         }
+        #[cfg(feature = "test-init")]
         if plan.fault == Fault::BadSlot {
             // Address Device for a slot never enabled: the controller's own
             // refusal, which must not disturb what follows.
@@ -1717,7 +1858,7 @@ impl Controller {
     /// Qualification only: names the controller's structures and keeps it
     /// running long enough for the host to pause the guest and read them
     /// (scripts/xhci-observe.py), from the device's own DCBAAP onwards.
-    fn observed(&mut self, round: u32) {
+    fn observed(&mut self, round: u32) -> Result<(), XhciError> {
         serial::write("XHCI OBSERVE READY round=");
         serial::decimal(u64::from(round));
         serial::write(" bar=");
@@ -1729,9 +1870,10 @@ impl Controller {
         serial::write("\n");
         let start = ticks();
         while ticks().wrapping_sub(start) <= OBSERVE_TICKS {
-            wait_tick();
+            wait_tick()?;
         }
         line("XHCI OBSERVE DONE round=", round, "");
+        Ok(())
     }
 
     fn enumerated(&mut self, round: u32, port: u8) -> Result<(u8, DeviceDescriptor), XhciError> {
@@ -1806,8 +1948,8 @@ impl LegacyAccess for Legacy<'_> {
     fn now(&mut self) -> u64 {
         ticks()
     }
-    fn pause(&mut self) {
-        wait_tick();
+    fn pause(&mut self) -> bool {
+        wait_tick().is_ok()
     }
 }
 
@@ -1820,8 +1962,11 @@ impl CapabilitySpace for Space<'_> {
     fn header(&mut self, offset: u64) -> u32 {
         let controller = self.0;
         controller.record_extended(offset, 4);
+        #[cfg_attr(not(feature = "test-init"), allow(unused_mut))]
         let mut value = controller.read32(offset);
+        #[cfg_attr(not(feature = "test-init"), allow(unused_mut))]
         let mut source = " source=device";
+        #[cfg(feature = "test-init")]
         if let Some(mut model) = controller.model.get() {
             let modeled =
                 offset == model.offset || (model.duplicate() && offset == model.offset + 16);
@@ -1862,7 +2007,7 @@ struct Failure {
     custody: Custody,
     /// USBCMD when the controller was left, if its registers were usable.
     usbcmd: Option<u32>,
-    model: Option<Firmware>,
+    model: Option<ModelReport>,
     /// USBLEGSUP and USBLEGCTLSTS as left, after any withdrawal.
     legacy: Option<(u32, u32)>,
     /// ABSD turned memory decoding on; a preserving refusal turns it off.
@@ -1900,6 +2045,7 @@ fn report_bdf(function: pci::Function) {
 // Called once per boot; a larger error value costs nothing that matters here.
 #[allow(clippy::result_large_err)]
 fn probe(plan: Plan) -> Result<Controller, Failure> {
+    #[cfg(feature = "test-init")]
     let fault = plan.fault;
     let function = pci_selection::select(
         plan.controller,
@@ -1946,7 +2092,7 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
     // Until ownership is known, a refusal changes nothing (memory decode,
     // if ABSD had to turn it on to read, is turned off again).
     let decode_by_absd = Cell::new(false);
-    let preserve = |error, usbcmd, model: Option<Firmware>| Failure {
+    let preserve = |error, usbcmd, model: Option<ModelReport>| Failure {
         error,
         function: Some(function),
         custody: Custody::Preserved("indeterminate"),
@@ -1957,8 +2103,10 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
     };
     let bar = pci::memory_bar0(function)
         .map_err(|error| preserve(XhciError::Refused(Refusal::Bar(error)), None, None))?;
+    #[cfg_attr(not(feature = "test-init"), allow(unused_mut))]
     let mut bar_bytes = pci::memory_bar_size(function, 0)
         .map_err(|error| preserve(XhciError::Refused(Refusal::Bar(error)), None, None))?;
+    #[cfg(feature = "test-init")]
     if fault == Fault::BarBounds {
         bar_bytes = 0x40;
     }
@@ -1986,7 +2134,7 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
     )
     .map_err(|error| preserve(XhciError::Refused(Refusal::Layout(error)), None, None))?;
     let device_hcsparams2 = read(CAP_HCSPARAMS2);
-    let hcsparams2 = match plan.scratchpads {
+    let hcsparams2 = match plan.scratchpad_substitute() {
         Some(count) => {
             let count = count.min(scratch::COUNT_LIMIT);
             (device_hcsparams2 & !((0x1f << 21) | (0x1f << 27)))
@@ -1995,6 +2143,7 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
         }
         None => device_hcsparams2,
     };
+    #[cfg(feature = "test-init")]
     let model = plan.firmware.map(|behaviour| {
         let offset = layout.operational + OP_MODEL;
         assert!(offset + 24 <= layout.operational + 0x400 && offset + 24 <= bar_bytes);
@@ -2013,28 +2162,30 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
         extended_reads: Cell::new((0, 0)),
         ports: Ports::default(),
         legacy: None,
+        #[cfg(feature = "test-init")]
         model: Cell::new(model),
         scratchpads: scratch::count(hcsparams2),
         pool: Pool::new(scratch::POOL_PAGES as u32),
-        pagesize: plan.pagesize,
+        pagesize: plan.pagesize_substitute(),
         armed_this_round: false,
         round: 0,
         observe: plan.observe,
         command: Producer::new(COMMAND_RING_TRBS),
-        events: Consumer::new(EVENT_RING_TRBS),
+        events: events::EventRing::new(),
         ep0: Producer::new(TRANSFER_RING_TRBS),
         failed: false,
+        #[cfg(feature = "test-init")]
         substitute: None,
+        #[cfg(feature = "test-init")]
         fault,
         short: None,
         last_command: 0,
         commands: 0,
         transfers: 0,
-        events_seen: 0,
         port_events: 0,
     };
     let usbcmd = |c: &Controller| c.read32(c.operational(OP_USBCMD));
-    let firmware = |c: &Controller| c.model.get().map(|model| model.firmware);
+    let firmware = |c: &Controller| c.model_report();
     serial::write("XHCI FOUND usbcmd=");
     serial::hex_digits(u64::from(usbcmd(&controller)), 8);
     serial::write(" usbsts=");
@@ -2053,17 +2204,18 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
     serial::hex_digits(u64::from(hcsparams2), 8);
     serial::write(" device_hcsparams2=");
     serial::hex_digits(u64::from(device_hcsparams2), 8);
-    serial::write(if plan.scratchpads.is_some() {
+    serial::write(if plan.scratchpad_substitute().is_some() {
         " source=substituted\n"
     } else {
         " source=device\n"
     });
 
-    let found = legacy::walk(
+    let found = legacy::walk_avoiding(
         &mut Space(&controller),
         layout.extended,
         layout.bar_bytes,
         layout.max_ports,
+        layout.event_ring_registers(),
     )
     .map_err(|error| {
         preserve(
@@ -2161,14 +2313,7 @@ fn probe(plan: Plan) -> Result<Controller, Failure> {
     }
     let owned = owned_range();
     for (index, which) in pages().iter().enumerate() {
-        if let Err(error) = scratch::check_page(
-            0x100 + index as u32,
-            page(*which),
-            4096,
-            4096,
-            owned,
-            layout.addresses_64,
-        ) {
+        if let Err(error) = which.check(0x100 + index as u32, owned, layout.addresses_64) {
             return Err(release(
                 &mut controller,
                 XhciError::Refused(Refusal::Address(error)),
@@ -2209,7 +2354,7 @@ fn release(controller: &mut Controller, error: XhciError) -> Failure {
         function: Some(controller.function),
         custody: Custody::Released,
         usbcmd: Some(controller.read32(controller.operational(OP_USBCMD))),
-        model: controller.model.get().map(|model| model.firmware),
+        model: controller.model_report(),
         legacy: None,
         restore_decode: false,
     }
@@ -2223,7 +2368,7 @@ fn abandon_failure(controller: &mut Controller, error: XhciError) -> Failure {
         function: Some(controller.function),
         custody: Custody::Abandoned,
         usbcmd: Some(controller.read32(controller.operational(OP_USBCMD))),
-        model: controller.model.get().map(|model| model.firmware),
+        model: controller.model_report(),
         legacy: None,
         restore_decode: false,
     }
@@ -2277,30 +2422,35 @@ fn report_preserved(
 }
 
 /// Qualification only: what the firmware model saw.
-fn report_model(model: Option<Firmware>) {
+fn report_model(model: Option<ModelReport>) {
     let Some(firmware) = model else {
         return;
     };
-    let (legsup, control) = firmware.registers();
-    serial::write("XHCI FIRMWARE MODEL behaviour=");
-    let _ = write!(serial::Serial, "{:?}", firmware.behaviour);
-    serial::write(" violations=");
-    serial::decimal(u64::from(firmware.violations));
-    serial::write(" legsup=");
-    serial::hex_digits(u64::from(legsup), 8);
-    serial::write(" control=");
-    serial::hex_digits(u64::from(control), 8);
-    serial::write(" requests=");
-    serial::decimal(u64::from(firmware.requests));
-    serial::write(" withdrawals=");
-    serial::decimal(u64::from(firmware.withdrawals));
-    serial::write("\n");
-    if let Some((what, offset)) = firmware.first_violation {
-        serial::write("XHCI FIRMWARE MODEL VIOLATION first=");
-        serial::write(what);
-        serial::write(" offset=");
-        serial::hex_digits(offset, 4);
+    #[cfg(not(feature = "test-init"))]
+    match firmware {}
+    #[cfg(feature = "test-init")]
+    {
+        let (legsup, control) = firmware.registers();
+        serial::write("XHCI FIRMWARE MODEL behaviour=");
+        let _ = write!(serial::Serial, "{:?}", firmware.behaviour);
+        serial::write(" violations=");
+        serial::decimal(u64::from(firmware.violations));
+        serial::write(" legsup=");
+        serial::hex_digits(u64::from(legsup), 8);
+        serial::write(" control=");
+        serial::hex_digits(u64::from(control), 8);
+        serial::write(" requests=");
+        serial::decimal(u64::from(firmware.requests));
+        serial::write(" withdrawals=");
+        serial::decimal(u64::from(firmware.withdrawals));
         serial::write("\n");
+        if let Some((what, offset)) = firmware.first_violation {
+            serial::write("XHCI FIRMWARE MODEL VIOLATION first=");
+            serial::write(what);
+            serial::write(" offset=");
+            serial::hex_digits(offset, 4);
+            serial::write("\n");
+        }
     }
 }
 
@@ -2413,7 +2563,9 @@ pub fn qualify(plan: Plan) {
     }
     for round in 1..=plan.rounds {
         let mut result = controller.round(round, plan);
+        #[cfg(feature = "test-init")]
         let late_before = xhci_interrupt::STATE.snapshot().late;
+        #[cfg(feature = "test-init")]
         if result.is_ok() && plan.interrupts && plan.fault == Fault::LateMsi {
             result = controller.post_late_msi();
         }
@@ -2431,6 +2583,7 @@ pub fn qualify(plan: Plan) {
         } else {
             controller.halt()
         };
+        #[cfg(feature = "test-init")]
         if plan.interrupts
             && plan.fault == Fault::LateMsi
             && result.is_ok()
@@ -2470,7 +2623,7 @@ pub fn qualify(plan: Plan) {
             } else {
                 " bus_master=0 statics=reserved\n"
             });
-            report_model(controller.model.get().map(|model| model.firmware));
+            report_model(controller.model_report());
             return;
         }
         match result {
@@ -2489,7 +2642,7 @@ pub fn qualify(plan: Plan) {
         serial::write(" transfers=");
         serial::decimal(controller.transfers);
         serial::write(" events=");
-        serial::decimal(controller.events_seen);
+        serial::decimal(controller.events.seen());
         serial::write(" port_events=");
         serial::decimal(controller.port_events);
         serial::write("\n");
@@ -2524,14 +2677,14 @@ pub fn qualify(plan: Plan) {
                         function,
                         Some(controller.read32(controller.operational(OP_USBCMD))),
                     );
-                    report_model(controller.model.get().map(|model| model.firmware));
+                    report_model(controller.model_report());
                     return;
                 }
                 controller.bus_master_off();
             }
             controller.release_scratchpads(false);
             report_dma(function);
-            report_model(controller.model.get().map(|model| model.firmware));
+            report_model(controller.model_report());
             if plan.interrupts {
                 controller.irq_quiet();
             }
@@ -2549,14 +2702,14 @@ pub fn qualify(plan: Plan) {
                 function,
                 Some(controller.read32(controller.operational(OP_USBCMD))),
             );
-            report_model(controller.model.get().map(|model| model.firmware));
+            report_model(controller.model_report());
             return;
         }
         controller.bus_master_off();
     }
     controller.release_scratchpads(false);
     report_dma(function);
-    report_model(controller.model.get().map(|model| model.firmware));
+    report_model(controller.model_report());
     if plan.interrupts {
         if controller.irq_quiet() {
             line("XHCI DONE rounds=", plan.rounds, "");

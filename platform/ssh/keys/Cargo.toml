@@ -1,0 +1,18 @@
+# The SSH host key and authorized_keys rules (absd-coord #187): one crate
+# that sshd and the enrollment worker (absd-enroll) both use. A member of
+# the ssh/ workspace because the host key is sunset's signing key, so it
+# needs the patched sunset that workspace stages.
+[package]
+name = "absd-ssh-keys"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# As sshd names them (ssh/Cargo.toml).
+sunset = { version = "=0.6.0", default-features = false, features = ["std"] }
+getrandom = "0.4"
+sha2 = "0.11"
+base64 = "0.22"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("absd"))'] }

@@ -39,7 +39,9 @@ pub enum Error {
     Speed,
     Interval,
     ReportLength,
+    ReportReserved,
     ReportError,
+    ReportUsage(u8),
     CompletionIdentity,
     CompletionCode(u8),
     CompletionResidual(u32),
@@ -334,9 +336,63 @@ impl Presses {
     }
 }
 
+/// Last observed physical boot-keyboard set, independent of text policy.
+/// Only keys[..key_count] are nonzero, sorted and deduplicated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PhysicalState {
+    pub modifiers: u8,
+    pub keys: [u8; 6],
+    pub key_count: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KeyTransition {
+    pub usage: u16,
+    pub pressed: bool,
+}
+
+/// Six releases, six presses, and eight changed modifier bits at most.
+/// This is an in-memory observation batch, not the keyboard wire ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Transitions {
+    entries: [KeyTransition; 20],
+    len: usize,
+}
+
+impl Transitions {
+    fn new() -> Self {
+        Self {
+            entries: [KeyTransition {
+                usage: 0,
+                pressed: false,
+            }; 20],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, usage: u16, pressed: bool) {
+        self.entries[self.len] = KeyTransition { usage, pressed };
+        self.len += 1;
+    }
+
+    pub fn as_slice(&self) -> &[KeyTransition] {
+        &self.entries[..self.len]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObservedReport {
+    /// None means the initial, fenced or lost baseline: do not infer edges.
+    pub before: Option<PhysicalState>,
+    pub after: PhysicalState,
+    pub transitions: Transitions,
+    pub text: Presses,
+}
+
 #[derive(Default)]
 pub struct Reports {
     held: [u8; 6],
+    physical: Option<PhysicalState>,
     caps: bool,
     pub invalid: u64,
     pub unmapped: u64,
@@ -346,30 +402,53 @@ impl Reports {
     pub const fn new() -> Self {
         Self {
             held: [0; 6],
+            physical: None,
             caps: false,
             invalid: 0,
             unmapped: 0,
         }
     }
 
-    /// Clear private key state at a fence, without producing input.
+    /// Mark a gap in observations without fabricating key releases or
+    /// clearing the last valid text/Caps state. The next valid report is SYNC
+    /// material rather than an inferred edge history across that gap.
+    pub fn invalidate_baseline(&mut self) {
+        self.physical = None;
+    }
+
+    /// Clear private key state at a terminal source fence, without input.
     pub fn fence(&mut self) {
         self.held = [0; 6];
         self.caps = false;
+        self.invalidate_baseline();
     }
 
-    pub fn translate(&mut self, report: &[u8]) -> Result<Presses, Error> {
+    /// Validate the whole boot report before updating either state. Padding
+    /// is 0, ordinary usages are 0x04..=0xa4, and modifiers occur only in the
+    /// first-byte bitmap. Invalid observations retain held keys and Caps but
+    /// break physical continuity. They never mean an all-keys-up report.
+    pub fn observe(&mut self, report: &[u8]) -> Result<ObservedReport, Error> {
+        self.decode(report, true)
+    }
+
+    fn decode(&mut self, report: &[u8], strict: bool) -> Result<ObservedReport, Error> {
         let error = if report.len() != REPORT_BYTES {
             Some(Error::ReportLength)
+        } else if strict && report[1] != 0 {
+            Some(Error::ReportReserved)
         } else if report[2..].iter().any(|key| (1..=3).contains(key)) {
             Some(Error::ReportError)
+        } else if let Some(&usage) = report[2..].iter().find(|key| strict && **key > 0xa4) {
+            Some(Error::ReportUsage(usage))
         } else {
             None
         };
         if let Some(error) = error {
             self.invalid = self.invalid.saturating_add(1);
+            self.invalidate_baseline();
             return Err(error);
         }
+        // Preserve report order for the existing Console text translator.
         let mut keys = [0; 6];
         let mut count = 0;
         for &key in &report[2..] {
@@ -378,10 +457,39 @@ impl Reports {
                 count += 1;
             }
         }
+        let mut canonical = keys;
+        canonical[..count].sort_unstable();
+        let after = PhysicalState {
+            modifiers: report[0],
+            keys: canonical,
+            key_count: count as u8,
+        };
+        let before = self.physical;
+        let mut transitions = Transitions::new();
+        if let Some(previous) = before {
+            // Deterministic encoding: sorted releases, sorted presses, then
+            // ascending modifier usages. This does not assert physical order.
+            for &key in &previous.keys[..usize::from(previous.key_count)] {
+                if !after.keys.contains(&key) {
+                    transitions.push(u16::from(key), false);
+                }
+            }
+            for &key in &after.keys[..count] {
+                if !previous.keys.contains(&key) {
+                    transitions.push(u16::from(key), true);
+                }
+            }
+            for bit in 0..8 {
+                let mask = 1 << bit;
+                if (previous.modifiers ^ after.modifiers) & mask != 0 {
+                    transitions.push(0xe0 + bit, after.modifiers & mask != 0);
+                }
+            }
+        }
         if keys.contains(&0x39) && !self.held.contains(&0x39) {
             self.caps = !self.caps;
         }
-        let mut out = Presses {
+        let mut text = Presses {
             bytes: [0; 6],
             len: 0,
         };
@@ -390,14 +498,35 @@ impl Reports {
                 continue;
             }
             if let Some(byte) = ascii(key, report[0], self.caps) {
-                out.bytes[out.len] = byte;
-                out.len += 1;
+                text.bytes[text.len] = byte;
+                text.len += 1;
             } else {
                 self.unmapped = self.unmapped.saturating_add(1);
             }
         }
         self.held = keys;
-        Ok(out)
+        self.physical = Some(after);
+        Ok(ObservedReport {
+            before,
+            after,
+            transitions,
+            text,
+        })
+    }
+
+    /// Stock Console translation keeps reserved/OEM-byte tolerance. Length and
+    /// rollover/error key state remain checked. These bytes cannot establish
+    /// event continuity or become an event record.
+    pub fn translate(&mut self, report: &[u8]) -> Result<Presses, Error> {
+        let result = self
+            .decode(report, false)
+            .map(|observation| observation.text);
+        if report.len() == REPORT_BYTES
+            && (report[1] != 0 || report[2..].iter().any(|key| *key > 0xa4))
+        {
+            self.invalidate_baseline();
+        }
+        result
     }
 }
 
@@ -930,6 +1059,31 @@ mod tests {
     }
 
     #[test]
+    fn stock_text_tolerates_reserved_oem_byte() {
+        let mut state = Reports::new();
+        let mut bytes = report(0, &[4]);
+        bytes[1] = 0x99;
+        assert_eq!(state.translate(&bytes).unwrap().bytes(), b"a");
+        assert_eq!(state.invalid, 0);
+        bytes[2] = 1;
+        assert_eq!(state.translate(&bytes), Err(Error::ReportError));
+    }
+
+    #[test]
+    fn stock_text_counts_oem_usages_as_unmapped_without_losing_text() {
+        let mut state = Reports::new();
+        for usage in 0xa5..=0xff {
+            assert_eq!(
+                state.translate(&report(0, &[4, usage])).unwrap().bytes(),
+                b"a"
+            );
+            state.translate(&report(0, &[])).unwrap();
+        }
+        assert_eq!(state.unmapped, 0xff - 0xa5 + 1);
+        assert_eq!(state.invalid, 0);
+    }
+
+    #[test]
     fn rollover_and_invalid_length_preserve_last_valid_state() {
         let mut state = Reports::new();
         state.translate(&report(0, &[4])).unwrap();
@@ -971,5 +1125,184 @@ mod tests {
         assert_eq!(state.translate(&report(0, &[0x70])).unwrap().bytes(), b"");
         assert_eq!(state.invalid, u64::MAX);
         assert_eq!(state.unmapped, u64::MAX);
+    }
+    #[test]
+    fn physical_observation_has_unknown_initial_baseline_and_canonical_set() {
+        let mut reports = Reports::new();
+        let first = reports.observe(&report(0, &[5, 4, 5])).unwrap();
+        assert_eq!(first.before, None);
+        assert_eq!(
+            first.after,
+            PhysicalState {
+                modifiers: 0,
+                keys: [4, 5, 0, 0, 0, 0],
+                key_count: 2
+            }
+        );
+        assert!(first.transitions.as_slice().is_empty());
+        // Canonical physical ordering must not reorder existing text output.
+        assert_eq!(first.text.bytes(), b"ba");
+        let held = reports.observe(&report(0, &[4, 5, 4])).unwrap();
+        assert_eq!(held.before, Some(first.after));
+        assert_eq!(held.after, first.after);
+        assert!(held.transitions.as_slice().is_empty());
+        assert!(held.text.bytes().is_empty());
+        let changed = reports.observe(&report(0x81, &[6, 5])).unwrap();
+        assert_eq!(
+            changed.transitions.as_slice(),
+            &[
+                KeyTransition {
+                    usage: 4,
+                    pressed: false
+                },
+                KeyTransition {
+                    usage: 6,
+                    pressed: true
+                },
+                KeyTransition {
+                    usage: 0xe0,
+                    pressed: true
+                },
+                KeyTransition {
+                    usage: 0xe7,
+                    pressed: true
+                },
+            ]
+        );
+        let modifiers = reports.observe(&report(0, &[5, 6])).unwrap();
+        assert_eq!(
+            modifiers.transitions.as_slice(),
+            &[
+                KeyTransition {
+                    usage: 0xe0,
+                    pressed: false
+                },
+                KeyTransition {
+                    usage: 0xe7,
+                    pressed: false
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn full_transition_batch_includes_six_releases_six_presses_eight_modifiers() {
+        let mut reports = Reports::new();
+        reports.observe(&report(0, &[4, 5, 6, 7, 8, 9])).unwrap();
+        let change = reports
+            .observe(&report(0xff, &[15, 14, 13, 12, 11, 10]))
+            .unwrap();
+        let transitions = change.transitions.as_slice();
+        assert_eq!(transitions.len(), 20);
+        for (index, transition) in transitions.iter().enumerate() {
+            let expected = if index < 6 {
+                (4 + index as u16, false)
+            } else if index < 12 {
+                (10 + (index - 6) as u16, true)
+            } else {
+                (0xe0 + (index - 12) as u16, true)
+            };
+            assert_eq!((transition.usage, transition.pressed), expected);
+        }
+    }
+
+    #[test]
+    fn every_modifier_bit_produces_press_and_release_without_text() {
+        let mut reports = Reports::new();
+        reports.observe(&report(0, &[])).unwrap();
+        for bit in 0..8 {
+            let down = reports.observe(&report(1 << bit, &[])).unwrap();
+            assert_eq!(
+                down.transitions.as_slice(),
+                &[KeyTransition {
+                    usage: 0xe0 + bit,
+                    pressed: true
+                }]
+            );
+            assert!(down.text.bytes().is_empty());
+            let up = reports.observe(&report(0, &[])).unwrap();
+            assert_eq!(
+                up.transitions.as_slice(),
+                &[KeyTransition {
+                    usage: 0xe0 + bit,
+                    pressed: false
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn validates_entire_report_and_never_infers_releases_across_invalid_samples() {
+        let mut reports = Reports::new();
+        reports.observe(&report(2, &[4, 0x39])).unwrap();
+        for usage in 1..=255 {
+            if (4..=0xa4).contains(&usage) {
+                continue;
+            }
+            // Caps and changed modifiers in the rejected sample cannot alter state.
+            assert_eq!(
+                reports.observe(&report(0xff, &[0x39, usage])),
+                Err(if usage <= 3 {
+                    Error::ReportError
+                } else {
+                    Error::ReportUsage(usage)
+                })
+            );
+            let resumed = reports.observe(&report(2, &[4, 0x39])).unwrap();
+            assert_eq!(resumed.before, None);
+            assert!(resumed.transitions.as_slice().is_empty());
+            assert!(resumed.text.bytes().is_empty());
+        }
+        for reserved in 1..=255 {
+            let mut bad = report(0, &[5]);
+            bad[1] = reserved;
+            assert_eq!(reports.observe(&bad), Err(Error::ReportReserved));
+        }
+        for length in 0..=9 {
+            if length != 8 {
+                assert_eq!(reports.observe(&[0; 9][..length]), Err(Error::ReportLength));
+            }
+        }
+        let valid = reports.observe(&report(0, &[5])).unwrap();
+        assert_eq!(valid.before, None);
+        assert_eq!(valid.text.bytes(), b"B"); // Caps survives rejected samples.
+        assert!(valid.transitions.as_slice().is_empty());
+    }
+
+    #[test]
+    fn accepted_boot_usage_range_includes_arrows_and_unmapped_keys() {
+        let mut reports = Reports::new();
+        for usage in 4..=0xa4 {
+            reports.observe(&report(0, &[])).unwrap();
+            let down = reports.observe(&report(0, &[usage])).unwrap();
+            assert_eq!(down.after.keys[0], usage);
+            assert_eq!(
+                down.transitions.as_slice(),
+                &[KeyTransition {
+                    usage: u16::from(usage),
+                    pressed: true
+                }]
+            );
+        }
+        assert_eq!(reports.invalid, 0);
+    }
+
+    #[test]
+    fn held_caps_updates_even_when_caller_suppresses_text_and_baseline() {
+        let mut reports = Reports::new();
+        reports.observe(&report(0, &[0x39])).unwrap(); // Caller suppresses all text.
+        reports.invalidate_baseline();
+        let held = reports.observe(&report(0, &[0x39, 4])).unwrap();
+        assert_eq!(held.before, None);
+        assert_eq!(held.text.bytes(), b"A");
+        reports.observe(&report(0, &[])).unwrap();
+        assert_eq!(
+            reports.observe(&report(0, &[5])).unwrap().text.bytes(),
+            b"B"
+        );
+        reports.fence();
+        let fresh = reports.observe(&report(0, &[4])).unwrap();
+        assert_eq!(fresh.before, None);
+        assert_eq!(fresh.text.bytes(), b"a");
     }
 }

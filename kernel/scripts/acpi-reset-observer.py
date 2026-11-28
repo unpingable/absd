@@ -106,12 +106,8 @@ def product_plan(elf, out):
 
 
 def collect(elf, plan, qemu_args, out, metadata, qemu='qemu-system-x86_64', deadline_seconds=90):
-    protected_host = os.environ.get('ABSD_PROTECTED_HOST')
-    if True:
-        if protected_host is None:
-            raise ValueError('set ABSD_PROTECTED_HOST explicitly before execution')
-        if protected_host and socket.gethostname().split('.')[0].lower() == protected_host.split('.')[0].lower():
-            raise ValueError('QEMU is prohibited on the configured protected host')
+    if socket.gethostname().split('.')[0] == 'crow':
+        raise ValueError('QEMU is prohibited on crow; use the leased campaign VM')
     out = Path(out).resolve()
     if len(str(out / 'gdb.sock').encode()) >= 104:
         raise ValueError('fresh output path is too long for the scoped UNIX debugger socket')

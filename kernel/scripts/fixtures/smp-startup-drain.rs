@@ -1,8 +1,17 @@
 // Hardware-boundary fixture for scripts/test-smp-startup-drain.py.
 // Scheduler function bodies below are supplied from their owning source files.
 #![allow(dead_code, unused_imports)]
-extern crate self as absd_abi;
 extern crate self as absd_kernel;
+#[path = "SOURCE_ROOT/src/keyboard.rs"]
+pub mod keyboard;
+#[path = "SOURCE_ROOT/src/keyboard_control_types.rs"]
+mod keyboard_control_types;
+#[path = "SOURCE_ROOT/src/syscalls/keyboard.rs"]
+pub mod keyboard_control;
+#[path = "SOURCE_ROOT/src/usb_keyboard.rs"]
+pub mod usb_keyboard;
+#[path = "SOURCE_ROOT/src/xhci_ring.rs"]
+pub mod xhci_ring;
 #[path = "SOURCE_ROOT/src/arch.rs"]
 pub mod arch;
 #[path = "SOURCE_ROOT/src/elf.rs"]
@@ -17,12 +26,19 @@ pub mod layout;
 pub mod memory;
 #[path = "SOURCE_ROOT/src/object.rs"]
 pub mod object;
+#[path = "SOURCE_ROOT/src/fsd_escrow.rs"]
+pub mod fsd_escrow;
 #[path = "SOURCE_ROOT/src/owner_lock.rs"]
 pub mod owner_lock;
-#[path = "SOURCE_ROOT/src/process.rs"]
+#[path = PROCESS_BINDING]
 pub mod process;
+// Lifecycle record lines (record contract), which ProcessTable::exit returns.
+#[path = "SOURCE_ROOT/src/kernel_record.rs"]
+pub mod kernel_record;
 #[path = "SOURCE_ROOT/src/readable_wait.rs"]
 pub mod readable_wait;
+#[path = "SOURCE_ROOT/src/session_retirement.rs"]
+pub mod session_retirement;
 #[path = "SOURCE_ROOT/src/rt.rs"]
 pub mod rt;
 #[path = "SOURCE_ROOT/src/run_queue.rs"]
@@ -248,6 +264,16 @@ mod sched {
     pub fn now() -> u64 {
         clock::TICKS.load(Ordering::Relaxed)
     }
+    // Real policy below, with unsupported resource effects failing closed.
+    struct KernelEffects;
+    impl session_retirement::Effects for KernelEffects {
+        fn table(&mut self) -> &mut ProcessTable { unsafe { table() } }
+        fn drain_resources(&mut self, _:usize, _:u64) { panic!("bound resource drain outside startup fixture"); }
+        fn before_reap(&mut self, _:usize, _:u64, _:bool) { panic!("bound reap outside startup fixture"); }
+        fn terminal_ready(&mut self, _:usize, _:u64, _:syscall::Outcome) { panic!("bound terminal publication outside startup fixture"); }
+        fn spawn_aborted(&mut self, _:usize, _:u64) { panic!("bound spawn abort outside startup fixture"); }
+    }
+    // PROGRESS_BOUND_ENDS
     // DEADLINE
     // DRAIN_DEPARTURES
     // WAKE_SLEEPERS

@@ -26,7 +26,7 @@ mkdir -p "$linux" "$work"
 absd_stage_input Pulse "$pulse" "$commit" "$tree" "$linux"
 (cd "$linux" && env -u RUSTFLAGS cargo build --release --locked --offline \
     -p pulse-nq-load-support --bin pulse-nq-load-support)
-python3 "$root/scripts/pulse_fixture.py" make --binary "$linux/target/release/pulse-nq-load-support" \
+python3 -I "$root/scripts/pulse_fixture.py" make --binary "$linux/target/release/pulse-nq-load-support" \
     --work "$work" --out "$out" --pulse-commit "$commit"
 rm -rf "${work:?}" "${linux:?}"
 printf '%s\n' "ABSD PULSE FIXTURE OK $out"

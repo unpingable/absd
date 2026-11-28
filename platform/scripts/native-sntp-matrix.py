@@ -5,6 +5,21 @@ Run only on the resource owner's disposable compiler/qualification VM. This
 builds an ISO from exact prebuilt ELF buffers; it does not compile source.
 The owned namespace, TAP and two foreground processes never use host services.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-sntp-matrix: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 import hashlib
 import json
@@ -22,8 +37,6 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from served_ram import served_qemu
 
-if not __debug__ or os.environ.get("PYTHONOPTIMIZE"):
-    raise SystemExit("native-sntp-matrix: optimized Python is refused")
 
 ROOT = Path(__file__).resolve().parent.parent
 HOST, GUEST = bytes([192, 0, 2, 1]), bytes([192, 0, 2, 100])
@@ -46,7 +59,7 @@ def identity(label, data):
 def read_bound(path, bound):
     with Path(path).open("rb") as source:
         data = source.read(bound + 1)
-    assert len(data) <= bound, f"input byte bound: {path}"
+    _oracle_require((len(data) <= bound), lambda: (f"input byte bound: {path}"))
     return data
 
 
@@ -62,10 +75,10 @@ def peer_config(template, work):
                 b"bindaddress 192.0.2.1\nbinddevice sntp-tap0\nallow 192.0.2.100/32\n"
                 b"local stratum 10\nport 123\ncmdport 0\nbindcmdaddress /\n"
                 b"pidfile @PROOF_PIDFILE@\n")
-    assert template == expected, "exact guest-only chrony fixture template"
+    _oracle_require((template == expected), lambda: ("exact guest-only chrony fixture template"))
     pidfile = Path(work).resolve() / "chronyd.pid"
     path = str(pidfile).encode("ascii")
-    assert re.fullmatch(rb"/[A-Za-z0-9_./-]+", path), "PID pathname must be one safe configuration token"
+    _oracle_require((re.fullmatch(rb"/[A-Za-z0-9_./-]+", path)), lambda: ("PID pathname must be one safe configuration token"))
     return template.replace(b"@PROOF_PIDFILE@", path), pidfile
 
 
@@ -102,63 +115,63 @@ def checksum(data):
 
 def packet_records(path):
     data = read_bound(path, MAX_CAPTURE)
-    assert len(data) >= 24, "capture header missing"
+    _oracle_require((len(data) >= 24), lambda: ("capture header missing"))
     endian = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">"}.get(data[:4])
-    assert endian is not None, "PCAP magic"
+    _oracle_require((endian is not None), lambda: ("PCAP magic"))
     major, minor, _, _, snaplen, link = struct.unpack(endian + "HHIIII", data[4:24])
-    assert (major, minor, link) == (2, 4, 1) and snaplen >= 1514
+    _oracle_require(((major, minor, link) == (2, 4, 1) and snaplen >= 1514))
     at, rows = 24, []
     while at < len(data):
-        assert at + 16 <= len(data), "short capture record"
+        _oracle_require((at + 16 <= len(data)), lambda: ("short capture record"))
         sec, usec, size, original = struct.unpack(endian + "IIII", data[at:at + 16])
         at += 16
-        assert usec < 1_000_000 and 14 <= size <= 1514 and size == original and at + size <= len(data), "capture record length/timestamp/truncation"
+        _oracle_require((usec < 1_000_000 and 14 <= size <= 1514 and size == original and at + size <= len(data)), lambda: ("capture record length/timestamp/truncation"))
         rows.append((len(rows), [sec, usec], data[at:at + size]))
-        assert len(rows) <= 256, "capture frame bound"
+        _oracle_require((len(rows) <= 256), lambda: ("capture frame bound"))
         at += size
     return data, rows
 
 
 def native_output(raw, exit_status):
-    assert exit_status == 3, f"QEMU exit {exit_status}"
+    _oracle_require((exit_status == 3), lambda: (f"QEMU exit {exit_status}"))
     for needed in (rb"DURABLE status=0 frames=0 processes=0 cells=0 pipes=0 ",
                    b"\nDURABLE WORKLOAD OK\n", b"\nABSD BOOT OK\n", b"\nNETWORK LINK OK "):
-        assert needed in raw, f"serial lacks {needed!r}"
+        _oracle_require((needed in raw), lambda: (f"serial lacks {needed!r}"))
     for bad in (b"PANIC", b"KERNEL FAULT", b"init: FAILED", b"NIC DISABLED"):
-        assert bad not in raw, f"serial contains {bad!r}"
+        _oracle_require((bad not in raw), lambda: (f"serial contains {bad!r}"))
     output = bytearray()
     chunks = list(CHUNK.finditer(raw))
-    assert len(chunks) == raw.count(b"EXTERNAL OUTPUT CHUNK"), "malformed output frame"
+    _oracle_require((len(chunks) == raw.count(b"EXTERNAL OUTPUT CHUNK")), lambda: ("malformed output frame"))
     for chunk in chunks:
-        assert int(chunk[1], 16) == len(output), "output frame offset/order"
+        _oracle_require((int(chunk[1], 16) == len(output)), lambda: ("output frame offset/order"))
         output.extend(bytes.fromhex(chunk[2].decode("ascii")))
-        assert len(output) <= 16384, "native output bound"
+        _oracle_require((len(output) <= 16384), lambda: ("native output bound"))
     output = output.decode("utf-8")
     grant = re.findall(r"^SNTP GRANT local_port=(\d+) peer=192\.0\.2\.1:123$", output, re.M)
     observations = re.findall(
         r"^SNTP server_claimed_unix=(\d+) server_fraction_2p32=(\d+) "
         r"rtc_unix=(\d+|unavailable\(-\d+\)) boot_rtt_ms=(\d+) auth=none uncertainty=unknown "
         r"unauthenticated_difference=(unknown|-?\d+s) attempt=([123]) denied=1 nic=0$", output, re.M)
-    assert len(grant) == len(observations) == 1, "one grant and one exact observation required"
+    _oracle_require((len(grant) == len(observations) == 1), lambda: ("one grant and one exact observation required"))
     done = "SNTP DONE child=exited sockets=0 observation_only=1\n"
-    assert output.count(done) == 1 and output.endswith(done), "normal child/owner completion missing"
-    assert output.count("SNTP ") == 3, "unexpected native SNTP records"
+    _oracle_require((output.count(done) == 1 and output.endswith(done)), lambda: ("normal child/owner completion missing"))
+    _oracle_require((output.count("SNTP ") == 3), lambda: ("unexpected native SNTP records"))
     local_port = int(grant[0])
-    assert 49152 <= local_port <= 65535, "grant local port outside delegated random range"
+    _oracle_require((49152 <= local_port <= 65535), lambda: ("grant local port outside delegated random range"))
     seconds, fraction, rtc, rtt, difference, attempt = observations[0]
     seconds, fraction, rtt, attempt = map(int, (seconds, fraction, rtt, attempt))
-    assert MIN_UNIX <= seconds <= MAX_UNIX and 0 <= fraction < 2 ** 32
-    assert seconds != MAX_UNIX or fraction == 0
-    assert 0 <= rtt < 2000, "observed boot RTT outside live attempt"
+    _oracle_require((MIN_UNIX <= seconds <= MAX_UNIX and 0 <= fraction < 2 ** 32))
+    _oracle_require((seconds != MAX_UNIX or fraction == 0))
+    _oracle_require((0 <= rtt < 2000), lambda: ("observed boot RTT outside live attempt"))
     if rtc.isdecimal():
-        assert int(rtc) < 2 ** 64 and difference == f"{seconds - int(rtc)}s", "RTC difference label/value"
+        _oracle_require((int(rtc) < 2 ** 64 and difference == f"{seconds - int(rtc)}s"), lambda: ("RTC difference label/value"))
     else:
-        assert difference == "unknown", "fallible RTC must retain unknown difference"
+        _oracle_require((difference == "unknown"), lambda: ("fallible RTC must retain unknown difference"))
     stats = re.findall(rb"NIC STATS (.*)\n", raw)
-    assert len(stats) == 1, "one final NIC accounting record required"
+    _oracle_require((len(stats) == 1), lambda: ("one final NIC accounting record required"))
     counters = dict(field.split("=", 1) for field in stats[0].decode("ascii").split())
-    assert int(counters["rx_frames"]) > 0 and int(counters["tx_frames"]) > 0
-    assert all(int(counters[k]) == 0 for k in ("rx_refused", "rx_missed", "tx_refused", "tx_errors")), counters
+    _oracle_require((int(counters["rx_frames"]) > 0 and int(counters["tx_frames"]) > 0))
+    _oracle_require((all(int(counters[k]) == 0 for k in ("rx_refused", "rx_missed", "tx_refused", "tx_errors"))), lambda: (counters))
     return {"local_port": local_port, "unix_seconds": seconds, "fraction_2p32": fraction,
             "rtc": rtc, "boot_rtt_ms": rtt, "unauthenticated_difference": difference,
             "attempt": attempt, "auth": "none", "uncertainty": "unknown",
@@ -172,77 +185,77 @@ def inspect(path, observation):
     port = observation["local_port"]
     for index, timestamp, frame in frames:
         source_mac, target_mac = frame[6:12], frame[:6]
-        assert source_mac in (HOST_MAC, GUEST_MAC), "unexplained Ethernet source"
+        _oracle_require((source_mac in (HOST_MAC, GUEST_MAC)), lambda: ("unexplained Ethernet source"))
         outgoing = source_mac == GUEST_MAC
         row = {"index": index, "timestamp": timestamp, "bytes": len(frame),
                "sha256": hashlib.sha256(frame).hexdigest(), "outgoing": outgoing}
         if frame[12:14] == b"\x08\x06":
-            assert len(frame) in (42, 60) and not any(frame[42:]), "ARP frame length/padding"
-            assert frame[14:20] == bytes([0, 1, 8, 0, 6, 4]) and frame[22:28] == source_mac
+            _oracle_require((len(frame) in (42, 60) and not any(frame[42:])), lambda: ("ARP frame length/padding"))
+            _oracle_require((frame[14:20] == bytes([0, 1, 8, 0, 6, 4]) and frame[22:28] == source_mac))
             operation = int.from_bytes(frame[20:22], "big")
             sender, target, target_hw = frame[28:32], frame[38:42], frame[32:38]
-            assert (sender, target) == ((GUEST, HOST) if outgoing else (HOST, GUEST)), "unrelated ARP tuple"
+            _oracle_require(((sender, target) == ((GUEST, HOST) if outgoing else (HOST, GUEST))), lambda: ("unrelated ARP tuple"))
             peer_mac = HOST_MAC if outgoing else GUEST_MAC
             if operation == 1:
                 expected_hw = b"\xff" * 6 if outgoing else b"\0" * 6
                 destinations = (b"\xff" * 6,) if outgoing else (b"\xff" * 6, peer_mac)
-                assert target_mac in destinations and target_hw == expected_hw, "ARP request destination"
+                _oracle_require((target_mac in destinations and target_hw == expected_hw), lambda: ("ARP request destination"))
             else:
-                assert operation == 2 and target_mac == target_hw == peer_mac, "ARP reply destination"
+                _oracle_require((operation == 2 and target_mac == target_hw == peer_mac), lambda: ("ARP reply destination"))
             row["kind"] = "arp-request" if operation == 1 else "arp-reply"
             arp.append({"index": index, "operation": operation, "outgoing": outgoing,
                         "sender": sender.hex(), "target": target.hex()})
         else:
-            assert frame[12:14] == b"\x08\x00" and len(frame) >= 34 and frame[14] == 0x45, "unexplained frame"
-            assert target_mac == (HOST_MAC if outgoing else GUEST_MAC), "IPv4 MAC destination"
+            _oracle_require((frame[12:14] == b"\x08\x00" and len(frame) >= 34 and frame[14] == 0x45), lambda: ("unexplained frame"))
+            _oracle_require((target_mac == (HOST_MAC if outgoing else GUEST_MAC)), lambda: ("IPv4 MAC destination"))
             size = int.from_bytes(frame[16:18], "big")
-            assert size == 76 and len(frame) == 90 and checksum(frame[14:34]) == 0, "IPv4 length/checksum"
-            assert int.from_bytes(frame[20:22], "big") & 0x3fff == 0 and frame[22] > 0, "IPv4 fragment/TTL"
+            _oracle_require((size == 76 and len(frame) == 90 and checksum(frame[14:34]) == 0), lambda: ("IPv4 length/checksum"))
+            _oracle_require((int.from_bytes(frame[20:22], "big") & 0x3fff == 0 and frame[22] > 0), lambda: ("IPv4 fragment/TTL"))
             source, target = frame[26:30], frame[30:34]
-            assert frame[23] == 17 and (source, target) == ((GUEST, HOST) if outgoing else (HOST, GUEST)), "ungranted IPv4 protocol/peer"
+            _oracle_require((frame[23] == 17 and (source, target) == ((GUEST, HOST) if outgoing else (HOST, GUEST))), lambda: ("ungranted IPv4 protocol/peer"))
             udp = frame[34:]
             sport, dport, length, value = struct.unpack("!HHHH", udp[:8])
-            assert length == 56 and value != 0 and checksum(source + target + struct.pack("!BBH", 0, 17, length) + udp) == 0, "UDP length/checksum"
-            assert (sport, dport) == ((port, 123) if outgoing else (123, port)), "ungranted UDP tuple"
+            _oracle_require((length == 56 and value != 0 and checksum(source + target + struct.pack("!BBH", 0, 17, length) + udp) == 0), lambda: ("UDP length/checksum"))
+            _oracle_require(((sport, dport) == ((port, 123) if outgoing else (123, port))), lambda: ("ungranted UDP tuple"))
             packet = udp[8:]
             if outgoing:
-                assert packet[:40] == bytes([0x23]) + b"\0" * 39, "exact client request profile"
+                _oracle_require((packet[:40] == bytes([0x23]) + b"\0" * 39), lambda: ("exact client request profile"))
                 nonce = int.from_bytes(packet[40:48], "big")
-                assert nonce and nonce not in {q["nonce"] for q in requests}, "zero/repeated nonce"
+                _oracle_require((nonce and nonce not in {q["nonce"] for q in requests}), lambda: ("zero/repeated nonce"))
                 requests.append({"index": index, "nonce": nonce, "hex": packet.hex()})
-                assert len(requests) <= 3, "attempt bound"
+                _oracle_require((len(requests) <= 3), lambda: ("attempt bound"))
                 row["kind"] = "ntp-request"
             else:
-                assert packet[0] == 0x24 and 1 <= packet[1] <= 15, "reply version/mode/LI/stratum"
+                _oracle_require((packet[0] == 0x24 and 1 <= packet[1] <= 15), lambda: ("reply version/mode/LI/stratum"))
                 origin = int.from_bytes(packet[24:32], "big")
                 matches = [q for q in requests if q["nonce"] == origin]
-                assert len(matches) == 1 and matches[0]["index"] < index, "reply origin/order"
-                assert origin not in {r["origin"] for r in replies}, "duplicate reply"
+                _oracle_require((len(matches) == 1 and matches[0]["index"] < index), lambda: ("reply origin/order"))
+                _oracle_require((origin not in {r["origin"] for r in replies}), lambda: ("duplicate reply"))
                 reference, received, sent = [int.from_bytes(packet[a:a + 8], "big") for a in (16, 32, 40)]
-                assert 0 < reference < received < sent, "zero/repeated/reversed server timestamps"
+                _oracle_require((0 < reference < received < sent), lambda: ("zero/repeated/reversed server timestamps"))
                 unix, fraction = (sent >> 32) - NTP_UNIX, sent & 0xffffffff
-                assert MIN_UNIX <= unix <= MAX_UNIX and (unix != MAX_UNIX or fraction == 0), "permitted era"
+                _oracle_require((MIN_UNIX <= unix <= MAX_UNIX and (unix != MAX_UNIX or fraction == 0)), lambda: ("permitted era"))
                 replies.append({"index": index, "origin": origin, "reference": reference,
                                 "receive": received, "transmit": sent, "unix_seconds": unix,
                                 "fraction_2p32": fraction, "hex": packet.hex()})
                 row["kind"] = "ntp-reply"
         census.append(row)
-    assert 1 <= len(requests) <= 3 and replies, "native request/independent Linux reply absent"
-    assert observation["attempt"] == len(requests), "native/capture attempt correspondence"
+    _oracle_require((1 <= len(requests) <= 3 and replies), lambda: ("native request/independent Linux reply absent"))
+    _oracle_require((observation["attempt"] == len(requests)), lambda: ("native/capture attempt correspondence"))
     observed = [r for r in replies if (r["unix_seconds"], r["fraction_2p32"]) ==
                 (observation["unix_seconds"], observation["fraction_2p32"])]
-    assert len(observed) == 1 and observed[0]["origin"] == requests[-1]["nonce"], "observation/captured transmit and final nonce correspondence"
-    assert requests[-1]["index"] < observed[0]["index"] == replies[-1]["index"], "final response order"
-    assert all(r["index"] < requests[-1]["index"] or r is observed[0] for r in replies), "unconsumed late reply"
-    assert any(a["outgoing"] and a["operation"] == 1 and
+    _oracle_require((len(observed) == 1 and observed[0]["origin"] == requests[-1]["nonce"]), lambda: ("observation/captured transmit and final nonce correspondence"))
+    _oracle_require((requests[-1]["index"] < observed[0]["index"] == replies[-1]["index"]), lambda: ("final response order"))
+    _oracle_require((all(r["index"] < requests[-1]["index"] or r is observed[0] for r in replies)), lambda: ("unconsumed late reply"))
+    _oracle_require((any(a["outgoing"] and a["operation"] == 1 and
                any(not b["outgoing"] and b["operation"] == 2 and
-                   a["index"] < b["index"] < requests[0]["index"] for b in arp) for a in arp), "paired Linux ARP reply before NTP required"
+                   a["index"] < b["index"] < requests[0]["index"] for b in arp) for a in arp)), lambda: ("paired Linux ARP reply before NTP required"))
     return {"capture": identity(path, capture), "ARP": arp, "requests": requests,
             "replies": replies, "observed_reply_index": observed[0]["index"], "census": census}
 
 
 def run(args, work):
-    assert os.geteuid() == 0, "requires root inside the owned disposable VM"
+    _oracle_require((os.geteuid() == 0), lambda: ("requires root inside the owned disposable VM"))
     deadline = time.monotonic() + args.timeout
     namespace, tap = "absdsntp-" + uuid.uuid4().hex, "sntp-tap0"
     processes, logs, errors = {}, [], []
@@ -256,18 +269,18 @@ def run(args, work):
 
     def check_bounds():
         for path, bound in bounds.items():
-            assert not path.exists() or path.stat().st_size <= bound, f"output byte bound: {path.name}"
+            _oracle_require((not path.exists() or path.stat().st_size <= bound), lambda: (f"output byte bound: {path.name}"))
 
     def left(maximum):
         check_bounds()
         remaining = deadline - time.monotonic()
-        assert remaining > 0, "outer wall deadline"
+        _oracle_require((remaining > 0), lambda: ("outer wall deadline"))
         return min(maximum, remaining)
 
     def checked(argv):
         result = subprocess.run(argv, check=True, text=True, capture_output=True,
                                 timeout=left(5), env=process_env)
-        assert len(result.stdout) + len(result.stderr) <= 65536, "control command output bound"
+        _oracle_require((len(result.stdout) + len(result.stderr) <= 65536), lambda: ("control command output bound"))
         return result
 
     def start(name, argv, env=None):
@@ -282,14 +295,14 @@ def run(args, work):
     try:
         buffers = {name: read_bound(path, MAX_ELF) for name, path in
                    (("kernel", args.kernel_elf), ("parent", args.elf), ("child", args.client_elf))}
-        assert all(data.startswith(b"\x7fELF") and len(data) >= 64 for data in buffers.values()), "ELF input magic/size"
-        assert buffers["parent"].count(buffers["child"]) == 1 and buffers["kernel"].count(buffers["parent"]) == 1 and buffers["kernel"].count(buffers["child"]) == 1, "exact unique child/parent/kernel embedding"
+        _oracle_require((all(data.startswith(b"\x7fELF") and len(data) >= 64 for data in buffers.values())), lambda: ("ELF input magic/size"))
+        _oracle_require((buffers["parent"].count(buffers["child"]) == 1 and buffers["kernel"].count(buffers["parent"]) == 1 and buffers["kernel"].count(buffers["child"]) == 1), lambda: ("exact unique child/parent/kernel embedding"))
         inputs = {name: identity(path, buffers[name]) for name, path in
                   (("kernel", args.kernel_elf), ("parent", args.elf), ("child", args.client_elf))}
         config_path = ROOT / "fixtures/native-sntp/chrony.conf"
         template = read_bound(config_path, 4096)
         config, pidfile = peer_config(template, work)
-        assert not pidfile.exists() and not pidfile.is_symlink(), "fresh owned PID pathname required"
+        _oracle_require((not pidfile.exists() and not pidfile.is_symlink()), lambda: ("fresh owned PID pathname required"))
         bounds[pidfile] = 64
         (work / "chrony.conf").write_bytes(config)
         write(work / "PEER-CONFIG.json", {"template": identity(config_path, template),
@@ -309,14 +322,14 @@ def run(args, work):
         build_deadline = time.monotonic() + left(60)
         while builder.poll() is None:
             left(60)
-            assert time.monotonic() < build_deadline, "ISO construction deadline"
+            _oracle_require((time.monotonic() < build_deadline), lambda: ("ISO construction deadline"))
             time.sleep(0.05)
-        assert builder.returncode == 0, "ISO construction failed"
+        _oracle_require((builder.returncode == 0), lambda: ("ISO construction failed"))
         check_bounds()
         with disk.open("xb") as output:
             output.truncate(2 * 1024 * 1024)
         # A fresh name is created only here. All network mutations are scoped to it.
-        assert not any(line.split()[0] == namespace for line in checked(["ip", "netns", "list"]).stdout.splitlines())
+        _oracle_require((not any(line.split()[0] == namespace for line in checked(["ip", "netns", "list"]).stdout.splitlines())))
         creation_attempted = True
         checked(["ip", "netns", "add", namespace])
         created = True
@@ -327,15 +340,15 @@ def run(args, work):
                         ["addr", "add", "192.0.2.1/24", "dev", tap], ["link", "set", tap, "up"]):
             checked(["ip", "-n", namespace, *command])
         binary = args.chronyd.resolve()
-        assert binary.is_file(), "explicit chronyd ELF unavailable"
+        _oracle_require((binary.is_file()), lambda: ("explicit chronyd ELF unavailable"))
         binary_bytes = read_bound(binary, MAX_ELF)
-        assert binary_bytes.startswith(b"\x7fELF") and len(binary_bytes) >= 64, "chronyd must be an actual Linux ELF"
+        _oracle_require((binary_bytes.startswith(b"\x7fELF") and len(binary_bytes) >= 64), lambda: ("chronyd must be an actual Linux ELF"))
         peer_binary = identity(binary, binary_bytes)
         binary = work / "chronyd"
         binary.write_bytes(binary_bytes)
         binary.chmod(0o700)
         version = checked([str(binary), "-v"]).stdout
-        assert version.strip(), "chronyd version missing"
+        _oracle_require((version.strip()), lambda: ("chronyd version missing"))
         (work / "chrony.version.txt").write_text(version)
         server_command = ["ip", "netns", "exec", namespace, str(binary), "-u", "root", "-x", "-d", "-f", str(work / "chrony.conf")]
         server = start("chrony", server_command)
@@ -346,26 +359,26 @@ def run(args, work):
             last_readiness = {"host_monotonic_seconds": time.monotonic(), "peer_pid": server.pid,
                               "peer_returncode": server.poll(), "pidfile_exists": pidfile.exists(),
                               "pidfile_is_symlink": pidfile.is_symlink()}
-            assert server.poll() is None, "chronyd exited before socket readiness"
+            _oracle_require((server.poll() is None), lambda: ("chronyd exited before socket readiness"))
             sockets = checked(["ip", "netns", "exec", namespace, "ss", "-H", "-lunp"]).stdout
             last_readiness["ss_H_lunp"] = sockets[:8192]
             last_readiness["ss_truncated"] = len(sockets) > 8192
             matches = peer_sockets(sockets, server.pid)
             if matches and (pidfile.exists() or pidfile.is_symlink()):
-                assert len(matches) == 1 and Path(f"/proc/{server.pid}/exe").resolve() == binary, "chronyd socket process identity"
-                assert os.stat(f"/proc/{server.pid}/ns/net").st_ino == os.stat("/run/netns/" + namespace).st_ino, "chronyd namespace identity"
-                assert not pidfile.is_symlink() and pidfile.is_file(), "owned chronyd PID file required"
-                assert read_bound(pidfile, 64).strip() == str(server.pid).encode("ascii"), "chronyd PID file/process correspondence"
+                _oracle_require((len(matches) == 1 and Path(f"/proc/{server.pid}/exe").resolve() == binary), lambda: ("chronyd socket process identity"))
+                _oracle_require((os.stat(f"/proc/{server.pid}/ns/net").st_ino == os.stat("/run/netns/" + namespace).st_ino), lambda: ("chronyd namespace identity"))
+                _oracle_require((not pidfile.is_symlink() and pidfile.is_file()), lambda: ("owned chronyd PID file required"))
+                _oracle_require((read_bound(pidfile, 64).strip() == str(server.pid).encode("ascii")), lambda: ("chronyd PID file/process correspondence"))
                 peer_ready = {"scope": "BOUND_SOCKET_ONLY; no Linux NTP control request", "socket": matches[0],
                               "pid": server.pid, "pidfile": str(pidfile),
                               "network_namespace_inode": os.stat("/run/netns/" + namespace).st_ino}
                 break
-            assert time.monotonic() < readiness_deadline, "chronyd socket readiness deadline"
+            _oracle_require((time.monotonic() < readiness_deadline), lambda: ("chronyd socket readiness deadline"))
             time.sleep(0.05)
         serial, capture = work / "native-sntp.serial.log", work / "native-sntp.pcap"
         bounds[serial], bounds[capture] = MAX_LOG, MAX_CAPTURE
         qemu_binary = shutil.which(os.environ.get("ABSD_QEMU", "qemu-system-x86_64"))
-        assert qemu_binary, "QEMU unavailable"
+        _oracle_require((qemu_binary), lambda: ("QEMU unavailable"))
         command = served_qemu(["ip", "netns", "exec", namespace, str(Path(qemu_binary).resolve()),
                    "-accel", "tcg,thread=single", "-cpu", "max,vendor=GenuineIntel,+rdrand", "-smp", "1", "-m", "256M",
                    "-cdrom", str(iso), "-drive", f"file={disk},format=raw,if=ide,index=0", "-display", "none",
@@ -387,10 +400,10 @@ def run(args, work):
               "outer_timeout_seconds": args.timeout, "source_to_ELF_limit": "Exact input bytes and embedding only; compiler/source receipts are separately required."})
         while qemu.poll() is None:
             left(args.timeout)
-            assert server.poll() is None, "independent chronyd exited"
+            _oracle_require((server.poll() is None), lambda: ("independent chronyd exited"))
             time.sleep(0.05)
         left(args.timeout)
-        assert server.poll() is None, "chronyd exited before proof inspection"
+        _oracle_require((server.poll() is None), lambda: ("chronyd exited before proof inspection"))
         observation = native_output(read_bound(serial, MAX_LOG), qemu.returncode)
         result = {"disposition": "PASS", "scope": "one unauthenticated native SNTP observation via delegated exact IPv4 UDP",
                   "observation": observation, "capture_result": inspect(capture, observation), "unrun": UNRUN,
@@ -436,11 +449,11 @@ def run(args, work):
         try:
             if pidfile.exists() or pidfile.is_symlink():
                 peer = processes.get("chrony")
-                assert peer is not None and peer.poll() is not None and group_terminal.get("chrony"), "PID file consumer not terminal"
-                assert pidfile.is_file() and not pidfile.is_symlink(), "unexpected PID object; retained"
+                _oracle_require((peer is not None and peer.poll() is not None and group_terminal.get("chrony")), lambda: ("PID file consumer not terminal"))
+                _oracle_require((pidfile.is_file() and not pidfile.is_symlink()), lambda: ("unexpected PID object; retained"))
                 info = pidfile.stat()
-                assert info.st_uid == os.geteuid() and info.st_nlink == 1, "PID file ownership/link uncertainty; retained"
-                assert read_bound(pidfile, 64).strip() == str(peer.pid).encode("ascii"), "PID file names another process; retained"
+                _oracle_require((info.st_uid == os.geteuid() and info.st_nlink == 1), lambda: ("PID file ownership/link uncertainty; retained"))
+                _oracle_require((read_bound(pidfile, 64).strip() == str(peer.pid).encode("ascii")), lambda: ("PID file names another process; retained"))
                 pidfile.unlink()
                 pidfile_disposition = "EXACT_TERMINAL_PEER_PID_FILE_RETIRED"
             else:
@@ -454,11 +467,11 @@ def run(args, work):
                 listing = subprocess.run(["ip", "netns", "list"], check=True, capture_output=True, text=True, timeout=5, env=process_env).stdout
                 if any(line.split()[0] == namespace for line in listing.splitlines()):
                     pids = subprocess.run(["ip", "netns", "pids", namespace], check=True, capture_output=True, text=True, timeout=5, env=process_env).stdout
-                    assert not pids.strip(), "namespace retains live processes; no unknown process is killed"
+                    _oracle_require((not pids.strip()), lambda: ("namespace retains live processes; no unknown process is killed"))
                     subprocess.run(["ip", "netns", "del", namespace], check=True, capture_output=True, timeout=5, env=process_env)
                     listing = subprocess.run(["ip", "netns", "list"], check=True, capture_output=True, text=True, timeout=5, env=process_env).stdout
                 namespace_absent = not any(line.split()[0] == namespace for line in listing.splitlines())
-                assert namespace_absent, "namespace remains after deletion"
+                _oracle_require((namespace_absent), lambda: ("namespace remains after deletion"))
             except BaseException as error:
                 errors.append("namespace: " + repr(error))
         try:

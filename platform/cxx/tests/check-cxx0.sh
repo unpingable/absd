@@ -24,7 +24,8 @@ cmp -s "$tmp/a/cxx0" "$tmp/b/deeper/cxx0" || die "two builds of the probe differ
 for d in a b/deeper; do
     gate=$(python3 -I "$root/scripts/check-c-elf.py" "$tmp/$d/cxx0" --map "$tmp/$d/cxx0.map") || die "$gate"
 done
-undef=$(llvm-nm-18 -u "$tmp/a/cxx0" | awk '{ print $1 ":" $2 }' | tr '\n' ' ')
+undef=$(llvm-nm-18 -u "$tmp/a/cxx0") || die "$undef"
+undef=$(printf '%s\n' "$undef" | awk '{ print $1 ":" $2 }' | tr '\n' ' ')
 [ "$undef" = "w:stdin " ] || die "undefined symbols other than Picolibc's weak stdin: $undef"
 cp "$tmp/a/cxx0" "$out"; cp "$tmp/a/cxx0.map" "$out.map"; cp "$tmp/a/cxx0.toolchain" "$out.toolchain"
 gate=$(python3 -I "$root/scripts/check-c-elf.py" "$out" --map "$out.map") || die "$gate"
@@ -34,6 +35,8 @@ for cxx in g++ clang++-18; do
     (cd "$tmp" && env -i "$tmp/host-$cxx" > "$tmp/host-$cxx.out" 2>&1) || die "the $cxx reference exited non-zero"
     cmp -s "$tmp/host-$cxx.out" "$expected" || die "the $cxx reference output differs from cxx/tests/cxx0.expected"
 done
-loads=$(llvm-readelf-18 -lW "$out" | grep -c ' LOAD ')
-set -- $(llvm-size-18 "$out" | awk 'NR == 2 { print $1, $2, $3 }')
+loads=$(llvm-readelf-18 -lW "$out") || die "$loads"
+loads=$(printf '%s\n' "$loads" | grep -c ' LOAD ')
+sizes=$(llvm-size-18 "$out") || die "$sizes"
+set -- $(printf '%s\n' "$sizes" | awk 'NR == 2 { print $1, $2, $3 }')
 echo "CXX0 HOST OK bytes=$(stat -c %s "$out") text=$1 data=$2 bss=$3 loads=$loads sha256=$(sha256sum "$out" | cut -d' ' -f1) expected_lines=$(wc -l < "$expected") out=$out"

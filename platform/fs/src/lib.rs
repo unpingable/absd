@@ -197,6 +197,9 @@ impl Bits {
     fn get(&self, bit: u32) -> bool {
         self.0[bit as usize / 64] & (1 << (bit % 64)) != 0
     }
+    fn copy_from(&mut self, other: &Bits) {
+        self.0.copy_from_slice(&other.0);
+    }
     fn set(&mut self, bit: u32, value: bool) {
         let word = &mut self.0[bit as usize / 64];
         if value {
@@ -219,6 +222,59 @@ pub struct WriteStats {
     pub superblock_sectors: u64,
 }
 
+/// Image runs one [`Fs::step_cycle`] writes at most: 2 x 4 KiB.
+pub const RUNS_PER_STEP: usize = 2;
+
+/// What [`Fs::begin_cycle`] started.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CycleKind {
+    /// A new metadata image (memory was dirty).
+    Image,
+    /// A device flush alone (nothing in metadata changed).
+    Flush,
+}
+
+/// What one [`Fs::step_cycle`] did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Step {
+    /// Wrote image runs; the cycle goes on.
+    Wrote,
+    /// Flushed the device ahead of the superblock; the cycle goes on.
+    Flushed,
+    /// Wrote the superblock; the cycle goes on.
+    Superblock,
+    /// The cycle completed: its final flush returned and, for an image,
+    /// the new image is the durable one.
+    Completed { cycle: u64, seq: u64 },
+}
+
+/// Whether `n` more data blocks can be allocated, now or after the
+/// commits that release blocks the durable or in-flight images still hold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Space {
+    Now,
+    /// After the in-flight image installs (it frees durable \ (in-flight | live)).
+    AfterInflight,
+    /// After the next image commit too (it frees everything not live).
+    AfterNext,
+    /// Not even then: only live blocks remain.
+    Never,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Write,
+    Flush1,
+    Superblock,
+    Flush2,
+}
+
+/// The commit cycle in flight; at most one.
+enum Cycle {
+    Image { number: u64, seq: u64, bytes: Vec<u8>, digest: [u8; 32], next_run: usize, phase: Phase },
+    Flush { number: u64 },
+}
+
 pub struct Fs<D: Device> {
     device: D,
     geometry: Geometry,
@@ -231,6 +287,18 @@ pub struct Fs<D: Device> {
     children: BTreeMap<(u64, Vec<u8>), u64>,
     /// Blocks the last durable image references.
     durable: Bits,
+    /// Blocks the image being written references (empty with no image
+    /// cycle in flight). Never allocatable while that cycle is in flight:
+    /// a crash after its superblock write selects it.
+    inflight: Bits,
+    cycle: Option<Cycle>,
+    cycles_begun: u64,
+    cycles_completed: u64,
+    /// Namespace changes leave the commit to the caller's cycle instead of
+    /// committing before they return (`set_deferred_commits`).
+    defer: bool,
+    /// Blocks the last failed allocation wanted (`take_shortfall`).
+    shortfall: Option<usize>,
     /// Blocks current memory references, including unlinked open objects.
     live: Bits,
     cursor: u32,
@@ -416,6 +484,12 @@ impl<D: Device> Fs<D> {
             objects: BTreeMap::new(),
             children: BTreeMap::new(),
             durable: Bits::new(geometry.data_blocks),
+            inflight: Bits::new(geometry.data_blocks),
+            cycle: None,
+            cycles_begun: 0,
+            cycles_completed: 0,
+            defer: false,
+            shortfall: None,
             live: Bits::new(geometry.data_blocks),
             cursor: 0,
             object_bytes: HEADER_BYTES,
@@ -506,11 +580,213 @@ impl<D: Device> Fs<D> {
         self.device
     }
 
-    /// Blocks neither memory nor the durable image references.
+    /// Blocks neither memory, the durable image nor an image being
+    /// written references.
     pub fn free_blocks(&self) -> u32 {
         (0..self.geometry.data_blocks)
-            .filter(|block| !self.durable.get(*block) && !self.live.get(*block))
+            .filter(|block| self.allocatable(*block))
             .count() as u32
+    }
+
+    fn allocatable(&self, block: u32) -> bool {
+        !self.durable.get(block) && !self.live.get(block) && !self.inflight.get(block)
+    }
+
+    /// Whether `n` blocks can be allocated now, or only after one or two
+    /// commit cycles install. With durable `D`, in-flight `I` and live `L`
+    /// over all blocks `A`: now `A \ (D|I|L)`; after the in-flight image
+    /// installs (`D := I`) `A \ (I|L)`; after one more image, whose
+    /// snapshot is linked blocks only, `A \ L`. Nothing frees more.
+    pub fn space(&self, n: usize) -> Space {
+        let count = |free: &dyn Fn(u32) -> bool| (0..self.geometry.data_blocks).filter(|b| free(*b)).count();
+        if n <= count(&|b| self.allocatable(b)) {
+            return Space::Now;
+        }
+        let image = matches!(self.cycle, Some(Cycle::Image { .. }));
+        if image && n <= count(&|b| !self.inflight.get(b) && !self.live.get(b)) {
+            return Space::AfterInflight;
+        }
+        if n <= count(&|b| !self.live.get(b)) {
+            return Space::AfterNext;
+        }
+        Space::Never
+    }
+
+    /// The block count the last allocation that ran out wanted, once.
+    pub fn take_shortfall(&mut self) -> Option<usize> {
+        self.shortfall.take()
+    }
+
+    /// With `true`, namespace changes (`open` creating, `mkdir`, `rmdir`,
+    /// `unlink`, `rename`, `remove_tree`, `set_readonly[_path]`) apply in
+    /// memory and leave the commit to a cycle the caller runs
+    /// ([`Fs::begin_cycle`]); a success then promises nothing about
+    /// durability until a cycle begun after it completes. Only the file
+    /// server's request dispatcher sets it.
+    pub fn set_deferred_commits(&mut self, defer: bool) {
+        self.defer = defer;
+    }
+
+    /// Memory differs from the durable image, or a cycle is in flight.
+    pub fn pending(&self) -> bool {
+        self.dirty || self.cycle.is_some()
+    }
+
+    /// The number of the cycle in flight, if any.
+    pub fn cycle_in_flight(&self) -> Option<u64> {
+        match self.cycle {
+            Some(Cycle::Image { number, .. } | Cycle::Flush { number }) => Some(number),
+            None => None,
+        }
+    }
+
+    /// Cycles begun since mount; the next one is numbered this plus one.
+    pub fn cycles_begun(&self) -> u64 {
+        self.cycles_begun
+    }
+
+    /// The highest cycle number completed (cycles complete in order).
+    pub fn cycles_completed(&self) -> u64 {
+        self.cycles_completed
+    }
+
+    /// Begins a commit cycle: a new image if memory is dirty, else a flush.
+    /// The image is encoded now, from memory as it is between two
+    /// operations; later changes wait for a later cycle. Refused while one
+    /// is in flight.
+    pub fn begin_cycle(&mut self) -> Result<CycleKind, Error> {
+        self.usable()?;
+        if self.cycle.is_some() {
+            return Err(Error::Invalid);
+        }
+        let number = self.cycles_begun + 1;
+        if !self.dirty {
+            self.cycles_begun = number;
+            self.cycle = Some(Cycle::Flush { number });
+            return Ok(CycleKind::Flush);
+        }
+        self.mutable()?;
+        let seq = self.seq + 1;
+        // Encoding borrows this linked namespace. No names or block lists
+        // are cloned, and the complete owned buffer precedes device effects.
+        let bytes = image::encode_records(self.fs_id, seq, self.next_serial,
+                                          self.geometry, self.linked_records());
+        if bytes.len() > self.geometry.half_sectors as usize * SECTOR {
+            // Impossible by the object budget; refuse rather than overrun.
+            self.poisoned = true;
+            return Err(Error::Corrupt("image exceeds its half"));
+        }
+        self.inflight.clear();
+        for object in self.objects.values().filter(|object| object.linked) {
+            for block in &object.blocks {
+                self.inflight.set(*block, true);
+            }
+        }
+        let digest = sha256(&bytes);
+        self.dirty = false;
+        self.cycles_begun = number;
+        self.cycle = Some(Cycle::Image { number, seq, bytes, digest, next_run: 0, phase: Phase::Write });
+        Ok(CycleKind::Image)
+    }
+
+    /// One bounded piece of the cycle in flight: up to [`RUNS_PER_STEP`]
+    /// image runs, or one flush, or the superblock write. The image runs
+    /// go to the half not in use; the superblock that selects them is
+    /// written only after they are flushed, and the cycle completes only
+    /// after the flush that follows it. A device error poisons the mount.
+    pub fn step_cycle(&mut self) -> Result<Step, Error> {
+        self.usable()?;
+        let geometry = self.geometry;
+        let fs_id = self.fs_id;
+        let writable = self.writable;
+        let result = match self.cycle.as_mut() {
+            None => return Err(Error::Invalid),
+            Some(Cycle::Flush { number }) => {
+                let number = *number;
+                if writable {
+                    let result = self.device.flush();
+                    self.device_result(result)?;
+                }
+                self.cycle = None;
+                self.cycles_completed = number;
+                return Ok(Step::Completed { cycle: number, seq: self.seq });
+            }
+            Some(Cycle::Image { seq, bytes, digest, next_run, phase, .. }) => match phase {
+                Phase::Write => {
+                    let first = geometry.half_first(*seq % 2);
+                    let runs = bytes.len().div_ceil(MAX_RUN_BYTES);
+                    let mut run = [0u8; MAX_RUN_BYTES];
+                    let mut result = Ok(Step::Wrote);
+                    let end = (*next_run + RUNS_PER_STEP).min(runs);
+                    while *next_run < end {
+                        let index = *next_run;
+                        let chunk = &bytes[index * MAX_RUN_BYTES..((index + 1) * MAX_RUN_BYTES).min(bytes.len())];
+                        let sectors = chunk.len().div_ceil(SECTOR);
+                        run[..chunk.len()].copy_from_slice(chunk);
+                        run[chunk.len()..sectors * SECTOR].fill(0);
+                        if let Err(error) = write_run(&mut self.device,
+                                first + (index * MAX_RUN_SECTORS as usize) as u64, &run[..sectors * SECTOR]) {
+                            result = Err(error);
+                            break;
+                        }
+                        *next_run += 1;
+                    }
+                    if *next_run >= runs {
+                        *phase = Phase::Flush1;
+                    }
+                    result
+                }
+                Phase::Flush1 => {
+                    *phase = Phase::Superblock;
+                    self.device.flush().map(|()| Step::Flushed)
+                }
+                Phase::Superblock => {
+                    let superblock = Superblock {
+                        fs_id,
+                        seq: *seq,
+                        image_len: bytes.len() as u32,
+                        digest: *digest,
+                        geometry,
+                    };
+                    *phase = Phase::Flush2;
+                    self.device.write(*seq % 2, &superblock.encode()).map(|()| Step::Superblock)
+                }
+                Phase::Flush2 => self.device.flush().map(|()| Step::Completed { cycle: 0, seq: 0 }),
+            },
+        };
+        let step = self.device_result(result)?;
+        if let Step::Completed { .. } = step {
+            return Ok(self.install());
+        }
+        Ok(step)
+    }
+
+    /// The image cycle's final flush returned: its image is the durable
+    /// one. Blocks only it references stay unallocatable (now as durable);
+    /// blocks only the previous image referenced become allocatable.
+    fn install(&mut self) -> Step {
+        let Some(Cycle::Image { number, seq, bytes, digest, .. }) = self.cycle.take() else {
+            unreachable!("install without an image cycle");
+        };
+        self.stats.commits += 1;
+        self.stats.image_bytes += bytes.len().next_multiple_of(SECTOR) as u64;
+        self.stats.superblock_sectors += 1;
+        self.seq = seq;
+        self.digest = digest;
+        // The snapshot's blocks, not memory's now: memory may have freed or
+        // allocated blocks since the snapshot was taken.
+        self.durable.copy_from(&self.inflight);
+        self.inflight.clear();
+        self.cycles_completed = number;
+        Step::Completed { cycle: number, seq }
+    }
+
+    /// Drives the cycle in flight, if any, to completion.
+    pub fn finish_cycle(&mut self) -> Result<(), Error> {
+        while self.cycle.is_some() {
+            self.step_cycle()?;
+        }
+        Ok(())
     }
 
     fn usable(&self) -> Result<(), Error> {
@@ -634,51 +910,32 @@ impl<D: Device> Fs<D> {
     }
 
     /// Writes the whole namespace as the next image and switches the
-    /// superblock to it. Blocks the previous image referenced and this one
-    /// does not become allocatable only after this returns.
+    /// superblock to it, before returning: a cycle in flight completes
+    /// first, then one more runs whole. Blocks the previous image
+    /// referenced and this one does not become allocatable only after this
+    /// returns. With deferred commits set, only marks memory dirty.
     fn commit(&mut self) -> Result<(), Error> {
         self.mutable()?;
-        let seq = self.seq + 1;
-        // Encoding borrows this linked namespace. No names or block lists
-        // are cloned, and the complete owned buffer precedes device effects.
-        let bytes = image::encode_records(self.fs_id, seq, self.next_serial,
-                                          self.geometry, self.linked_records());
-        if bytes.len() > self.geometry.half_sectors as usize * SECTOR {
-            // Impossible by the object budget; refuse rather than overrun.
-            self.poisoned = true;
-            return Err(Error::Corrupt("image exceeds its half"));
-        }
-        let geometry = self.geometry;
-        let result = write_image(&mut self.device, &geometry, self.fs_id, seq, &bytes);
-        self.device_result(result)?;
-        self.stats.commits += 1;
-        self.stats.image_bytes += bytes.len().next_multiple_of(SECTOR) as u64;
-        self.stats.superblock_sectors += 1;
-        self.seq = seq;
-        self.digest = sha256(&bytes);
-        // Geometry is fixed for this mount. Rebuild only after the disk
-        // commit succeeds, reusing the bitmap's existing backing storage.
-        self.durable.clear();
-        for object in self.objects.values().filter(|object| object.linked) {
-            for block in &object.blocks {
-                self.durable.set(*block, true);
-            }
-        }
-        self.dirty = false;
-        Ok(())
-    }
-
-    /// Makes every completed operation durable.
-    pub fn sync(&mut self) -> Result<(), Error> {
-        self.usable()?;
-        if self.dirty {
-            return self.commit();
-        }
-        if !self.writable {
+        self.dirty = true;
+        if self.defer {
             return Ok(());
         }
-        let result = self.device.flush();
-        self.device_result(result)
+        self.finish_cycle()?;
+        self.begin_cycle()?;
+        self.finish_cycle()
+    }
+
+    /// Makes every completed operation durable: completes a cycle in
+    /// flight, then runs one more (an image if memory is dirty, else a
+    /// flush) to completion.
+    pub fn sync(&mut self) -> Result<(), Error> {
+        self.usable()?;
+        self.finish_cycle()?;
+        if !self.dirty && !self.writable {
+            return Ok(());
+        }
+        self.begin_cycle()?;
+        self.finish_cycle()
     }
 
     /// Transitions a preallocated one-sector owner marker without writing
@@ -697,7 +954,7 @@ impl<D: Device> Fs<D> {
         next: &[u8; SECTOR],
     ) -> Result<(), Error> {
         self.mutable()?;
-        if self.dirty {
+        if self.dirty || self.cycle.is_some() {
             return Err(Error::Invalid);
         }
         let object = &self.objects[&self.resolve(path)?];
@@ -845,9 +1102,66 @@ impl<D: Device> Fs<D> {
         Ok(())
     }
 
+    /// Publish complete replacement bytes using a fresh sibling, sync, and
+    /// replacing rename. If the old file was synced, a crash exposes its
+    /// complete bytes or the complete new bytes, under the device flush law.
+    /// Open readers retain the old object. This needs space for both versions;
+    /// a crash may leave a private temporary. Device failures remain uncertain
+    /// and poison the mount; this never repairs or retries them. It does not
+    /// make arbitrary in-place writes atomic or serialize external writers.
+    pub fn replace_file(&mut self, path: &[u8], bytes: &[u8]) -> Result<(), Error> {
+        self.mutable()?;
+        match self.stat(path) {
+            Ok(attr) if attr.kind == Kind::Dir => return Err(Error::IsDir),
+            Ok(attr) if attr.readonly => return Err(Error::Denied),
+            Ok(_) | Err(Error::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+        let parts = components(path)?;
+        let (name, parents) = parts.split_last().ok_or(Error::IsDir)?;
+        let mut parent = vec![b'/'];
+        for part in parents {
+            parent.extend_from_slice(part);
+            parent.push(b'/');
+        }
+        for index in 0..64 {
+            let temporary_name = alloc::format!(".absd-replace-{index:04}");
+            if temporary_name.as_bytes() == *name {
+                continue;
+            }
+            let mut temporary = parent.clone();
+            temporary.extend_from_slice(temporary_name.as_bytes());
+            let handle = match self.open(&temporary, OpenFlags {
+                write: true, create_new: true, ..Default::default()
+            }) {
+                Ok(handle) => handle,
+                Err(Error::Exists) => continue,
+                Err(error) => return Err(error),
+            };
+            let written = self.write_at(handle, 0, bytes).and_then(|count| {
+                if count == bytes.len() { self.sync() } else { Err(Error::NoSpace) }
+            });
+            let closed = self.close(handle);
+            let result = written.and(closed).and_then(|()| self.rename(&temporary, path, false));
+            if result.is_err() {
+                // Only the sibling created by this call is disposable. A
+                // poisoned mount refuses cleanup, retaining uncertain state.
+                let _ = self.unlink(&temporary);
+            }
+            return result;
+        }
+        Err(Error::Exists)
+    }
+
     pub fn stat(&self, path: &[u8]) -> Result<Attr, Error> {
         self.usable()?;
         Ok(self.attr(self.resolve(path)?))
+    }
+
+    /// Whether the object `serial` has a name now: false once it is
+    /// unlinked (open or not) or gone. Reads nothing from the device.
+    pub fn linked(&self, serial: u64) -> bool {
+        self.objects.get(&serial).is_some_and(|object| object.linked)
     }
 
     pub fn fstat(&self, handle: u64) -> Result<Attr, Error> {
@@ -1071,12 +1385,13 @@ impl<D: Device> Fs<D> {
             if found.len() == count {
                 break;
             }
-            if !self.durable.get(probe) && !self.live.get(probe) {
+            if self.allocatable(probe) {
                 found.push(probe);
             }
             probe = (probe + 1) % total;
         }
         if found.len() < count {
+            self.shortfall = Some(count);
             return Err(Error::NoSpace);
         }
         for block in &found {

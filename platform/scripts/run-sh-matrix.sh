@@ -20,7 +20,7 @@ test -f "$root/fixture-import.elf" && test -f "$root/sh-launch.elf" && test -d "
 test -f "$root/commands/absd-sh"
 rm -rf "${work:?}"
 mkdir -p "$work"
-python3 "$root/scripts/sh-matrix.py" --kernel "$kernel" \
+python3 -I "$root/scripts/sh-matrix.py" --kernel "$kernel" \
     --importer "$root/fixture-import.elf" --launcher "$root/sh-launch.elf" \
     --shell "$root/commands/absd-sh" --commands "$root/commands" \
     --input "$root/sh-input.txt" --expected "$root/sh-expected.txt" \

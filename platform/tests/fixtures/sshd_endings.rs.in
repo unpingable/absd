@@ -1,0 +1,36 @@
+#![allow(dead_code,unused_imports)]
+extern crate self as absd_runtime;
+use std::{cell::RefCell,collections::BTreeSet,io,time::{Instant,Duration},process::ExitStatus};
+use std::os::unix::process::ExitStatusExt;
+#[derive(Default)]struct Facts{events:Vec<String>,expected:BTreeSet<u32>,requested:BTreeSet<u32>,refuse:BTreeSet<u32>,wait_error:BTreeSet<u32>,mode:bool,negotiate:bool}
+thread_local!{static FACTS:RefCell<Facts>=RefCell::new(Facts::default());}
+struct Child{pid:u32}
+struct ChildStdout;struct ChildStderr;
+mod conn{pub enum Exit{Code(u32),Abnormal}}
+// absd.rs maps a reaped status to the session exit; its fault mapping is tested in conn.rs.
+fn session_exit(status:ExitStatus)->conn::Exit{status.code().map_or(conn::Exit::Abnormal,|c|conn::Exit::Code(c as u32))}
+mod document{pub mod native{pub struct Completion(pub u32);impl Completion{pub fn finished(self,_:crate::conn::Exit){super::super::FACTS.with(|f|f.borrow_mut().events.push(format!("complete{}",self.0)));}}}}
+fn request(pid:u32)->io::Result<()>{FACTS.with(|f|{let mut f=f.borrow_mut();assert!(f.mode);f.events.push(format!("intent{pid}"));if f.refuse.contains(&pid){return Err(io::Error::other("intent refused"));}f.requested.insert(pid);Ok(())})}
+fn wait(pid:u32)->io::Result<bool>{FACTS.with(|f|{let mut f=f.borrow_mut();assert_eq!(f.requested,f.expected,"all cohort intents before any reap");f.events.push(format!("wait{pid}"));if f.wait_error.contains(&pid){return Err(io::Error::other("outcome unavailable"));}Ok(true)})}
+impl Child{fn request_end(&mut self)->io::Result<()>{request(self.pid)}fn try_wait(&mut self)->io::Result<Option<ExitStatus>>{panic!("ordinary try_wait may pump or drain streams")}fn try_reap(&mut self)->io::Result<Option<ExitStatus>>{wait(self.pid).map(|done|done.then(||ExitStatus::from_raw(0)))}fn kill(&mut self)->io::Result<()>{panic!("synchronous kill forbidden in accounted cleanup")}fn wait(&mut self)->io::Result<ExitStatus>{panic!("synchronous wait forbidden in accounted cleanup")}}
+mod process{
+ pub struct FailedStart{pub pid:u32}
+ impl FailedStart{pub fn request_end(&self)->Result<(),i64>{super::request(self.pid).map_err(|_|-13)}pub fn try_reap(&mut self)->Result<Option<[u64;4]>,i64>{super::wait(self.pid).map(|done|done.then_some([1,0,0,0])).map_err(|_|-5)}}
+ pub fn with_end_intents<R>(body:impl FnOnce()->R)->Result<R,i64>{let enabled=super::FACTS.with(|f|f.borrow().negotiate);if !enabled{return Err(-38);}super::FACTS.with(|f|f.borrow_mut().mode=true);let result=body();super::FACTS.with(|f|f.borrow_mut().mode=false);Ok(result)}
+}
+struct Control{out:Vec<u8>}impl Control{fn flush(&mut self)->io::Result<bool>{Ok(false)}fn unread(&self)->Option<usize>{Some(0)}}
+struct Binding;
+trait Drain{}impl Drain for ChildStdout{}impl Drain for ChildStderr{}
+fn read_pipe<T:Drain>(_:&mut Option<T>,_:&mut[u8])->io::Result<Option<usize>>{Ok(None)}
+mod oplog{pub fn ending_result(_:u32,_:bool,_:u128,_:i64,_:std::io::Result<bool>){}pub fn outcome_summary(r:&[u64;4])->String{format!("kind {}",r[0])}}
+macro_rules! say{($($arg:tt)*)=>{let _=format!($($arg)*);};}
+const END_GRACE:Duration=Duration::from_millis(1000);const END_UNREAD_LIMIT:Duration=Duration::from_millis(1000);
+@ENDING_CODE@
+fn ending(pid:u32,failed:bool)->Ending{Ending{child:if failed{EndingChild::Failed(process::FailedStart{pid})}else{EndingChild::Process(Child{pid})},control:None,accounted:true,intent:false,last_error:None,document:None,stdout:None,stderr:None,pid,since:Instant::now(),sent:false,read:None,_binding:None}}
+fn reset(pids:&[u32]){ENDING.with(|list|{assert!(list.borrow().is_empty());});FACTS.with(|f|*f.borrow_mut()=Facts{expected:pids.iter().copied().collect(),negotiate:true,..Default::default()});}
+#[test]fn actual_ending_requests_all_normal_and_failed_start_intents_before_reaping(){reset(&[1,2,3]);ENDING.with(|list|list.borrow_mut().extend([ending(1,false),ending(2,true),ending(3,false)]));assert!(!drive_endings(Instant::now()));FACTS.with(|f|assert_eq!(f.borrow().events,["intent1","intent2","intent3","wait1","wait2","wait3"]));}
+#[test]fn refused_intent_retains_every_child_and_retries_without_sync_fallback(){reset(&[1,2]);FACTS.with(|f|{f.borrow_mut().refuse.insert(1);});ENDING.with(|list|list.borrow_mut().extend([ending(1,false),ending(2,true)]));assert!(drive_endings(Instant::now()));FACTS.with(|f|assert!(!f.borrow().events.iter().any(|e|e.starts_with("wait"))));ENDING.with(|list|assert_eq!(list.borrow().len(),2));FACTS.with(|f|f.borrow_mut().refuse.clear());assert!(!drive_endings(Instant::now()));}
+#[test]fn failed_outcome_query_keeps_original_owner_until_confirmed_reap(){reset(&[1]);FACTS.with(|f|{f.borrow_mut().wait_error.insert(1);});ENDING.with(|list|list.borrow_mut().push(ending(1,false)));assert!(drive_endings(Instant::now()));ENDING.with(|list|assert_eq!(list.borrow().len(),1));FACTS.with(|f|f.borrow_mut().wait_error.clear());assert!(!drive_endings(Instant::now()));}
+#[test]fn unsupported_intent_negotiation_refuses_without_any_wait(){reset(&[1]);FACTS.with(|f|f.borrow_mut().negotiate=false);ENDING.with(|list|list.borrow_mut().push(ending(1,false)));assert!(drive_endings(Instant::now()));FACTS.with(|f|assert!(f.borrow().events.is_empty()));FACTS.with(|f|f.borrow_mut().negotiate=true);assert!(!drive_endings(Instant::now()));}
+#[test]fn direct_step_before_batch_intent_cannot_reap(){reset(&[1]);let mut pending=ending(1,false);assert!(!pending.step(Instant::now()));FACTS.with(|f|assert!(f.borrow().events.is_empty()));ENDING.with(|list|list.borrow_mut().push(pending));assert!(!drive_endings(Instant::now()));}
+#[test]fn mixed_document_normal_and_failed_start_share_the_same_intent_barrier(){reset(&[1,2,3]);let mut document=ending(1,false);document.document=Some(document::native::Completion(1));ENDING.with(|list|list.borrow_mut().extend([document,ending(2,false),ending(3,true)]));assert!(!drive_endings(Instant::now()));FACTS.with(|f|assert_eq!(f.borrow().events,["intent1","intent2","intent3","wait1","complete1","wait2","wait3"]));}

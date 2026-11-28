@@ -6,6 +6,21 @@ created and retired by this process. The kernel ELF must already embed the
 exact probe ELF. This runner builds a boot ISO, never compiles product code.
 --linux runs independent dig controls without booting ABSD.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-ipv6-matrix: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 import hashlib
 import importlib.util
@@ -24,8 +39,6 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from served_ram import served_qemu
 
-if not __debug__ or os.environ.get("PYTHONOPTIMIZE"):
-    raise SystemExit("native-ipv6-matrix: optimized Python is refused")
 
 
 def sibling(name, filename):
@@ -67,13 +80,13 @@ def linux_controls():
             command = ["dig", "-6", "@::1", "-p", str(fixture.port), name, kind,
                        "+noedns", "+noadflag", "+time=1", "+tries=1"]
             result = checked(command, timeout=4)
-            assert expected in result.stdout, result.stdout
+            _oracle_require((expected in result.stdout), lambda: (result.stdout))
             results.append({"name": name, "kind": kind, "stdout": result.stdout,
                             "returncode": result.returncode})
     finally:
         fixture.close()
-    assert not fixture.errors, fixture.errors
-    assert len(fixture.records) == 2, fixture.records
+    _oracle_require((not fixture.errors), lambda: (fixture.errors))
+    _oracle_require((len(fixture.records) == 2), lambda: (fixture.records))
     return {"case": "independent-Linux-dig-controls", "disposition": "PASS",
             "results": results, "records": fixture.records, "ABSD_execution": False}
 
@@ -81,8 +94,8 @@ def linux_controls():
 def build_iso(kernel, elf, work):
     kernel_bytes = kernel.read_bytes()
     elf_bytes = elf.read_bytes()
-    assert kernel_bytes.startswith(b"\x7fELF") and elf_bytes.startswith(b"\x7fELF")
-    assert kernel_bytes.count(elf_bytes) == 1, "exact probe ELF not uniquely embedded in kernel"
+    _oracle_require((kernel_bytes.startswith(b"\x7fELF") and elf_bytes.startswith(b"\x7fELF")))
+    _oracle_require((kernel_bytes.count(elf_bytes) == 1), lambda: ("exact probe ELF not uniquely embedded in kernel"))
     tree = work / "iso-tree"
     grub = tree / "boot" / "grub"
     grub.mkdir(parents=True)
@@ -101,23 +114,23 @@ def build_iso(kernel, elf, work):
 
 
 def read_capture(path):
-    assert path.stat().st_size <= MAX_PCAP, "capture byte bound"
+    _oracle_require((path.stat().st_size <= MAX_PCAP), lambda: ("capture byte bound"))
     data = path.read_bytes()
-    assert len(data) >= 24, "short PCAP header"
+    _oracle_require((len(data) >= 24), lambda: ("short PCAP header"))
     orders = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">"}
     order = orders.get(data[:4])
-    assert order is not None, "unsupported PCAP magic"
+    _oracle_require((order is not None), lambda: ("unsupported PCAP magic"))
     major, minor, _, _, snaplen, linktype = struct.unpack(order + "HHIIII", data[4:24])
-    assert (major, minor, linktype) == (2, 4, 1) and snaplen >= 1514
+    _oracle_require(((major, minor, linktype) == (2, 4, 1) and snaplen >= 1514))
     at = 24
     frames = []
     while at < len(data):
-        assert at + 16 <= len(data), "short packet record"
+        _oracle_require((at + 16 <= len(data)), lambda: ("short packet record"))
         seconds, micros, size, original = struct.unpack(order + "IIII", data[at:at + 16])
         at += 16
-        assert size == original and size <= 1514 and at + size <= len(data), "truncated capture packet"
+        _oracle_require((size == original and size <= 1514 and at + size <= len(data)), lambda: ("truncated capture packet"))
         frames.append((seconds, micros, data[at:at + size]))
-        assert len(frames) <= 256, "frame census bound"
+        _oracle_require((len(frames) <= 256), lambda: ("frame census bound"))
         at += size
     return frames
 
@@ -130,61 +143,61 @@ def inspect_capture(path, records):
         if len(frame) < 54 or frame[12:14] != b"\x86\xdd":
             continue
         payload_length = int.from_bytes(frame[18:20], "big")
-        assert len(frame) >= 54 + payload_length, "short captured IPv6 packet"
+        _oracle_require((len(frame) >= 54 + payload_length), lambda: ("short captured IPv6 packet"))
         source, destination = frame[22:38], frame[38:54]
         payload = frame[54:54 + payload_length]
         if frame[20] == 58 and payload and payload[0] in (135, 136):
-            assert frame[21] == 255 and len(payload) >= 24 and payload[1] == 0
+            _oracle_require((frame[21] == 255 and len(payload) >= 24 and payload[1] == 0))
             pseudo = source + destination + struct.pack("!I3xB", len(payload), 58)
-            assert n.checksum(pseudo + payload) == 0, "ND checksum"
+            _oracle_require((n.checksum(pseudo + payload) == 0), lambda: ("ND checksum"))
             key = {(GUEST, 135): "guest_ns", (HOST, 136): "linux_na",
                    (HOST, 135): "linux_ns", (GUEST, 136): "guest_na"}.get((source, payload[0]))
             if key:
                 target = HOST if key in ("guest_ns", "linux_na") else GUEST
-                assert payload[8:24] == target, (key, "unrelated ND target")
+                _oracle_require((payload[8:24] == target), lambda: ((key, "unrelated ND target")))
                 source_mac = bytes.fromhex((GUEST_MAC if source == GUEST else HOST_MAC).replace(":", ""))
-                assert frame[6:12] == source_mac, (key, "wrong Ethernet source")
+                _oracle_require((frame[6:12] == source_mac), lambda: ((key, "wrong Ethernet source")))
                 remote = HOST if source == GUEST else GUEST
                 remote_mac = bytes.fromhex((HOST_MAC if source == GUEST else GUEST_MAC).replace(":", ""))
                 if payload[0] == 135:
                     solicited = bytes.fromhex("ff0200000000000000000001ff") + target[-3:]
-                    assert destination in (remote, solicited), (key, "wrong solicitation destination")
+                    _oracle_require((destination in (remote, solicited)), lambda: ((key, "wrong solicitation destination")))
                     destination_mac = remote_mac if destination == remote else b"\x33\x33\xff" + target[-3:]
                 else:
-                    assert destination == remote and payload[4] & 0xc0 == 0x40, (key, "wrong advertisement")
+                    _oracle_require((destination == remote and payload[4] & 0xc0 == 0x40), lambda: ((key, "wrong advertisement")))
                     destination_mac = remote_mac
-                assert frame[:6] == destination_mac, (key, "wrong Ethernet destination")
+                _oracle_require((frame[:6] == destination_mac), lambda: ((key, "wrong Ethernet destination")))
                 options = payload[24:]
                 found_link_address = False
                 while options:
-                    assert len(options) >= 2 and options[1] != 0, "invalid ND option"
+                    _oracle_require((len(options) >= 2 and options[1] != 0), lambda: ("invalid ND option"))
                     size = options[1] * 8
-                    assert size <= len(options), "short ND option"
+                    _oracle_require((size <= len(options)), lambda: ("short ND option"))
                     if options[0] in (1, 2):
-                        assert size == 8 and options[0] == (1 if payload[0] == 135 else 2)
-                        assert options[2:8] == source_mac, "ND/Ethernet source mismatch"
+                        _oracle_require((size == 8 and options[0] == (1 if payload[0] == 135 else 2)))
+                        _oracle_require((options[2:8] == source_mac), lambda: ("ND/Ethernet source mismatch"))
                         found_link_address = True
                     options = options[size:]
-                assert found_link_address, (key, "missing ND link address")
+                _oracle_require((found_link_address), lambda: ((key, "missing ND link address")))
                 nd[key] += 1
         if frame[20] != 17 or source not in (GUEST, HOST):
             continue
-        assert len(payload) >= 8
+        _oracle_require((len(payload) >= 8))
         source_port, target_port, length, checksum = struct.unpack("!HHHH", payload[:8])
-        assert length == len(payload) and checksum != 0
+        _oracle_require((length == len(payload) and checksum != 0))
         pseudo = source + destination + struct.pack("!I3xB", length, 17)
-        assert n.checksum(pseudo + payload) == 0, "UDP checksum"
+        _oracle_require((n.checksum(pseudo + payload) == 0), lambda: ("UDP checksum"))
         if source == GUEST:
-            assert destination == HOST and (source_port, target_port) == (7002, 42010), "ungranted UDP tuple"
-            assert 40 + length <= 1280, "native IPv6 datagram exceeds fixed ceiling"
+            _oracle_require((destination == HOST and (source_port, target_port) == (7002, 42010)), lambda: ("ungranted UDP tuple"))
+            _oracle_require((40 + length <= 1280), lambda: ("native IPv6 datagram exceeds fixed ceiling"))
             queries.append(payload[8:].hex())
         else:
-            assert destination == GUEST and (source_port, target_port) == (42010, 7002)
+            _oracle_require((destination == GUEST and (source_port, target_port) == (42010, 7002)))
             responses.append(payload[8:].hex())
-    assert all(nd.values()), ("missing bidirectional Linux/native NS/NA", nd)
-    assert queries and responses
-    assert sorted(queries) == sorted(record["query_hex"] for record in records)
-    assert sorted(responses) == sorted(record["answer_hex"] for record in records)
+    _oracle_require((all(nd.values())), lambda: (("missing bidirectional Linux/native NS/NA", nd)))
+    _oracle_require((queries and responses))
+    _oracle_require((sorted(queries) == sorted(record["query_hex"] for record in records)))
+    _oracle_require((sorted(responses) == sorted(record["answer_hex"] for record in records)))
     return {"case": "captured-bidirectional-ND-and-UDP", "disposition": "PASS",
             "neighbor_discovery": nd, "queries": len(queries), "answers": len(responses),
             "capture": identity(path), "ungranted_destination_seen": False}
@@ -220,7 +233,7 @@ def guest(args, work):
         fixture = subprocess.Popen(fixture_command, stdout=peer_log, stderr=subprocess.STDOUT)
         ready_deadline = time.monotonic() + 5
         while not (work / "PEER-READY.json").exists():
-            assert fixture.poll() is None, "Linux fixture exited before ready"
+            _oracle_require((fixture.poll() is None), lambda: ("Linux fixture exited before ready"))
             if time.monotonic() >= ready_deadline:
                 raise TimeoutError("Linux fixture readiness")
             time.sleep(0.05)
@@ -249,34 +262,34 @@ def guest(args, work):
         while qemu.poll() is None:
             if time.monotonic() >= deadline:
                 raise TimeoutError("native guest absolute deadline")
-            assert fixture.poll() is None, "Linux fixture ended during native execution"
-            assert not capture.exists() or capture.stat().st_size <= MAX_PCAP, "capture byte bound"
-            assert not serial.exists() or serial.stat().st_size <= MAX_SERIAL, "serial byte bound"
+            _oracle_require((fixture.poll() is None), lambda: ("Linux fixture ended during native execution"))
+            _oracle_require((not capture.exists() or capture.stat().st_size <= MAX_PCAP), lambda: ("capture byte bound"))
+            _oracle_require((not serial.exists() or serial.stat().st_size <= MAX_SERIAL), lambda: ("serial byte bound"))
             time.sleep(0.05)
-        assert serial.stat().st_size <= MAX_SERIAL, "final serial byte bound"
+        _oracle_require((serial.stat().st_size <= MAX_SERIAL), lambda: ("final serial byte bound"))
         _, counters = n.finish_boot(qemu, str(serial), rb"IPV6 SERVICE PASS")
-        assert counters != "none", "missing NIC terminal counters"
+        _oracle_require((counters != "none"), lambda: ("missing NIC terminal counters"))
         fields = dict(field.split("=", 1) for field in counters.split() if "=" in field)
-        assert int(fields["rx_frames"]) > 0 and int(fields["tx_frames"]) > 0, counters
-        assert int(fields["rx_refused"]) == 0 and int(fields["rx_missed"]) == 0, counters
+        _oracle_require((int(fields["rx_frames"]) > 0 and int(fields["tx_frames"]) > 0), lambda: (counters))
+        _oracle_require((int(fields["rx_refused"]) == 0 and int(fields["rx_missed"]) == 0), lambda: (counters))
         output = n.stdout_of(str(serial)).decode("utf-8")
         for expected in ("IPV6 CLIENT AUTHORITY PASS scope-and-peer-refused no-nic",
                          "IPV6 DNS A PASS address=192.0.2.9",
                          "IPV6 DNS AAAA PASS address=2001:db8::9",
                          "IPV6 BOUNDARIES PASS malformed=9 denied=3 oversize=1 queue=4 endpoints=8 stale=2 sockets=0 queued-test-wire=0",
                          "IPV6 PIPE BOUNDARIES PASS eof=1 partial-expiry=1 port-reuse=2"):
-            assert expected in output, (expected, output)
-        assert "IPV6 SERVICE ERROR" not in output and "IPV6 CLIENT ERROR" not in output
+            _oracle_require((expected in output), lambda: ((expected, output)))
+        _oracle_require(("IPV6 SERVICE ERROR" not in output and "IPV6 CLIENT ERROR" not in output))
         (work / "PEER-STOP").touch()
-        assert fixture.wait(timeout=3) == 0, "Linux fixture terminal failure"
+        _oracle_require((fixture.wait(timeout=3) == 0), lambda: ("Linux fixture terminal failure"))
         observed = json.loads((work / "PEER-RESULT.json").read_text())
-        assert observed["disposition"] == "PASS" and not observed["errors"], observed
+        _oracle_require((observed["disposition"] == "PASS" and not observed["errors"]), lambda: (observed))
         records = observed["records"]
-        assert {record["name"] for record in records} == {"a.example", "aaaa.example"}, records
+        _oracle_require(({record["name"] for record in records} == {"a.example", "aaaa.example"}), lambda: (records))
         for name in ("a.example", "aaaa.example"):
             copies = [record for record in records if record["name"] == name]
-            assert 1 <= len(copies) <= 2 and len({record["query_hex"] for record in copies}) == 1
-        assert sum("reverse_nd" in record for record in records) == 1
+            _oracle_require((1 <= len(copies) <= 2 and len({record["query_hex"] for record in copies}) == 1))
+        _oracle_require((sum("reverse_nd" in record for record in records) == 1))
         capture_result = inspect_capture(capture, records)
         result = {"case": "native-Linux-kernel-IPv6-DNS", "disposition": "PASS",
                   "counters": counters, "output": output, "peer_records": records,

@@ -51,6 +51,7 @@ static WRITE_FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::n
 #[derive(Clone, Copy)] pub struct Console;
 impl Console {
  fn raw(self) -> u64 { 9 }
+ fn write_str(self, text: &str) -> Result<(), ()> { self.write_once(text.as_bytes()).map(|_| ()) }
  fn write_once(self, bytes: &[u8]) -> Result<usize, ()> {
   assert!(bytes.len() <= MAX_WRITE);
   let mode = WRITE_FAULT.load(std::sync::atomic::Ordering::Relaxed);
@@ -75,7 +76,7 @@ impl Pipe {
 }
 mod absd_user { pub use super::Console; pub mod kernel_log {
  pub fn append_service(console: u64, pid: u64, service: u64, stream: u64,
-                       bytes: &[u8]) -> Result<(), ()> {
+                       bytes: &[u8]) -> Result<(), i64> {
   assert_eq!(console, 9);
   super::super::CAPTURE.lock().unwrap().push((pid, service, stream, bytes.to_vec()));
   Ok(())
@@ -106,9 +107,14 @@ if (ROOT / 'user/src/console_lines.rs').exists():
     source += 'fn reset_arbiter() { console_lines::reset(); }\n'
 else:
     source += 'fn reset_arbiter() {}\n'
-source += item(init, 'fn service_record(') + item(init, 'fn external_line(') + item(init, 'fn external_chunk(') + item(init, 'fn logd_output(') + item(init, 'fn logd_release_streams(')
+# diag-231 G8b: init reports a refused service append through this module.
+if (ROOT / 'user/src/service_append.rs').exists():
+    source += '#[path=' + json.dumps(str(ROOT / 'user/src/service_append.rs')) + '] mod service_append;\n'
+    source += 'static mut SERVICE_APPEND_REFUSALS: service_append::Refusals = service_append::Refusals::new();\n'
+source += item(init, 'fn service_record(') + item(init, 'fn external_line(') + item(init, 'fn external_chunk(') + item(init, 'fn logd_problem(') + item(init, 'fn logd_output(') + item(init, 'fn logd_release_streams(')
 fixture = r'''
 fn reset(owned: bool) {
+ unsafe { FSD_SERVER_HANDLE = 0; }
  READ_FAULT.store(0, std::sync::atomic::Ordering::Relaxed); WRITE_FAULT.store(0, std::sync::atomic::Ordering::Relaxed); reset_arbiter(); DISPLAY.lock().unwrap().clear(); CAPTURE.lock().unwrap().clear();
  INPUT.lock().unwrap().clear(); local_console::set_owned(owned);
  NOW.store(100, std::sync::atomic::Ordering::Relaxed);
@@ -125,6 +131,22 @@ fn feed(bytes: &[u8]) {
  feed(bytes);
  assert_eq!(*CAPTURE.lock().unwrap(), vec![(37, 3, 1, bytes.to_vec())]);
  assert!(DISPLAY.lock().unwrap().is_empty(), "logger output crossed owned prompt");
+}
+#[test] fn lifecycle_notice_preserves_owned_terminal_line_and_record() {
+ reset(true);
+ Console.write_once(b"numeric break/contin").unwrap();
+ logd_problem(Console, 1, "generation ended", "child outcome", Some(75), Some(1000));
+ Console.write_once(b"ue, return\nabsd$ ").unwrap();
+ assert_eq!(*CAPTURE.lock().unwrap(), vec![(1, 3, 3,
+  b"logd: generation ended. service=logd generation=1 error=\"child outcome\" code=75 next_backoff_ticks=1000".to_vec())]);
+ assert_eq!(*DISPLAY.lock().unwrap(), b"numeric break/continue, return\nabsd$ ", "lifecycle notice crossed owned terminal");
+}
+#[test] fn lifecycle_notice_before_handoff_keeps_physical_output_and_record() {
+ reset(false);
+ logd_problem(Console, 1, "generation ended", "child outcome", Some(75), Some(1000));
+ let expected = b"logd: generation ended. service=logd generation=1 error=\"child outcome\" code=75 next_backoff_ticks=1000";
+ assert_eq!(*CAPTURE.lock().unwrap(), vec![(1, 3, 3, expected.to_vec())]);
+ assert_eq!(*DISPLAY.lock().unwrap(), [expected.as_slice(), b"\n"].concat());
 }
 #[test] fn headless_keeps_exact_escaping_and_bounded_batches() {
  reset(false);
@@ -168,12 +190,20 @@ fn feed(bytes: &[u8]) {
 }
 '''
 fsd = item(init, 'fn spawn_file_server(')
-fsd_prefix = fsd[fsd.index('{') + 1:fsd.index('    let (startup_reader, startup_writer) = split_pipe()?;')]
+fsd_prefix = fsd[fsd.index('{') + 1:fsd.index('    let (startup_reader, startup_writer) = split_pipe(console)?;')]
 fsd_prefix = re.sub(r'    use absd_user::broker::\{.*?\};\n', '', fsd_prefix, flags=re.S)
+source += re.search(r'static mut FSD_SERVER_HANDLE: u64 = 0;', init).group() + '\n'
 source += 'static ALLOCATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);\n'
-source += 'fn split_pipe() -> Result<(u64,u64), &' + "'static str" + '> { ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); Ok((1,2)) }\n'
-source += 'fn actual_fsd_construction_prefix() -> Result<(), &' + "'static str" + '> { let console = Console;' + fsd_prefix + 'let (startup_reader, startup_writer) = split_pipe()?; let _ = (startup_reader,startup_writer); Ok(()) }\n'
+source += 'fn split_pipe(_:Console) -> Result<(u64,u64), &' + "'static str" + '> { ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); Ok((1,2)) }\n'
+source += 'fn actual_fsd_construction_prefix() -> Result<(), &' + "'static str" + '> { let console = Console;' + fsd_prefix + 'let (startup_reader, startup_writer) = split_pipe(console)?; let _ = (startup_reader,startup_writer); Ok(()) }\n'
 fixture += r"""
+#[test] fn retained_file_server_child_prevents_new_resource_construction() {
+ reset(false); ALLOCATIONS.store(0, std::sync::atomic::Ordering::Relaxed);
+ unsafe { FSD_SERVER_HANDLE = 71; }
+ assert!(actual_fsd_construction_prefix().is_err());
+ assert_eq!(ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed), 0);
+ unsafe { FSD_SERVER_HANDLE = 0; }
+}
 #[test] fn poisoned_generation_refuses_before_fsd_resource_construction() {
  reset(false); ALLOCATIONS.store(0, std::sync::atomic::Ordering::Relaxed);
  assert!(actual_fsd_construction_prefix().is_ok());
@@ -225,6 +255,7 @@ fixture += r"""
 #[test] fn escaping_is_not_split_at_the_buffer_bound() {
  reset(false); let mut bytes = vec![b'x'; 221]; bytes.push(0); feed(&bytes);
  external_chunk(Console, 0, b"worker\n").unwrap();
+ feed(b"\n"); // a frame no longer closes the pending escape-token line
  let shown = DISPLAY.lock().unwrap().clone();
  assert!(shown.windows(4).any(|w| w == b"\\x00"));
  assert!(!shown.windows(3).any(|w| w == b"\\ ["));
@@ -240,6 +271,72 @@ fixture += r"""
  }
 }
 """
+
+fixture += r"""
+#[test] fn frames_keep_all_stream_fragments_until_the_source_newline() {
+ const RECORD: &[u8] = b"FSD STATS phase=ready heap_pages=16 heap_peak_pages=29 heap_free_pages=1 commits=27\n";
+ const FRAME: &[u8] = b"EXTERNAL OUTPUT CHUNK offset=0000000000000000 data=78\n";
+ for stream in 0..3 {
+  for split in 0..=RECORD.len() {
+   reset(false);
+   console_lines::forward(Console, stream, &RECORD[..split]).unwrap();
+   console_lines::frame(Console, FRAME).unwrap();
+   console_lines::forward(Console, stream, &RECORD[split..]).unwrap();
+   let expected = if split == RECORD.len() { [RECORD, FRAME].concat() } else { [FRAME, RECORD].concat() };
+   let shown = DISPLAY.lock().unwrap().clone();
+   assert_eq!(shown, expected, "stream={stream} split={split}");
+  }
+ }
+}
+#[test] fn exactly_224_rendered_bytes_and_newline_are_one_unmarked_line() {
+ for binary in [false, true] {
+  reset(false);
+  let mut input = vec![b'x'; if binary { 220 } else { 224 }];
+  let mut expected = vec![b'x'; if binary { 220 } else { 224 }];
+  if binary { input.push(0); expected.extend_from_slice(b"\\x00"); }
+  console_lines::forward(Console, console_lines::LOGD, &input).unwrap();
+  assert!(DISPLAY.lock().unwrap().is_empty(), "full payload must wait for the next source byte");
+  console_lines::forward(Console, console_lines::LOGD, b"\n").unwrap();
+  expected.push(b'\n');
+  assert_eq!(*DISPLAY.lock().unwrap(), expected, "exact bound gained a continuation or empty line");
+ }
+}
+#[test] fn explicit_handoff_boundary_still_flushes_every_pending_stream() {
+ reset(false);
+ for stream in 0..3 { console_lines::forward(Console, stream, b"tail").unwrap(); }
+ assert!(DISPLAY.lock().unwrap().is_empty());
+ console_lines::boundary(Console).unwrap();
+ assert_eq!(*DISPLAY.lock().unwrap(), b"tail [console partial]\n".repeat(3));
+ let old = DISPLAY.lock().unwrap().clone(); console_lines::boundary(Console).unwrap();
+ assert_eq!(*DISPLAY.lock().unwrap(), old, "handoff repeated a fragment");
+}
+#[test] fn stream_finish_and_restart_flush_only_their_own_tail() {
+ reset(false);
+ console_lines::forward(Console, console_lines::FSD_STDOUT, b"out").unwrap();
+ console_lines::forward(Console, console_lines::FSD_STDERR, b"err").unwrap();
+ console_lines::finish(Console, console_lines::FSD_STDOUT).unwrap();
+ assert_eq!(*DISPLAY.lock().unwrap(), b"out [console partial]\n");
+ console_lines::start(Console, console_lines::FSD_STDERR).unwrap();
+ assert_eq!(*DISPLAY.lock().unwrap(), b"out [console partial]\nerr [console partial]\n");
+ assert!(console_lines::source_boundary(console_lines::FSD_STDERR));
+ console_lines::forward(Console, console_lines::FSD_STDERR, b"new\n").unwrap();
+ assert!(DISPLAY.lock().unwrap().ends_with(b"new\n"));
+}
+#[test] fn ckit_stats_record_crosses_a_worker_frame_without_a_synthetic_cut() {
+ reset(false);
+ let capacity = b"FSD CAPACITY boot=00000000000000000000000000000001 settled_releases=0 fs_objects=164 rotated_logs=0 bound=0 opens=0 logger_opens=0 draining=0 heap_pages_peak=16 heap_free_pages=1\n";
+ let stats = b"FSD STATS phase=ready heap_pages=16 heap_peak_pages=29 heap_free_pages=1 commits=27 image_bytes=406528 superblock_sectors=27 timing=none data_blocks=3032 free_blocks=1133 fs_objects=164\n";
+ console_lines::forward(Console, console_lines::FSD_STDOUT, capacity).unwrap();
+ console_lines::forward(Console, console_lines::FSD_STDOUT, &stats[..4]).unwrap();
+ external_chunk(Console, 0, b"worker\n").unwrap();
+ console_lines::forward(Console, console_lines::FSD_STDOUT, &stats[4..]).unwrap();
+ let shown = DISPLAY.lock().unwrap().clone();
+ std::fs::write(std::env::var("ABSD_CKIT_CONSOLE_REPLAY").unwrap(), &shown).unwrap();
+ assert!(!shown.windows(b"[console partial]".len()).any(|w| w == b"[console partial]"));
+ assert!(shown.windows(stats.len()).any(|w| w == stats));
+}
+"""
+
 fixture += '''
 #[test] fn exact_logger_read_interleaved_with_worker_frames() {
  reset(false);
@@ -247,6 +344,7 @@ fixture += '''
  feed(&@LOGGER@);
  external_chunk(Console, 53, &@SECOND@).unwrap();
  external_chunk(Console, 149, &@THIRD@).unwrap();
+ feed(b""); // actual EOF flush, rather than a frame-induced source cut
  std::fs::write(std::env::var("ABSD_CONSOLE_REPLAY").unwrap(), DISPLAY.lock().unwrap().clone()).unwrap();
 }
 '''
@@ -259,7 +357,7 @@ with tempfile.TemporaryDirectory(prefix='absd-logd-console-') as temporary:
     (out / 'test.rs').write_text(source)
     subprocess.run(['rustc', '--edition=2024', '--test', '-Adead_code',
                     str(out / 'test.rs'), '-o', str(out / 'test')], check=True)
-    subprocess.run([str(out / 'test'), '--test-threads=1'], check=True, env=os.environ | {'ABSD_CONSOLE_REPLAY': str(out / 'serial.log')})
+    subprocess.run([str(out / 'test'), '--test-threads=1'], check=True, env=os.environ | {'ABSD_CONSOLE_REPLAY': str(out / 'serial.log'), 'ABSD_CKIT_CONSOLE_REPLAY': str(out / 'ckit-serial.log')})
     rendered = (out / 'serial.log').read_bytes()
     decoder = None
     if args.platform:

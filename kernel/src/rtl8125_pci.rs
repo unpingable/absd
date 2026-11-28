@@ -281,17 +281,17 @@ pub fn ordering(device_control: u16) -> Result<(), Uncontained> {
 
 /// KVM's CPUID signature.
 pub const KVM_SIGNATURE: [u8; 12] = *b"KVMKVMKVM\0\0\0";
-/// QEMU q35 MCH, as reference_host's `absd-vfio-guest` (`-machine q35`) presents it.
+/// QEMU q35 MCH, as larry's `absd-vfio-guest` (`-machine q35`) presents it.
 pub const Q35_HOST_BRIDGE: u32 = 0x29c0_8086;
 
 /// The only envelope in which `net-rtl8125` and the DMA modes may set bus
-/// mastering: a KVM guest on QEMU q35, i.e. reference_host's VFIO launcher. This
+/// mastering: a KVM guest on QEMU q35, i.e. larry's VFIO launcher. This
 /// checks that the expected compatibility signals of such a VM are
 /// observed; it does not authenticate the hypervisor (a hostile or emulated
 /// platform can present the same signals). It does not, and cannot from
 /// inside the guest, check that the host's IOMMU actually confines the
 /// passed-through function; that remains the declared external
-/// precondition, and the evidence label is reference_host-vfio. There is no option
+/// precondition, and the evidence label is larry-vfio. There is no option
 /// that skips this check. On success it returns the [`VmEnvelopeObserved`]
 /// `dma::arm_in_vm` requires for `dma_policy::RTL8125`; nothing else makes
 /// one.
@@ -346,7 +346,7 @@ mod tests {
 
     use super::*;
 
-    /// reference_host's 02:00.0 as OVMF hands it to the guest: I/O BAR0, 64-bit
+    /// larry's 02:00.0 as OVMF hands it to the guest: I/O BAR0, 64-bit
     /// BAR2 at 0x3800_0000_0000, bus mastering on; PM, MSI, PCIe, MSI-X.
     fn config() -> [u32; 64] {
         let mut c = [0; 64];
@@ -372,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn reference_host_function_is_admitted_with_its_inherited_command() {
+    fn larry_function_is_admitted_with_its_inherited_command() {
         assert_eq!(
             check(config()),
             Ok(Admitted {
@@ -466,8 +466,8 @@ mod tests {
             let map: BTreeMap<u8, u32> = pairs.iter().copied().collect();
             move |offset: u8| map.get(&offset).copied().unwrap_or(0)
         };
-        // reference_host's chain: PM 0x40 -> MSI 0x50 -> PCIe 0x70 -> 0xb0 -> end.
-        let reference_host = [
+        // larry's chain: PM 0x40 -> MSI 0x50 -> PCIe 0x70 -> 0xb0 -> end.
+        let larry = [
             (0x34, 0x40),
             (0x40, 0x5001),
             (0x50, 0x7005),
@@ -475,7 +475,7 @@ mod tests {
             (0x78, 0x0010_2017),
             (0xb0, 0x0011),
         ];
-        assert_eq!(express_device_control(space(&reference_host)), Ok(0x2017));
+        assert_eq!(express_device_control(space(&larry)), Ok(0x2017));
         assert_eq!(ordering(0x2017), Err(Uncontained::Ordering(0x2017)));
         assert_eq!(ordering(0x2007), Ok(()));
         assert_eq!(ordering(0x2807), Err(Uncontained::Ordering(0x2807)));
@@ -513,7 +513,7 @@ mod tests {
         use std::cell::RefCell;
         use std::collections::BTreeMap;
         use std::vec::Vec;
-        // reference_host: PCIe cap at 0x70, Device Control 0x203f, status 0x0010.
+        // larry: PCIe cap at 0x70, Device Control 0x203f, status 0x0010.
         let base: BTreeMap<u8, u32> = [
             (0x34, 0x40),
             (0x40, 0x5001),

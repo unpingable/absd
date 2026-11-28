@@ -380,7 +380,11 @@ pub fn trap(slot: usize, p: &Process, timer: bool) {
     }
 }
 pub fn departure(slot: usize, p: &Process, claim: absd_kernel::process::CpuClaim) {
-    if enabled() && (p.is_terminal() || p.stop != absd_kernel::process::StopState::Active) {
+    if enabled()
+        && (p.is_terminal()
+            || p.pending_end.is_some()
+            || p.stop != absd_kernel::process::StopState::Active)
+    {
         validate(slot, p, claim.cpu);
         record("DEPART", p, claim.cpu, claim.epoch);
     }

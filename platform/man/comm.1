@@ -1,0 +1,40 @@
+.Dd November 16, 2026
+.Dt COMM 1
+.Os ABSD
+.Sh NAME
+.Nm comm
+.Nd compare two sorted files line by line
+.Sh SYNOPSIS
+.Nm
+.Op Fl 123
+.Ar file1
+.Ar file2
+.Sh DESCRIPTION
+Read two files that are each sorted in byte order and print three
+tab-indented columns: lines only in
+.Ar file1 ,
+lines only in
+.Ar file2 ,
+and lines in both.
+.Fl 1 ,
+.Fl 2
+and
+.Fl 3
+suppress the matching column; they combine, so
+.Fl 12
+prints only the common lines.
+A dash names standard input.
+Unsorted input is not detected; its output is meaningless.
+.Sh EXIT STATUS
+Zero on success, nonzero on input, output or usage errors.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+sort old.list > old.sorted
+sort new.list > new.sorted
+comm -13 old.sorted new.sorted
+.Ed
+.Sh SEE ALSO
+.Xr diff 1 ,
+.Xr sort 1 ,
+.Xr uniq 1 ,
+.Xr sbase 7

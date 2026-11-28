@@ -632,6 +632,13 @@ pub enum LayoutError {
         region: &'static str,
         end: u64,
     },
+    /// Interrupter 0's event-ring registers (ERSTSZ, ERSTBA, ERDP), which
+    /// only the event-ring module may access, alias another register block
+    /// the driver uses. Refused here so the accessors' guard is never the
+    /// first line of defence.
+    RegisterOverlap {
+        region: &'static str,
+    },
 }
 
 /// Register block offsets inside BAR0, each checked to lie inside it.
@@ -696,6 +703,30 @@ pub fn layout(
     if extended != 0 {
         inside("extended capability", extended + 4)?;
     }
+    let (ring_start, ring_end) = event_ring_registers(runtime);
+    let overlaps = |start: u64, end: u64| start < ring_end && ring_start < end;
+    for (region, start, end) in [
+        ("capability", 0, operational),
+        (
+            "operational",
+            operational,
+            operational + 0x400 + 0x10 * u64::from(max_ports),
+        ),
+        (
+            "doorbell",
+            doorbells,
+            doorbells + 4 * (u64::from(max_slots) + 1),
+        ),
+        (
+            "extended capability",
+            extended,
+            if extended != 0 { extended + 4 } else { 0 },
+        ),
+    ] {
+        if overlaps(start, end) && !cfg!(absd_mutant_xhci_layout_overlap_unchecked) {
+            return Err(LayoutError::RegisterOverlap { region });
+        }
+    }
     Ok(Layout {
         operational,
         runtime,
@@ -708,6 +739,18 @@ pub fn layout(
         port_power_control: hccparams1 & (1 << 3) != 0,
         bar_bytes,
     })
+}
+
+/// Interrupter 0's ERSTSZ..ERDP (runtime + 0x20 + 0x08 .. + 0x20), as a
+/// half-open BAR offset range.
+pub fn event_ring_registers(runtime: u64) -> (u64, u64) {
+    (runtime + 0x20 + 0x08, runtime + 0x20 + 0x20)
+}
+
+impl Layout {
+    pub fn event_ring_registers(&self) -> (u64, u64) {
+        event_ring_registers(self.runtime)
+    }
 }
 
 /// The standard GET_DESCRIPTOR request (device-to-host, standard, device).
@@ -1306,7 +1349,7 @@ mod tests {
                     if retry.initial_request(now, 1, value, true) {
                         writes += 1;
                         value = PORTSC_PP | PORTSC_CCS;
-                        trip = (!clears_at.is_some_and(|tick| now >= tick)).then_some(now + 50);
+                        trip = clears_at.is_none_or(|tick| now < tick).then_some(now + 50);
                     }
                     scan_wait = Some(now);
                     settle = None;
@@ -1356,7 +1399,7 @@ mod tests {
                 if retry.request(now, 1, value, true) {
                     writes += 1;
                     value = PORTSC_PP | PORTSC_CCS;
-                    trip = (!clears_at.is_some_and(|tick| now >= tick)).then_some(now + 50);
+                    trip = clears_at.is_none_or(|tick| now < tick).then_some(now + 50);
                     settle = Some(now);
                     continue;
                 }
@@ -1699,6 +1742,43 @@ mod tests {
             layout(0x40, 8 << 24, 0, 0x2000, 0x1000, 0x4000),
             Err(LayoutError::NoSlots)
         );
+    }
+
+    #[test]
+    fn layout_refuses_event_ring_registers_aliasing_another_block() {
+        let hcs = 64 | (1 << 8) | (8 << 24);
+        // Conformant (qemu-xhci shape): accepted.
+        let good = layout(0x40, hcs, 0x0008_0000, 0x2000, 0x1000, 0x4000).unwrap();
+        assert_eq!(good.event_ring_registers(), (0x1028, 0x1040));
+        // RTSOFF 0 puts ERSTSZ..ERDP (0x28..0x40) inside the capability block.
+        assert_eq!(
+            layout(0x40, hcs, 0, 0x2000, 0, 0x4000),
+            Err(LayoutError::RegisterOverlap {
+                region: "capability"
+            })
+        );
+        // Runtime aliasing the port registers.
+        assert_eq!(
+            layout(0x40, hcs, 0, 0x2000, 0x400, 0x4000),
+            Err(LayoutError::RegisterOverlap {
+                region: "operational"
+            })
+        );
+        // Doorbell array over ERDP.
+        assert_eq!(
+            layout(0x40, hcs, 0, 0x1038, 0x1000, 0x4000),
+            Err(LayoutError::RegisterOverlap { region: "doorbell" })
+        );
+        // First extended capability on ERSTBA.
+        assert_eq!(
+            layout(0x40, hcs, (0x1030 / 4) << 16, 0x2000, 0x1000, 0x4000),
+            Err(LayoutError::RegisterOverlap {
+                region: "extended capability"
+            })
+        );
+        // Adjacent but disjoint: IMAN/IMOD just below, the next interrupter
+        // just above.
+        assert!(layout(0x40, hcs, 0, 0x1040, 0x1000, 0x4000).is_ok());
     }
 
     #[test]

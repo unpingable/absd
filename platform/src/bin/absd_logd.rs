@@ -4,6 +4,9 @@
 #[path = "../../ssh/src/service_journal.rs"]
 mod collector;
 #[cfg(target_os = "absd")]
+#[path = "../logd_request.rs"]
+mod logd_request;
+#[cfg(target_os = "absd")]
 fn main() {
     absd_runtime::link_anchor();
     use absd_fsd::journal_rpc::RpcStore;
@@ -17,13 +20,7 @@ fn main() {
         absd_runtime::ticks().saturating_add(4000),
     ));
     let rpc_deadline = deadline.clone();
-    let mut store = RpcStore::new(move |frame| {
-        let now = absd_runtime::ticks();
-        let end = rpc_deadline.get();
-        absd_fsd::journal_rpc::bounded_request(frame, now, end, |frame, ticks| {
-            absd_runtime::fsd::request_on_within(0, frame, ticks)
-        })
-    });
+    let mut store = RpcStore::new(move |frame| logd_request::request(frame, rpc_deadline.get()));
     if let Err(e) = store.begin() {
         eprintln!("LOGD FAILED channel begin {e:?}");
         std::process::exit(if store.needs_reattachment() {
@@ -68,6 +65,9 @@ fn main() {
         // A per-request bound alone cannot protect init's 5000-tick watchdog.
         deadline.set(absd_runtime::ticks().saturating_add(4000));
         collector.poll(&mut store);
+        if let Some(notice) = collector.projection_completion_notice(&mut store) {
+            print!("{notice}");
+        }
         if let Some(notice) = collector.confirmed_acquisition_notice(&mut store) {
             print!("{notice}");
         }

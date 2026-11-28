@@ -76,12 +76,15 @@ const _: () = {
     assert!(core::mem::size_of::<FpuState>() == 528);
 };
 
+/// AAPCS64 integer argument registers x0..x5, `ENTRY_ARGUMENTS` of them.
+const ARGUMENT_SLOTS: [usize; crate::arch::ENTRY_ARGUMENTS] = [0, 1, 2, 3, 4, 5];
+
 impl crate::arch::ExecutionState for ExecutionContext {
     fn argument(&self, index: usize) -> u64 {
-        self.registers[index]
+        self.registers[ARGUMENT_SLOTS[index]]
     }
     fn set_argument(&mut self, index: usize, value: u64) {
-        self.registers[index] = value;
+        self.registers[ARGUMENT_SLOTS[index]] = value;
     }
     fn set_stack(&mut self, value: u64) {
         self.sp = value;

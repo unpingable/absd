@@ -15,6 +15,7 @@ version = "0.1.0"
 dependencies = [
  "absd-fs",
  "absd-release",
+ "sha2",
 ]
 
 [[package]]
@@ -23,6 +24,10 @@ version = "0.1.0"
 dependencies = [
  "sha2",
 ]
+
+[[package]]
+name = "absd-utils"
+version = "0.1.0"
 
 [[package]]
 name = "block-buffer"
@@ -85,6 +90,7 @@ dependencies = [
  "absd-fs",
  "absd-fsd",
  "absd-release",
+ "absd-utils",
  "serde_json",
  "sha2",
 ]

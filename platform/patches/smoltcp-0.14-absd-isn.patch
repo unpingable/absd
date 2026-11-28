@@ -1,0 +1,146 @@
+--- a/src/socket/tcp.rs
++++ b/src/socket/tcp.rs
+@@ -434,6 +434,16 @@ enum AckDelayTimer {
+     Immediate,
+ }
+ 
++/// The RFC 6528 key for initial sequence numbers; `Debug` never shows it.
++#[derive(Copy, Clone)]
++struct IsnSecret(u64, u64);
++
++impl fmt::Debug for IsnSecret {
++    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
++        f.write_str("IsnSecret(..)")
++    }
++}
++
+ #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+ #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+ struct Tuple {
+@@ -486,6 +496,9 @@ pub struct Socket<'a> {
+     listen_endpoint: IpListenEndpoint,
+     /// Current 4-tuple (local and remote endpoints).
+     tuple: Option<Tuple>,
++    /// The key of RFC 6528 initial sequence numbers. Without one the socket
++    /// refuses to listen or connect.
++    isn_secret: Option<IsnSecret>,
+     /// The sequence number corresponding to the beginning of the transmit buffer.
+     /// I.e. an ACK(local_seq_no+n) packet removes n bytes from the transmit buffer.
+     local_seq_no: TcpSeqNumber,
+@@ -599,6 +612,8 @@ impl<'a> Socket<'a> {
+             hop_limit: None,
+             listen_endpoint: IpListenEndpoint::default(),
+             tuple: None,
++            // smoltcp's own unit tests use a fixed ISN and need no key.
++            isn_secret: if cfg!(test) { Some(IsnSecret(0, 0)) } else { None },
+             local_seq_no: TcpSeqNumber::default(),
+             remote_seq_no: TcpSeqNumber::default(),
+             remote_last_seq: TcpSeqNumber::default(),
+@@ -632,6 +647,23 @@ impl<'a> Socket<'a> {
+         }
+     }
+ 
++    /// Set the secret key of this socket's initial sequence numbers.
++    ///
++    /// Each ISN is RFC 6528's `M + F(localip, localport, remoteip, remoteport,
++    /// secretkey)`: a 4-microsecond clock plus SipHash-2-4 of the connection's
++    /// addresses and ports under this 128-bit key, so an ISN observed on one
++    /// connection says nothing about another's. The key should come from a
++    /// cryptographic source and be shared by every socket of the stack. A
++    /// socket without a key refuses `listen` and `connect` (`InvalidState`);
++    /// no other ISN is substituted.
++    pub fn set_isn_secret(&mut self, secret: [u8; 16]) {
++        let mut k0 = [0; 8];
++        let mut k1 = [0; 8];
++        k0.copy_from_slice(&secret[..8]);
++        k1.copy_from_slice(&secret[8..]);
++        self.isn_secret = Some(IsnSecret(u64::from_le_bytes(k0), u64::from_le_bytes(k1)));
++    }
++
+     /// Enable or disable TCP Timestamp.
+     pub fn set_tsval_generator(&mut self, generator: Option<TcpTimestampGenerator>) {
+         self.tsval_generator = generator;
+@@ -947,6 +979,9 @@ impl<'a> Socket<'a> {
+         if local_endpoint.port == 0 {
+             return Err(ListenError::Unaddressable);
+         }
++        if self.isn_secret.is_none() {
++            return Err(ListenError::InvalidState);
++        }
+ 
+         if self.is_open() {
+             // If we were already listening to same endpoint there is nothing to do; exit early.
+@@ -1023,7 +1058,7 @@ impl<'a> Socket<'a> {
+         let remote_endpoint: IpEndpoint = remote_endpoint.into();
+         let local_endpoint: IpListenEndpoint = local_endpoint.into();
+ 
+-        if self.is_open() {
++        if self.is_open() || self.isn_secret.is_none() {
+             return Err(ConnectError::InvalidState);
+         }
+         if remote_endpoint.port == 0 || remote_endpoint.addr.is_unspecified() {
+@@ -1058,22 +1093,45 @@ impl<'a> Socket<'a> {
+             local: local_endpoint,
+             remote: remote_endpoint,
+         });
++        let Some(seq) = self.initial_seq_no(cx) else {
++            self.reset();
++            return Err(ConnectError::InvalidState);
++        };
+         self.set_state(State::SynSent);
+-
+-        let seq = Self::random_seq_no(cx);
+         self.local_seq_no = seq;
+         self.remote_last_seq = seq;
+         Ok(())
+     }
+ 
+     #[cfg(test)]
+-    fn random_seq_no(_cx: &mut Context) -> TcpSeqNumber {
+-        TcpSeqNumber(10000)
++    fn initial_seq_no(&self, _cx: &mut Context) -> Option<TcpSeqNumber> {
++        Some(TcpSeqNumber(10000))
+     }
+ 
++    /// RFC 6528: a 4-microsecond clock plus SipHash-2-4 of the tuple under
++    /// the socket's key. `None` without a key or a tuple.
+     #[cfg(not(test))]
+-    fn random_seq_no(cx: &mut Context) -> TcpSeqNumber {
+-        TcpSeqNumber(cx.rand().rand_u32() as i32)
++    fn initial_seq_no(&self, cx: &mut Context) -> Option<TcpSeqNumber> {
++        use core::hash::Hasher;
++        fn address(hasher: &mut impl Hasher, address: IpAddress) {
++            match address {
++                #[cfg(feature = "proto-ipv4")]
++                IpAddress::Ipv4(address) => hasher.write(&address.octets()),
++                #[cfg(feature = "proto-ipv6")]
++                IpAddress::Ipv6(address) => hasher.write(&address.octets()),
++            }
++        }
++        let IsnSecret(k0, k1) = self.isn_secret?;
++        let tuple = self.tuple?;
++        // core's SipHasher is SipHash-2-4; deprecated only as a `Hash` default.
++        #[allow(deprecated)]
++        let mut hasher = core::hash::SipHasher::new_with_keys(k0, k1);
++        address(&mut hasher, tuple.local.addr);
++        hasher.write(&tuple.local.port.to_be_bytes());
++        address(&mut hasher, tuple.remote.addr);
++        hasher.write(&tuple.remote.port.to_be_bytes());
++        let clock = (cx.now().total_micros() / 4) as u32;
++        Some(TcpSeqNumber(clock.wrapping_add(hasher.finish() as u32) as i32))
+     }
+ 
+     /// Close the transmit half of the full-duplex connection.
+@@ -1916,7 +1974,11 @@ impl<'a> Socket<'a> {
+                     local: IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port),
+                     remote: IpEndpoint::new(ip_repr.src_addr(), repr.src_port),
+                 });
+-                self.local_seq_no = Self::random_seq_no(cx);
++                let Some(seq) = self.initial_seq_no(cx) else {
++                    self.tuple = None;
++                    return None;
++                };
++                self.local_seq_no = seq;
+                 self.remote_seq_no = repr.seq_number + 1;
+                 self.remote_last_seq = self.local_seq_no;
+                 self.remote_has_sack = repr.sack_permitted;

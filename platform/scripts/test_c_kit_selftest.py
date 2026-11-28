@@ -10,7 +10,7 @@ SELFTEST = Path(__file__).resolve().with_name("c-kit-matrix-selftest.py")
 
 class Selftest(unittest.TestCase):
     def run_selftest(self, cwd, *args):
-        result = subprocess.run([sys.executable, "-B", "-I", "-X", f"pycache_prefix={sys.pycache_prefix or ''}", str(SELFTEST), *map(str, args)],
+        result = subprocess.run([sys.executable, "-B", "-I", str(SELFTEST), *map(str, args)],
                                 cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout)

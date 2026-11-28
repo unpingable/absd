@@ -1,0 +1,6 @@
+release: no file server serves this process
+boot: 000102030405060708090a0b0c0d0e0f, up 0 days 00:01:00 (60000 ticks)
+memory: 4000 KiB free, 400 KiB allocated (1000 + 100 frames of 4096 bytes)
+kernel: 6 process slots, 40 handles, 12 pipes, 2 cells
+limits: 64 processes, 128 handles/process, 64 spawn transfers, 256 pipes, 32 cells
+filesystem: no file server channel

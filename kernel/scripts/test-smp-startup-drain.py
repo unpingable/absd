@@ -9,6 +9,8 @@ delivery. It does not execute privileged instructions or claim guest timing.
 from pathlib import Path
 import argparse
 import re
+import shutil
+import json
 import subprocess
 import tempfile
 
@@ -47,7 +49,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", type=Path, default=ROOT,
                         help="execute source from an unchanged baseline checkout")
-    SOURCE = parser.parse_args().source_root.resolve()
+    parser.add_argument("--work", type=Path, help="retain actual source bindings and fixture outputs")
+    args = parser.parse_args()
+    SOURCE = args.source_root.resolve()
     template = (ROOT / "scripts/fixtures/smp-startup-drain.rs").read_text()
     replacements = {
         "SINGLE_WAIT": wait_body("finish"),
@@ -60,6 +64,7 @@ def main():
         "QUIESCENT": function("src/smp_user.rs", "startup_quiescent"),
         "STARTUP_STOP": function("src/smp_user.rs", "startup_stop"),
         "DEADLINE": function("src/sched.rs", "deadline"),
+        "PROGRESS_BOUND_ENDS": function("src/sched_session.rs" if (SOURCE / "src/sched_session.rs").exists() else "src/sched.rs", "progress_bound_ends"),
         "KEY_FOR": function("src/modern_smp.rs", "key_for"),
         "PLACEMENT": function("src/modern_smp.rs", "placement_of_pid"),
         "ASSERT_ALL": function("src/modern_smp.rs", "assert_all"),
@@ -79,16 +84,38 @@ def main():
         template = template.replace(token, body)
     template = template.replace("SOURCE_ROOT", str(SOURCE))
     with tempfile.TemporaryDirectory(prefix="absd-startup-drain-") as temporary:
-        work = Path(temporary)
+        work = args.work.resolve() if args.work else Path(temporary)
+        if args.work: work.mkdir(parents=True, exist_ok=False)
+        # Preserve production bytes while giving rustc the normal directory
+        # module layout. This also works before process gained a submodule.
+        binding = work / "process"
+        binding.mkdir()
+        shutil.copyfile(SOURCE / "src/process.rs", binding / "mod.rs")
+        if "mod session;" in (binding / "mod.rs").read_text():
+            shutil.copyfile(SOURCE / "src/process/session.rs", binding / "session.rs")
+        template = template.replace("PROCESS_BINDING", json.dumps(str(binding / "mod.rs")))
         source = work / "fixture.rs"
         binary = work / "fixture"
         source.write_text(template)
+        abi = work / "libabsd_abi.rlib"
+        subprocess.run(["rustc", "--edition=2024", "--crate-name=absd_abi",
+                        "--crate-type=rlib", str(SOURCE / "abi/src/lib.rs"),
+                        "-o", str(abi)], check=True, cwd=ROOT)
         subprocess.run(["rustc", "--edition=2024", "-C", "opt-level=1",
-                        str(source), "-o", str(binary)], check=True, cwd=ROOT)
+                        str(source), "--extern", "absd_abi=" + str(abi), "-o", str(binary)], check=True, cwd=ROOT)
         cases = ["due", "single", "not-due", "retired", "stop-requested",
                  "owned", "no-publish", "no-notify"]
         for case in cases:
             subprocess.run([str(binary), case], check=True, timeout=15)
+        wake = (ROOT / "scripts/fixtures/readable-ap-purge.rs").read_text()
+        wake = wake.replace("PROCESS_BINDING", json.dumps(str(binding / "mod.rs"))).replace("SOURCE_ROOT", str(SOURCE)).replace(
+            "// WAKE_READABLE", function("src/syscalls/readable.rs", "wake_readable_waiters").replace(
+                "keyboard::", "keyboard_io::"))
+        source.write_text(wake)
+        subprocess.run(["rustc", "--edition=2024", "-C", "opt-level=1",
+                        str(source), "--extern", "absd_abi=" + str(abi),
+                        "-o", str(binary)], check=True, cwd=ROOT)
+        subprocess.run([str(binary)], check=True, timeout=15)
     print(f"STARTUP DRAIN HOST TEST OK cases={len(cases)}")
 
 

@@ -5,6 +5,9 @@ set -eu
 kernel=${1:?kernel}
 out=${2:?new campaign directory}
 repeat_count=${3:-16}
+test_kernel=${4:?explicit test-init kernel required for RT regressions}
+python3 -I scripts/check-init-profile.py --kernel production "$kernel"
+python3 -I scripts/check-init-profile.py --kernel test "$test_kernel"
 mkdir "$out"
 result=1
 finish() { printf '%s\n' "$result" > "$out/status.tmp"; mv "$out/status.tmp" "$out/status"; }
@@ -15,11 +18,12 @@ for n in $(seq -w 1 "$repeat_count"); do
     sh scripts/smp-user-run.sh "$kernel" "$out/p$n"
 done
 if [ "$repeat_count" -gt 0 ]; then
-    python3 scripts/test-smp-user-oracle.py "$out/p01/serial.log" > "$out/oracle-controls.log"
+    python3 -I scripts/test-smp-user-oracle.py "$out/p01/serial.log" > "$out/oracle-controls.log"
 fi
 for mode in rt-test rt-class block-ata block-nvme net guards; do
     printf 'regression-%s\n' "$mode" > "$out/phase"
-    sh scripts/smp-user-regression.sh "$kernel" "$out/$mode" "$mode"
+    case "$mode" in rt-test|rt-class) selected=$test_kernel ;; *) selected=$kernel ;; esac
+    sh scripts/smp-user-regression.sh "$selected" "$out/$mode" "$mode"
 done
 for mutant in double-claim lost-wake early-ack early-finish serialized early-publication; do
     printf 'negative-%s\n' "$mutant" > "$out/phase"

@@ -34,9 +34,7 @@ struct Runtime {
     last_tick: Option<u64>,
     phase_tick: u64,
     phase_tsc: u64,
-    irq_baseline: u64,
     generation: u64,
-    uncredited: Option<u64>,
     quiet: Option<(u64, xhci_irq::Snapshot)>,
     cleanable: bool,
     observe: bool,
@@ -237,6 +235,7 @@ impl Runtime {
         serial::write("USB KEYBOARD FENCED reason=");
         serial::write(reason);
         serial::write("\n");
+        crate::syscalls::keyboard::source_live(false);
         self.reports.fence();
         self.set_phase(Phase::Fenced);
     }
@@ -258,6 +257,7 @@ impl Runtime {
     fn quarantine(&mut self) {
         // No register/configuration access: ownership may already be lost.
         xhci_interrupt::STATE.retire();
+        crate::syscalls::keyboard::source_live(false);
         self.reports.fence();
         self.set_phase(Phase::Quarantined);
         serial::write("USB KEYBOARD QUARANTINED statics=reserved\n");
@@ -305,8 +305,6 @@ impl Runtime {
         }
         c.ownership_holds()?;
         self.outstanding = Some(page(ring) + claim.index as u64 * rules::TRB_BYTES);
-        self.irq_baseline = xhci_interrupt::STATE.credit_baseline();
-        self.uncredited = None;
         c.doorbell(self.slot, u32::from(keyboard.endpoint.dci()));
         Ok(())
     }
@@ -341,11 +339,15 @@ impl Runtime {
             serial::write("USB KEYBOARD IDLE ticks=");
             serial::decimal(ticks().wrapping_sub(self.last_report_tick));
             serial::write(" outstanding=1 acknowledged=");
-            serial::decimal(self.controller.events_seen);
+            serial::decimal(self.controller.events.seen());
             serial::write("\n");
             self.idle_reported = true;
         }
-        if self.test_race && !self.race_done && self.controller.event_available() {
+        if cfg!(feature = "fault-qualification")
+            && self.test_race
+            && !self.race_done
+            && self.controller.event_available()
+        {
             if self.race_deadline.is_none() {
                 self.race_deadline = crate::syscalls::usb_keyboard_test_deadline();
                 if let Some(deadline) = self.race_deadline {
@@ -364,21 +366,12 @@ impl Runtime {
                 serial::write("\n");
             }
         }
-        if self.controller.event_available()
-            && xhci_interrupt::STATE.snapshot().count == self.irq_baseline
-        {
-            let start = *self.uncredited.get_or_insert_with(ticks);
-            if ticks().wrapping_sub(start) > IRQ_WAIT_TICKS {
-                return Err(XhciError::Interrupt(
-                    xhci_irq::Error::CompletedWithoutInterrupt,
-                ));
-            }
-            return Ok(());
-        }
+        // Interrupt credit, the post-re-arm rescan and the bounded final
+        // rescan are Controller::next_event's, shared with every consumer.
         let mut consumed = 0;
         for _ in 0..PUMP_EVENTS {
             self.controller.ownership_holds()?;
-            let Some(event) = self.controller.take_event()? else {
+            let Next::Event(event) = self.controller.next_event()? else {
                 break;
             };
             consumed += 1;
@@ -436,8 +429,19 @@ impl Runtime {
                     for (n, byte) in bytes.iter_mut().enumerate() {
                         *byte = unsafe { core::ptr::read_volatile(data.add(n)) };
                     }
-                    if let Ok(presses) = self.reports.translate(&bytes) {
-                        let accepted = serial::keyboard_input(presses.bytes());
+                    let observation = self.reports.observe(&bytes);
+                    let text_route = crate::syscalls::keyboard::observe(observation, ticks());
+                    let text = match observation {
+                        Ok(report) => Ok(report.text),
+                        Err(_) if text_route => self.reports.translate(&bytes),
+                        Err(error) => Err(error),
+                    };
+                    if let Ok(text) = text {
+                        let accepted = if text_route {
+                            serial::keyboard_input(text.bytes())
+                        } else {
+                            0
+                        };
                         self.accepted_reports = self.accepted_reports.saturating_add(1);
                         if self.observe && accepted != 0 {
                             serial::write("USB KEYBOARD ENQUEUED bytes=");
@@ -462,7 +466,7 @@ impl Runtime {
             serial::write(" events=");
             serial::decimal(consumed as u64);
             serial::write(" acknowledged=");
-            serial::decimal(self.controller.events_seen);
+            serial::decimal(self.controller.events.seen());
             serial::write("\n");
         }
         if self.phase == Phase::Running && self.outstanding.is_none() {
@@ -479,7 +483,7 @@ impl Runtime {
                 c.ownership_holds()?;
                 let substitute = self.shutdown
                     && self.successors == 1
-                    && self.recovery_test == KeyboardRecoveryTest::ResetTimeout;
+                    && self.recovery_test.active() == KeyboardRecoveryTest::ResetTimeout;
                 if substitute {
                     serial::write(
                         "USB KEYBOARD RECOVERY STOP RESET WAIT source=observation-substitution\n",
@@ -579,8 +583,11 @@ pub(super) fn initialize(
             Fault::None
         },
         hotplug: false,
+        #[cfg(feature = "test-init")]
         firmware: None,
+        #[cfg(feature = "test-init")]
         scratchpads: None,
+        #[cfg(feature = "test-init")]
         pagesize: None,
         observe: false,
     };
@@ -636,6 +643,7 @@ pub(super) fn initialize(
             let (slot, _, _) = c.enumerate(port)?;
             if let Some(keyboard) = c.keyboard_configuration(slot, speed)? {
                 c.keyboard_configure(slot, port, speed, keyboard)?;
+                c.route_proven()?;
                 return Ok(Some((port, slot, keyboard)));
             }
             serial::write("USB KEYBOARD UNSUPPORTED port=");
@@ -670,9 +678,7 @@ pub(super) fn initialize(
         last_tick: None,
         phase_tick: ticks(),
         phase_tsc: unsafe { core::arch::x86_64::_rdtsc() },
-        irq_baseline: xhci_interrupt::STATE.credit_baseline(),
         generation: xhci_interrupt::STATE.snapshot().generation,
-        uncredited: None,
         quiet: None,
         cleanable: true,
         observe,
@@ -727,8 +733,10 @@ pub(super) fn progress() {
         *storage = Some(recovery::successor(storage.take().unwrap()));
     }
     let Some(runtime) = storage.as_mut() else {
+        crate::syscalls::keyboard::source_live(false);
         return;
     };
+    crate::syscalls::keyboard::source_live(runtime.phase == Phase::Running);
     assert!(crate::kernel_lock::active());
     crate::kernel_lock::assert_held(crate::kernel_lock::BSP);
     if matches!(runtime.phase, Phase::Clean | Phase::Quarantined) {
@@ -746,16 +754,16 @@ pub(super) fn progress() {
         Phase::Running => runtime.running(),
         Phase::Recovering | Phase::Watching => {
             let mut recovery = runtime.recovery.take().unwrap();
-            let before = runtime.controller.events_seen;
+            let before = runtime.controller.events.seen();
             let result = recovery.progress(runtime);
-            let events = runtime.controller.events_seen - before;
+            let events = runtime.controller.events.seen() - before;
             assert!(events <= PUMP_EVENTS as u64);
             if runtime.observe && events != 0 {
                 let _ = writeln!(
                     serial::Serial,
                     "USB KEYBOARD RECOVERY PROGRESS tick={} events={events} acknowledged={}",
                     ticks(),
-                    runtime.controller.events_seen
+                    runtime.controller.events.seen()
                 );
             }
             if matches!(runtime.phase, Phase::Recovering | Phase::Watching) {

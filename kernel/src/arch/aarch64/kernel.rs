@@ -23,6 +23,8 @@ mod cpu;
 mod kernel_lock;
 mod nic;
 mod serial;
+#[cfg(feature = "arm64-serial-stall-fixture")]
+mod serial_stall;
 mod suite;
 use nic as nic_device;
 mod litmus;
@@ -100,26 +102,29 @@ fn write32(address: u64, value: u32) {
         asm!("dsb sy", options(nostack));
     }
 }
-/// One byte to the console. PL011: wait while the FIFO is full (FR.TXFF).
-/// DW-APB 16550: wait until the holding register is empty (LSR.THRE), the
-/// registers being 32 bits wide four bytes apart (`reg-shift = 2`,
-/// `reg-io-width = 4`); baud rate and pins are the firmware's.
-pub fn uart_put(b: u8) {
-    unsafe {
+/// One status read, never a wait: may the console take a byte now? PL011:
+/// the transmit FIFO (or, with FIFOs disabled, the holding register) is not
+/// full (FR.TXFF, bit 5, clear). DW-APB 16550: the holding register is empty
+/// (LSR.THRE, bit 5, set), the registers being 32 bits wide four bytes apart
+/// (`reg-shift = 2`, `reg-io-width = 4`); baud rate and pins are the
+/// firmware's. `serial` queues around it and never spins on it.
+pub fn uart_ready() -> bool {
+    let ready = unsafe {
         match UART_KIND {
-            fdt::Uart::Pl011 => {
-                while read32(UART + 0x18) & (1 << 5) != 0 {
-                    core::hint::spin_loop();
-                }
-            }
-            fdt::Uart::DwApb => {
-                while read32(UART + 0x14) & (1 << 5) == 0 {
-                    core::hint::spin_loop();
-                }
-            }
+            fdt::Uart::Pl011 => read32(UART + 0x18) & (1 << 5) == 0,
+            fdt::Uart::DwApb => read32(UART + 0x14) & (1 << 5) != 0,
         }
-        write32(UART, b as u32);
-    }
+    };
+    #[cfg(feature = "arm64-serial-stall-fixture")]
+    let ready = ready && !serial_stall::stalled();
+    ready
+}
+/// Writes one byte to the console's data register; the caller saw
+/// [`uart_ready`].
+pub fn uart_write(b: u8) {
+    write32(unsafe { UART }, b as u32);
+    #[cfg(feature = "arm64-serial-stall-fixture")]
+    serial_stall::wrote();
 }
 fn out(s: &str) {
     serial::write(s);
@@ -132,6 +137,7 @@ fn number(n: u64) {
     out(core::str::from_utf8(&b).unwrap());
 }
 fn poweroff() -> ! {
+    serial::end_output();
     unsafe {
         psci(0x84000008, 0, 0, 0);
     }
@@ -144,9 +150,8 @@ fn poweroff() -> ! {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     use core::fmt::Write;
-    out("ABSD ARM PANIC: ");
-    let _ = write!(Serial, "{info}");
-    out("\n");
+    let mut serial = serial::panic_writer();
+    let _ = write!(serial, "ABSD ARM PANIC: {info}\n");
     poweroff()
 }
 struct Serial;
@@ -564,12 +569,17 @@ fn first_light(
         let before: u64;
         let after: u64;
         asm!("mrs {}, cntfrq_el0", out(reg) freq);
+        // Output is queued: the mark's 1500 bytes are timed from an empty
+        // queue until they have all been handed to the UART.
+        serial::drain_line();
         asm!("isb", "mrs {}, cntpct_el0", out(reg) before);
         out("ARM TIMER MARK ");
         for _ in 0..1484 {
-            uart_put(b'.');
+            // Serial only, as before: the dots never enter the log ring.
+            serial::display_byte_out(b'.');
         }
         out("\n");
+        serial::drain_line();
         asm!("isb", "mrs {}, cntpct_el0", out(reg) after);
         out("ARM TIMER cntfrq=");
         number(freq);
@@ -774,10 +784,11 @@ unsafe fn finish_boot(board: &fdt::Board, l1: u64) -> ! {
             sched::BootMode::External
         });
         sched::init();
+        // Init: the one spawn the kernel's root grants go to.
         let pid = if smp::enabled() {
-            sched::spawn_with_arg(0, 0, 9090)
+            sched::spawn_with_arg(0, 0, 9090, absd_kernel::init_entry::RootGrants::Granted)
         } else {
-            sched::spawn(0, 0)
+            sched::spawn(0, 0, absd_kernel::init_entry::RootGrants::Granted)
         }
         .expect("portable init");
         assert_eq!(pid, 1);
@@ -846,6 +857,13 @@ pub unsafe extern "C" fn arm_exception(frame: *mut ExecutionContext, kind: u64) 
                 cpu::user_fpu(),
                 core::ptr::read(frame.cast::<u8>().add(272).cast()),
             );
+            // The whole EL0 context (272 bytes, 34 words) for an opted-in
+            // crash record; copied before the stack it lives on is abandoned.
+            const _: () = assert!(
+                core::mem::size_of::<ExecutionContext>()
+                    == absd_kernel::syscall::CRASH_REGS_AARCH64_WORDS * 8
+            );
+            cpu::set_crash_frame(core::ptr::read(frame.cast()));
             // Abandon the task-owned stack/root before calling the terminal path.
             cpu::set_fault((esr >> 26, esr, pc));
             arm_depart(BOOT_ROOT, report_fault);
@@ -877,6 +895,7 @@ pub fn exit_qemu(code: u32) -> ! {
     poweroff()
 }
 pub fn machine_reset() -> ! {
+    serial::end_output();
     unsafe {
         psci(0x84000009, 0, 0, 0);
     }

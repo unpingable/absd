@@ -2,23 +2,32 @@
 //! address/link identity and creates exact peer grants. Neighbor discovery
 //! resolves delivery addresses; received packets never construct authority.
 
+#[cfg(feature = "smoltcp")]
 use super::*;
+#[cfg(feature = "smoltcp")]
 use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "smoltcp")]
 use smoltcp::socket::udp;
+#[cfg(feature = "smoltcp")]
 use smoltcp::wire::{IpEndpoint, Ipv6Address};
 
 pub use crate::datagram::Error;
 #[cfg(test)]
 mod boundary_tests;
 pub mod channel;
+#[cfg(feature = "smoltcp")]
 pub mod dad;
+#[cfg(feature = "smoltcp")]
 pub use dad::echo;
+#[cfg(feature = "smoltcp")]
 pub use dad::echo_responder;
 pub mod dns;
 pub mod dns_tcp;
 pub mod feedback;
 pub mod routing;
 pub mod session;
+mod service;
+pub use service::Service;
 pub mod stream;
 
 pub const MAX_DATAGRAM: usize = 1232;
@@ -41,6 +50,7 @@ pub struct Address {
     pub scope: u32,
 }
 
+#[cfg(feature = "smoltcp")]
 impl Address {
     fn wire(self) -> IpEndpoint {
         IpEndpoint::new(IpAddress::Ipv6(Ipv6Address::from(self.ip)), self.port)
@@ -62,12 +72,14 @@ pub struct Endpoint {
     epoch: u64,
 }
 
+#[cfg(feature = "smoltcp")]
 struct Entry {
     socket: Option<SocketHandle>,
     grant: Grant,
     epoch: u64,
 }
 
+#[cfg(feature = "smoltcp")]
 pub(super) struct Endpoints {
     instance: u64,
     config: Option<Config>,
@@ -76,8 +88,10 @@ pub(super) struct Endpoints {
     last_ms: Option<u64>,
 }
 
+#[cfg(feature = "smoltcp")]
 static INSTANCE: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(feature = "smoltcp")]
 impl Endpoints {
     pub(super) fn new() -> Result<Self, NetError> {
         let instance = INSTANCE
@@ -92,7 +106,7 @@ impl Endpoints {
         })
     }
 
-    fn active(&self) -> bool {
+    pub(super) fn active(&self) -> bool {
         self.entries.iter().any(|entry| entry.socket.is_some())
     }
 
@@ -110,12 +124,14 @@ impl Endpoints {
 /// Initial address policy supports global, unique-local and link-local
 /// unicast. IPv4-compatible/mapped, unspecified, loopback, multicast and
 /// reserved address families are refused rather than inferred or translated.
+#[cfg(feature = "smoltcp")]
 fn usable_address(ip: [u8; 16]) -> bool {
     ip[0] & 0xe0 == 0x20
         || ip[0] & 0xfe == 0xfc
         || (ip[0] == 0xfe && ip[1] == 0x80 && ip[2..8].iter().all(|byte| *byte == 0))
 }
 
+#[cfg(feature = "smoltcp")]
 fn same_prefix(left: [u8; 16], right: [u8; 16], prefix_len: u8) -> bool {
     let whole = usize::from(prefix_len / 8);
     let remaining = prefix_len % 8;
@@ -129,10 +145,12 @@ fn same_prefix(left: [u8; 16], right: [u8; 16], prefix_len: u8) -> bool {
 /// refused here. This deliberately narrower policy is not general RFC 4861
 /// conformance. TCP has a separate exact-flow ingress predicate. smoltcp
 /// remains the checksum, ND and transport implementation.
+#[cfg(feature = "smoltcp")]
 pub(super) fn ingress(frame: &[u8], config: Option<Config>, peers: &[Option<[u8; 16]>]) -> bool {
     ingress_router(frame, config, peers, None)
 }
 
+#[cfg(feature = "smoltcp")]
 pub(super) fn ingress_router(
     frame: &[u8],
     config: Option<Config>,
@@ -184,8 +202,8 @@ pub(super) fn ingress_router(
     if payload[0] == 135 {
         if target != config.address
             || (destination != config.address && destination != solicited)
-            || (!same_prefix(source, config.address, config.prefix_len)
-                && !(source[0] == 0xfe && source[1] == 0x80))
+            || !(same_prefix(source, config.address, config.prefix_len)
+                || (source[0] == 0xfe && source[1] == 0x80))
         {
             return false;
         }
@@ -225,6 +243,7 @@ pub(super) fn ingress_router(
     true
 }
 
+#[cfg(feature = "smoltcp")]
 impl<L: Link> Stack<L> {
     /// Install once from trusted owner configuration. No default route,
     /// router advertisement, SLAAC, DHCPv6 or discovery-derived authority.

@@ -12,7 +12,17 @@ use absd_kernel::process::CpuClaim;
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 
-global_asm!(include_str!("ap_boot.S"), options(att_syntax));
+global_asm!(
+    include_str!("boot_nx.S"),
+    include_str!("ap_boot.S"),
+    options(att_syntax)
+);
+
+#[cfg(feature = "test-init")]
+#[path = "ap_fixture.rs"]
+mod fixture;
+#[cfg(feature = "test-init")]
+use fixture::{run_bsp_stop_fixture, run_one_fixture};
 
 const AP_ID: u8 = 1;
 const AP_IPI_VECTOR: u8 = absd_kernel::interrupt_vector::AP_IPI;
@@ -78,19 +88,25 @@ pub struct StopToken {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(feature = "test-init")]
 pub enum FixtureMode {
     /// Logical user-owned state represented by a real claimed CR3/stack/TSS;
     /// the AP remains CPL0 throughout this fixture.
+    #[cfg(feature = "test-init")]
     LogicalUser,
     /// A bounded CPL0 handler that can yield the BKL at a named safe point.
+    #[cfg(feature = "test-init")]
     BoundedHandler,
     /// A bounded mapping continuation with a live resource pin.
+    #[cfg(feature = "test-init")]
     MappingContinuation,
     /// Stop is observed after the exact CPU claim but before victim hardware
     /// resources are loaded. The entry gate must suppress the callback.
     EarlyStop,
 }
 
+// #188 C1: the AP user-return negative trigger is qualification-only.
+#[cfg(any(feature = "test-init", feature = "smp-user-test"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UserReturnKind {
     Ordinary,
@@ -98,6 +114,7 @@ pub enum UserReturnKind {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(feature = "test-init")]
 pub struct VictimLease {
     pub token: StopToken,
     pub mode: FixtureMode,
@@ -109,13 +126,16 @@ pub struct VictimLease {
 /// Called on the AP while it holds the BKL. It must claim exactly one
 /// Created/Runnable fixture task and return its real CPU1 claim and resources.
 /// It must not return a borrow into the process table.
+#[cfg(feature = "test-init")]
 pub type ClaimFixture = unsafe fn() -> Option<VictimLease>;
 /// Called on the victim stack with no BKL. It may acquire/yield the BKL only
 /// at its controlled safe points, must finish in bounded time, must not enter
 /// user mode, and must return without retaining task/device/table references.
+#[cfg(feature = "test-init")]
 pub type RunFixture = unsafe fn(VictimLease);
 /// Dedicated prepublication fixture: AP holds BKL, verifies the BSP-owned
 /// spawner token, and changes only Active -> Requested. It cannot reclaim.
+#[cfg(feature = "test-init")]
 pub type StopBspFixture = unsafe fn(StopToken) -> bool;
 
 #[derive(Clone, Copy)]
@@ -189,9 +209,13 @@ struct DescriptorPointer {
 }
 
 static mut CONFIG: Option<Config> = None;
+#[cfg(feature = "test-init")]
 static mut CLAIM_FIXTURE: Option<ClaimFixture> = None;
+#[cfg(feature = "test-init")]
 static mut RUN_FIXTURE: Option<RunFixture> = None;
+#[cfg(feature = "test-init")]
 static mut STOP_BSP_FIXTURE: Option<StopBspFixture> = None;
+#[cfg(feature = "test-init")]
 static mut ACTIVE_LEASE: Option<VictimLease> = None;
 static mut AP_TSS: [Tss; crate::cpu::MAX_CPUS - 1] =
     [const { Tss::EMPTY }; crate::cpu::MAX_CPUS - 1];
@@ -215,6 +239,7 @@ static FAILED: [AtomicBool; crate::cpu::MAX_CPUS] =
     [const { AtomicBool::new(false) }; crate::cpu::MAX_CPUS];
 static COMMAND: [AtomicU8; crate::cpu::MAX_CPUS] =
     [const { AtomicU8::new(0) }; crate::cpu::MAX_CPUS]; // 1: victim, 2: BSP stop, 3: return guard, 4: lock probe
+#[cfg(any(feature = "test-init", feature = "smp-user-test"))]
 static USER_REFUSAL_KIND: AtomicU8 = AtomicU8::new(0);
 static LOCK_PROBE_COUNT: AtomicU64 = AtomicU64::new(0);
 static IN_FIXTURE: AtomicBool = AtomicBool::new(false);
@@ -223,6 +248,7 @@ static RESOURCE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static HANDLER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static REQUEST_STATE: AtomicU8 = AtomicU8::new(0); // 1 request, 2 observed, 3 ACK
 static OBSERVED_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-init")]
 static ACK_COUNT: AtomicU64 = AtomicU64::new(0);
 static REQUEST_SLOT: AtomicU64 = AtomicU64::new(0);
 static REQUEST_PID: AtomicU64 = AtomicU64::new(0);
@@ -231,20 +257,28 @@ static ACK_STATE: AtomicU8 = AtomicU8::new(0); // 1 ready, 2 consumed
 static ACK_SLOT: AtomicU64 = AtomicU64::new(0);
 static ACK_PID: AtomicU64 = AtomicU64::new(0);
 static ACK_EPOCH: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-init")]
 static BSP_STOP_SLOT: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-init")]
 static BSP_STOP_PID: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-init")]
 static BSP_STOP_EPOCH: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "test-init")]
 static BSP_STOP_COMMITTED: AtomicBool = AtomicBool::new(false);
 
-// Used only by ap_enter_victim in ap_boot.S. The assembly saves its caller
+// Used only by ap_enter_victim in ap_fixture.S. The assembly saves its caller
 // RSP here, then restores AP-owned RSP/CR3/TSS before returning to Rust.
 #[unsafe(no_mangle)]
+#[cfg(feature = "test-init")]
 static mut AP_SAVED_RSP: u64 = 0;
 #[unsafe(no_mangle)]
+#[cfg(feature = "test-init")]
 static mut AP_BOOT_CR3: u64 = 0;
 #[unsafe(no_mangle)]
+#[cfg(feature = "test-init")]
 static mut AP_ENTRY_STACK_TOP: u64 = 0;
 #[unsafe(no_mangle)]
+#[cfg(feature = "test-init")]
 static mut AP_TSS_RSP0_ADDRESS: u64 = 0;
 #[repr(align(16))]
 // The assembly uses the storage symbol directly for FXSAVE/FXRSTOR.
@@ -269,6 +303,7 @@ unsafe extern "C" {
     static boot_pml4: u8;
     static __kernel_start: u8;
     static __kernel_end: u8;
+    #[cfg(feature = "test-init")]
     fn ap_enter_victim(root: u64, stack_top: u64, rsp0: u64);
 }
 
@@ -418,6 +453,7 @@ pub fn configure_bsp_lapic_mapping(lapic_virt: u64) {
 /// Install the only AP fixture callbacks before sending its first command.
 /// The claim callback executes under the BKL on AP; the run callback executes
 /// on the real victim stack without the BKL and must obey its bounded lease.
+#[cfg(feature = "test-init")]
 pub fn install_fixture_callbacks(claim: ClaimFixture, run: RunFixture) {
     bsp_only();
     assert!(!CLAIMED.load(Ordering::Acquire));
@@ -427,6 +463,7 @@ pub fn install_fixture_callbacks(claim: ClaimFixture, run: RunFixture) {
     }
 }
 
+#[cfg(feature = "test-init")]
 pub fn install_bsp_stop_fixture(callback: StopBspFixture) {
     bsp_only();
     assert!(!IN_FIXTURE.load(Ordering::Acquire));
@@ -483,6 +520,7 @@ fn install_trampoline(page: u32, id: u8) {
     patch_u32(page, cr3, boot_root as u32);
     patch_u64(page, stack, boot_stack_top(id));
     patch_u64(page, entry, ap_kernel_main as *const () as usize as u64);
+    #[cfg(feature = "test-init")]
     if id == AP_ID {
         unsafe {
             core::ptr::write_volatile(core::ptr::addr_of_mut!(AP_BOOT_CR3), boot_root as u64);
@@ -585,6 +623,7 @@ fn start_one(id: u8) {
 
 /// Queue one fixture. The BSP must have installed callbacks and must release
 /// the BKL before waiting for `poll_claimed` or the AP callback cannot claim.
+#[cfg(feature = "test-init")]
 pub fn start_fixture() {
     bsp_only();
     assert!(ONLINE[AP_ID as usize].load(Ordering::Acquire));
@@ -614,6 +653,7 @@ pub fn start_fixture() {
 /// One controlled AP request against a BSP spawner paused after Created
 /// child + handle installation. The caller still owns its task resources;
 /// it must release BKL before polling and abort child/handle after re-entry.
+#[cfg(feature = "test-init")]
 pub fn start_bsp_stop_fixture(token: StopToken) {
     bsp_only();
     assert_eq!(token.claim.cpu, crate::kernel_lock::BSP);
@@ -635,6 +675,7 @@ pub fn start_bsp_stop_fixture(token: StopToken) {
 /// ordinary or RT user-return path through the real scheduler guard. A
 /// correct boot exits the local VM with status 11 in either case; the BSP
 /// prints distinct fixture markers. No AP ring-3 instruction is executed.
+#[cfg(any(feature = "test-init", feature = "smp-user-test"))]
 pub fn trigger_user_return_refusal(kind: UserReturnKind) {
     bsp_only();
     assert!(ONLINE[AP_ID as usize].load(Ordering::Acquire));
@@ -674,6 +715,7 @@ pub fn lock_probe_count() -> u64 {
     LOCK_PROBE_COUNT.load(Ordering::Acquire)
 }
 
+#[cfg(feature = "test-init")]
 pub fn poll_bsp_stop_committed(token: StopToken) -> bool {
     bsp_only();
     BSP_STOP_COMMITTED.load(Ordering::Acquire)
@@ -689,6 +731,7 @@ pub fn poll_bsp_stop_committed(token: StopToken) -> bool {
 
 /// After BSP's own post-pivot drain/outcome receipt, release the dedicated
 /// fixture slot. AP never publishes the BSP departure ACK itself.
+#[cfg(feature = "test-init")]
 pub fn complete_bsp_stop_fixture(token: StopToken) {
     bsp_only();
     crate::kernel_lock::assert_held(crate::kernel_lock::BSP);
@@ -708,6 +751,7 @@ fn token_from_fields(slot: &AtomicU64, pid: &AtomicU64, epoch: &AtomicU64) -> St
     }
 }
 
+#[cfg(feature = "test-init")]
 fn store_token(token: StopToken, slot: &AtomicU64, pid: &AtomicU64, epoch: &AtomicU64) {
     slot.store(token.slot as u64, Ordering::Relaxed);
     pid.store(token.pid, Ordering::Relaxed);
@@ -716,6 +760,7 @@ fn store_token(token: StopToken, slot: &AtomicU64, pid: &AtomicU64, epoch: &Atom
 
 /// Observe the exact AP claim after its callback has claimed a real task.
 /// Does not consume the token; a later stop must pass the same tuple.
+#[cfg(feature = "test-init")]
 pub fn poll_claimed() -> Option<StopToken> {
     bsp_only();
     CLAIMED
@@ -726,6 +771,7 @@ pub fn poll_claimed() -> Option<StopToken> {
 /// Hardware-resource phase, distinct from the claim. The AP calls a Release
 /// gate on the victim stack only after loading victim RSP, CR3 and TSS.rsp0.
 /// A stop sent before this phase is safe: the gate skips callback execution.
+#[cfg(feature = "test-init")]
 pub fn poll_resource_active(token: StopToken) -> bool {
     bsp_only();
     CLAIMED.load(Ordering::Acquire)
@@ -735,6 +781,7 @@ pub fn poll_resource_active(token: StopToken) -> bool {
 
 /// An in-handler fixture must wait for this separately from resource entry.
 /// The bounded callback sets it at its named safe point under its own policy.
+#[cfg(feature = "test-init")]
 pub fn poll_handler_active(token: StopToken) -> bool {
     bsp_only();
     poll_resource_active(token) && HANDLER_ACTIVE.load(Ordering::Acquire)
@@ -742,6 +789,7 @@ pub fn poll_handler_active(token: StopToken) -> bool {
 
 /// Called only from the controlled AP callback after entering its bounded
 /// handler. It may not create device/serial references or return to ring 3.
+#[cfg(feature = "test-init")]
 pub fn mark_handler_active() {
     if crate::cpu::is_bootstrap_processor() || !RESOURCE_ACTIVE.load(Ordering::Acquire) {
         fail_closed();
@@ -753,6 +801,7 @@ pub fn mark_handler_active() {
 /// handler has Acquire-observed the exact current claim; no ACK is implied.
 /// The callback must retire in bounded time and return to ap_enter_victim,
 /// which leaves RSP/CR3/TSS before the ACK is published. No BKL is taken.
+#[cfg(feature = "test-init")]
 pub fn fixture_stop_requested(token: StopToken) -> bool {
     if crate::cpu::is_bootstrap_processor()
         || !RESOURCE_ACTIVE.load(Ordering::Acquire)
@@ -774,6 +823,7 @@ pub fn fixture_stop_requested(token: StopToken) -> bool {
 
 /// AP fixture's bounded-wait failure path. It never calls the BSP panic,
 /// serial, or device code and remains terminal even without QEMU debug-exit.
+#[cfg(feature = "test-init")]
 pub fn fixture_fail_closed() -> ! {
     if crate::cpu::is_bootstrap_processor() {
         panic!("AP fixture failure called on BSP");
@@ -812,6 +862,7 @@ pub fn signal_stop(slot: usize, pid: u64, claim: CpuClaim) {
 
 /// Non-consuming snapshot for the existing repeat-stop qualification case.
 /// BSP holds BKL, so the matching departure cannot be drained or reused here.
+#[cfg(feature = "test-init")]
 pub fn poll_ack_pending(token: StopToken) -> bool {
     bsp_only();
     crate::kernel_lock::assert_held(crate::kernel_lock::BSP);
@@ -856,12 +907,14 @@ pub fn complete_drain(token: StopToken) {
     IN_FIXTURE.store(false, Ordering::Release);
 }
 
+#[cfg(feature = "test-init")]
 pub fn failed() -> bool {
     FAILED[AP_ID as usize].load(Ordering::Acquire)
 }
 
 /// Number of distinct stop requests the AP IPI handler has observed.
 /// Only a successful Requested -> Observed transition increments it.
+#[cfg(feature = "test-init")]
 pub fn observed_count() -> u64 {
     bsp_only();
     OBSERVED_COUNT.load(Ordering::Acquire)
@@ -869,6 +922,7 @@ pub fn observed_count() -> u64 {
 
 /// Number of post-departure ACKs published by the AP fixture loop.
 /// A BSP drain reads this only after acquiring the corresponding ACK.
+#[cfg(feature = "test-init")]
 pub fn ack_count() -> u64 {
     bsp_only();
     ACK_COUNT.load(Ordering::Acquire)
@@ -1018,173 +1072,6 @@ pub extern "C" fn bsp_ap_ack_interrupt() {
     lapic_write(LAPIC_EOI, 0);
 }
 
-/// Called by AP assembly with IF=0 on the just-loaded victim stack. A
-/// request already present at this boundary suppresses callback execution;
-/// the assembly still pivots back before any ACK can be published.
-#[unsafe(no_mangle)]
-extern "C" fn ap_victim_entry_gate() -> u64 {
-    RESOURCE_ACTIVE.store(true, Ordering::Release);
-    let state = REQUEST_STATE.load(Ordering::Acquire);
-    if state == 0 {
-        return 1;
-    }
-    let lease = unsafe { (*core::ptr::addr_of!(ACTIVE_LEASE)).expect("AP lease absent") };
-    let requested = token_from_fields(&REQUEST_SLOT, &REQUEST_PID, &REQUEST_EPOCH);
-    if !matches!(state, 1 | 2) || requested != lease.token {
-        fail_closed();
-    }
-    0
-}
-
-/// Called on the real victim stack by ap_enter_victim. No AP syscall or
-/// ordinary scheduler entry is reachable from this callback boundary.
-#[unsafe(no_mangle)]
-extern "C" fn ap_fixture_run_current() {
-    let lease = unsafe { (*core::ptr::addr_of!(ACTIVE_LEASE)).expect("AP fixture missing lease") };
-    // The IPI may arrive between the assembly entry gate and this call.
-    // Recheck the exact request at the callback boundary so a request that
-    // has already been published cannot start the controlled callback.
-    match REQUEST_STATE.load(Ordering::Acquire) {
-        0 => {}
-        1 | 2 => {
-            if token_from_fields(&REQUEST_SLOT, &REQUEST_PID, &REQUEST_EPOCH) != lease.token {
-                fail_closed();
-            }
-            return;
-        }
-        _ => fail_closed(),
-    }
-    let callback = unsafe { (*core::ptr::addr_of!(RUN_FIXTURE)).expect("AP run callback missing") };
-    unsafe { callback(lease) };
-}
-
-fn wait_for_observed_stop(lease: VictimLease) {
-    let start = unsafe { core::arch::x86_64::_rdtsc() };
-    unsafe { asm!("sti", options(nomem, nostack)) };
-    loop {
-        match REQUEST_STATE.load(Ordering::Acquire) {
-            2 => {
-                unsafe { asm!("cli", options(nomem, nostack)) };
-                let requested = token_from_fields(&REQUEST_SLOT, &REQUEST_PID, &REQUEST_EPOCH);
-                if requested != lease.token {
-                    fail_closed();
-                }
-                return;
-            }
-            0 | 1 => {}
-            _ => fail_closed(),
-        }
-        // AP owns no timer. Polling the TSC with IF=1 bounds a missing
-        // request or lost IPI without relying on another wake source.
-        if unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) >= STOP_TSC_BOUND {
-            fail_closed();
-        }
-        core::hint::spin_loop();
-    }
-}
-
-fn assert_ap_departed(lease: VictimLease) {
-    let rsp: u64;
-    let cr3: u64;
-    unsafe {
-        asm!("mov {}, rsp", out(reg) rsp, options(nostack, preserves_flags));
-        asm!("mov {}, cr3", out(reg) cr3, options(nostack, preserves_flags));
-    }
-    let tss_ptr = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(AP_TSS_RSP0_ADDRESS)) };
-    let rsp0 = unsafe { core::ptr::read_unaligned(tss_ptr as *const u64) };
-    let boot = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(AP_BOOT_CR3)) };
-    let ap_stack_base = core::ptr::addr_of!(AP_BOOT_STACK).cast::<Stack>() as u64;
-    if rsp < ap_stack_base
-        || rsp >= ap_stack_base + STACK_BYTES as u64
-        || rsp >= lease.kernel_stack_base && rsp < lease.kernel_stack_top
-        || cr3 != boot
-        || cr3 == lease.cr3
-        || rsp0 != entry_stack_top(AP_ID)
-        || rsp0 >= lease.kernel_stack_base && rsp0 < lease.kernel_stack_top
-    {
-        fail_closed();
-    }
-}
-
-fn run_one_fixture() {
-    if !crate::kernel_lock::active() {
-        fail_closed();
-    }
-    crate::kernel_lock::acquire(crate::kernel_lock::FIXTURE_AP);
-    let callback =
-        unsafe { (*core::ptr::addr_of!(CLAIM_FIXTURE)).expect("AP claim callback missing") };
-    let Some(lease) = (unsafe { callback() }) else {
-        fail_closed()
-    };
-    if lease.token.claim.cpu != AP_ID
-        || lease.token.pid == 0
-        || lease.cr3 == 0
-        || lease.kernel_stack_base == 0
-        || lease.kernel_stack_top <= lease.kernel_stack_base
-        || lease.kernel_stack_top & 0xf != 0
-    {
-        fail_closed();
-    }
-    unsafe { core::ptr::write(core::ptr::addr_of_mut!(ACTIVE_LEASE), Some(lease)) };
-    store_token(lease.token, &REQUEST_SLOT, &REQUEST_PID, &REQUEST_EPOCH);
-    CLAIMED.store(true, Ordering::Release);
-    crate::kernel_lock::release(crate::kernel_lock::FIXTURE_AP);
-    if lease.mode == FixtureMode::EarlyStop {
-        // This is the deterministic claim-to-hardware boundary case. The BSP
-        // may request stop once it sees CLAIMED; AP remains on its own stack,
-        // boot CR3 and entry TSS until its IPI handler observes that token.
-        wait_for_observed_stop(lease);
-    }
-    // A request may arrive before this call or while the callback runs.
-    // Only this assembly may touch the victim stack/CR3/TSS on AP.
-    unsafe { ap_enter_victim(lease.cr3, lease.kernel_stack_top, lease.kernel_stack_top) };
-    assert_ap_departed(lease);
-    RESOURCE_ACTIVE.store(false, Ordering::Release);
-    HANDLER_ACTIVE.store(false, Ordering::Release);
-    if crate::kernel_lock::owner() == Some(crate::kernel_lock::FIXTURE_AP) {
-        fail_closed();
-    }
-    // The assembly has restored AP RSP, boot CR3 and entry TSS.rsp0. Keep
-    // interrupts enabled only while waiting for the IPI observation.
-    wait_for_observed_stop(lease);
-    unsafe { core::ptr::write(core::ptr::addr_of_mut!(ACTIVE_LEASE), None) };
-    store_token(lease.token, &ACK_SLOT, &ACK_PID, &ACK_EPOCH);
-    REQUEST_STATE.store(3, Ordering::Release);
-    CLAIMED.store(false, Ordering::Release);
-    if ACK_COUNT.fetch_add(1, Ordering::Release) == u64::MAX {
-        fail_closed();
-    }
-    ACK_STATE.store(1, Ordering::Release);
-    // Wake a BSP that is in idle `hlt`; it will Acquire the ACK and drain.
-    // The fixed IPI is handled by its own BSP gate installed by the owner.
-    // That BSP gate must not acquire the BKL or mutate the process table.
-    send_ipi_to(0, FIXED | u32::from(BSP_ACK_VECTOR));
-}
-
-fn run_bsp_stop_fixture() {
-    if !crate::kernel_lock::active() {
-        fail_closed();
-    }
-    crate::kernel_lock::acquire(crate::kernel_lock::FIXTURE_AP);
-    let token = StopToken {
-        slot: BSP_STOP_SLOT.load(Ordering::Acquire) as usize,
-        pid: BSP_STOP_PID.load(Ordering::Acquire),
-        claim: CpuClaim {
-            cpu: crate::kernel_lock::BSP,
-            epoch: BSP_STOP_EPOCH.load(Ordering::Acquire),
-        },
-    };
-    let callback =
-        unsafe { (*core::ptr::addr_of!(STOP_BSP_FIXTURE)).expect("AP BSP-stop callback missing") };
-    let committed = unsafe { callback(token) };
-    crate::kernel_lock::release(crate::kernel_lock::FIXTURE_AP);
-    if !committed {
-        fail_closed();
-    }
-    BSP_STOP_COMMITTED.store(true, Ordering::Release);
-    send_ipi_to(0, FIXED | u32::from(BSP_ACK_VECTOR));
-}
-
 fn run_lock_probe() {
     if !crate::kernel_lock::active() {
         fail_closed();
@@ -1218,8 +1105,11 @@ extern "C" fn ap_kernel_main() -> ! {
             1..=3 if id != AP_ID || crate::cpu::count() != 2 => fail_closed(),
             // Global lock probe is AP1-only and consumed before scheduler entry.
             4 if id != AP_ID => fail_closed(),
+            #[cfg(feature = "test-init")]
             1 => run_one_fixture(),
+            #[cfg(feature = "test-init")]
             2 => run_bsp_stop_fixture(),
+            #[cfg(any(feature = "test-init", feature = "smp-user-test"))]
             3 => match USER_REFUSAL_KIND.load(Ordering::Acquire) {
                 1 | 2 => crate::sched::ap_resume_guard_negative(),
                 _ => fail_closed(),

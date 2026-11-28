@@ -73,7 +73,10 @@ docs/PROCESS-STARTUP.md), 15 machine (a stop-only machine handle for a
 qualification durable worker), 16 and 17 (the platform's session control
 channels, written by sshd, never by init), 18 liveness (a served service's
 heartbeat cell, read and write rights; docs/service-lifecycle-20261008/
-LIVENESS.md). stdout is always the console. Every vector entry but the first
+LIVENESS.md), 25 maintenance target (init's one read-only maintenance
+target, docs/hardware/IGNER-CONTAINMENT.md, given to its private inspector
+alone; never a block device, so the holder's `std::fs` still goes through
+its file server channel). stdout is always the console. Every vector entry but the first
 (the startup pipe) and the last (the console) carries exactly one role;
 request and reply come together, and slots need them.
 
@@ -125,3 +128,14 @@ environment: nothing is inherited and a requester cannot set any.
   request for a spent slot is refused.
 - init's shutdown is the end of the durable boot; nothing brokered
   outlives it.
+
+### Abort-collection fixture
+
+Broker matrix case 7 starts a child, closes the worker's named stdout and
+stderr handles plus its distinct Console alias, then remains asleep beyond
+init's bounded outcome wait. All output writers must be closed: closing only
+Console leaves stdout/stderr alive and tests the general collection deadline
+instead. The guard still requires `external workload outcome`, complete child
+reclamation and zero terminal resource counts; a deadline is not accepted.
+The offline pipe test checks the fixture's EOF setup. Native case-7 confirmation
+at 32 and 64 slots remains a separate integrating-deck observation.

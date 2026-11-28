@@ -1,0 +1,18 @@
+diff --git a/src/event.rs b/src/event.rs
+index c6cf4da..3501524 100644
+--- a/src/event.rs
++++ b/src/event.rs
+@@ -493,6 +493,13 @@ impl<'g, 'a> ServPubkeyAuth<'g, 'a> {
+         self.runner.fetch_servpubkey()
+     }
+ 
++    /// Whether the client's signature over the session was verified (a
++    /// real authentication request), rather than a query for whether the
++    /// key would be accepted.
++    pub fn signature_verified(&self) -> bool {
++        self.real_sig
++    }
++
+     /// Accept the presented public key.
+     pub fn allow(mut self) -> Result<()> {
+         self.done = true;

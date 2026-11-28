@@ -1,0 +1,243 @@
+"""Pinned private toolchain bytes enter the ordinary release layout."""
+from pathlib import Path
+import hashlib
+import io
+import os
+import subprocess
+import tarfile
+import tempfile
+import time
+import unittest
+from unittest import mock
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import native_c
+import operator_image as oi
+import release_record
+
+
+class NativeC(unittest.TestCase):
+    def test_multifile_script_on_host_with_literal_paths_and_atomic_install(self):
+        # Host tools only: native ELF/authority behaviour belongs to the boot plan.
+        script = Path(__file__).resolve().parents[1] / 'operator/cc'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            kit = root / 'kit'
+            (kit / 'bin').mkdir(parents=True)
+            for name in ('cc1-fe-o0', 'llc', 'lld'):
+                tool = kit / 'bin' / name
+                tool.write_text('''#!/bin/sh
+for arg do
+    if test "$arg" = "${FAIL_INPUT:-}"; then echo 'fixture error' >&2; exit 7; fi
+done
+while test "$#" -gt 0; do
+    if test "$1" = -o; then shift; echo compiled > "$1"; exit 0; fi
+    shift
+done
+exit 8
+''')
+                tool.chmod(0o755)
+            (root / 'source file.c').write_text('int main(void);')
+            (root / 'second.c').write_text('int second(void);')
+            env = dict(os.environ, ABSD_CC_ROOT=str(kit))
+            def cc(*args):
+                return subprocess.run(['/bin/sh', str(script), *args], cwd=root,
+                                      env=env, capture_output=True, text=True)
+            for args, output in [
+                (('-c', 'source file.c'), 'source file.o'),
+                (('-c', 'second.c', '-o', 'second.o'), 'second.o'),
+                (('source file.o', 'second.o', '-o', 'program'), 'program'),
+                (('source file.c', 'second.c', '-I', 'include dir',
+                  '-D', 'ANSWER=42', '-o', 'program'), 'program'),
+                (('source file.c', 'second.c', '-Iinclude dir',
+                  '-DANSWER=42', '-DDEBUG', '-o', 'program'), 'program'),
+            ]:
+                result = cc(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((root / output).read_text(), 'compiled\n')
+            (root / 'program').write_text('previous binary')
+            env['FAIL_INPUT'] = './second.c'
+            failed = cc('source file.c', 'second.c', '-o', 'program')
+            self.assertEqual(failed.returncode, 7, failed.stderr)
+            self.assertIn('fixture error', failed.stderr)
+            self.assertEqual((root / 'program').read_text(), 'previous binary')
+            self.assertEqual(list(root.glob('*.cc-*')), [])
+            refused = cc('source file.c', 'second.o', '-o', '././second.o')
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertIn('usage: cc', refused.stderr)
+            self.assertEqual((root / 'second.o').read_text(), 'compiled\n')
+
+    def test_real_release_layout_is_opt_in_and_changed_materials_are_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'relink/bin').mkdir(parents=True)
+            (root / 'guest').mkdir()
+            (root / 'operator').mkdir()
+            (root / 'operator/cc').write_bytes(b'#!/bin/sh\necho cc\n')
+            (root / 'operator/cc1.rsp').write_bytes(b'-O0\n')
+            materials = {'relink/BUILT-FROM': b'receipt\n'}
+            for name in ('cc1-fe-o0', 'llc', 'lld'):
+                materials['relink/bin/' + name + '.stripped'] = ('tool-' + name).encode()
+            stream = io.BytesIO()
+            with tarfile.open(fileobj=stream, mode='w', format=tarfile.USTAR_FORMAT) as archive:
+                payload = b'header bytes\n'
+                entry = tarfile.TarInfo('share/absd-clang/include/stdio.h')
+                entry.size = len(payload)
+                archive.addfile(entry, io.BytesIO(payload))
+            materials['guest/share.tar'] = stream.getvalue()
+            pins = {name: hashlib.sha256(data).hexdigest() for name, data in materials.items()}
+            for name, data in materials.items():
+                (root / name).write_bytes(data)
+            for source in native_c.NOTICE_FILES.values():
+                path = root / source
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'fixture attribution text\n')
+            (root / 'provenance/config.toml').write_text(
+                '[[artifact]]\nname = "operator-image"\n[[artifact.component]]\n'
+                'name = "picolibc"\nversion = "1.8.12"\n'
+                'notice_files = ["operator/COPYING.picolibc"]\n')
+            (root / 'operator/COPYING.picolibc').write_bytes(b'fixture Picolibc notice\n')
+            with mock.patch.object(native_c, 'PINS', pins):
+                installed = dict(native_c.files(root, root))
+                self.assertEqual(installed['/share/absd-clang/include/stdio.h'], b'header bytes\n')
+                self.assertEqual(installed['/share/absd-clang/bin/llc'], b'tool-llc')
+                self.assertEqual(installed['/bin/cc'], b'#!/bin/sh\necho cc\n')
+                self.assertEqual(installed['/share/absd-clang/BUILT-FROM'], b'receipt\n')
+                self.assertIn(b'Picolibc #121 distribution HOLD', installed['/share/absd-clang/NOT-FOR-PUBLICATION'])
+                self.assertIn('/share/absd-clang/NOTICE', installed)
+                self.assertIn('/share/absd-clang/notices/llvm/LICENSE.TXT', installed)
+                self.assertIn('/share/absd-clang/notices/compiler-rt/COPYING.compiler-rt', installed)
+                self.assertIn('/share/absd-clang/notices/picolibc/COPYING.picolibc', installed)
+                (root / 'man').mkdir()
+                (root / 'man/cc.1').write_text('.Dt CC 1\n.Nd native compiler\n')
+                pages = root / 'manpages'
+                (pages / 'cat1').mkdir(parents=True)
+                (pages / 'cat1/base.0').write_bytes(b'base manual\n')
+                (pages / 'whatis').write_bytes(b'base(1) - baseline\n')
+                with mock.patch.object(oi, 'command_names', return_value=[]), mock.patch.object(oi, 'PORTS', []), \
+                     mock.patch.object(oi, 'RUST_PORTS', []), \
+                     mock.patch.object(oi, 'c_ports_installed', return_value={}), \
+                     mock.patch.dict('os.environ', {'ABSD_NATIVE_C_TOOLCHAIN': '', 'ABSD_HTTPS_DOCUMENT': '0'}):
+                    baseline = dict(release_record.release_layout(oi.system_files(root), 'native-dev'))
+                    (pages / 'cat1/cc.0').write_bytes(b'CC(1) native compiler\n')
+                    (pages / 'whatis').write_bytes(b'base(1) - baseline\ncc(1) - native compiler\n')
+                    disabled = dict(release_record.release_layout(oi.system_files(root), 'native-dev'))
+                    self.assertEqual(disabled, baseline, 'rendered optional page changed the default image')
+                    with mock.patch.dict('os.environ', {'ABSD_NATIVE_C_TOOLCHAIN': str(root)}):
+                        layout = dict(release_record.release_layout(oi.system_files(root), 'native-dev'))
+                self.assertEqual(layout['/releases/native-dev/bin/cc'], installed['/bin/cc'])
+                self.assertEqual(layout['/releases/native-dev/share/absd-clang/bin/lld'], b'tool-lld')
+                self.assertIn('/releases/native-dev/share/man/cat1/cc.0', layout)
+                self.assertIn(b'cc(1)', layout['/releases/native-dev/share/man/whatis'])
+                self.assertEqual(set(layout) - set(disabled),
+                                 {'/releases/native-dev' + path for path in installed} |
+                                 {'/releases/native-dev/share/man/cat1/cc.0'})
+                (root / 'relink/bin/llc.stripped').write_bytes(b'changed')
+                with self.assertRaisesRegex(native_c.Refused, 'llc.stripped.*digest'):
+                    native_c.files(root, root)
+
+    def test_concurrent_invocations_never_touch_each_others_live_workspaces(self):
+        # Separate host processes, so each cc has its own pid as on ABSD. Two compiles of the
+        # same output hold live workspaces containing only an intermediate (the shape the
+        # residue rule reclaims under its own pid); a third compile runs to completion meanwhile.
+        script = Path(__file__).resolve().parents[1] / 'operator/cc'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            go = root / 'go'
+            for kit_name, gate in (('slow', True), ('fast', False)):
+                (root / kit_name / 'bin').mkdir(parents=True)
+                for name in ('cc1-fe-o0', 'llc', 'lld'):
+                    tool = root / kit_name / 'bin' / name
+                    wait = (f'echo partial > "$out"\nwhile test ! -e {go}; do sleep 0.05; done\n'
+                            if gate and name == 'cc1-fe-o0' else '')
+                    tool.write_text('#!/bin/sh\nout=\nwhile test "$#" -gt 0; do\n'
+                                    '    if test "$1" = -o; then shift; out=$1; fi; shift\n'
+                                    f'done\n{wait}echo {name} > "$out"\n')
+                    tool.chmod(0o755)
+            (root / 'a.c').write_text('int a(void);')
+            def start(kit):
+                return subprocess.Popen(['/bin/sh', str(script), 'a.c', '-o', 'prog'], cwd=root,
+                                        env=dict(os.environ, ABSD_CC_ROOT=str(root / kit)),
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            first, second = start('slow'), start('slow')
+            live = {}
+            for _ in range(400):
+                live = {p.name: p for p in root.glob('prog.cc-*') if (p / '1.bc').is_file()}
+                if len(live) == 2:
+                    break
+                time.sleep(0.025)
+            self.assertEqual(sorted(live), sorted([f'prog.cc-{first.pid}', f'prog.cc-{second.pid}']))
+            third = start('fast')
+            out, err = third.communicate(timeout=60)
+            self.assertEqual(third.returncode, 0, err)
+            self.assertEqual((root / 'prog').read_text(), 'lld\n')
+            for name, path in live.items():
+                self.assertEqual(sorted(e.name for e in path.iterdir()), ['1.bc'], name)
+                self.assertEqual((path / '1.bc').read_text(), 'partial\n', name)
+            go.write_text('')
+            for proc in (first, second):
+                out, err = proc.communicate(timeout=60)
+                self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual((root / 'prog').read_text(), 'lld\n')
+            self.assertEqual(list(root.glob('prog.cc-*')), [])
+
+    def test_a_retried_mkdir_that_succeeds_proceeds_into_the_build(self):
+        # The first, silenced mkdir fails without creating anything (not a collision); the
+        # reporting retry then succeeds. cc must build, not exit 1 with a stray workspace.
+        script = Path(__file__).resolve().parents[1] / 'operator/cc'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'kit/bin').mkdir(parents=True)
+            for name in ('cc1-fe-o0', 'llc', 'lld'):
+                tool = root / 'kit/bin' / name
+                tool.write_text('#!/bin/sh\nout=\nwhile test "$#" -gt 0; do\n'
+                                '    if test "$1" = -o; then shift; out=$1; fi; shift\n'
+                                f'done\necho {name} > "$out"\n')
+                tool.chmod(0o755)
+            fake = root / 'fakebin'
+            fake.mkdir()
+            (fake / 'mkdir').write_text(f'#!/bin/sh\nif test ! -e {root}/failed-once; then\n'
+                                        f'    : > {root}/failed-once; echo "mkdir: transient" >&2; exit 1\nfi\n'
+                                        'exec /bin/mkdir "$@"\n')
+            (fake / 'mkdir').chmod(0o755)
+            (root / 'a.c').write_text('int a(void);')
+            env = dict(os.environ, ABSD_CC_ROOT=str(root / 'kit'), PATH=f'{fake}:{os.environ["PATH"]}')
+            result = subprocess.run(['/bin/sh', str(script), 'a.c', '-o', 'prog'], cwd=root, env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((root / 'failed-once').exists())
+            self.assertEqual((root / 'prog').read_text(), 'lld\n')
+            self.assertEqual(list(root.glob('prog.cc-*')), [])
+
+    def test_a_find_that_cannot_read_the_residue_leaves_it_whole(self):
+        # The installed sbase find reports an unreadable directory on stderr and still exits 0;
+        # a find that fails silently is the other shape. Neither may count as "no dot entries".
+        script = Path(__file__).resolve().parents[1] / 'operator/cc'
+        for label, body in (('error text, exit 0', 'echo "find: failed to opendir" >&2; exit 0'),
+                            ('silent failure', 'exit 1')):
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / 'kit/bin').mkdir(parents=True)
+                for name in ('cc1-fe-o0', 'llc', 'lld'):
+                    tool = root / 'kit/bin' / name
+                    tool.write_text('#!/bin/sh\nout=\nwhile test "$#" -gt 0; do\n'
+                                    '    if test "$1" = -o; then shift; out=$1; fi; shift\n'
+                                    f'done\necho {name} > "$out"\n')
+                    tool.chmod(0o755)
+                fake = root / 'fakebin'
+                fake.mkdir()
+                (fake / 'find').write_text(f'#!/bin/sh\n{body}\n')
+                (fake / 'find').chmod(0o755)
+                (root / 'a.c').write_text('int a(void);')
+                env = dict(os.environ, ABSD_CC_ROOT=str(root / 'kit'), PATH=f'{fake}:{os.environ["PATH"]}')
+                # exec keeps the pid, so the residue sits under the name this cc will try first.
+                launch = ('mkdir "prog.cc-$$" && echo stale > "prog.cc-$$/1.o" && echo "$$" > pid && '
+                          f'exec /bin/sh {script} a.c -o prog')
+                result = subprocess.run(['/bin/sh', '-c', launch], cwd=root, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                pid = (root / 'pid').read_text().strip()
+                self.assertEqual((root / f'prog.cc-{pid}/1.o').read_text(), 'stale\n')
+                self.assertEqual([p.name for p in root.glob('prog.cc-*')], [f'prog.cc-{pid}'])
+                self.assertEqual((root / 'prog').read_text(), 'lld\n')
+
+if __name__ == '__main__': unittest.main()

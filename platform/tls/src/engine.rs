@@ -13,7 +13,7 @@ use rustls::{
     version::TLS13,
 };
 use std::{
-    io::{self, Read, Write},
+    io::{self, BufWriter, Read, Write},
     sync::Arc,
 };
 
@@ -62,13 +62,18 @@ fn verify_document(
     tls: &ClientConnection,
     issuer: &[u8],
     document: &DocumentSettings<'_>,
+    remaining_fetch_ms: u64,
 ) -> Result<(u64, u64), Outcome> {
     let bounds = document.time.bounds().ok_or(Outcome::Time)?;
     let leaf = tls
         .peer_certificates()
         .and_then(|chain| chain.first())
         .ok_or(Outcome::Certificate)?;
-    let upper = bounds.1.checked_add(15_000).ok_or(Outcome::Time)?;
+    let horizon = remaining_fetch_ms
+        .checked_add(crate::app_policy::COVERAGE_CLOCK_MARGIN_MS)
+        .ok_or(Outcome::Time)?
+        .max(15_000);
+    let upper = bounds.1.checked_add(horizon).ok_or(Outcome::Time)?;
     // One immutable direct leaf has one contiguous validity interval. Validate
     // a larger coverage window once; actual clock uncertainty stays <=5 seconds.
     // Near-expiry leaves may be conservatively refused before sending HTTP.
@@ -148,6 +153,7 @@ pub enum Outcome {
     Certificate,
     Http,
     HttpIncomplete,
+    Output,
     Truncated,
     WireBudget,
     CloseIncomplete,
@@ -166,6 +172,7 @@ impl Outcome {
             Self::Certificate => "CERTIFICATE",
             Self::Http => "HTTP",
             Self::HttpIncomplete => "HTTP_INCOMPLETE",
+            Self::Output => "OUTPUT",
             Self::Truncated => "TRUNCATED",
             Self::WireBudget => "WIRE_BUDGET",
             Self::CloseIncomplete => "CLOSE_INCOMPLETE",
@@ -349,27 +356,29 @@ fn prepare(
     hooks: Hooks,
     report: &mut Report,
 ) -> Result<(ClientConnection, ResponseParser, u64), Outcome> {
-    prepare_profile(root, settings, hooks, report, None)
+    prepare_profile(root, settings, hooks, report, None, false)
 }
 
-fn prepare_profile(
-    root: &[u8],
+fn transaction_deadline(
     settings: Settings,
-    hooks: Hooks,
-    report: &mut Report,
-    document: Option<&DocumentSettings<'_>>,
-) -> Result<(ClientConnection, ResponseParser, u64), Outcome> {
-    let now = (hooks.now_ms)();
+    now: u64,
+    application_fetch: bool,
+) -> Result<u64, Outcome> {
     if now < settings.child_start_ms {
         return Err(Outcome::Clock);
     }
+    let (timeout, max_grant) = if application_fetch {
+        (crate::fetch::MAX_TIMEOUT_MS, crate::fetch::MAX_TIMEOUT_MS)
+    } else {
+        (10_000, 15_000)
+    };
     let end = settings
         .child_start_ms
-        .checked_add(10_000)
+        .checked_add(timeout)
         .ok_or(Outcome::Config)?;
     let latest = settings
         .child_start_ms
-        .checked_add(15_000)
+        .checked_add(max_grant)
         .ok_or(Outcome::Config)?;
     if settings.grant_expiry_ms > latest {
         return Err(Outcome::Config);
@@ -378,6 +387,18 @@ fn prepare_profile(
     if now >= deadline {
         return Err(Outcome::Timeout);
     }
+    Ok(deadline)
+}
+
+fn prepare_profile(
+    root: &[u8],
+    settings: Settings,
+    hooks: Hooks,
+    report: &mut Report,
+    document: Option<&DocumentSettings<'_>>,
+    application_fetch: bool,
+) -> Result<(ClientConnection, ResponseParser, u64), Outcome> {
+    let deadline = transaction_deadline(settings, (hooks.now_ms)(), application_fetch)?;
     if root.is_empty() || root.len() > 4096 {
         return Err(Outcome::Config);
     }
@@ -552,16 +573,81 @@ fn run_with_ipv6_peer<P: Pipe>(
     peer: Option<absd_net::ipv6::Address>,
     document: Option<&DocumentSettings<'_>>,
 ) -> Report {
+    run_over(
+        root_der,
+        settings,
+        hooks,
+        document,
+        None,
+        |deadline| match peer {
+            Some(peer) => NativeTransport::new_ipv6(pipe, peer, deadline, hooks),
+            None => match document {
+                Some(d) => NativeTransport::new_peer(pipe, d.peer, deadline, hooks),
+                None => NativeTransport::new(pipe, deadline, hooks),
+            },
+        },
+    )
+}
+
+const FETCH_OUTPUT_BUFFER_BYTES: usize = 8 * 1024;
+
+pub(crate) fn run_application<P: Pipe>(
+    client: absd_net::appnet::Client<P>,
+    connection: absd_net::appnet::Connection,
+    issuer: &[u8],
+    settings: Settings,
+    hooks: Hooks,
+    document: &DocumentSettings<'_>,
+    body_limit: usize,
+    sink: &mut dyn Write,
+) -> Report {
+    let mut buffered = BufWriter::with_capacity(FETCH_OUTPUT_BUFFER_BYTES, sink);
+    let report = run_over(
+        issuer,
+        settings,
+        hooks,
+        Some(document),
+        Some((body_limit, &mut buffered)),
+        |deadline| {
+            NativeTransport::new_application(
+                client,
+                connection,
+                body_limit as u64 + crate::transport::RX_LIMIT,
+                deadline,
+                hooks,
+            )
+        },
+    );
+    // A failed fetch must not flush an incomplete final batch while dropping.
+    let _ = buffered.into_parts();
+    report
+}
+
+fn run_over<P: Pipe>(
+    root_der: &[u8],
+    settings: Settings,
+    hooks: Hooks,
+    document: Option<&DocumentSettings<'_>>,
+    mut streaming: Option<(usize, &mut dyn Write)>,
+    transport: impl FnOnce(u64) -> NativeTransport<P>,
+) -> Report {
     let mut report = Report::new();
     (hooks.phase_event)(Phase::Init);
     let prepared = match document {
-        Some(d) => prepare_profile(root_der, settings, hooks, &mut report, Some(d)),
+        Some(d) => prepare_profile(
+            root_der,
+            settings,
+            hooks,
+            &mut report,
+            Some(d),
+            streaming.is_some(),
+        ),
         None => prepare(root_der, settings, hooks, &mut report),
     };
     let (mut tls, mut parser, deadline) = match prepared {
         Ok(value) => value,
         Err(error) => {
-            drop(pipe);
+            drop(transport);
             report.outcome = error;
             report.phase = Phase::Fenced;
             report.metrics.pipe_fenced = true;
@@ -569,13 +655,10 @@ fn run_with_ipv6_peer<P: Pipe>(
             return report;
         }
     };
-    let mut transport = match peer {
-        Some(peer) => NativeTransport::new_ipv6(pipe, peer, deadline, hooks),
-        None => match document {
-            Some(d) => NativeTransport::new_peer(pipe, d.peer, deadline, hooks),
-            None => NativeTransport::new(pipe, deadline, hooks),
-        },
-    };
+    if let Some((limit, _)) = streaming.as_ref() {
+        parser = ResponseParser::streaming(*limit);
+    }
+    let mut transport = transport(deadline);
     let mut gate = Gate::new();
     gate.phase = Phase::Handshake;
     (hooks.phase_event)(gate.phase);
@@ -719,7 +802,12 @@ fn run_with_ipv6_peer<P: Pipe>(
             if gate.phase == Phase::Handshake && !tls.is_handshaking() {
                 if let Some(document) = document {
                     let before = (hooks.now_ms)();
-                    let checked = verify_document(&tls, root_der, document);
+                    let remaining_fetch_ms = if streaming.is_some() {
+                        deadline.saturating_sub(before)
+                    } else {
+                        0
+                    };
+                    let checked = verify_document(&tls, root_der, document, remaining_fetch_ms);
                     match observe_crypto_span(before, hooks, &mut report).and(checked) {
                         Ok(coverage) => verified_coverage = Some(coverage),
                         Err(cause) => {
@@ -764,9 +852,17 @@ fn run_with_ipv6_peer<P: Pipe>(
                                 report.http_error_code = Some("UNSOLICITED_RESPONSE");
                                 break 'pump;
                             }
-                            if let Err(e) = parser.feed(&scratch[..n]) {
+                            let parsed = match &mut streaming {
+                                Some((_, sink)) => parser.feed_to(&scratch[..n], *sink),
+                                None => parser.feed(&scratch[..n]),
+                            };
+                            if let Err(e) = parsed {
                                 report.http_error_code = Some(e.code());
-                                report.outcome = gate.fail(Outcome::Http);
+                                report.outcome = gate.fail(if e == crate::http::Error::Output {
+                                    Outcome::Output
+                                } else {
+                                    Outcome::Http
+                                });
                                 break 'pump;
                             }
                         }
@@ -836,7 +932,13 @@ fn run_with_ipv6_peer<P: Pipe>(
             let checked = transport
                 .terminal_check()
                 .and_then(|_| verified_coverage.ok_or(Outcome::Certificate))
-                .and_then(|coverage| within_coverage(document, coverage))
+                .and_then(|coverage| {
+                    if let Some((_, sink)) = &mut streaming {
+                        within_coverage(document, coverage)?;
+                        sink.flush().map_err(|_| Outcome::Output)?;
+                    }
+                    within_coverage(document, coverage)
+                })
                 .and_then(|bounds| transport.terminal_check().map(|_| bounds));
             match checked {
                 Ok(bounds) => {
@@ -868,6 +970,43 @@ mod alert_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn application_fetch_deadline_uses_requested_budget_only_for_appnet() {
+        let settings = Settings {
+            unix_seconds: None,
+            child_start_ms: 100,
+            grant_expiry_ms: 45_100,
+            expected_body_len: 0,
+        };
+        assert_eq!(transaction_deadline(settings, 11_101, true), Ok(45_100));
+        assert_eq!(
+            transaction_deadline(settings, 45_100, true),
+            Err(Outcome::Timeout)
+        );
+        assert_eq!(
+            transaction_deadline(settings, 99, true),
+            Err(Outcome::Clock)
+        );
+        assert_eq!(
+            transaction_deadline(settings, 100, false),
+            Err(Outcome::Config)
+        );
+        let fixture = Settings {
+            grant_expiry_ms: 15_100,
+            ..settings
+        };
+        assert_eq!(transaction_deadline(fixture, 100, false), Ok(10_100));
+        let oversized = Settings {
+            grant_expiry_ms: 60_101,
+            ..settings
+        };
+        assert_eq!(
+            transaction_deadline(oversized, 100, true),
+            Err(Outcome::Config)
+        );
+    }
+
     #[test]
     fn bounded_authentication_and_terminal_transition_cases() {
         for phase in [

@@ -43,20 +43,31 @@
 //! anything else to the shell. The shell kills and reaps every child still
 //! running exactly as for ^C, drops its copiers, and exits without reading
 //! another line; at the prompt, the end of its input (sshd closes it too)
-//! is enough. `absd-sh` starts its commands without the spawn right
-//! (`src/bin/absd_sh.rs`), so a command has no children of its own: the
-//! shell's children are the whole session, and it holds a kill right on
-//! each of them.
+//! is enough. Legacy `absd-sh` starts commands without the spawn right.
+//! Accounted commands may have descendants under the same kernel account;
+//! parent-owned whole-tree end intent owns their cancellation. The direct
+//! child loop alone does not establish cooperative interruption of make's
+//! descendants.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::absd::process::AsRawHandle;
+use std::os::absd::process::{AsRawHandle, ChildExt, ExitStatusExt};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 
 use absd_runtime::fsd::ChildFs;
 
 use crate::session_control::{self as control, Decoder, Frame};
-use crate::shell::{Authority, Exit, Host, Input, Output, Ran, SessionRequest, Stage};
+use crate::shell::{Authority, Exit, Fault, Host, Input, Observation, Output, Ran, SessionRequest, Stage, Traced};
+
+#[path = "../runtime/src/keyboard_wire.rs"]
+#[allow(dead_code)]
+mod key_wire;
+#[path = "sh_keyboard.rs"]
+mod sh_keyboard;
+#[path = "sh_foreground.rs"]
+mod sh_foreground;
+#[path = "authpath.rs"]
+mod authpath;
 
 /// Longest single wait on one pipe while several are being copied.
 const INTERLEAVE_TICKS: u64 = 1;
@@ -68,6 +79,7 @@ const KERNEL_BROKEN_PIPE: i64 = -32;
 /// (the children are looked at with a one-tick wait each): bounds how late
 /// the shell notices a child's end. ^C wakes the wait at once.
 const CONTROL_TICKS: u64 = 4;
+const END_OBSERVATION_TICKS: u64 = 5_000;
 /// How long the shell waits for sshd to take a request and answer it.
 const ANSWER_TICKS: u64 = 60_000;
 /// Copying rounds that moved bytes between two looks at the children and
@@ -82,17 +94,26 @@ pub struct Absd {
     plain_recovery: bool,
     plain_refused: bool,
     pause_confirmed: bool,
+    key_children: sh_keyboard::Counter,
+    key_leases: sh_keyboard::Counter,
+    key_requests: sh_keyboard::Counter,
+    /// #225: which of this session's network request channels (startup
+    /// roles 26/27, `absd_runtime::netchan`) may be handed to a `net`
+    /// command: false while one holds it and until sshd has confirmed the
+    /// end of its scope.
+    net_free: [bool; absd_runtime::netchan::MAX],
 }
 
 impl Absd {
     pub fn new() -> Self {
-        let control = absd_runtime::session::channel().map(|(events, requests)| Control {
-            events,
-            requests,
-            decoder: Decoder::new(control::EVENTS),
-            prompt_cancelled: false,
-        });
-        Absd { control, ended: false, paste_records: false, plain_recovery: false, plain_refused: false, pause_confirmed: false }
+        let control = absd_runtime::session::channel().map(Control::new);
+        let mut net_free = [false; absd_runtime::netchan::MAX];
+        for (index, free) in net_free.iter_mut().enumerate() {
+            *free = index < absd_runtime::netchan::count();
+        }
+        Absd { control, ended: false, paste_records: false, plain_recovery: false, plain_refused: false, pause_confirmed: false,
+            key_children: sh_keyboard::Counter::new(), key_leases: sh_keyboard::Counter::new(), key_requests: sh_keyboard::Counter::new(),
+            net_free }
     }
 
     /// Wait on control, never on a stdin pipe whose producer is paused.
@@ -107,7 +128,7 @@ impl Absd {
                     self.plain_refused = false;
                     return true;
                 }
-                Heard::End | Heard::Gone | Heard::Answer(..) => {
+                Heard::End | Heard::Gone | Heard::Answer(..) | Heard::Foreground(..) => {
                     self.ended = true;
                     return true;
                 }
@@ -123,12 +144,14 @@ struct Control {
     requests: u64,
     decoder: Decoder,
     prompt_cancelled: bool,
+    foreground_retired: u64,
 }
 
 enum Heard {
     Nothing,
     Interrupt,
     Answer(u8, String),
+    Foreground(key_wire::Frame),
     /// The session ended: end every command and exit.
     End,
     /// sshd closed the channel or sent something malformed.
@@ -136,6 +159,9 @@ enum Heard {
 }
 
 impl Control {
+    fn new((events, requests): (u64, u64)) -> Self {
+        Self { events, requests, decoder: Decoder::new(control::EVENTS), prompt_cancelled: false, foreground_retired: 0 }
+    }
     /// The shell is the sole reader of this event pipe. Ready bytes cannot
     /// be consumed by a competing reader between the query and the read.
     /// An event arriving just after an empty snapshot waits until the next
@@ -171,6 +197,13 @@ impl Control {
                 },
                 Ok(Some(Frame::End)) => return Heard::End,
                 Ok(Some(Frame::Reply { status, text })) => return Heard::Answer(status, text),
+                Ok(Some(Frame::ForegroundEvent(bytes))) => {
+                    return match sh_foreground::decode_event(&bytes) {
+                        Ok(frame) if frame.lease != 0 && frame.lease <= self.foreground_retired => continue,
+                        Ok(frame) => Heard::Foreground(frame),
+                        Err(_) => Heard::Gone,
+                    };
+                },
                 Ok(Some(_)) | Err(_) => return Heard::Gone,
             }
         }
@@ -206,9 +239,40 @@ impl Control {
                 Heard::End => return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the session ended")),
                 Heard::Gone => return Err(gone()),
                 Heard::Nothing | Heard::Interrupt => {}
+                Heard::Foreground(_) => return Err(gone()),
             }
         }
         Err(io::Error::new(io::ErrorKind::TimedOut, "sshd did not answer"))
+    }
+
+    fn ask_foreground(&mut self, request: &key_wire::Frame) -> io::Result<key_wire::Frame> {
+        let bytes = sh_foreground::encoded(request)?;
+        let frame = control::encode(control::FOREGROUND, &bytes)
+            .map_err(|_| io::Error::other("invalid foreground control frame"))?;
+        let start = absd_runtime::ticks();
+        let mut left = frame.as_slice();
+        while !left.is_empty() {
+            match absd_runtime::write_within(self.requests, left, ANSWER_TICKS) {
+                Ok(0) => return Err(io::ErrorKind::BrokenPipe.into()),
+                Ok(n) => left = &left[n..],
+                Err(_) => return Err(io::Error::other("foreground request transport failed")),
+            }
+        }
+        while absd_runtime::ticks().saturating_sub(start) < ANSWER_TICKS {
+            match self.listen(1000) {
+                Heard::Foreground(response) => {
+                    // Retirement may meet keys produced before the fence.
+                    if request.kind == key_wire::Kind::Retire && response.kind == key_wire::Kind::Key
+                        && response.child_id == request.child_id && response.lease == request.lease { continue; }
+                    response.matches(request.child_id, request.lease, request.request_id)
+                        .map_err(|_| io::Error::other("foreground reply correlation mismatch"))?;
+                    return Ok(response);
+                }
+                Heard::Nothing | Heard::Interrupt => {},
+                _ => return Err(io::Error::other("foreground owner conversation ended")),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::TimedOut, "foreground owner did not acknowledge transition"))
     }
 }
 
@@ -267,8 +331,12 @@ fn kernel_error(code: i64) -> io::Error {
     }
 }
 
-/// Refill file input in 4 KiB reads; each step still offers at most 256
-/// bytes to the pipe so other streams and session control get their turn.
+fn kernel_result<T>(result: Result<T, i64>) -> io::Result<T> {
+    result.map_err(kernel_error)
+}
+
+/// Refill file input in 4 KiB reads; each step offers at most 1 KiB to the
+/// pipe, bounded by its capacity so other streams and session control get their turn.
 struct Feed {
     stage: usize,
     to: ChildStdin,
@@ -324,7 +392,7 @@ impl Feed {
                 Err(error) => return Step::Failed(error),
             }
         }
-        let end = self.end.min(self.start + 256);
+        let end = self.end.min(self.start + sh_drain::PIPE_CHUNK_BYTES);
         let bytes = &self.buffer[self.start..end];
         match absd_runtime::write_within(self.to.as_raw_handle(), bytes, ticks) {
             Ok(count) => {
@@ -401,7 +469,152 @@ fn copy_round(feeds: &mut Vec<Feed>, drains: &mut Vec<Drain>, ran: &mut [Ran], t
 }
 
 fn exit_of(status: io::Result<std::process::ExitStatus>) -> io::Result<Exit> {
-    status.map(|status| status.code().map_or(Exit::Other, Exit::Code))
+    status.map(|status| match (status.code(), status.fault()) {
+        (Some(code), _) => Exit::Code(code),
+        (None, Some(fault)) => Exit::Fault(Fault {
+            vector: fault.vector(),
+            address: fault.address(),
+            error: fault.error_code(),
+            pc: fault.pc(),
+        }),
+        (None, None) => Exit::Other,
+    })
+}
+
+fn append_cleanup_error(result: &mut Ran, phase: &str, error: io::Error) {
+    let previous = std::mem::replace(&mut result.exit, Ok(Exit::Other));
+    result.exit = Err(io::Error::other(match previous {
+        Err(previous) => format!("{previous}; {phase}: {error}"),
+        Ok(_) => format!("{phase}: {error}"),
+    }));
+}
+
+/// No stream I/O: submit every remaining intent before the first bounded
+/// exit-only observation. Refusal retains real children and stays visible.
+fn strict_end_children(
+    children: &mut [Option<Child>], ran: &mut [Ran],
+    failed: &mut Option<absd_runtime::process::FailedStart>, interrupted: bool,
+    captures: &mut Option<Vec<absd_runtime::authority_trace::Capture>>,
+) -> bool {
+    if children.iter().all(Option::is_none) && failed.is_none() { return true; }
+    let mut failures = Vec::with_capacity(children.len() + 1);
+    let submitted = absd_runtime::process::with_end_intents(|| {
+        if let Some(child) = failed.as_ref() {
+            if let Err(code) = child.request_end() {
+                failures.push((ran.len().saturating_sub(1), io::Error::other(format!("failed-start intent {code}"))));
+            }
+        }
+        for (index, child) in children.iter_mut().enumerate() {
+            if let Some(child) = child {
+                if let Err(error) = child.request_end() { failures.push((index, error)); }
+            }
+        }
+    });
+    if let Err(code) = submitted {
+        for (index, child) in children.iter().enumerate() {
+            if child.is_some() { failures.push((index, io::Error::other(format!("intent negotiation {code}")))); }
+        }
+        if failed.is_some() { failures.push((ran.len().saturating_sub(1), io::Error::other(format!("failed-start intent negotiation {code}")))); }
+    }
+    let refused = !failures.is_empty();
+    for (index, error) in failures {
+        if let Some(result) = ran.get_mut(index) { append_cleanup_error(result, "cleanup intent", error); }
+    }
+    if refused {
+        return false;
+    }
+    let Some(deadline) = absd_runtime::ticks().checked_add(END_OBSERVATION_TICKS) else {
+        for result in ran { append_cleanup_error(result, "cleanup observation", io::Error::other("guest clock exhausted")); }
+        return false;
+    };
+    loop {
+        let mut pending = false;
+        let mut refused = false;
+        match failed.as_mut().map(|child| child.try_reap()) {
+            Some(Ok(Some(_))) => *failed = None,
+            Some(Ok(None)) => pending = true,
+            Some(Err(code)) => {
+                if let Some(result) = ran.last_mut() { append_cleanup_error(result, "failed-start reap", io::Error::other(format!("{code}"))); }
+                refused = true;
+            }
+            None => {},
+        }
+        for index in 0..children.len() {
+            if let Some(child) = children[index].as_ref() {
+                capture_child(captures, index, child);
+            }
+            match children[index].as_mut().map(|child| child.try_reap()) {
+                Some(Ok(Some(status))) => {
+                    if ran[index].exit.is_ok() {
+                        ran[index].exit = if interrupted { Ok(Exit::Interrupted) } else { exit_of(Ok(status)) };
+                    }
+                    children[index] = None;
+                }
+                Some(Ok(None)) => pending = true,
+                Some(Err(error)) => { append_cleanup_error(&mut ran[index], "cleanup reap", error); refused = true; }
+                None => {},
+            }
+        }
+        if refused {
+                return false;
+        }
+        if !pending { return true; }
+        if absd_runtime::ticks() >= deadline {
+            for (index, child) in children.iter().enumerate() {
+                if child.is_some() { append_cleanup_error(&mut ran[index], "cleanup unresolved", io::Error::new(io::ErrorKind::TimedOut, "end observation deadline")); }
+            }
+            if failed.is_some() {
+                if let Some(result) = ran.last_mut() { append_cleanup_error(result, "failed-start unresolved", io::Error::new(io::ErrorKind::TimedOut, "end observation deadline")); }
+            }
+                return false;
+        }
+    }
+}
+
+fn capture_child(captures: &mut Option<Vec<absd_runtime::authority_trace::Capture>>, index: usize, child: &Child) {
+    if let Some(captures) = captures {
+        let pid = child.id() as u64;
+        captures[index].capture_with(
+            pid,
+            absd_runtime::authority_trace::summary,
+            absd_runtime::authority_trace::events,
+        );
+    }
+}
+
+fn native_observation(observation: absd_runtime::authority_trace::authpath::Observation) -> Observation {
+    Observation {
+        events: observation.events.into_iter().map(|event| absd_utils::authpath::Event {
+            sequence: event.sequence,
+            dropped: event.dropped,
+            boot: event.boot,
+            ticks: event.ticks,
+            subject_pid: event.subject_pid,
+            parent_pid: event.parent_pid,
+            related_pid: event.related_pid,
+            provider: event.provider,
+            kind: event.kind,
+            operation: event.operation,
+            object_kind: event.object_kind,
+            object_generation: event.object_generation,
+            source_handle: event.source_handle,
+            effective_handle: event.effective_handle,
+            required_rights: event.required_rights,
+            source_rights: event.source_rights,
+            requested_rights: event.requested_rights,
+            effective_rights: event.effective_rights,
+            decision: event.decision,
+            reason: event.reason,
+            outcome: event.outcome,
+            edge_sequence: event.edge_sequence,
+        }).collect(),
+        complete: observation.complete,
+        reason: observation.reason,
+    }
+}
+
+fn finish_observations(captures: Option<Vec<absd_runtime::authority_trace::Capture>>) -> Vec<Observation> {
+    captures.map_or_else(Vec::new, |captures| captures.into_iter().map(|mut capture| native_observation(capture.finish())).collect())
 }
 
 /// Runs a started pipeline to its end under a control channel: copies,
@@ -417,6 +630,8 @@ fn supervise(
     mut feeds: Vec<Feed>,
     mut drains: Vec<Drain>,
     ran: &mut [Ran],
+    foreground: &mut sh_foreground::Pipeline<'_>,
+    captures: &mut Option<Vec<absd_runtime::authority_trace::Capture>>,
 ) -> bool {
     let mut streak = 0;
     loop {
@@ -433,21 +648,29 @@ fn supervise(
             streak = 0;
         }
         let mut running = false;
-        for (result, slot) in ran.iter_mut().zip(children.iter_mut()) {
+        let mut foreground_failed = false;
+        for (index, (result, slot)) in ran.iter_mut().zip(children.iter_mut()).enumerate() {
             let Some(child) = slot.as_mut() else { continue };
+            capture_child(captures, index, child);
             match child.try_wait() {
                 Ok(None) => running = true,
                 Ok(Some(status)) => {
+                    if let Some(channel) = control.as_mut() {
+                        foreground_failed |= foreground.child_ended(index, channel).is_err();
+                    }
                     result.exit = exit_of(Ok(status));
                     *slot = None;
                 }
                 Err(error) => {
+                    if let Some(channel) = control.as_mut() {
+                        foreground_failed |= foreground.child_ended(index, channel).is_err();
+                    }
                     result.exit = Err(error);
                     *slot = None;
                 }
             }
         }
-        if !running && feeds.is_empty() && drains.is_empty() {
+        if !running && feeds.is_empty() && drains.is_empty() && !foreground_failed {
             return false;
         }
         let Some(channel) = control.as_mut() else {
@@ -462,8 +685,29 @@ fn supervise(
             return false;
         };
         let ticks = if feeds.is_empty() && drains.is_empty() { CONTROL_TICKS } else { 1 };
-        let heard = if copied { channel.poll() } else { channel.listen(ticks) };
+        let mut heard = if foreground_failed { Heard::Gone }
+            else if channel.prompt_cancelled { Heard::Interrupt }
+            else if copied { channel.poll() } else { channel.listen(ticks) };
+        if let Heard::Foreground(frame) = heard {
+            heard = if foreground.event(frame, channel).is_ok() { Heard::Nothing } else { Heard::Gone };
+        }
+        if !matches!(heard, Heard::Interrupt | Heard::End | Heard::Gone) {
+            if foreground.poll(channel, children, ran).is_err() { heard = Heard::Gone; }
+            else if channel.prompt_cancelled { heard = Heard::Interrupt; }
+        }
         if let Heard::Interrupt | Heard::End | Heard::Gone = heard {
+            let restore_failed = if matches!(heard, Heard::Gone) { true }
+                else { foreground.cancel(channel).is_err() };
+            if foreground.strict_cleanup() {
+                drop(feeds);
+                let mut failed_start = None;
+                let reaped = strict_end_children(children, ran, &mut failed_start, true, captures);
+                let ending = !reaped || restore_failed || matches!(heard, Heard::End | Heard::Gone);
+                for mut drain in drains {
+                    if let Err(error) = drain.finish(!ending) { ran[drain.stage].redirect.get_or_insert(error); }
+                }
+                return ending;
+            }
             // A killed child releases everything it held at once; `wait`
             // then frees its slot. It had no spawn right, so nothing of
             // its own is left behind.
@@ -478,11 +722,47 @@ fn supervise(
             // was accepted into shared file buffers is written (on ^C synced
             // too). A terminal flush error remains a redirection failure.
             drop(feeds);
-            let ending = matches!(heard, Heard::End | Heard::Gone);
+            let ending = restore_failed || matches!(heard, Heard::End | Heard::Gone);
             for mut drain in drains {
                 if let Err(error) = drain.finish(!ending) { ran[drain.stage].redirect.get_or_insert(error); }
             }
             return ending;
+        }
+    }
+}
+
+impl Absd {
+    /// #225: the commands that held these channels are reaped. Reuse each
+    /// only once sshd says it has seen the holder go and ended the scope.
+    fn release_net(&mut self, used: &[usize]) {
+        for &at in used {
+            if self.ended {
+                return;
+            }
+            let Some(channel) = self.control.as_mut() else { return };
+            let Ok(frame) = control::encode(control::NET_RELEASE, &[at as u8]) else { continue };
+            match channel.ask(&frame) {
+                Ok((0, _)) => {
+                    // sshd writes nothing to an idle channel: drain what an
+                    // earlier command left unread, so the next starts empty
+                    // (its client also skips to its scope's HELLO).
+                    if let Some((_, replies)) = absd_runtime::netchan::channel(at) {
+                        let mut sink = [0u8; 256];
+                        while matches!(absd_runtime::fsd::pipe_info(replies), Ok([available, ..]) if available > 0) {
+                            if !matches!(absd_runtime::read_within(replies, &mut sink, 1), Ok(n) if n > 0) {
+                                break;
+                            }
+                        }
+                    }
+                    self.net_free[at] = true
+                }
+                // Left unusable: a later `net` uses the other or refuses.
+                Ok(_) => {}
+                Err(_) => {
+                    self.ended = true;
+                    self.control = None;
+                }
+            }
         }
     }
 }
@@ -507,19 +787,49 @@ impl Host for Absd {
         absd_runtime::terminal::size().map(|s| (s.columns, s.rows))
     }
 
+    fn command_candidates(&mut self) -> Vec<String> {
+        let mut names = Vec::new();
+        let Ok(entries) = std::fs::read_dir(crate::shell::BIN_DIR) else { return names; };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue; };
+            if !kind.is_file() { continue; }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue; };
+            if name.is_empty() || name.bytes().any(|b| b < 0x20 || b == 0x7f) { continue; }
+            names.push(name.to_string());
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
     fn prompt_input(&mut self, mode: u8) {
         self.pause_confirmed = false;
+        let candidates = if mode == 1 { self.command_candidates() } else { Vec::new() };
         if let Some(channel) = self.control.as_mut() {
+            let mut payload = vec![mode];
+            if !candidates.is_empty() {
+                payload.push(0);
+                payload.extend_from_slice(candidates.join("\n").as_bytes());
+            }
             // Serialize this with all other shell requests. Commands never
             // receive these pipe ends, so an application cannot race replies.
-            match channel.ask(&control::encode(control::INPUT_MODE, &[mode])) {
+            let frame = match control::encode(control::INPUT_MODE, &payload) {
+                Ok(frame) => frame,
+                Err(_) if !candidates.is_empty() => {
+                    control::encode(control::INPUT_MODE, &[mode]).expect("single-byte input mode")
+                },
+                Err(_) => { self.ended = true; return; }
+            };
+            match channel.ask(&frame) {
                 Ok((status @ (0 | control::INPUT_REFUSED | control::INPUT_PAUSED), capability)) => {
                     self.paste_records = capability == "paste-record-v2";
                     self.plain_recovery = capability == "plain-discard-v1";
                     self.plain_refused = self.plain_recovery && status == control::INPUT_REFUSED;
                     self.pause_confirmed = matches!(mode, 0 | 4) && status == control::INPUT_PAUSED;
                 },
-                _ => self.ended = true,
+                Ok(_) => self.ended = true,
+                Err(_) => { self.ended = true; self.control = None; }
             }
         }
     }
@@ -542,6 +852,14 @@ impl Host for Absd {
         if !self.paste_records { return false; }
         self.prompt_input(4);
         !self.ended
+    }
+
+    fn input_quarantine(&self) -> bool { self.paste_records || self.plain_recovery }
+
+    /// #179: the shell-owned discard's code; RDRAND refusal leaves it discarded.
+    fn recovery_entropy(&mut self) -> Option<[u8; 8]> {
+        let mut random = [0u8; 8];
+        getrandom_0_2::getrandom(&mut random).ok().map(|()| random)
     }
 
     fn discard_pending_input(&mut self) {
@@ -602,15 +920,153 @@ impl Host for Absd {
     }
 
     fn run(&mut self, stages: Vec<Stage<File, Sink>>) -> Vec<Ran> {
+        self.run_pipeline(stages, false).0
+    }
+
+    fn run_traced(&mut self, stages: Vec<Stage<File, Sink>>) -> io::Result<Vec<Traced>> {
+        let (ran, observations) = self.run_pipeline(stages, true);
+        if ran.is_empty() || ran.len() != observations.len() {
+            return Err(io::Error::other("authority observation result count mismatch"));
+        }
+        Ok(ran.into_iter().zip(observations).map(|(ran, observation)| Traced { ran, observation }).collect())
+    }
+
+    fn inspect(&mut self, pid: u64) -> io::Result<Observation> {
+        Ok(native_observation(absd_runtime::authority_trace::inspect_with(
+            pid,
+            absd_runtime::authority_trace::summary,
+            absd_runtime::authority_trace::events,
+        )))
+    }
+
+    fn check(&mut self, loss: bool) -> io::Result<Observation> {
+        let pid = std::process::id() as u64;
+        let diagnostics = absd_runtime::diagnostics_handle();
+        let start = match absd_runtime::authority_trace::summary(pid) {
+            Ok(summary) => summary,
+            Err(code) => {
+                return Ok(Observation {
+                    events: Vec::new(),
+                    complete: false,
+                    reason: Some(format!("authority summary query failed ({code})")),
+                });
+            }
+        };
+        let mut capture = absd_runtime::authority_trace::Capture::with_baseline(pid, &start);
+        let baseline_dropped = start.dropped;
+        let mut overwrite_observed = false;
+        let operations = if loss { absd_runtime::authority_trace::CAPACITY + 1 } else { 4 };
+        for index in 0..operations {
+            match index {
+                0 => { kernel_result(absd_runtime::observation::read(257))?; }
+                1 => {
+                    let narrowed = kernel_result(absd_runtime::duplicate(diagnostics, 0))?;
+                    let _ = absd_runtime::observation::read_with_handle(narrowed, 257);
+                    kernel_result(absd_runtime::close(narrowed))?;
+                }
+                2 => {
+                    let narrowed = kernel_result(absd_runtime::duplicate(diagnostics, 0))?;
+                    let replacement = kernel_result(absd_runtime::duplicate(diagnostics, absd_runtime::RIGHT_READ))?;
+                    kernel_result(absd_runtime::close(narrowed))?;
+                    let _ = absd_runtime::observation::read_with_handle(narrowed, 257);
+                    kernel_result(absd_runtime::close(replacement))?;
+                }
+                _ => {
+                    let narrowed = kernel_result(absd_runtime::duplicate(diagnostics, 0))?;
+                    kernel_result(absd_runtime::close(narrowed))?;
+                }
+            }
+            match absd_runtime::authority_trace::capture_after_operation(
+                loss,
+                pid,
+                baseline_dropped,
+                &mut capture,
+                absd_runtime::authority_trace::summary,
+                absd_runtime::authority_trace::events,
+            ) {
+                Ok(true) => {
+                    overwrite_observed = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(code) => {
+                    return Ok(authpath::check_with(true, false, || Observation {
+                        events: Vec::new(),
+                        complete: false,
+                        reason: Some(format!("authority summary query failed ({code})")),
+                    }));
+                }
+            }
+        }
+        capture.settle();
+        Ok(authpath::check_with(loss, overwrite_observed, || native_observation(capture.finish())))
+    }
+
+    fn run_pipeline(&mut self, stages: Vec<Stage<File, Sink>>, trace: bool) -> (Vec<Ran>, Vec<Observation>) {
+        let strict = match absd_runtime::process::account_mode() {
+            Ok(strict) => strict,
+            Err(code) => {
+                self.ended = true;
+                return (vec![Ran { exit: Err(io::Error::other(format!("account status {code}"))), redirect: None }], Vec::new());
+            }
+        };
+        let construction = if strict {
+            match absd_runtime::process::ConstructionScope::begin() {
+                Ok(scope) => Some(scope),
+                Err(code) => {
+                    self.ended = true;
+                    return (vec![Ran { exit: Err(io::Error::other(format!("construction custody {code}"))), redirect: None }], Vec::new());
+                }
+            }
+        } else { None };
+        let mut construction_failed = false;
+        let terminal = if let Some(channel) = self.control.as_mut() {
+            let Some(request) = self.key_requests.take() else { self.ended = true; return (Vec::new(), Vec::new()); };
+            let frame = key_wire::Frame::new(key_wire::Kind::Provenance, 1, 0, request, &[])
+                .expect("nonzero provenance request");
+            match channel.ask_foreground(&frame).and_then(|reply| {
+                if reply.kind != key_wire::Kind::Provenance { return Err(io::Error::other("missing terminal provenance")); }
+                key_wire::Provenance::decode(reply.payload()).map_err(|_| io::Error::other("invalid terminal provenance"))
+            }) {
+                Ok(provenance) => Some(provenance),
+                Err(_) => { self.ended = true; return (Vec::new(), Vec::new()); },
+            }
+        } else { None };
         let mut ran: Vec<Ran> = Vec::with_capacity(stages.len());
         let mut children: Vec<Option<Child>> = Vec::with_capacity(stages.len());
         let mut feeds = Vec::new();
         let mut drains = Vec::new();
         let mut previous: Option<Stdio> = None;
+        let mut key_endpoints = Vec::with_capacity(stages.len());
+        let mut key_routes = Vec::with_capacity(stages.len());
+        let mut key_provenance = Vec::with_capacity(stages.len());
         // While a redirection is being copied this shell uses its own
         // channel to the file server, so no child may borrow it then.
         let copying = stages.iter().any(Stage::copies_files);
+        // #225: the request channels this pipeline's `net` commands hold.
+        let mut net_used: Vec<usize> = Vec::new();
         for (index, stage) in stages.into_iter().enumerate() {
+            let inherited_input = matches!(&stage.stdin, Input::Inherit);
+            let parent_streams = terminal.map(|p| sh_keyboard::Streams {
+                stdin: p.stdin == key_wire::InputKind::Terminal, stdout: p.stdout_terminal, stderr: p.stderr_terminal,
+            });
+            let output_route = match &stage.stdout {
+                Output::Inherit | Output::ParentStdout => sh_keyboard::OutputRoute::ParentStdout,
+                Output::ParentStderr => sh_keyboard::OutputRoute::ParentStderr,
+                _ => sh_keyboard::OutputRoute::Other,
+            };
+            let terminal_input = inherited_input && parent_streams.is_some_and(|p| p.stdin);
+            let terminal_output = parent_streams.is_some_and(|p| sh_keyboard::terminal_output(p, output_route));
+            let stderr_terminal = parent_streams.is_some_and(|p| match &stage.stderr {
+                Output::Inherit | Output::ParentStderr => p.stderr,
+                Output::ParentStdout => p.stdout,
+                Output::SameAsStdout => terminal_output,
+                _ => false,
+            });
+            let provenance = key_wire::Provenance { stdin: if terminal_input { key_wire::InputKind::Terminal } else { key_wire::InputKind::Stream },
+                stdout_terminal: terminal_output, stderr_terminal };
+            key_routes.push(sh_keyboard::Route { terminal_input, terminal_output });
+            key_provenance.push(provenance);
             absd_runtime::fsd::set_next_child(match stage.authority {
                 Authority::Shell if copying => ChildFs::SpareOnly,
                 Authority::Shell => ChildFs::Inherit,
@@ -672,10 +1128,41 @@ impl Host for Absd {
             // Existing per-process spawn policy, scoped to this single spawn.
             // Clearing before handling either result also covers refused starts.
             absd_runtime::process::merge_output_for_children(merge_pipe);
-            let spawned = command.spawn();
+            let endpoint = if terminal_input || terminal_output {
+                match self.key_children.take() {
+                    Some(id) => match sh_foreground::Endpoint::arm(id, provenance) {
+                        Ok(endpoint) => Some(endpoint),
+                        Err(_) => { absd_runtime::foreground::cancel_next_child(); None },
+                    },
+                    None => { self.ended = true; None },
+                }
+            } else { None };
+            // #225: hand one free request channel to this command only. The
+            // shell keeps its own copy; sshd sees the command as a second holder.
+            let net = if !stage.network { Ok(None) } else if absd_runtime::netchan::count() == 0 {
+                Err(io::Error::other("net: this session has no network channel"))
+            } else {
+                match self.net_free.iter().position(|free| *free) {
+                    None => Err(io::Error::other("net: no free network channel (at most two net commands at once)")),
+                    Some(at) => absd_runtime::netchan::give_next_child(at)
+                        .map(|()| Some(at))
+                        .map_err(|code| io::Error::other(format!("net: channel {code}"))),
+                }
+            };
+            let spawned = if self.ended { Err(io::Error::other("foreground identities exhausted; session ended")) }
+                else if let Err(error) = &net { Err(io::Error::new(error.kind(), error.to_string())) }
+                else { command.spawn() };
+            absd_runtime::netchan::cancel_next_child();
+            absd_runtime::fsd::cancel_next_child();
+            if let (Ok(_), Ok(Some(at))) = (&spawned, &net) {
+                self.net_free[*at] = false;
+                net_used.push(*at);
+            }
+            absd_runtime::foreground::cancel_next_child();
             absd_runtime::process::merge_output_for_children(false);
             match spawned {
                 Ok(mut child) => {
+                    key_endpoints.push(endpoint);
                     if let Some(from) = feed {
                         let to = child.stdin.take().expect("piped stdin");
                         feeds.push(Feed { stage: index, to, from, buffer: [0; 4096], start: 0, end: 0 });
@@ -702,27 +1189,66 @@ impl Host for Absd {
                 // closes the previous command's read end, so that command
                 // gets a broken pipe rather than blocking forever.
                 Err(error) => {
+                    drop(endpoint);
+                    key_endpoints.push(None);
                     ran.push(Ran { exit: Err(error), redirect: None });
                     children.push(None);
+                    if strict { construction_failed = true; break; }
                 }
             }
         }
+        let mut failed_start = construction.and_then(|scope| scope.finish());
         drop(previous);
+        let mut foreground = sh_foreground::Pipeline::new(key_endpoints, key_routes, key_provenance,
+            &mut self.key_leases, &mut self.key_requests);
+        if strict { foreground.use_strict_cleanup(); }
+        let mut captures = trace.then(|| children.iter().map(|child| {
+            absd_runtime::authority_trace::Capture::new(child.as_ref().map_or(0, |child| child.id() as u64))
+        }).collect::<Vec<_>>());
+        if strict && (construction_failed || self.ended || failed_start.is_some()) {
+            drop(feeds);
+            drop(drains);
+            let reaped = strict_end_children(&mut children, &mut ran, &mut failed_start, false, &mut captures);
+            if reaped { self.release_net(&net_used); } else { self.ended = true; }
+            return (ran, finish_observations(captures));
+        }
+        for (index, child) in children.iter().enumerate() {
+            if child.is_none() {
+                if let Some(channel) = self.control.as_mut() { let _ = foreground.child_ended(index, channel); }
+            }
+        }
+        if self.ended {
+            for (index, (result, slot)) in ran.iter_mut().zip(children.iter_mut()).enumerate() {
+                if let Some(mut child) = slot.take() {
+                    let _ = child.kill();
+                    capture_child(&mut captures, index, &child);
+                    let _ = child.wait();
+                    result.exit = Ok(Exit::Interrupted);
+                }
+            }
+            return (ran, finish_observations(captures));
+        }
         if self.control.is_some() {
-            self.ended |= supervise(&mut self.control, &mut children, feeds, drains, &mut ran);
-            return ran;
+            self.ended |= supervise(&mut self.control, &mut children, feeds, drains, &mut ran, &mut foreground, &mut captures);
+            self.release_net(&net_used);
+            return (ran, finish_observations(captures));
         }
         copy_all(feeds, drains, &mut ran);
-        for (result, child) in ran.iter_mut().zip(children) {
+        for (index, (result, child)) in ran.iter_mut().zip(children).enumerate() {
             if let Some(mut child) = child {
+                capture_child(&mut captures, index, &child);
                 result.exit = exit_of(child.wait());
             }
         }
-        ran
+        (ran, finish_observations(captures))
     }
 
     fn is_dir(&mut self, path: &str) -> io::Result<bool> {
         std::fs::metadata(path).map(|m| m.is_dir())
+    }
+
+    fn pause(&mut self, ticks: u64) {
+        absd_runtime::sleep_ticks(ticks);
     }
 
     fn session_request(&mut self, request: SessionRequest) -> io::Result<(i32, String)> {
@@ -731,15 +1257,16 @@ impl Host for Absd {
             SessionRequest::Machine(words) => control::encode(control::MACHINE, words.as_bytes()),
             SessionRequest::Clock(words) => control::encode(control::CLOCK, words.as_bytes()),
             SessionRequest::List => control::encode(control::LIST, b""),
-        };
+            SessionRequest::Configuration(bytes) => control::encode(control::CONFIG, bytes),
+            SessionRequest::Service(bytes) => control::encode(control::SERVICE, bytes),
+        }.map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "session control request exceeds bound"))?;
         match channel.ask(&frame) {
             Ok((status, text)) => Ok((i32::from(status), text)),
             Err(error) => {
-                match error.kind() {
-                    io::ErrorKind::BrokenPipe => self.ended = true,
-                    io::ErrorKind::ConnectionAborted => self.ended = true,
-                    _ => {}
-                }
+                // A partial request or an unread reply may remain. Retire the
+                // existing ends before another request or prompt can use them.
+                self.ended = true;
+                self.control = None;
                 Err(error)
             }
         }
@@ -757,5 +1284,25 @@ impl Host for Absd {
 
     fn ended(&self) -> bool {
         self.ended
+    }
+
+    fn last_crash(&mut self) -> Option<crate::shell::CrashRecord> {
+        let record = absd_runtime::process::last_crash_record()?;
+        let names = absd_runtime::crash_record::names(record.arch);
+        Some(crate::shell::CrashRecord {
+            pid: record.pid,
+            arch: if record.arch == absd_runtime::crash_record::ARCH_AARCH64 {
+                crate::shell::Arch::Aarch64
+            } else {
+                crate::shell::Arch::X86_64
+            },
+            fault: crate::shell::Fault {
+                vector: record.vector,
+                address: Some(record.address),
+                error: Some(record.error),
+                pc: Some(record.pc),
+            },
+            registers: names.iter().copied().zip(record.registers().iter().copied()).collect(),
+        })
     }
 }

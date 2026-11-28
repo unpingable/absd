@@ -15,6 +15,21 @@ samples rounds and cannot show denial at the IommuEn edge; a round whose DMA
 never completes is counted as unjudged, not as denied. Usage:
   amdvi-preenable-smoke.py <iso> <out-dir> <qemu> <slot> [extra qemu args...]
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 import os, re, socket, subprocess, sys, time
 iso, out, qemu, slot, *extra = sys.argv[1:]
 slot = int(slot, 16)
@@ -43,13 +58,13 @@ def q(line):
     while True:
         r = f.readline().strip()
         if not r.startswith("IRQ"): return r
-def rq(a): r = q(f"readq {a:#x}"); assert r.startswith("OK "), r; return int(r[3:], 16)
-def rl(a): r = q(f"readl {a:#x}"); assert r.startswith("OK "), r; return int(r[3:], 16)
+def rq(a): r = q(f"readq {a:#x}"); _require((r.startswith("OK ")), (r)); return int(r[3:], 16)
+def rl(a): r = q(f"readl {a:#x}"); _require((r.startswith("OK ")), (r)); return int(r[3:], 16)
 # Configuration space through ECAM (q35 MMCONFIG at 0xb0000000, set up by
 # SeaBIOS), never ports 0xcf8/0xcfc, which the guest itself uses.
 ECAM = 0xB0000000 + (slot << 15)
 def cfg_read(off): return rl(ECAM + (off & 0xFFC))
-def cfg_write(off, v): assert q(f"writel {ECAM + (off & 0xFFC):#x} {v:#x}") == "OK"
+def cfg_write(off, v): _require((q(f"writel {ECAM + (off & 0xFFC):#x} {v:#x}") == "OK"), ("scripts/amdvi-preenable-smoke.py: q(f'writel {ECAM + (off & 4092):#x} {v:#x}') == 'OK'"))
 decoy_bme_after_ready = None
 t0 = time.time(); rounds = []; first_bar = None; done_after = 0; violations = 0; unjudged = 0
 try:
@@ -63,10 +78,10 @@ try:
         cfg_write(4, (cfg_read(4) & 0xFFFF) | 0x6)
         en0 = rq(MMIO + 0x18) & 1
         marker = 0x5EED_0000_0000_0000 | len(rounds)
-        assert q(f"writeq {CANARY:#x} {marker:#x}") == "OK"
+        _require((q(f"writeq {CANARY:#x} {marker:#x}") == "OK"), ("scripts/amdvi-preenable-smoke.py: q(f'writeq {CANARY:#x} {marker:#x}') == 'OK'"))
         for off, v in ((0x80, 0x40000), (0x88, CANARY), (0x90, 8)):
-            assert q(f"writeq {bar + off:#x} {v:#x}") == "OK"
-        assert q(f"writeq {bar + 0x98:#x} 0x3") == "OK"
+            _require((q(f"writeq {bar + off:#x} {v:#x}") == "OK"), ("scripts/amdvi-preenable-smoke.py: q(f'writeq {bar + off:#x} {v:#x}') == 'OK'"))
+        _require((q(f"writeq {bar + 0x98:#x} 0x3") == "OK"), ("scripts/amdvi-preenable-smoke.py: q(f'writeq {bar + 152:#x} 0x3') == 'OK'"))
         deadline = time.time() + 5
         while rq(bar + 0x98) & 1 and time.time() < deadline: time.sleep(0.005)
         completed = not (rq(bar + 0x98) & 1)

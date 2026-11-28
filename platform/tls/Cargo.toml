@@ -12,6 +12,10 @@ name = "https_document"
 path = "src/bin/https_document.rs"
 
 [[bin]]
+name = "https_fetch"
+path = "src/bin/https_fetch.rs"
+
+[[bin]]
 name = "https_get"
 path = "src/bin/https_get.rs"
 
@@ -27,18 +31,28 @@ path = "src/bin/https_get_ipv6.rs"
 name = "tls_ipv6_service_probe"
 path = "src/bin/tls_ipv6_service_probe.rs"
 
+# The tree's crates are reached through tree/, symlinks that
+# scripts/stage-native-tls-fixture.py makes (untracked): tree/net ->
+# ../../net, and so for runtime, broker, fs, fsd and release, which net and
+# runtime name by relative path. Cargo does not resolve them, so the crates
+# sit inside this workspace's root and Cargo hashes their paths relative to
+# it (into -C metadata, so into every symbol and the code laid out from
+# them) instead of absolutely: the programs do not depend on where the tree
+# is checked out, as in ssh/.
 [dependencies]
-absd-net = { path = "../net" }
+absd-net = { path = "tree/net" }
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
 ring = { version = "=0.17.14", features = ["less-safe-getrandom-custom-or-rdrand"] }
 getrandom = { version = "=0.2.17", features = ["rdrand"] }
 
 [target.'cfg(target_os = "absd")'.dependencies]
-absd-runtime = { path = "../runtime" }
-absd-broker = { path = "../broker" }
+absd-runtime = { path = "tree/runtime" }
+absd-broker = { path = "tree/broker" }
 
 [patch.crates-io]
 ring = { path = "tree/ring" }
+# absd-net's smoltcp with patches/smoltcp-0.14-absd-isn.patch (scripts/stage-smoltcp.sh).
+smoltcp = { path = "tree/smoltcp" }
 
 [workspace]
 

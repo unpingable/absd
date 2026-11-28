@@ -1,0 +1,2 @@
+SSH SESSION CHILD pid=61 spawn_right=true argv0=/bin/absd-sh fs_mode=accounted spares=[] control=true
+SPAWN OK pid=62 parent=61 program=image

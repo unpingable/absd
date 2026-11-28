@@ -18,7 +18,7 @@ set -eu
 export LC_ALL=C
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 . "$root/scripts/inputs.sh"
-python3 -B "$root/scripts/test-c-kit-confirmation.py"
+python3 -B -I "$root/scripts/test-c-kit-confirmation.py"
 camp=$(dirname "$root")
 kernel=${ABSD_KERNEL_RUN:?set ABSD_KERNEL_RUN to a disposable kernel clone}
 [ -d "$kernel" ] || { echo "run-c-kit: ABSD_KERNEL_RUN $kernel is not a directory" >&2; exit 1; }
@@ -100,14 +100,16 @@ printf '%s\n' '#include <stdio.h>' '#include <errno.h>' 'int main(void){ errno =
 printf '%s\n' '#include <stdio.h>' 'int main(void){ FILE *f = fopen("x", "w"); if (!f) return 1; fputs("a\n", f); return fclose(f) != 0; }' > "$self/fileonly.c"
 for p in perroronly fileonly; do
     "$kit/bin/absd-cc" -o "$self/$p" "$self/$p.c"
-    llvm-nm-18 -u "$self/$p" | grep -q ' w stdout$' ||
+    llvm-nm-18 -u "$self/$p" > "$self/$p.nm" || { cat "$self/$p.nm" >&2; exit 1; }
+    grep -q ' w stdout$' "$self/$p.nm" ||
         { echo "run-c-kit: $p does not carry the weak stdout it is meant to test" >&2; exit 1; }
     python3 -I "$root/scripts/check-c-elf.py" "$self/$p" --map "$self/$p.map" > "$self/$p.check" ||
         { cat "$self/$p.check"; echo "run-c-kit: check-c-elf.py refused $p (weak stdout)" >&2; exit 1; }
 done
 printf '%s\n' 'void g(char *); void f(void) { char b[70000]; g(b); }' > "$self/frame.c"
 "$kit/bin/absd-cc" -c -o "$self/frame.o" "$self/frame.c"
-llvm-objdump-18 -d "$self/frame.o" | grep -Eq 'sub[q]?[[:space:]]+\$0x1000,[[:space:]]*%rsp' ||
+llvm-objdump-18 -d "$self/frame.o" > "$self/frame.dis" || { cat "$self/frame.dis" >&2; exit 1; }
+grep -Eq 'sub[q]?[[:space:]]+\$0x1000,[[:space:]]*%rsp' "$self/frame.dis" ||
     { echo "run-c-kit: absd-cc emitted no stack-clash probe loop" >&2; exit 1; }
 echo "C KIT SELF-CHECKS OK"
 tab=$(printf '\t')
@@ -149,7 +151,8 @@ build_all() {
             gcc_compile "$src" "$dir/$program.o"
             gcc_link "$dir/$program.o" "$dir/$program"
         fi
-        llvm-nm-18 -u "$dir/$program.o" | awk '{print $NF}' | sort > "$dir/$program.demand"
+        llvm-nm-18 -u "$dir/$program.o" > "$dir/$program.nm" || { cat "$dir/$program.nm" >&2; exit 1; }
+        awk '{print $NF}' "$dir/$program.nm" | sort > "$dir/$program.demand"
         python3 -I "$root/scripts/check-c-elf.py" "$dir/$program" --map "$dir/$program.map" ||
             { echo "run-c-kit: $compiler $program refused by the ELF/map check" >&2; exit 1; }
     done
@@ -228,7 +231,7 @@ for file in sshd.elf absd-fsd.elf fixture-import.elf sshtest.elf fsd-probe.elf c
 done
 work_shell=$ckit/shell-work
 rm -rf "$work_shell" "$work_shell.log"; mkdir -p "$work_shell"
-nice -n 10 python3 "$root/scripts/c-kit-matrix.py" --work "$work_shell" --kernel "$kernel" --shell "$root/commands/absd-sh" \
+nice -n 10 python3 -I "$root/scripts/c-kit-matrix.py" --work "$work_shell" --kernel "$kernel" --shell "$root/commands/absd-sh" \
     --qemu "$qemu" --kit "$tests" --absd "$work/clang" --linux "$work/linux" --vectors "$root/c/vectors/startup" \
     > "$work_shell.log" 2>&1 || { grep -v '^  ok ' "$work_shell.log"; echo "run-c-kit: the shell-route matrix failed" >&2; exit 1; }
 grep '^C KIT ' "$work_shell.log"

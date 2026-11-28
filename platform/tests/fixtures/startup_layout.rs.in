@@ -1,0 +1,143 @@
+// Host tests of runtime/src/startup_layout.rs, the pure part of #234's resumable spawn (pending_spawn.rs
+// prepare/construct). scripts/test-startup-layout.py fills the constants from runtime/src/process.rs and lib.rs
+// (as `mod process` and the crate root, the paths startup_layout.rs names).
+#![allow(dead_code)]
+extern crate alloc;
+use absd_broker::{MAX_STARTUP, parse_startup};
+@CONSTANTS@
+#[path = "@STARTUP_LAYOUT@"]
+mod startup_layout;
+use startup_layout::{Captured, Layout, Made, begin_job, copies, layout};
+use process::{COPY_CONSOLE, SPAWN_INVALID, SPAWN_NOT_A_DIRECTORY, SPAWN_TOO_LARGE, STDIO_INHERIT};
+
+const LIVE_TERMINAL: u64 = 0x7001;
+const LIVE_DIAGNOSTICS: u64 = 0x7002;
+fn args() -> Vec<Vec<u8>> { vec![b"-c".to_vec(), b"echo hi".to_vec()] }
+fn env() -> Vec<Vec<u8>> { vec![b"HOME=/home/operator".to_vec()] }
+fn captured<'a>(a: &'a [Vec<u8>], e: &'a [Vec<u8>], nets: usize, escrow: bool) -> Captured<'a> {
+    Captured { stdio: [STDIO_INHERIT, 1, 1], live_terminal: LIVE_TERMINAL, live_diagnostics: LIVE_DIAGNOSTICS,
+        control: true, foreground: true, terminal_intent: false, nets, escrow, args: a, env: e, cwd: b"/home/operator", path: b"/bin/sh",
+        stdio_verdict: Ok(()), cwd_verdict: Ok(()) }
+}
+const NETS: [(u64, u64); 2] = [(0x8001, 0x8002), (0x8003, 0x8004)];
+fn made<'a>(nets: &'a [(u64, u64)], escrow: bool) -> Made<'a> {
+    Made { startup_reader: 0x100, child_ends: [0x101, 0x102, 0x103], control: Some((0x201, 0x202)),
+        foreground: Some((0x301, 0x302)), terminal_intent: None, nets, escrow }
+}
+/// The handle the child finds at the record's role `index`, with the copy's rights.
+fn at(copies: &[[u64; 3]], index: Option<usize>) -> [u64; 3] { copies[index.expect("role absent from the record")] }
+
+/// (a) prepare captures the live handles once; construct copies exactly those, at the positions the encoded
+/// record names, even after the process's live handles change.
+#[test]
+fn construct_uses_the_captured_handles_at_the_encoded_roles_after_the_live_handles_change() {
+    let (a, e) = (args(), env());
+    for nets in [0usize, 1, 2] {
+        let layout = layout(&captured(&a, &e, nets, false)).unwrap();
+        // The live handles move after prepare (a terminal reattached, diagnostics replaced): construct is given
+        // none of them, only the layout and what it made.
+        let live_now = (0x9901u64, 0x9902u64);
+        let copies = copies(&layout, &made(&NETS[..nets], false)).unwrap();
+        assert_eq!(layout.vector, copies.len());
+        assert_eq!((layout.inherited_terminal, layout.diagnostics), (LIVE_TERMINAL, LIVE_DIAGNOSTICS));
+        assert!(!copies.iter().any(|c| c[0] == live_now.0 || c[0] == live_now.1));
+        let startup = parse_startup(&layout.record, layout.vector).unwrap();
+        assert_eq!(at(&copies, startup.stdin), [0x101, RIGHT_READ, 0]);
+        assert_eq!(at(&copies, startup.stdout), [0x102, RIGHT_WRITE, 0]);
+        assert_eq!(at(&copies, startup.stderr), [0x103, RIGHT_WRITE, 0]);
+        assert_eq!(at(&copies, startup.session_events), [0x201, RIGHT_READ, 0]);
+        assert_eq!(at(&copies, startup.session_requests), [0x202, RIGHT_WRITE, 0]);
+        assert_eq!(at(&copies, startup.foreground_events), [0x301, RIGHT_READ, 0]);
+        assert_eq!(at(&copies, startup.foreground_requests), [0x302, RIGHT_WRITE, 0]);
+        assert_eq!(at(&copies, startup.terminal), [LIVE_TERMINAL, RIGHT_READ, 0]);
+        assert_eq!(at(&copies, startup.diagnostics), [LIVE_DIAGNOSTICS, RIGHT_READ, 0]);
+        assert_eq!(startup.net_count, nets);
+        for (n, &(requests, replies)) in NETS[..nets].iter().enumerate() {
+            assert_eq!(at(&copies, Some(startup.nets[n].requests)), [requests, RIGHT_WRITE, 0]);
+            assert_eq!(at(&copies, Some(startup.nets[n].replies)), [replies, RIGHT_READ, 0]);
+        }
+        assert_eq!(copies.last().unwrap(), &[0x102, RIGHT_WRITE, COPY_CONSOLE]);
+    }
+}
+
+/// A materialized terminal intent's handle wins over the captured inherited one; no terminal and no
+/// inherited stream means no terminal copy and no terminal role.
+#[test]
+fn a_terminal_intent_is_copied_and_no_terminal_means_no_role() {
+    let (a, e) = (args(), env());
+    let mut c = captured(&a, &e, 0, false);
+    c.terminal_intent = true;
+    let layout_with = layout(&c).unwrap();
+    let mut m = made(&[], false);
+    m.terminal_intent = Some(0x4444);
+    let copies_with = copies(&layout_with, &m).unwrap();
+    assert_eq!(at(&copies_with, parse_startup(&layout_with.record, layout_with.vector).unwrap().terminal), [0x4444, RIGHT_READ, 0]);
+    let mut c = captured(&a, &e, 0, false);
+    c.stdio = [1, 1, 1];
+    let layout_without = layout(&c).unwrap();
+    assert_eq!(layout_without.inherited_terminal, 0);
+    let copies_without = copies(&layout_without, &made(&[], false)).unwrap();
+    assert_eq!(parse_startup(&layout_without.record, layout_without.vector).unwrap().terminal, None);
+    assert_eq!(copies_without.len() + 1, copies_with.len());
+}
+
+/// An escrow child's vector reserves its two FSD positions (construct inserts them before the console).
+#[test]
+fn an_escrow_vector_counts_its_two_reserved_positions() {
+    let (a, e) = (args(), env());
+    let layout = layout(&captured(&a, &e, 1, true)).unwrap();
+    let copies = copies(&layout, &made(&NETS[..1], true)).unwrap();
+    assert_eq!(layout.vector, copies.len() + 2);
+    // A mismatched made set is a defect, refused, never attached.
+    assert_eq!(startup_layout::copies(&layout, &made(&NETS[..2], true)).err(), Some(SPAWN_INVALID));
+}
+
+/// (b) Every request-decided refusal happens at the layout, before the job (and so any create, pipe or FSD
+/// step its Construction would make) exists. The recording mock stands for everything the job does.
+#[test]
+fn over_limit_or_malformed_requests_are_refused_before_any_create_pipe_or_fsd_step() {
+    let huge = vec![vec![b'x'; MAX_STARTUP]];
+    let many: Vec<Vec<u8>> = (0..10_000).map(|n| format!("a{n}").into_bytes()).collect();
+    let nul = vec![b"a\0b".to_vec()];
+    let e = env();
+    let bad_env = vec![b"NOEQUALS".to_vec()];
+    let a = args();
+    let cases: [(&str, &[Vec<u8>], &[Vec<u8>], i64); 4] = [
+        ("argument too large", &huge, &e, SPAWN_TOO_LARGE),
+        ("too many arguments", &many, &e, SPAWN_TOO_LARGE),
+        ("NUL in an argument", &nul, &e, SPAWN_INVALID),
+        ("malformed environment entry", &a, &bad_env, SPAWN_INVALID),
+    ];
+    for (name, args, env, code) in cases {
+        let mut effects: Vec<&str> = Vec::new();
+        let result = begin_job(&captured(args, env, 1, true), |_layout: Layout| { effects.push("job: create, pipes, FSD"); });
+        assert_eq!(result.err(), Some(code), "{name}");
+        assert!(effects.is_empty(), "{name}: the job ran before the refusal");
+    }
+    let mut effects: Vec<&str> = Vec::new();
+    let layout = begin_job(&captured(&a, &e, 1, true), |layout: Layout| { effects.push("job: create, pipes, FSD"); layout }).unwrap();
+    assert_eq!(effects, ["job: create, pipes, FSD"]);
+    assert!(parse_startup(&layout.record, layout.vector).is_ok());
+}
+
+/// (merge74 audit #3) The synchronous spawn's stream and cwd verdicts, shared with the resumable prepare:
+/// an unavailable parent output or an invalid explicit cwd is refused before the record, the job or any
+/// create, pipe or FSD step, with its own code.
+#[test]
+fn shared_stdio_and_cwd_refusals_end_begin_before_the_job() {
+    let (a, e) = (args(), env());
+    for (name, stdio, cwd) in [
+        ("parent output unavailable", Err(SPAWN_INVALID), Ok(())),
+        ("explicit cwd is a regular file", Ok(()), Err(SPAWN_NOT_A_DIRECTORY)),
+        ("explicit cwd is missing", Ok(()), Err(-2)),
+        ("both", Err(SPAWN_INVALID), Err(-2)),
+    ] {
+        let mut c = captured(&a, &e, 1, false);
+        c.stdio_verdict = stdio;
+        c.cwd_verdict = cwd;
+        let mut effects: Vec<&str> = Vec::new();
+        let result = begin_job(&c, |_layout: Layout| { effects.push("job: create, pipes, FSD"); });
+        assert_eq!(result.err(), Some(stdio.err().or(cwd.err()).unwrap()), "{name}");
+        assert!(effects.is_empty(), "{name}: the job ran before the refusal");
+    }
+}

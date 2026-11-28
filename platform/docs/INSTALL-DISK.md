@@ -1,4 +1,4 @@
-# Installing ABSD onto a GPT disk (coordination record #123, step 5)
+# Installing ABSD onto a GPT disk (absd-coord #123, step 5)
 
 For the software-only ABSD writer that reuses this layout and ESP builder,
 see [Native installer](NATIVE-INSTALLER.md).
@@ -135,7 +135,11 @@ INSTALL.JSON           the GUIDs, type, serial, kernel digest and kernel line
 
 `--boot-options` defaults to `durable=0 net fsd served`. That is the
 served boot the operator ISO's GRUB entry uses (media/vm-operator.toml),
-with its disk selection replaced by the installer's own. The kernel to
+with its disk selection replaced by the installer's own, and without the
+operator ISO's `acpi-poweroff`: on hardware that word would also arm the
+fixed power button (kernel docs/POWER-BUTTON.md), whose physical behaviour
+is unproven, so an installed disk halts at an orderly shutdown and stays
+powered unless `acpi-poweroff` is passed explicitly. The kernel to
 pass is that ISO's `/boot/absd-kernel`: the served kernel, which embeds
 the file server and sshd. Pass its `MANIFEST` with `--manifest`, and its
 digest with `--kernel-sha256` to pin it. The installer sets the disk
@@ -457,7 +461,7 @@ checks. The same code path would serve a device:
 * **After writing:** flush (`fsync`, `BLKFLSBUF`), then ask the host kernel
   to reread the partition table (`BLKRRPART`).
 * **On the target:** IOMMU containment on the target platform before any
-  writable boot of a physical disk (coordination record #111), and the machine's
+  writable boot of a physical disk (absd-coord #111), and the machine's
   firmware and Secure Boot posture, recorded by the operator. GRUB here is
   unsigned.
 

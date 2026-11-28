@@ -3,16 +3,23 @@ ABSD kernel and init	kernel repository, pinned commit	first-party	included			MIS
 GNU Unifont	15.1.01	host-package	included	OFL-1.1	OFL-1.1	unifont-15.1.01.NOTICE,OFL-1.1.txt	image	Unifont 15.1.01 font/precompiled/unifont-15.1.01.pcf.gz, converted by grub-mkfont 2.12-1ubuntu7.3; unicode.pf2 2411806 bytes, SHA256 662eb86fc1ea89635e4bba8413590b79eb714ade5a2b5a5aa3dc5cf5f53a4463
 GRUB	host package grub-common	host-package	included	GPL-3.0-or-later	GPL-3.0-or-later	copyright,GPL-3	image	boot images, modules and locale catalogues copied by grub-mkrescue
 Intel e1000 shared code (kernel I219 driver)	FreeBSD 833d39bd2e38421a14ea489a956261a0fa993fbc	kernel-adapted	included	BSD-3-Clause	BSD-3-Clause	i219-intel-BSD-3-Clause.NOTICE	image	absd-kernel 101c61d82534b8c25b7295eb5a2fcd0e72cc5b3a src/i219.rs, adapted from e1000_ich8lan.c, e1000_phy.c and if_em.c; header lines 1-33 copied verbatim
-LLVM compiler-rt builtins	clang 18 (host package libclang-rt-18-dev)	host-package	compiler-input	Apache-2.0 WITH LLVM-exception	Apache-2.0 WITH LLVM-exception	llvm-project.LICENSE	image	libclang_rt.builtins-x86_64.a from clang -print-resource-dir, last on the c/bin/absd-cc link line; the retained RC2-source link maps select no member of it in any of the 12 ports
-absd-broker	0.1.0	first-party	linked		n/a		commands,ports,sshd	broker
-absd-fs	0.1.0	first-party	linked		n/a		commands,ports,sshd	fs
-absd-fsd	0.1.0	first-party	linked		n/a		commands,ports,sshd	fsd
+LLVM compiler-rt builtins	clang 18 (host package libclang-rt-18-dev)	host-package	compiler-input	Apache-2.0 WITH LLVM-exception	Apache-2.0 WITH LLVM-exception	llvm-project.LICENSE	image	libclang_rt.builtins-x86_64.a from clang -print-resource-dir, last on the c/bin/absd-cc link line; the canonical current-port relinks select no member of it in any of the userland/PORTS.tsv ports
+absd-broker	0.1.0	first-party	linked		n/a		commands,ports,sftp,sshd	broker
+absd-enroll	0.1.0	first-party	linked		n/a		sshd	ssh/enroll
+absd-fs	0.1.0	first-party	linked		n/a		commands,ports,sftp,sshd	fs
+absd-fsd	0.1.0	first-party	linked		n/a		commands,ports,sftp,sshd	fsd
 absd-net	0.1.0	first-party	linked		n/a		sshd	net
-absd-release	0.1.0	first-party	linked		n/a		commands,ports,sshd	release
-absd-runtime	0.1.0	first-party	linked		n/a		commands,ports,sshd	runtime
+absd-netstack	0.1.0	first-party	not-built		n/a			netstack
+absd-release	0.1.0	first-party	linked		n/a		commands,ports,sftp,sshd	release
+absd-runtime	0.1.0	first-party	linked		n/a		commands,ports,sftp,sshd	runtime
+absd-sftp	0.1.0	first-party	linked		n/a		sftp	sftp
+absd-sh	0.1.0	first-party	not-built		n/a			sh
 absd-sqlite	0.1.0	first-party	not-built		n/a			sqlite
+absd-ssh-keys	0.1.0	first-party	linked		n/a		sshd	ssh/keys
 absd-sshd	0.1.0	first-party	linked		n/a		sshd	ssh
 absd-std-probe	0.1.0	first-party	linked		n/a		commands	.
+absd-terminal	0.1.0	first-party	linked		n/a		sshd	ssh/terminal
+absd-utils	0.1.0	first-party	linked		n/a		commands	target/absd-utils-source
 addr2line	0.25.1	registry	not-built		n/a			1b5d307320b3181d6d7954e663bd7c774a838b8220fe0593c86d9fb09f498b4b
 adler2	2.0.1	registry	not-built		n/a			320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa
 aead	0.6.1	registry	not-built		n/a			1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99
@@ -39,7 +46,7 @@ base64ct	1.8.3	registry	not-built		n/a			2af50177e190e07a26ab74f8b1efbfe2ef87da2
 bigdecimal	0.4.10	registry	linked	MIT/Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	ports	4d6867f1565b3aad85681f1015055b087fcfd840d6aeee6eee7f2da317603695
 bitflags	1.3.2	registry	linked	MIT/Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a
 bitflags	2.13.1	registry	not-built		n/a			b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da
-block-buffer	0.10.4	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,ports,sshd	3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71
+block-buffer	0.10.4	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,ports,sftp,sshd	3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71
 block-buffer	0.12.1	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa
 bstr	1.13.0	registry	linked	MIT OR Apache-2.0	MIT	COPYING,LICENSE-APACHE,LICENSE-MIT	ports	1f7dc094d718f2e1c1559ad110e27eeaae14a5465d3d56dd6dbd793079fbd530
 bstr	1.13.1	registry	linked	MIT OR Apache-2.0	MIT	COPYING,LICENSE-APACHE,LICENSE-MIT	ports	6bb31b46c14244e20ee9984b11bf5c992b91fb6939fea616e3512c8baecdbe5f
@@ -48,7 +55,7 @@ byteorder	1.5.0	registry	linked	Unlicense OR MIT	MIT	COPYING,LICENSE-MIT,UNLICEN
 cc	1.2.67	registry	not-built		n/a			e17dd265a7d0f31ef544e1b20e03add05d3b45b491b633b10d67145d2acc1a38
 cc	1.4.4	registry	not-built		n/a			0ad534f4357a5264cce5019c989cf66a4f0dc4e0d1b1d15f8aacec0ff7360273
 cc	1.4.5	registry	build-only		n/a		std	005ec2760ca554fae18df7a11195552ec576cd665632a881bc011d5bb2fd4d80
-cfg-if	1.0.4	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,ports,std	9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801
+cfg-if	1.0.4	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,ports,sftp,std	9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801
 cfg-if	1.0.5	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600
 cfg_aliases	0.2.2	registry	not-built		n/a			f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527
 chacha20	0.10.2	registry	not-built		n/a			65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06
@@ -73,13 +80,13 @@ const-oid	0.10.2	registry	linked	Apache-2.0 OR MIT	MIT	LICENSE-APACHE,LICENSE-MI
 core	0.0.0	toolchain	linked	MIT OR Apache-2.0	MIT	(toolchain notice set)	std	rust-src 1.95.0 with patches/rust-1.95.0-absd-std.patch
 core-foundation-sys	0.8.7	registry	not-built		n/a			773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b
 cpubits	0.1.1	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae
-cpufeatures	0.2.17	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,ports,sshd	59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280
+cpufeatures	0.2.17	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,ports,sftp,sshd	59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280
 cpufeatures	0.3.1	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566
 crc32fast	1.5.1	registry	not-built		n/a			8498c871161e1742aaa9d52551b2d6ebdd4c3d45a3be423e3728f33b955be550
 crossbeam-deque	0.8.7	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	ports	5181e0de7b61eb03a81e347d6dd8797bae9da5146707b51077e2d71a54ec0ceb
 crossbeam-epoch	0.9.20	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	ports	2d6914041f254d6e9176c01941b21115dcfb7089e55135a35411081bd106ef3f
 crossbeam-utils	0.8.22	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	ports	61803da095bee82a81bb1a452ecc25d3b2f1416d1897eb86430c6159ef717c17
-crypto-common	0.1.7	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,ports,sshd	78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a
+crypto-common	0.1.7	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,ports,sftp,sshd	78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a
 crypto-common	0.2.2	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453
 ctr	0.10.1	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21
 ctutils	0.4.2	registry	linked	Apache-2.0 OR MIT	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	7d5515a3834141de9eafb9717ad39eea8247b5674e6066c404e8c4b365d2a29e
@@ -92,7 +99,7 @@ defmt	1.1.1	registry	not-built		n/a			e2953bfe4f93bbd20cc71198842756f77d161884c9
 defmt-macros	1.1.1	registry	not-built		n/a			bad9c72e7ca2137e0dc3813245a0d282fd6daad32fd800af018306a9169b5fe8
 defmt-parser	1.0.0	registry	not-built		n/a			10d60334b3b2e7c9d91ef8150abfb6fa4c1c39ebbcf4a81c2e346aad939fee3e
 des	0.9.0	registry	not-built		n/a			916a94e407b54f9034d71dd748234cd1e516ced6284009906ae246f177eafe5a
-digest	0.10.7	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,ports,sshd	9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292
+digest	0.10.7	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,ports,sftp,sshd	9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292
 digest	0.11.3	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2
 displaydoc	0.2.7	registry	build-only		n/a		ports	c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8
 divan-macros	0.1.17	registry	not-built		n/a			8dc51d98e636f5e3b0759a39257458b22619cac7e96d932da6eeb052891bb67c
@@ -117,9 +124,10 @@ foldhash	0.2.0	registry	not-built		n/a			77ce24cb58228fbb8aa041425bb1050850ac191
 futures-core	0.3.34	registry	not-built		n/a			92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e
 futures-task	0.3.34	registry	not-built		n/a			cd417de3d1d015fc3bfd2b1ea46dfc7bab72ef86f1cc7cc9c78e728b34a6d1fd
 futures-util	0.3.34	registry	not-built		n/a			0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc
-generic-array	0.14.7	registry	linked	MIT	MIT	LICENSE	commands,ports,sshd	85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a
-getrandom	0.2.17	registry	not-built		n/a			ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0
+generic-array	0.14.7	registry	linked	MIT	MIT	LICENSE	commands,ports,sftp,sshd	85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a
+getrandom	0.2.17	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands	ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0
 getrandom	0.4.3	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099
+getrandom RDRAND mechanism (runtime source reuse)	0.4.3	adapted	compiler-input	MIT OR Apache-2.0	MIT	LICENSE-MIT,LICENSE-APACHE	image	vendor/getrandom-rdrand and runtime/src/random.rs; getrandom 0.4.3 archive SHA256 300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099; module paths and cfg syntax adapted, algorithm preserved; compiled into runtime, not a per-ELF membership claim
 ghash	0.6.0	registry	not-built		n/a			2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5
 gimli	0.32.3	registry	not-built		n/a			e629b9b98ef3dd8afe6ca2bd0f89306cec16d43d907889945bc5d6687f2f13c7
 glob	0.3.3	vendored	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands	vendor/shell-glob
@@ -166,6 +174,7 @@ kem	0.3.0	registry	linked	Apache-2.0 OR MIT	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	
 lexopt	0.3.2	registry	linked	MIT	MIT	LICENSE	ports	803ec87c9cfb29b9d2633f20cba1f488db3fd53f2158b1024cbefb47ba05d413
 libc	0.2.186	registry	not-built		n/a			68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66
 libc	0.2.189	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	std	3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2
+libc	0.2.190	registry	not-built		n/a			ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78
 libm	0.2.16	registry	linked	MIT	MIT	LICENSE.txt	ports	b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981
 libsqlite3-sys	0.34.0	registry	not-built		n/a			91632f3b4fb6bd1d72aa3d78f41ffecfcf2b1a6648d8c241dbe7dbfaf4875e15
 linux-raw-sys	0.12.1	registry	not-built		n/a			32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53
@@ -192,8 +201,9 @@ panic_abort	0.0.0	toolchain	linked	MIT OR Apache-2.0	MIT	(toolchain notice set)	
 panic_unwind	0.0.0	toolchain	not-built		n/a			rust-src 1.95.0 with patches/rust-1.95.0-absd-std.patch
 pcre2	0.2.11	registry	not-built		n/a			9e970b0fcce0c7ee6ef662744ff711f21ccd6f11b7cf03cd187a80e89797fc67
 pcre2-sys	0.2.10	registry	not-built		n/a			18b9073c1a2549bd409bf4a32c94d903bb1a09bf845bc306ae148897fa0760a4
+pdpmake-make	snapshot.02f03e29	upstream-tarball	linked	LicenseRef-pdpmake-public-domain-dedication	LicenseRef-pdpmake-public-domain-dedication	LICENSE	userland-ports	https://codeload.github.com/rmyorston/pdpmake/tar.gz/refs/heads/master sha256:037c0bdd2183d3a0009b3b421a98b9ec43cbc7dedeaaefeded646d1ed26d72d7 cports/pdpmake
 pem-rfc7468	1.0.0	registry	not-built		n/a			a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9
-picolibc	1.8.12	upstream-tarball	linked	(Apache-2.0 OR BSL-1.0) AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND LicenseRef-picolibc-FreeBSD-1 AND LicenseRef-picolibc-Other-1 AND LicenseRef-picolibc-Other-15 AND LicenseRef-picolibc-Other-16 AND LicenseRef-picolibc-Other-4 AND LicenseRef-picolibc-Other-5 AND LicenseRef-picolibc-UCB-1 AND LicenseRef-picolibc-UCB-2 AND SunPro	(Apache-2.0 OR BSL-1.0) AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND LicenseRef-picolibc-FreeBSD-1 AND LicenseRef-picolibc-Other-1 AND LicenseRef-picolibc-Other-15 AND LicenseRef-picolibc-Other-16 AND LicenseRef-picolibc-Other-4 AND LicenseRef-picolibc-Other-5 AND LicenseRef-picolibc-UCB-1 AND LicenseRef-picolibc-UCB-2 AND SunPro	COPYING.picolibc	image	c/picolibc/PIN picolibc-1.8.12.tar.xz sha256:64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa (libc.a sha256:7924073af8c975a4d623917070cbe098276632f0e332accfd82e11cdb7975f20); libc.a members linked into all 12 userland/PORTS.tsv ports by c/bin/absd-cc
+picolibc	1.8.12	upstream-tarball	linked	(Apache-2.0 OR BSL-1.0) AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND LicenseRef-picolibc-FreeBSD-1 AND LicenseRef-picolibc-Other-1 AND LicenseRef-picolibc-Other-15 AND LicenseRef-picolibc-Other-16 AND LicenseRef-picolibc-Other-22 AND LicenseRef-picolibc-Other-3 AND LicenseRef-picolibc-Other-4 AND LicenseRef-picolibc-Other-5 AND LicenseRef-picolibc-UCB-1 AND LicenseRef-picolibc-UCB-2 AND SunPro	(Apache-2.0 OR BSL-1.0) AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND LicenseRef-picolibc-FreeBSD-1 AND LicenseRef-picolibc-Other-1 AND LicenseRef-picolibc-Other-15 AND LicenseRef-picolibc-Other-16 AND LicenseRef-picolibc-Other-22 AND LicenseRef-picolibc-Other-3 AND LicenseRef-picolibc-Other-4 AND LicenseRef-picolibc-Other-5 AND LicenseRef-picolibc-UCB-1 AND LicenseRef-picolibc-UCB-2 AND SunPro	COPYING.picolibc	image	c/picolibc/PIN picolibc-1.8.12.tar.xz sha256:64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa (libc.a sha256:7924073af8c975a4d623917070cbe098276632f0e332accfd82e11cdb7975f20); libc.a members linked into the userland/PORTS.tsv ports by c/bin/absd-cc
 pin-project-lite	0.2.17	registry	not-built		n/a			a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd
 pkg-config	0.3.33	registry	not-built		n/a			19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e
 pkg-config	0.3.34	registry	not-built		n/a			f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548
@@ -229,11 +239,17 @@ rustix	1.1.4	registry	not-built		n/a			b6fe4565b9518b83ef4f91bb47ce29620ca828bd3
 rustversion	1.0.23	registry	not-built		n/a			cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f
 ryu-js	0.2.2	registry	not-built		n/a			6518fc26bced4d53678a22d6e423e9d8716377def84545fe328236e3af070e7f
 same-file	1.0.6	registry	linked	Unlicense/MIT	MIT	COPYING,LICENSE-MIT,UNLICENSE	ports	93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502
+sbase-cksum	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 cksum.c
 sbase-cmp	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 cmp.c
+sbase-comm	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 comm.c
 sbase-dirname	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 dirname.c
 sbase-ed	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 ed.c
+sbase-env	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 env.c
+sbase-expand	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 expand.c
+sbase-expr	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 expr.c
 sbase-find	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 find.c
 sbase-grep	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 grep.c
+sbase-join	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 join.c
 sbase-od	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 od.c
 sbase-paste	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 paste.c
 sbase-printf	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 printf.c
@@ -241,10 +257,15 @@ sbase-rmdir	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	htt
 sbase-sed	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 sed.c
 sbase-sleep	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 sleep.c
 sbase-sort	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 sort.c
+sbase-split	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 split.c
+sbase-sponge	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 sponge.c
+sbase-strings	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 strings.c
 sbase-tar	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 tar.c
 sbase-tee	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 tee.c
 sbase-test	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 test.c
 sbase-tr	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 tr.c
+sbase-unexpand	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 unexpand.c
+sbase-xargs	0.1	upstream-tarball	linked	MIT	MIT	sbase.LICENSE	userland-ports	https://dl.suckless.org/sbase/sbase-0.1.tar.gz sha256:86f6bb67bcc7df3ba7a3f11da72eaeb2cf58c23e9a35a7dbcd316395d934c634 xargs.c
 self_cell	1.3.0	registry	linked	Apache-2.0 OR GPL-2.0-only	Apache-2.0	LICENSE-APACHE,LICENSE-GPLv2	ports	2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813
 semver	1.0.28	registry	build-only		n/a		sshd	8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd
 serde	1.0.228	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	ports	9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e
@@ -256,7 +277,7 @@ serde_derive	1.0.229	registry	not-built		n/a			e7a5d71263a5a7d47b41f6b3f06ba276f
 serde_jcs	0.2.0	registry	not-built		n/a			d3a60f3fda61525e439ef6d67422118f11e986566997d9021c56867ad814a0aa
 serde_json	1.0.150	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	ports	e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9
 serde_json	1.0.151	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands	c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14
-sha2	0.10.9	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,ports,sshd	a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283
+sha2	0.10.9	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,ports,sftp,sshd	a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283
 sha2	0.11.0	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4
 sha3	0.11.0	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	be176f1a57ce4e3d31c1a166222d9768de5954f811601fb7ca06fc8203905ce1
 shlex	2.0.1	registry	build-only		n/a		std	f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba
@@ -264,7 +285,7 @@ signature	3.0.0	registry	linked	Apache-2.0 OR MIT	MIT	LICENSE-APACHE,LICENSE-MIT
 simd-adler32	0.3.10	registry	not-built		n/a			3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea
 slab	0.4.12	registry	not-built		n/a			0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5
 smallvec	1.15.2	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	ports	8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90
-smoltcp	0.14.0	registry	linked	0BSD	0BSD	LICENSE-0BSD.txt	sshd	b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f
+smoltcp	0.14.0	registry	linked	0BSD	0BSD	LICENSE-0BSD.txt	sshd	
 snafu	0.9.2	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	e45cb604038abb7b926b679887b3226d8d0f23874b66623625a0454be425a4b7
 snafu-derive	0.9.2	registry	build-only		n/a		sshd	287f59010008f0d7cf5e3b03196d666c1acc46c8d3e9cf34c28a1a7157601e72
 ssh-cipher	0.3.0	registry	not-built		n/a			d801accda99469cde6d73da741422610fdf6508a72d9a69d1b55cb241c720597
@@ -300,8 +321,9 @@ toml_edit	0.25.13+spec-1.1.0	registry	not-built		n/a			6975367e4d2ef766d86af01ff
 toml_parser	1.1.3+spec-1.1.0	registry	not-built		n/a			1d38ac1cf9b95face32296c0a3ede1fdc270627c9d9c02a7274dd6d960dc4d56
 toybox-diff	0.8.15	upstream-tarball	linked	0BSD	0BSD	LICENSE	userland-ports	https://landley.net/toybox/downloads/toybox-0.8.15.tar.gz sha256:44e2bab43dfe2c171743297631ce558c6d9ed38b87a66fd751cef617574b375e toys/pending/diff.c
 toybox-hexdump	0.8.15	upstream-tarball	linked	0BSD	0BSD	LICENSE	userland-ports	https://landley.net/toybox/downloads/toybox-0.8.15.tar.gz sha256:44e2bab43dfe2c171743297631ce558c6d9ed38b87a66fd751cef617574b375e toys/pending/hexdump.c
+toybox-patch	0.8.15	upstream-tarball	linked	0BSD	0BSD	LICENSE	userland-ports	https://landley.net/toybox/downloads/toybox-0.8.15.tar.gz sha256:44e2bab43dfe2c171743297631ce558c6d9ed38b87a66fd751cef617574b375e toys/posix/patch.c
 type-map	0.5.1	registry	linked	MIT/Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	ports	cb30dbbd9036155e74adad6812e9898d03ec374946234fbcebd5dfc7b9187b90
-typenum	1.20.1	registry	linked	MIT OR Apache-2.0	MIT	LICENSE,LICENSE-APACHE,LICENSE-MIT	commands,ports,sshd	b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20
+typenum	1.20.1	registry	linked	MIT OR Apache-2.0	MIT	LICENSE,LICENSE-APACHE,LICENSE-MIT	commands,ports,sftp,sshd	b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20
 unic-langid	0.9.6	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	ports	a28ba52c9b05311f4f6e62d5d9d46f094bd6e84cb8df7b3ef952748d752a7d05
 unic-langid-impl	0.9.6	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	ports	dce1bf08044d4b7a94028c93786f8566047edc11110595914de93362559bc658
 unicode-ident	1.0.24	registry	build-only		n/a		ports	e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75
@@ -323,7 +345,7 @@ uu_uniq	0.12.0	registry	linked	MIT	MIT	LICENSE	ports
 uucore	0.12.0	registry	linked	MIT	MIT	LICENSE	ports	f24a5910ebbf2c0baf486a9125705f8e026a8f7741a3ea8cf5eca3c9257c9bdf
 uucore_procs	0.12.0	registry	build-only		n/a		ports	50aa1f3bba55168888ae6f1f2714ce58897d8020d742d21f474f01e86468fedd
 vcpkg	0.2.15	registry	not-built		n/a			accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426
-version_check	0.9.5	registry	build-only		n/a		commands,ports,sshd	0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a
+version_check	0.9.5	registry	build-only		n/a		commands,ports,sftp,sshd	0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a
 virtue	0.0.17	registry	build-only		n/a		sshd	7302ac74a033bf17b6e609ceec0f891ca9200d502d31f02dc7908d3d98767c9d
 vsimd	0.8.0	registry	linked	MIT	MIT	MISSING	ports	5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64
 walkdir	2.5.0	registry	linked	Unlicense/MIT	MIT	COPYING,LICENSE-MIT,UNLICENSE	ports	29790946404f91d9c5d06f9874efddea1dc06c5efe94541a7d6863108e3a5e4b

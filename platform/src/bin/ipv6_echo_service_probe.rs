@@ -31,6 +31,9 @@ impl Link for ObservedLink {
     fn mac(&self) -> [u8; 6] {
         self.inner.mac()
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        self.inner.fill_entropy(bytes)
+    }
     fn send(&mut self, frame: &[u8]) -> Result<(), i64> {
         if frame.len() < 55 || frame[12..14] != [0x86, 0xdd] || frame[20] != 58 || frame[54] != 128
         {

@@ -1,5 +1,6 @@
 //! Fixed, transient readiness wait for the supported wait_readable call.
 use crate::handle::{HandleError, HandleTable, Object, RIGHT_READ};
+use crate::keyboard::KeyboardReady;
 use crate::object::PipeTable;
 use crate::process::{Process, ProcessState, WaitKind};
 use crate::syscall::{ERROR_BAD_HANDLE, ERROR_INVALID, ERROR_RIGHTS};
@@ -15,13 +16,26 @@ pub struct ReadWait {
 }
 
 impl ReadWait {
-    /// Whether this indefinite wait can receive external Console input.
-    pub fn has_readable_console(&self, handles: &HandleTable) -> bool {
-        self.handles[..self.count].iter().any(|&value| {
-            handles.lookup(value).is_ok_and(|handle| {
-                handle.object == Object::Console && handle.require(RIGHT_READ).is_ok()
+    /// Indefinite hardware-input liveness used by the production idle/finish
+    /// decision. A snapshot is valid only under the same BKL as this lookup.
+    pub fn has_live_input(
+        &self,
+        handles: &HandleTable,
+        caller_pid: u64,
+        keyboard: &KeyboardReady,
+    ) -> bool {
+        !self.poll_only
+            && self.deadline.is_none()
+            && self.handles[..self.count].iter().any(|&value| {
+                handles.lookup(value).is_ok_and(|handle| {
+                    handle.require(RIGHT_READ).is_ok()
+                        && match handle.object {
+                            Object::Console => true,
+                            Object::KeyboardRead(lease) => keyboard.valid(caller_pid, lease),
+                            _ => false,
+                        }
+                })
             })
-        })
     }
 
     /// Caller holds kernel serialization from readiness check through this
@@ -33,12 +47,19 @@ impl ReadWait {
         process: &mut Process,
         pipes: &PipeTable,
         console_ready: bool,
+        keyboard: &KeyboardReady,
     ) -> Result<Option<u64>, i64> {
         assert_eq!(process.state, ProcessState::Running);
         let result = if cfg!(absd_mutant_wait_skip_recheck) {
             None
         } else {
-            self.poll(&process.handles, pipes, console_ready)?
+            self.poll(
+                &process.handles,
+                pipes,
+                console_ready,
+                process.pid,
+                keyboard,
+            )?
         };
         if result.is_none() {
             process.clear_wait();
@@ -78,6 +99,8 @@ impl ReadWait {
         handles: &HandleTable,
         pipes: &PipeTable,
         console_ready: bool,
+        caller_pid: u64,
+        keyboard: &KeyboardReady,
     ) -> Result<Option<u64>, i64> {
         let mut mask = 0;
         for (index, &value) in self.handles[..self.count].iter().enumerate() {
@@ -92,6 +115,12 @@ impl ReadWait {
                     status.available > 0 || (!cfg!(absd_mutant_wait_no_eof) && status.writers == 0)
                 }
                 Object::Console => console_ready,
+                Object::KeyboardRead(lease) => {
+                    if !keyboard.valid(caller_pid, lease) {
+                        return Err(ERROR_BAD_HANDLE);
+                    }
+                    keyboard.queued != 0
+                }
                 _ => return Err(ERROR_BAD_HANDLE),
             };
             if ready {
@@ -105,12 +134,23 @@ impl ReadWait {
 
 /// Check a registered process without publishing it. The native caller stores
 /// the returned result, clears the wait and uses its normal runnable gate.
-pub fn completion(process: &Process, pipes: &PipeTable, console_ready: bool) -> Option<i64> {
+pub fn completion(
+    process: &Process,
+    pipes: &PipeTable,
+    console_ready: bool,
+    keyboard: &KeyboardReady,
+) -> Option<i64> {
     if !process.can_wake() || process.wait_kind != WaitKind::Readable {
         return None;
     }
     let wait = process.wait_readable?;
-    match wait.poll(&process.handles, pipes, console_ready) {
+    match wait.poll(
+        &process.handles,
+        pipes,
+        console_ready,
+        process.pid,
+        keyboard,
+    ) {
         Ok(mask) => mask.map(|value| value as i64),
         Err(error) => (!cfg!(absd_mutant_wait_ignore_revocation)).then_some(error),
     }
@@ -136,14 +176,14 @@ mod tests {
 
     struct Fixture {
         handles: HandleTable,
-        pipes: PipeTable,
+        pipes: std::boxed::Box<PipeTable>,
         id: PipeId,
         read: u64,
     }
     impl Fixture {
         fn new() -> Self {
             let mut handles = HandleTable::new(73);
-            let mut pipes = PipeTable::new();
+            let mut pipes = PipeTable::boxed_for_test();
             let id = pipes.create(RIGHT_WRITE).unwrap();
             pipes.retain(id, true, false).unwrap();
             let read = handles.insert(Object::Pipe(id), RIGHT_READ).unwrap();
@@ -158,14 +198,17 @@ mod tests {
             ReadWait::capture(&[self.read], timeout, 100).unwrap()
         }
         fn poll(&self, wait: &ReadWait) -> Result<Option<u64>, i64> {
-            wait.poll(&self.handles, &self.pipes, false)
+            wait.poll(&self.handles, &self.pipes, false, 73, &KeyboardReady::NONE)
         }
     }
 
     #[test]
     fn boot_alive_pipe_only_is_false() {
         let f = Fixture::new();
-        assert!(!f.wait(0).has_readable_console(&f.handles));
+        assert!(
+            !f.wait(0)
+                .has_live_input(&f.handles, 73, &KeyboardReady::NONE)
+        );
     }
 
     #[test]
@@ -173,7 +216,7 @@ mod tests {
         let mut f = Fixture::new();
         let console = f.handles.insert(Object::Console, RIGHT_READ).unwrap();
         let wait = ReadWait::capture(&[console], 0, 0).unwrap();
-        assert!(wait.has_readable_console(&f.handles));
+        assert!(wait.has_live_input(&f.handles, 73, &KeyboardReady::NONE));
     }
 
     #[test]
@@ -181,7 +224,7 @@ mod tests {
         let mut f = Fixture::new();
         let console = f.handles.insert(Object::Console, RIGHT_READ).unwrap();
         let wait = ReadWait::capture(&[f.read, console], 0, 0).unwrap();
-        assert!(wait.has_readable_console(&f.handles));
+        assert!(wait.has_live_input(&f.handles, 73, &KeyboardReady::NONE));
     }
 
     #[test]
@@ -190,10 +233,10 @@ mod tests {
         let console = f.handles.insert(Object::Console, RIGHT_READ).unwrap();
         let wait = ReadWait::capture(&[console], 0, 0).unwrap();
         f.handles.close(console).unwrap();
-        assert!(!wait.has_readable_console(&f.handles));
+        assert!(!wait.has_live_input(&f.handles, 73, &KeyboardReady::NONE));
         let replacement = f.handles.insert(Object::Console, RIGHT_READ).unwrap();
         assert_ne!(replacement, console);
-        assert!(!wait.has_readable_console(&f.handles));
+        assert!(!wait.has_live_input(&f.handles, 73, &KeyboardReady::NONE));
     }
 
     #[test]
@@ -201,7 +244,7 @@ mod tests {
         let mut f = Fixture::new();
         let console = f.handles.insert(Object::Console, RIGHT_WRITE).unwrap();
         let wait = ReadWait::capture(&[console], 0, 0).unwrap();
-        assert!(!wait.has_readable_console(&f.handles));
+        assert!(!wait.has_live_input(&f.handles, 73, &KeyboardReady::NONE));
     }
 
     #[test]
@@ -268,16 +311,31 @@ mod tests {
         let mut f = Fixture::new();
         let console = f.handles.insert(Object::Console, RIGHT_READ).unwrap();
         let wait = ReadWait::capture(&[f.read, console, f.read], 0, 0).unwrap();
-        assert_eq!(wait.poll(&f.handles, &f.pipes, true), Ok(Some(2)));
+        assert_eq!(
+            wait.poll(&f.handles, &f.pipes, true, 73, &KeyboardReady::NONE),
+            Ok(Some(2))
+        );
         f.pipes.write(f.id, b"x").unwrap();
-        assert_eq!(wait.poll(&f.handles, &f.pipes, true), Ok(Some(7)));
-        assert_eq!(wait.poll(&f.handles, &f.pipes, false), Ok(Some(5)));
+        assert_eq!(
+            wait.poll(&f.handles, &f.pipes, true, 73, &KeyboardReady::NONE),
+            Ok(Some(7))
+        );
+        assert_eq!(
+            wait.poll(&f.handles, &f.pipes, false, 73, &KeyboardReady::NONE),
+            Ok(Some(5))
+        );
     }
     #[test]
     fn rights_types_and_all_positions_are_validated() {
         let mut f = Fixture::new();
         let write = f.handles.insert(Object::Pipe(f.id), RIGHT_WRITE).unwrap();
-        let wrong = f.handles.insert(Object::Block, RIGHT_READ).unwrap();
+        let wrong = f
+            .handles
+            .insert(
+                Object::Block(crate::maintenance_target::BlockId::RAM),
+                RIGHT_READ,
+            )
+            .unwrap();
         f.pipes.write(f.id, b"x").unwrap();
         for (bad, error) in [
             (write, ERROR_RIGHTS),
@@ -338,7 +396,10 @@ mod tests {
         let wait = f.wait(0);
         let mut p = process(&f);
         f.pipes.write(f.id, b"x").unwrap();
-        assert_eq!(wait.register(&mut p, &f.pipes, false), Ok(Some(1)));
+        assert_eq!(
+            wait.register(&mut p, &f.pipes, false, &KeyboardReady::NONE),
+            Ok(Some(1))
+        );
         assert_eq!(p.state, ProcessState::Running);
         assert_eq!(p.wait_readable, None);
     }
@@ -347,28 +408,36 @@ mod tests {
         let mut f = Fixture::new();
         let wait = f.wait(1);
         let mut p = process(&f);
-        assert_eq!(wait.register(&mut p, &f.pipes, false), Ok(None));
+        assert_eq!(
+            wait.register(&mut p, &f.pipes, false, &KeyboardReady::NONE),
+            Ok(None)
+        );
         assert_eq!(p.state, ProcessState::Waiting);
         assert_eq!(p.wait_kind, WaitKind::Readable);
         assert_eq!(p.wake_at, Some(102));
-        assert_eq!(completion(&p, &f.pipes, false), None);
+        assert_eq!(completion(&p, &f.pipes, false, &KeyboardReady::NONE), None);
         f.pipes.write(f.id, b"x").unwrap();
-        assert_eq!(completion(&p, &f.pipes, false), Some(1));
+        assert_eq!(
+            completion(&p, &f.pipes, false, &KeyboardReady::NONE),
+            Some(1)
+        );
         p.clear_wait();
         assert_eq!(p.wait_readable, None);
         assert_eq!(p.wake_at, None);
-        assert_eq!(completion(&p, &f.pipes, false), None);
+        assert_eq!(completion(&p, &f.pipes, false, &KeyboardReady::NONE), None);
     }
     #[test]
     fn stopped_waiter_cannot_complete_or_retain_state_after_retirement() {
         use crate::process::StopState;
         let mut f = Fixture::new();
         let mut p = process(&f);
-        f.wait(0).register(&mut p, &f.pipes, false).unwrap();
+        f.wait(0)
+            .register(&mut p, &f.pipes, false, &KeyboardReady::NONE)
+            .unwrap();
         assert_eq!(p.wait_kind, WaitKind::Readable);
         p.stop = StopState::Departed;
         f.pipes.write(f.id, b"x").unwrap();
-        assert_eq!(completion(&p, &f.pipes, false), None);
+        assert_eq!(completion(&p, &f.pipes, false, &KeyboardReady::NONE), None);
         p.clear_wait();
         assert_eq!(p.wait_readable, None);
     }
@@ -376,17 +445,27 @@ mod tests {
     fn registered_revocation_is_terminal_even_without_a_deadline() {
         let f = Fixture::new();
         let mut p = process(&f);
-        f.wait(0).register(&mut p, &f.pipes, false).unwrap();
+        f.wait(0)
+            .register(&mut p, &f.pipes, false, &KeyboardReady::NONE)
+            .unwrap();
         p.handles.close(f.read).unwrap();
-        assert_eq!(completion(&p, &f.pipes, false), Some(ERROR_BAD_HANDLE));
+        assert_eq!(
+            completion(&p, &f.pipes, false, &KeyboardReady::NONE),
+            Some(ERROR_BAD_HANDLE)
+        );
     }
     #[test]
     fn writer_close_after_registration_completes_eof() {
         let mut f = Fixture::new();
         let mut p = process(&f);
-        f.wait(0).register(&mut p, &f.pipes, false).unwrap();
+        f.wait(0)
+            .register(&mut p, &f.pipes, false, &KeyboardReady::NONE)
+            .unwrap();
         f.pipes.release(f.id, false, true).unwrap();
-        assert_eq!(completion(&p, &f.pipes, false), Some(1));
+        assert_eq!(
+            completion(&p, &f.pipes, false, &KeyboardReady::NONE),
+            Some(1)
+        );
     }
     #[test]
     fn deadline_and_arrival_races_complete_exactly_once_in_lock_order() {
@@ -394,7 +473,9 @@ mod tests {
         for timer_first in [false, true] {
             let mut f = Fixture::new();
             let mut p = process(&f);
-            f.wait(1).register(&mut p, &f.pipes, false).unwrap();
+            f.wait(1)
+                .register(&mut p, &f.pipes, false, &KeyboardReady::NONE)
+                .unwrap();
             assert_eq!(timeout_completion(&p, 101), None);
             let mut results = std::vec::Vec::new();
             for timer in [timer_first, !timer_first] {
@@ -402,7 +483,7 @@ mod tests {
                     timeout_completion(&p, 102)
                 } else {
                     f.pipes.write(f.id, b"x").unwrap();
-                    completion(&p, &f.pipes, false)
+                    completion(&p, &f.pipes, false, &KeyboardReady::NONE)
                 };
                 if let Some(result) = result {
                     results.push(result);
@@ -424,12 +505,17 @@ mod tests {
         // A second CPU cannot mutate the pipe or perform its wake scan in
         // the check/register interval; these are the real ownership rules.
         assert_eq!(lock.try_acquire(1), Err(0));
-        f.wait(0).register(&mut p, &f.pipes, false).unwrap();
+        f.wait(0)
+            .register(&mut p, &f.pipes, false, &KeyboardReady::NONE)
+            .unwrap();
         assert_eq!(p.state, ProcessState::Waiting);
         lock.release(0);
         while lock.try_acquire(1).is_err() {}
         f.pipes.write(f.id, b"x").unwrap();
-        assert_eq!(completion(&p, &f.pipes, false), Some(1));
+        assert_eq!(
+            completion(&p, &f.pipes, false, &KeyboardReady::NONE),
+            Some(1)
+        );
         lock.release(1);
     }
     #[test]
@@ -439,11 +525,16 @@ mod tests {
         p.state = ProcessState::Runnable;
         p.claim_cpu(0);
         p.state = ProcessState::Running;
-        f.wait(0).register(&mut p, &f.pipes, false).unwrap();
+        f.wait(0)
+            .register(&mut p, &f.pipes, false, &KeyboardReady::NONE)
+            .unwrap();
         f.pipes.write(f.id, b"x").unwrap();
-        assert_eq!(completion(&p, &f.pipes, false), None);
+        assert_eq!(completion(&p, &f.pipes, false, &KeyboardReady::NONE), None);
         p.cpu_owner = None;
-        assert_eq!(completion(&p, &f.pipes, false), Some(1));
+        assert_eq!(
+            completion(&p, &f.pipes, false, &KeyboardReady::NONE),
+            Some(1)
+        );
     }
     #[test]
     fn console_arrival_after_registration_is_level_triggered() {
@@ -451,11 +542,18 @@ mod tests {
         let mut p = process(&f);
         let console = p.handles.insert(Object::Console, RIGHT_READ).unwrap();
         let wait = ReadWait::capture(&[f.read, console], 0, 0).unwrap();
-        wait.register(&mut p, &f.pipes, false).unwrap();
-        assert_eq!(completion(&p, &f.pipes, false), None);
-        assert_eq!(completion(&p, &f.pipes, true), Some(2));
+        wait.register(&mut p, &f.pipes, false, &KeyboardReady::NONE)
+            .unwrap();
+        assert_eq!(completion(&p, &f.pipes, false, &KeyboardReady::NONE), None);
+        assert_eq!(
+            completion(&p, &f.pipes, true, &KeyboardReady::NONE),
+            Some(2)
+        );
         f.pipes.write(f.id, b"x").unwrap();
-        assert_eq!(completion(&p, &f.pipes, true), Some(3));
+        assert_eq!(
+            completion(&p, &f.pipes, true, &KeyboardReady::NONE),
+            Some(3)
+        );
     }
     #[test]
     fn deadline_never_completes_a_stopped_or_cpu_owned_waiter() {
@@ -464,7 +562,9 @@ mod tests {
         p.state = ProcessState::Runnable;
         p.claim_cpu(0);
         p.state = ProcessState::Running;
-        f.wait(1).register(&mut p, &f.pipes, false).unwrap();
+        f.wait(1)
+            .register(&mut p, &f.pipes, false, &KeyboardReady::NONE)
+            .unwrap();
         assert_eq!(timeout_completion(&p, 102), None);
         p.cpu_owner = None;
         assert_eq!(

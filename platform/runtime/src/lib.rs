@@ -1,19 +1,39 @@
 #![no_std]
 
 extern crate alloc;
+// Host-model builds (lib test, e.g. clippy --all-targets) need std for the test modules.
+#[cfg(test)]
+#[macro_use]
+extern crate std;
 
 mod allocator;
+pub mod authority_trace;
 mod broker;
 mod census_wire;
 pub mod cwd;
 pub mod fsd;
+pub mod fsd_escrow;
+pub mod pipe_ready;
 pub mod layout;
 mod ledger;
+mod random;
+mod staged_image;
+// #234: only the native resumable spawn uses it (host: tests/runtime_spawn_stages.rs).
+#[cfg(not(target_os = "linux"))]
+mod spawn_stages;
+// #234: the resumable spawn's startup layout (host: scripts/test-startup-layout.py).
+#[cfg(not(target_os = "linux"))]
+mod startup_layout;
+mod startup_delivery;
+mod construction;
+pub mod child_endpoints;
 pub mod process;
 pub mod observation;
 #[cfg(feature = "native-pcm-delegate")]
 mod playback_grant;
 pub mod session;
+pub mod keyboard_wire;
+pub mod foreground;
 pub mod terminal;
 pub mod storage;
 mod wire_kind;
@@ -82,7 +102,7 @@ const SYS_NIC_RECEIVE: u64 = 34;
 /// generation, which must equal `absd_release::KERNEL_ABI` (this table's
 /// generation); `-38` from a kernel older than the call.
 const SYS_ABI_VERSION: u64 = 42;
-const MAX_TRANSFER: usize = 256;
+const MAX_TRANSFER: usize = 1024;
 
 #[global_allocator]
 static ALLOCATOR: MapAllocator = MapAllocator::new();
@@ -96,6 +116,7 @@ static INPUT: AtomicU64 = AtomicU64::new(0);
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
 /// Output explicitly named by a validated startup record, without console fallback.
 static STARTUP_OUTPUT: AtomicU64 = AtomicU64::new(0);
+static STARTUP_OUTPUT_IS_PIPE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "native-pcm-experiment")]
 static PLAYBACK: AtomicU64 = AtomicU64::new(0);
 
@@ -104,6 +125,7 @@ static PLAYBACK: AtomicU64 = AtomicU64::new(0);
 pub fn playback_handle() -> u64 { PLAYBACK.load(Ordering::Relaxed) }
 /// Standard error when the startup record names one; else the console.
 static ERROR: AtomicU64 = AtomicU64::new(0);
+static ERROR_IS_PIPE: AtomicBool = AtomicBool::new(false);
 /// The startup record's environment: `KEY=VALUE` entries as `[pointer,
 /// length]` pairs, fixed before `main` and never changed.
 static ENVIRONMENT: AtomicU64 = AtomicU64::new(0);
@@ -111,6 +133,8 @@ static ENVIRONMENT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// The read-only environment init's policy gave this process (empty unless
 /// the startup record carried one). Stores the entry count at `count`.
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_environ(count: *mut usize) -> *const [usize; 2] {
     unsafe { *count = ENVIRONMENT_COUNT.load(Ordering::Relaxed) as usize };
@@ -126,7 +150,24 @@ static NIC: AtomicU64 = AtomicU64::new(0);
 static MACHINE: AtomicU64 = AtomicU64::new(0);
 /// Explicitly delegated, read-only diagnostic grant (startup role20).
 static DIAGNOSTICS: AtomicU64 = AtomicU64::new(0);
+/// Init's read-only maintenance target (startup role 25): the inspector's
+/// alone, distinct from the block device so `std::fs` stays on the channel.
+static MAINTENANCE: AtomicU64 = AtomicU64::new(0);
+pub fn maintenance_handle() -> u64 {
+    MAINTENANCE.load(Ordering::Relaxed)
+}
 static CLOCK_OWNER:AtomicU64=AtomicU64::new(0);
+/// Init's operator service-control channel (startup roles 28 and 29): the
+/// request pipe's write end and the reply pipe's read end. Init gives it to
+/// the served sshd alone; `std::process` never passes it on.
+static SERVICE_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static SERVICE_REPLIES: AtomicU64 = AtomicU64::new(0);
+/// The service-control channel, when init gave this process one.
+pub fn service_control_handles() -> Option<(u64, u64)> {
+    let requests = SERVICE_REQUESTS.load(Ordering::Relaxed);
+    let replies = SERVICE_REPLIES.load(Ordering::Relaxed);
+    (requests != 0 && replies != 0).then_some((requests, replies))
+}
 /// The explicitly delegated owner grant; never copied by std::process.
 pub fn clock_owner_handle()->u64 {CLOCK_OWNER.load(Ordering::Relaxed)}
 pub fn diagnostics_handle()->u64 {DIAGNOSTICS.load(Ordering::Relaxed)}
@@ -239,6 +280,14 @@ pub fn boot_id() -> Result<[u8; 16], i64> {
     if result < 0 { Err(result) } else { Ok(id) }
 }
 
+/// Fills `bytes` from RDRAND through the pinned getrandom backend std uses
+/// (`random.rs`). `Err(-38)`, as `boot_id` without a hardware source, when
+/// the CPU has no RDRAND or it keeps failing; a failed fill is never
+/// reported as success and nothing weaker is used.
+pub fn random_fill(bytes: &mut [u8]) -> Result<(), i64> {
+    random::fill(bytes).map_err(|_| -38)
+}
+
 /// Software civil seconds since the Unix epoch, corrected by the explicit
 /// clock owner. Source, age, staleness and last failure are in civil_clock::info.
 /// No UTC accuracy/trust is implied. Old kernels without that call fall back
@@ -349,7 +398,7 @@ pub fn duplicate(handle: u64, rights: u64) -> Result<u64, i64> {
     }
 }
 
-/// A timed read (`transfer`) of at most 256 bytes from a pipe handle: waits
+/// A timed read (`transfer`) of at most 1,024 bytes from a pipe handle: waits
 /// at most `ticks` (at least one) for data. `Ok(0)` is end of stream; the
 /// kernel's timeout is `Err(-110)`.
 pub fn read_within(handle: u64, bytes: &mut [u8], ticks: u64) -> Result<usize, i64> {
@@ -363,7 +412,7 @@ pub fn read_within(handle: u64, bytes: &mut [u8], ticks: u64) -> Result<usize, i
     }
 }
 
-/// A timed write (`transfer`) of at most 256 bytes to a pipe handle: waits
+/// A timed write (`transfer`) of at most 1,024 bytes to a pipe handle: waits
 /// at most `ticks` (at least one) for room; returns the bytes taken.
 pub fn write_within(handle: u64, bytes: &[u8], ticks: u64) -> Result<usize, i64> {
     let length = bytes.len().min(MAX_TRANSFER) as u64;
@@ -515,7 +564,7 @@ fn heap_diag_line(label: &[u8], size: usize, pages: usize) {
             }
         }
     };
-    let mut decimal = |mut value: u64, put: &mut dyn FnMut(&[u8])| {
+    let decimal = |mut value: u64, put: &mut dyn FnMut(&[u8])| {
         let mut digits = [0u8; 20];
         let mut n = digits.len();
         if value == 0 {
@@ -640,6 +689,8 @@ pub mod nic {
     }
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_alloc(size: usize, align: usize) -> *mut u8 {
     let Ok(layout) = Layout::from_size_align(size, align) else {
@@ -648,6 +699,8 @@ pub unsafe extern "C" fn __absd_std_alloc(size: usize, align: usize) -> *mut u8 
     unsafe { GlobalAlloc::alloc(&ALLOCATOR, layout) }
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_dealloc(ptr: *mut u8, size: usize, align: usize) {
     if let Ok(layout) = Layout::from_size_align(size, align) {
@@ -655,6 +708,8 @@ pub unsafe extern "C" fn __absd_std_dealloc(ptr: *mut u8, size: usize, align: us
     }
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_realloc(
     ptr: *mut u8,
@@ -668,6 +723,8 @@ pub unsafe extern "C" fn __absd_std_realloc(
     unsafe { GlobalAlloc::realloc(&ALLOCATOR, ptr, layout, new_size) }
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_read(bytes: *mut u8, length: usize) -> isize {
     if length == 0 {
@@ -687,12 +744,15 @@ pub unsafe extern "C" fn __absd_std_read(bytes: *mut u8, length: usize) -> isize
     }
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_write(bytes: *const u8, length: usize) -> isize {
     if length == 0 {
         return 0;
     }
-    let handle = match STARTUP_OUTPUT.load(Ordering::Relaxed) {
+    let startup = STARTUP_OUTPUT.load(Ordering::Relaxed);
+    let handle = match startup {
         0 => OUTPUT.load(Ordering::Relaxed),
         handle => handle,
     };
@@ -704,17 +764,20 @@ pub unsafe extern "C" fn __absd_std_write(bytes: *const u8, length: usize) -> is
             SYS_WRITE,
             handle,
             bytes as u64,
-            length.min(MAX_TRANSFER) as u64,
+            write_limit::write_limit(STARTUP_OUTPUT_IS_PIPE.load(Ordering::Relaxed), length) as u64,
         ) as isize
     }
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_stderr_write(bytes: *const u8, length: usize) -> isize {
     if length == 0 {
         return 0;
     }
-    let handle = match ERROR.load(Ordering::Relaxed) {
+    let startup = ERROR.load(Ordering::Relaxed);
+    let handle = match startup {
         0 => OUTPUT.load(Ordering::Relaxed),
         handle => handle,
     };
@@ -726,7 +789,7 @@ pub unsafe extern "C" fn __absd_std_stderr_write(bytes: *const u8, length: usize
             SYS_WRITE,
             handle,
             bytes as u64,
-            length.min(MAX_TRANSFER) as u64,
+            write_limit::write_limit(ERROR_IS_PIPE.load(Ordering::Relaxed), length) as u64,
         ) as isize
     }
 }
@@ -801,18 +864,38 @@ unsafe extern "C" fn __absd_start(console: u64, handles: *const u64, count: usiz
             words.push(bytes);
         }
     }
+    // Kernel account association selects the private conversation before
+    // VERSION or any filesystem work. The constructor's opt-in control
+    // channel uses the same stricter transport without gaining an account.
+    if fsd::active(){
+        let private=match construction::account_mode(){
+            Ok(accounted)=>accounted || words.iter().any(|word|word.as_slice()==b"--fsd-client=v1\0"),
+            Err(code)=>fsd::private_client_refused(code),
+        };
+        if private && let Err(code)=fsd::enable_private_channel(){
+            fsd::private_client_refused(code);
+        }
+        // init starts every logd generation on one pipe pair; the file
+        // server delimits that channel's frames in the same profile.
+        if private && named && name.strip_suffix(b"\0")==Some(absd_fsd::delimit::LOGGER)
+            && let Err(code)=fsd::delimit_private_replies(){
+            fsd::private_client_refused(code);
+        }
+        words.retain(|word|word.as_slice()!=b"--fsd-client=v1\0");
+    }
     let mut argv: alloc::vec::Vec<*const u8> = alloc::vec::Vec::with_capacity(words.len() + 2);
     argv.push(name.as_ptr());
     argv.extend(words.iter().map(|word| word.as_ptr()));
     argv.push(core::ptr::null());
     // A client of a file server asks it who it is before anything else
-    // (`docs/RELEASE.md` section 3, item 5). logs may inspect the kernel ring
-    // without storage: its first actual filesystem request checks instead.
+    // (`docs/RELEASE.md` section 3, item 5). Diagnostics may inspect the
+    // kernel without storage: their first filesystem request checks instead.
     // The name defers timing only; it grants no bypass of protocol admission.
     let client_name = name.strip_suffix(b"\0").unwrap_or(&name);
-    let diagnostic = client_name.rsplit(|&byte| byte == b'/').next() == Some(b"logs".as_slice());
+    let diagnostic = client_name.rsplit(|&byte| byte == b'/').next()
+        .is_some_and(|name| matches!(name, b"logs" | b"ifconfig" | b"netstat" | b"owe"));
     if fsd::active() && !diagnostic {
-        fsd::require_server_named(0, false, name.strip_suffix(b"\0").unwrap_or(&name));
+        fsd::require_server_named(0, false, name.strip_suffix(b"\0").unwrap_or(&name), || { liveness_beat(); });
     }
     #[cfg(not(feature = "c-entry"))]
     let status = unsafe { main(argv.len() as isize - 1, argv.as_ptr()) };
@@ -837,14 +920,14 @@ fn start_from_record(
     words: &mut alloc::vec::Vec<alloc::vec::Vec<u8>>,
 ) -> Option<alloc::vec::Vec<u8>> {
     let mut record = alloc::vec::Vec::new();
-    let mut chunk = [0u8; MAX_TRANSFER];
+    let mut chunk = [0u8; 256];
     loop {
         let count = unsafe {
             syscall3(
                 SYS_READ,
                 handles[0],
                 chunk.as_mut_ptr() as u64,
-                MAX_TRANSFER as u64,
+                chunk.len() as u64,
             )
         };
         if count < 0 || record.len() + count as usize > absd_broker::MAX_STARTUP {
@@ -864,10 +947,14 @@ fn start_from_record(
     let handle = |index: Option<usize>| index.map_or(0, |index| handles[index]);
     INPUT.store(handle(startup.stdin), Ordering::Relaxed);
     LOCAL_TERMINAL.store(handle(startup.local_terminal), Ordering::Relaxed);
-    STARTUP_OUTPUT.store(handle(startup.stdout), Ordering::Relaxed);
+    let output = handle(startup.stdout);
+    STARTUP_OUTPUT.store(output, Ordering::Relaxed);
+    STARTUP_OUTPUT_IS_PIPE.store(output != 0 && fsd::pipe_info(output).is_ok(), Ordering::Relaxed);
     #[cfg(feature = "native-pcm-experiment")]
     PLAYBACK.store(handle(startup.playback), Ordering::Relaxed);
-    ERROR.store(handle(startup.stderr), Ordering::Relaxed);
+    let error = handle(startup.stderr);
+    ERROR.store(error, Ordering::Relaxed);
+    ERROR_IS_PIPE.store(error != 0 && fsd::pipe_info(error).is_ok(), Ordering::Relaxed);
     BLOCK.store(handle(startup.block), Ordering::Relaxed);
     if let Some(view) = startup.fs {
         // A child started from a filesystem image: its view of the
@@ -880,13 +967,22 @@ fn start_from_record(
         cwd::set(startup.cwd.to_vec());
     }
     terminal::install(handle(startup.terminal));
+    if let (Some(events), Some(requests)) = (startup.foreground_events, startup.foreground_requests) {
+        foreground::install(handles[events], handles[requests]);
+    }
     NIC.store(handle(startup.nic), Ordering::Relaxed);
     MACHINE.store(handle(startup.machine), Ordering::Relaxed);
     DIAGNOSTICS.store(handle(startup.diagnostics), Ordering::Relaxed);
+    MAINTENANCE.store(handle(startup.maintenance), Ordering::Relaxed);
     CLOCK_OWNER.store(handle(startup.clock_owner),Ordering::Relaxed);
+    SERVICE_REQUESTS.store(handle(startup.service_requests), Ordering::Relaxed);
+    SERVICE_REPLIES.store(handle(startup.service_replies), Ordering::Relaxed);
     if let (Some(events), Some(requests)) = (startup.session_events, startup.session_requests) {
         session::install(handles[events], handles[requests]);
     }
+    let mut nets = [(0, 0); netchan::MAX];
+    for (slot, n) in nets.iter_mut().zip(&startup.nets[..startup.net_count]) { *slot = (handles[n.requests], handles[n.replies]); }
+    netchan::install(&nets[..startup.net_count]);
     if let Some(step) = startup.step {
         STEP.store(read_step(handles[step]), Ordering::Relaxed);
     }
@@ -916,6 +1012,9 @@ fn start_from_record(
             .map(|ends| (handles[ends.request], handles[ends.reply]))
             .collect();
         fsd::install(&channels);
+        if let (Some(request), Some(reply)) = (startup.standby_request, startup.standby_reply) {
+            fsd::install_standby((handles[request], handles[reply]));
+        }
     } else if startup.channel_count > 0 {
         let channels: alloc::vec::Vec<(u64, u64)> = startup.channels[..startup.channel_count]
             .iter()
@@ -965,6 +1064,8 @@ global_asm!(
     "  ud2",
 );
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memcpy(destination: *mut u8, source: *const u8, count: usize) -> *mut u8 {
     for index in 0..count {
@@ -973,6 +1074,8 @@ pub unsafe extern "C" fn memcpy(destination: *mut u8, source: *const u8, count: 
     destination
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memmove(destination: *mut u8, source: *const u8, count: usize) -> *mut u8 {
     if (destination as usize) <= (source as usize) {
@@ -985,6 +1088,8 @@ pub unsafe extern "C" fn memmove(destination: *mut u8, source: *const u8, count:
     destination
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memset(destination: *mut u8, value: i32, count: usize) -> *mut u8 {
     for index in 0..count {
@@ -993,6 +1098,8 @@ pub unsafe extern "C" fn memset(destination: *mut u8, value: i32, count: usize) 
     destination
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memcmp(left: *const u8, right: *const u8, count: usize) -> i32 {
     for index in 0..count {
@@ -1046,4 +1153,13 @@ pub mod civil_clock;
 mod kernel_log_wire;
 const SYS_WAIT_READABLE: u64 = 0x7fa8;
 mod readable;
+pub mod outcome_pc;
+pub mod crash_record;
 pub use readable::{WAIT_READABLE_MAX, WAIT_READABLE_POLL, wait_readable};
+
+const SYS_KEYBOARD_CONTROL: u64 = 0x7fa9;
+pub mod keyboard;
+pub mod netchan;
+mod write_limit;
+pub use keyboard::{KeyboardReader, keyboard_admin_open, keyboard_control, keyboard_designate_self,
+    keyboard_claim, keyboard_revoke};

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Operator-authorized writable recovery: the guest matrix from one command
-# (scripts/storage-fence-resume-matrix.py; ACCEPTANCE-v5 of coordination record #63):
+# (scripts/storage-fence-resume-matrix.py; ACCEPTANCE-v5 of absd-coord #63):
 #
 #   ABSD_KERNEL_RUN=<kernel clone> scripts/run-storage-fence-resume.sh \
 #       --key KEY [storage-fence-resume-matrix.py arguments...]

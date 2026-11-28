@@ -26,6 +26,22 @@ int main(void) {
     assert(memcmp(&a, &b, sizeof a) == 0);
     assert(S_ISREG(b.st_mode) && (b.st_mode & 07777) == 0644 && b.st_uid == 1000 && b.st_gid == 1000 && b.st_mtime == 0);
     assert(absd_posix_lstat("/f.txt", &a) == 0 && memcmp(&a, &b, sizeof a) == 0);   /* no symbolic links exist (A13) */
+    mock_v2_mtime(UINT64_C(1700000123));
+    assert(absd_fstat(fd, &a) == 0 && absd_posix_stat("/f.txt", &b) == 0);
+    assert(a.st_mtime == (time_t)1700000123 && memcmp(&a, &b, sizeof a) == 0);
+    assert(absd_posix_lstat("/f.txt", &a) == 0 && memcmp(&a, &b, sizeof a) == 0);
+    mock_v2_mtime(UINT64_C(4102444800));
+    assert(absd_posix_stat("/f.txt", &a) == 0 && a.st_mtime == (time_t)4102444800LL);
+    assert(a.st_mtim.tv_nsec == 0 && a.st_atime == 0 && a.st_ctime == 0);
+    b = a;
+    mock_v2_mtime(UINT64_MAX);
+    errno = 0; assert(absd_posix_stat("/f.txt", &a) == -1 && errno == EOVERFLOW);
+    assert(memcmp(&a, &b, sizeof a) == 0);
+    mock_v2_stat_error(-5);
+    errno = 0; assert(absd_posix_stat("/f.txt", &a) == -1 && errno == EIO);
+    assert(memcmp(&a, &b, sizeof a) == 0);
+    mock_v2_mtime(0);
+    assert(absd_posix_stat("/f.txt", &a) == 0 && a.st_mtime == 0);
     /* refusals: empty path, missing, a file as a directory component */
     errno = 0; assert(absd_posix_stat("", &a) == -1 && errno == ENOENT);
     errno = 0; assert(absd_posix_stat("/none", &a) == -1 && errno == ENOENT);

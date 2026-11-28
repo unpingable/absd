@@ -2,17 +2,64 @@
 //! init may fall back to its private Console. Readout grants neither process
 //! control nor device read/write authority.
 use super::{handle_error, stats, table};
-use absd_kernel::observation as wire;
+use absd_kernel::handle::HandleError;
 use absd_kernel::syscall::{ERROR_FAULT, ERROR_INVALID};
 use absd_kernel::user_memory::{check_user_range, copy_to_user};
+use absd_kernel::{authority_trace, observation as wire};
 
 pub(super) unsafe fn read(current: usize, handle: u64, address: u64, query: u64) -> i64 {
+    let authority = authority_trace::decompose_query(query);
     let process = &unsafe { table() }.entries[current];
-    let allow_console =
-        absd_kernel::kernel_log::root_init_role(process.pid, process.parent, process.program);
-    if let Err(error) =
-        absd_kernel::kernel_log::authorize_reader_for(&process.handles, handle, allow_console)
-    {
+    let allow_console = authority.is_none()
+        && query != wire::QUERY_FRAME_PEAK
+        && absd_kernel::kernel_log::root_init_role(process.pid, process.parent, process.program);
+    let authorization =
+        absd_kernel::kernel_log::authorize_reader_for(&process.handles, handle, allow_console);
+    if authority.is_none() {
+        let effective = process
+            .handles
+            .lookup(handle)
+            .map_or(0, |found| found.rights);
+        let (decision, reason, outcome) = match authorization {
+            Ok(()) => (
+                authority_trace::DECISION_ALLOWED,
+                authority_trace::REASON_NONE,
+                authority_trace::OUTCOME_NOT_APPLICABLE,
+            ),
+            Err(HandleError::Rights) => (
+                authority_trace::DECISION_DENIED,
+                authority_trace::REASON_RIGHTS,
+                authority_trace::OUTCOME_ERROR,
+            ),
+            Err(_) => (
+                authority_trace::DECISION_INVALID,
+                authority_trace::REASON_BAD_HANDLE,
+                authority_trace::OUTCOME_ERROR,
+            ),
+        };
+        authority_trace::authority_check(
+            authority_trace::make_authority_check(
+                process.pid,
+                process.parent,
+                authority_trace::OP_OBSERVE,
+                authority_trace::OBJECT_DIAGNOSTICS,
+                None,
+                handle,
+                authority_trace::RIGHT_READ,
+                effective,
+                decision,
+                reason,
+                outcome,
+            ),
+            authority_trace::Incarnations {
+                subject: process.incarnation,
+                related: 0,
+            },
+            super::boot_identity().unwrap_or([0; 16]),
+            crate::sched::now(),
+        );
+    }
+    if let Err(error) = authorization {
         return unsafe { handle_error(error) };
     }
     // A read grant does not pin its holder to the BSP. Device access still
@@ -28,7 +75,12 @@ pub(super) unsafe fn read(current: usize, handle: u64, address: u64, query: u64)
         unsafe { stats() }.pointer_refusals += 1;
         return ERROR_FAULT;
     }
-    let record = if query < absd_kernel::process::MAX_PROCESSES as u64 {
+    let record = if let Some((target_pid, ordinal)) = authority {
+        match authority_trace::query_authorized(unsafe { table() }, current, target_pid, ordinal) {
+            Ok(record) => record,
+            Err(error) => return unsafe { handle_error(error) },
+        }
+    } else if query < absd_kernel::process::MAX_PROCESSES as u64 {
         wire::process_record(
             &unsafe { table() }.entries[query as usize],
             crate::sched::now(),
@@ -36,6 +88,11 @@ pub(super) unsafe fn read(current: usize, handle: u64, address: u64, query: u64)
         )
     } else if query == wire::QUERY_CAPACITY {
         wire::capacity_record(crate::sched::now())
+    } else if query == wire::QUERY_FRAME_PEAK {
+        wire::frame_peak_record(
+            crate::sched::now(),
+            unsafe { crate::vm::frames() }.peak_allocated() as u64,
+        )
     } else if query == wire::QUERY_NIC {
         #[cfg(target_arch = "x86_64")]
         {

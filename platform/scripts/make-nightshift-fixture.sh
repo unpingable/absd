@@ -51,9 +51,9 @@ cat > "$work/config/observation-resolver" <<SH
 exec "$resolver" --store "$store" --resolver-id nightshift-observation-resolver/v1 --default-ttl-ms 34560000000
 SH
 chmod 700 "$work/config/observation-resolver"
-scope=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["subject"]["scope"]["digest"])' \
+scope=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["subject"]["scope"]["digest"])' \
     "$linux_nightshift/docs/operator/examples/diagnostic-posture-v1/policy.json")
-python3 - "$work/config" "$scope" "$work" <<'PY'
+python3 -I - "$work/config" "$scope" "$work" <<'PY'
 import json, sys
 config, scope, work = sys.argv[1], sys.argv[2], sys.argv[3]
 jcs = lambda v: json.dumps(v, sort_keys=True, separators=(",", ":")).encode()
@@ -84,7 +84,7 @@ PY
 # public key); openssl writes v1, so re-encode its seed and public key.
 openssl genpkey -algorithm ed25519 -outform DER -out "$work/secrets/issuer.v1.der"
 openssl pkey -inform DER -in "$work/secrets/issuer.v1.der" -pubout -outform DER -out "$work/secrets/issuer.pub.der"
-python3 - "$work/secrets" <<'PY'
+python3 -I - "$work/secrets" <<'PY'
 import sys
 d = sys.argv[1]
 seed = open(f"{d}/issuer.v1.der", "rb").read()[-32:]
@@ -116,7 +116,7 @@ for file in "$work/state"/nightshift.sqlite*; do
 done
 cp "$work/cycle-request.json" "$work/cycle.json" "$out/"
 "$loopctl" status --database "$work/state/ag.sqlite" > "$out/ag-status.json"
-python3 "$root/scripts/nightshift_reference.py" record \
+python3 -I "$root/scripts/nightshift_reference.py" record \
     --resolver "$resolver" --fixture "$out" --nightshift-commit "$nightshift_commit" \
     --ag-commit "$ag_commit" --due "$due"
 rm -rf "$work" "$linux_nightshift"

@@ -135,7 +135,7 @@ class Producer:
         )
         iso = self.work / f"net-{step}.iso"
         with (out / "grub-mkrescue.log").open("wb") as log:
-            built = subprocess.run([shutil.which("grub-mkrescue") or "grub-mkrescue", "-o",
+            built = subprocess.run([sys.executable, "-I", str(self.kernel / "scripts/boot_iso.py"), "-o",
                                     str(iso), str(iso_root)], stdout=log,
                                    stderr=subprocess.STDOUT, check=False)
         require(built.returncode == 0 and iso.is_file(), f"ISO creation failed for step {step}")

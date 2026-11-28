@@ -14,6 +14,8 @@ use core::cell::UnsafeCell;
 use core::cmp::max;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::vec::Vec;
 
 const PAGE_SIZE: usize = 4096;
 const MIN_GROW_PAGES: usize = 4;
@@ -191,6 +193,8 @@ impl AllocatorState {
 #[cfg(test)]
 impl MapAllocator {
     /// Host model only: calls `visit(address, size)` for each free-list node.
+    // Used by host tests that include this file via #[path]; not by this crate's own tests.
+    #[allow(dead_code)]
     pub(crate) fn for_each_free(&self, mut visit: impl FnMut(usize, usize)) {
         let mut guard = self.lock();
         let mut node = guard.state().head;

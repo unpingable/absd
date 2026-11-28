@@ -15,8 +15,11 @@ path = "src/bin/quic_echo.rs"
 name = "quic_service_probe"
 path = "src/bin/quic_service_probe.rs"
 
+# The tree's crates by the path tls/ reaches them (tls/Cargo.toml): Cargo does
+# not resolve the tree/ links, so any other spelling is a second package of
+# the same name.
 [dependencies]
-absd-net = { path = "../net" }
+absd-net = { path = "../tls/tree/net" }
 absd-native-tls-fixture = { path = "../tls" }
 bytes = "=1.12.1"
 quinn-proto = { version = "=0.11.19", default-features = false, features = ["rustls-ring"] }
@@ -27,11 +30,13 @@ getrandom-new = { package = "getrandom", version = "=0.4.3", features = ["std", 
 zeroize = "=1.8.2"
 
 [target.'cfg(target_os = "absd")'.dependencies]
-absd-runtime = { path = "../runtime" }
-absd-broker = { path = "../broker" }
+absd-runtime = { path = "../tls/tree/runtime" }
+absd-broker = { path = "../tls/tree/broker" }
 
 [patch.crates-io]
 ring = { path = "tree/ring" }
+# absd-net's smoltcp with patches/smoltcp-0.14-absd-isn.patch (scripts/stage-smoltcp.sh).
+smoltcp = { path = "tree/smoltcp" }
 
 [workspace]
 

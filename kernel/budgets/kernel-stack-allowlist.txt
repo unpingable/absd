@@ -1,0 +1,15 @@
+# Read by scripts/kernel-stack-estimate.py (advisory). kind<TAB>function<TAB>reason.
+# Names are demangled with crate hashes removed. An entry is a stated assumption,
+# not something the checker verified: review a new one as a stack-depth claim.
+indirect	core::fmt::write	Formatting calls each argument's fmt function through a pointer. The kernel formats integers, strings and its own small Display/Debug types into the serial and log sinks; their frames are not in the bound.
+indirect	<absd_kernel::amdvi_hw::Rings>::drain	Calls the `&mut dyn FnMut` event reporter its caller passes (src/amdvi_hw.rs drain callers): a closure that records or prints one AMD-Vi event; its frame is not in the bound.
+stack-switch	enter_cpu_switch	src/boot.S: loads the CPU-owned transition stack before calling commit_cpu_switch and never returns to the task's kernel stack.
+stack-switch	ap_enter_cpu_switch	src/ap_user.S: the AP form of enter_cpu_switch; loads the AP's transition stack and never returns.
+stack-switch	enter_kernel_context_and_reap	src/boot.S: loads the CPU entry stack before reap_current_and_schedule; the exiting process's kernel stack is about to be freed.
+stack-switch	ap_enter_kernel_context_and_reap	src/ap_user.S: the AP form of enter_kernel_context_and_reap; loads the AP entry stack and never returns.
+stack-switch	ap_operator_park	src/ap_user.S: validates the CPU identity, loads the AP transition stack, then calls ap_operator_parked and never returns.
+terminal	__rustc::rust_begin_unwind	The panic handler (src/main.rs panic): prints and calls exit_qemu; the boot ends. Its frames run on the faulting stack and are not charged.
+terminal	core::panicking::panic_nounwind_fmt	Diverges into the panic handler; core's panic entry points call one another before reaching it.
+recursion	absd_kernel::serial::decimal	levels=20 one level per decimal digit of a u64 (src/serial.rs decimal).
+recursion	<absd_fbcon::TextConsole>::write_byte	levels=2 a tab writes spaces through write_byte; a space never recurses (fbcon/src/lib.rs write_byte).
+recursion	absd_kernel::syscalls::release_object	levels=2 releasing an escrow issuer cancels its rows, which release pipe ends; a pipe end is never an issuer (src/syscalls/fsd_escrow.rs close, src/fsd_escrow.rs close_issuer).

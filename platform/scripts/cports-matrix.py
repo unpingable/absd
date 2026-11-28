@@ -199,7 +199,7 @@ compared with Linux, a difference a CPORTS SCENARIO NOTE), `crash-recover`
 recovers the hot journal from the copy), `power-cut` (form a: committed rows
 survive, uncommitted absent, read the same way), `excl-concurrency-loss`
 (Linux unix reader succeeds, unix-excl readers on both systems refused).
-Under the owner's storage fence (coordination record #63 (b), docs/WRITABLE-ENTRY.md)
+Under the owner's storage fence (absd-coord #63 (b), docs/WRITABLE-ENTRY.md)
 a stopped boot is never reopened writable: the same image booted again
 must be refused before any write (storage_fence_guest.refused_cold_boot:
 status 7, the named refusal, zero block writes and flushes, the image
@@ -276,7 +276,9 @@ OUTPUT <name> ...; CPORTS MATRIX OK seconds=."""
 import argparse, hashlib, os, pathlib, re, select, shutil, signal, subprocess, sys, threading, time
 here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
+import fsd_capacity
 import ssh_absd  # noqa: E402
+import sysinfo_text  # noqa: E402
 import cports_warm as cw  # noqa: E402
 import types
 import absd_fs  # noqa: E402
@@ -309,7 +311,7 @@ AGREE_SECONDS = 20
 # "released"; information only, never a verdict.
 MIN_GROW_PAGES = 4
 HANDLES = re.compile(r"(\d+) handles")
-FSD_CAPACITY = re.compile(r"FSD CAPACITY [^\n]*\bopens=(\d+) draining=(\d+) heap_pages_peak=(\d+)")
+
 
 
 def heap_step(a, b):
@@ -335,8 +337,8 @@ def heap_step(a, b):
 
 
 def handles(kernel):
-    m = HANDLES.search(kernel or "")
-    return int(m.group(1)) if m else None
+    row = sysinfo_text.kernel(kernel)
+    return row["handles"] if row else None
 CPORTS = "/home/operator/cports"
 TREES = {"lua-tests": ("lua-tests", "absd", "lua-5.4.9-tests")}   # CWD -> upstream/<name>/<side>/<dir>
 DEFAULT_TIMEOUT = 600
@@ -414,9 +416,10 @@ HOST_READER = ("import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); "
 
 class SessionTimeout(sm.Failed):
     """A session that outlived its timeout, with what it printed so far."""
-    def __init__(self, message, out, err, seconds):
+    def __init__(self, message, out, err, seconds, state=None):
         super().__init__(message)
         self.out, self.err, self.seconds = out, err, seconds
+        self.state = state or {}
 
 
 class Case:
@@ -579,6 +582,16 @@ class CportsMatrix(ck.KitMatrix):
 
     # -- sessions ------------------------------------------------------------------
 
+    def capture_timeout_state(self):
+        observations = {}
+        for name, command in (("ps", "/bin/ps -A -json"), ("sysinfo", "/bin/sysinfo"),
+                              ("logs", "/bin/logs --volatile --export")):
+            try:
+                observations[name] = self.ssh(command, timeout=30)
+            except Exception as error:
+                observations[name] = error
+        return observations
+
     def shell_ssh(self, text, stdin=b"", timeout=DEFAULT_TIMEOUT, baseline=0):
         """KitMatrix.shell_ssh with a timeout, and with `baseline` image
         processes that stay alive (a held session's) after this one ends."""
@@ -587,9 +600,13 @@ class CportsMatrix(ck.KitMatrix):
         try:
             rc, out, err = self.ssh(text, stdin=stdin, timeout=timeout)
         except subprocess.TimeoutExpired as e:
+            try:
+                state = self.capture_timeout_state()
+            except Exception as error:
+                state = {name: error for name in ("ps", "sysinfo", "logs")}
             raise SessionTimeout(f"session timed out after {timeout} s: {text[:120]!r}", e.stdout or b"",
-                                 e.stderr or b"", timeout)
-        deadline = time.monotonic() + 60
+                                 e.stderr or b"", timeout, state) from e
+        deadline = time.monotonic() + getattr(self, "reclaim_timeout", 60)
         while time.monotonic() < deadline and (self.reclaimed() <= done or self.t.all_images() != baseline):
             time.sleep(0.2)
         self.check(f"session reclaimed after {text[:60]!r}", self.reclaimed() > done and self.t.all_images() == baseline,
@@ -600,6 +617,19 @@ class CportsMatrix(ck.KitMatrix):
                    len(child) == 1 and child[0][1:] == ("true", "/bin/absd-sh", "true"), str(child))
         shell = child[0][0]
         programs = re.findall(rf"SPAWN OK pid=(\d+) parent={shell} program=image", self.t.serial())
+        if getattr(self, "reclaim_timeout", 60) > 60:
+            records = re.findall(r"^SSH SESSION RECLAIMED children_started=\d+(?: reclaim_ms=(\d+|unknown))?\r?$",
+                                 self.t.output(), re.MULTILINE)
+            measured = records[done]
+            sm.require(measured not in (None, "unknown"),
+                       "the current accounted session reclaim has no numeric reclaim_ms observation")
+            history = getattr(self, "reclaim_latencies", None)
+            if history is None:
+                history = self.reclaim_latencies = []
+            history.append(int(measured))
+            print(f"USERLAND RECLAIM LATENCY session={shell} ms={history[-1]} "
+                  f"max_ms={max(history)} samples={len(history)} "
+                  f"distribution_ms={','.join(str(value) for value in history)}", flush=True)
         return rc, out, err, shell, programs
 
     def hold(self, text):
@@ -665,25 +695,22 @@ class CportsMatrix(ck.KitMatrix):
 
     def fsd_peak(self):
         """The file server's own heap peak, its last `FSD CAPACITY ... heap_pages_peak=` line this boot."""
-        peaks = re.findall(r"FSD CAPACITY [^\n]*heap_pages_peak=(\d+)", self.t.serial())
-        return int(peaks[-1]) if peaks else None
+        row = fsd_capacity.latest(self.t.serial())
+        return row["heap_pages_peak"] if row else None
 
     def fsd_capacity(self):
-        """The file server's last `FSD CAPACITY` line this boot: (opens,
-        draining, heap_pages_peak), or Nones when there is none."""
-        lines = FSD_CAPACITY.findall(self.t.serial())
-        return tuple(int(x) for x in lines[-1]) if lines else (None, None, None)
+        """Newest validated sample, or unavailable; no older-sample fallback."""
+        row = fsd_capacity.latest(self.t.serial())
+        return tuple(row[key] for key in ("opens", "draining", "heap_pages_peak")) if row else (None, None, None)
 
     def census(self):
         census = super().census()
-        opens, draining, _ = self.fsd_capacity()
-        census["fsd"] = self.fsd_peak()
-        census["fsd_opens"], census["fsd_draining"] = opens, draining
+        row = fsd_capacity.latest(self.t.serial())
+        for target, key in (("fsd", "heap_pages_peak"), ("fsd_opens", "opens"), ("fsd_draining", "draining")):
+            census[target] = row[key] if row else None
         if os.environ.get("ABSD_CPORTS_DIAG_REPEAT_ROUNDS") is not None:
-            lines = re.findall(r"FSD CAPACITY [^\n]*", self.t.serial())
-            fields = dict(re.findall(r"(\w+)=(\d+)", lines[-1])) if lines else {}
-            census["fsd_free"] = int(fields["heap_free_pages"]) if "heap_free_pages" in fields else None
-            census["settled"] = int(fields["settled_releases"]) if "settled_releases" in fields else None
+            census["fsd_free"] = row["heap_free_pages"] if row else None
+            census["settled"] = row["settled_releases"] if row else None
         return census
 
     JUDGED = ("images", "memory", "kernel", "objects", "fsd", "fsd_opens", "fsd_draining")
@@ -755,7 +782,7 @@ class CportsMatrix(ck.KitMatrix):
             h = handles(c["kernel"])
             if h != handles(judged["kernel"]) or (rest is not None and h != rest["handles"]):
                 add("handles", h)
-            if HANDLES.sub("", c["kernel"]) != HANDLES.sub("", judged["kernel"]):
+            if sysinfo_text.mask_handles(c["kernel"]) != sysinfo_text.mask_handles(judged["kernel"]):
                 add("kernel", c["kernel"])
             if c["fsd"] != judged["fsd"]:
                 add("fsd heap", c["fsd"])
@@ -779,7 +806,7 @@ class CportsMatrix(ck.KitMatrix):
                 continue
             if k == "kernel" and handles(a["kernel"]) != handles(b["kernel"]):
                 what.append(f"handles {handles(a['kernel'])} -> {handles(b['kernel'])}")
-                if HANDLES.sub("", a["kernel"]) == HANDLES.sub("", b["kernel"]):
+                if sysinfo_text.mask_handles(a["kernel"]) == sysinfo_text.mask_handles(b["kernel"]):
                     continue
             what.append(f"{names.get(k, k)} {len(a[k]) if k == 'objects' else a.get(k)} -> "
                         f"{len(b[k]) if k == 'objects' else b.get(k)}")
@@ -855,11 +882,11 @@ class CportsMatrix(ck.KitMatrix):
         old, new = stamps
         return (old["boot"] == new["boot"] and old["handles"] > new["handles"]
                 and old["opens"] == new["opens"] and new == getattr(self, "rest", None)
-                and HANDLES.sub("", before["kernel"]) == HANDLES.sub("", after["kernel"]))
+                and sysinfo_text.mask_handles(before["kernel"]) == sysinfo_text.mask_handles(after["kernel"]))
 
     def comparison_kernels(self, before, after, lowered):
         if lowered and self.permitted_rest_lowering(before, after):
-            return tuple(HANDLES.sub("REST handles", c["kernel"]) for c in (before, after))
+            return tuple(sysinfo_text.mask_handles(c["kernel"], "REST handles") for c in (before, after))
         return before["kernel"], after["kernel"]
 
     def frames_step(self, name, before, after, rest_lowering=False):
@@ -1243,6 +1270,19 @@ class CportsMatrix(ck.KitMatrix):
         """What sshd delivered before the client was killed: <case>.absd.*."""
         for part, value in (("status", f"timeout {e.seconds}\n".encode()), ("out", e.out), ("err", e.err)):
             (self.work / f"{case.name}.absd.{part}").write_bytes(value)
+        observed = {}
+        for name, result in e.state.items():
+            if isinstance(result, tuple):
+                rc, out, err = result
+                for part, value in (("status", f"{rc}\n".encode()), ("out", out), ("err", err)):
+                    (self.work / f"{case.name}.timeout-{name}.{part}").write_bytes(value)
+                observed[name] = str(rc)
+            else:
+                (self.work / f"{case.name}.timeout-{name}.error").write_text(str(result) + "\n")
+                observed[name] = "unavailable"
+        if observed:
+            print(f"CPORTS TIMEOUT STATE {case.name} " + " ".join(f"{name}={status}" for name, status in observed.items()),
+                  flush=True)
         last = [l for l in e.out.decode(errors="replace").splitlines() if l.strip()][-1:]
         print(f"CPORTS TIMEOUT OUTPUT {case.name} seconds={e.seconds} stdout_bytes={len(e.out)} "
               f"stderr_bytes={len(e.err)} lines={e.out.count(b'\n')} last={last}", flush=True)
@@ -1445,7 +1485,8 @@ class CportsMatrix(ck.KitMatrix):
         try:
             self.t.await_spawns(spawned, 2)
             rc, out, err = self.ssh("/bin/sysinfo")
-            self.check("sysinfo answers while a second session is held", rc == 0, f"{rc} {out!r} {err!r}")
+            self.check("sysinfo answers while a second session is held",
+                       sysinfo_text.measured_lines(rc, out, err) is not None, f"{rc} {out!r} {err!r}")
         finally:
             try:
                 out, err = held.communicate(b"", timeout=120)
@@ -1583,8 +1624,7 @@ class CportsMatrix(ck.KitMatrix):
                         first_step = round_no
                     else:
                         later_steps += 1
-                counts = dict((kind, int(n)) for n, kind in
-                              re.findall(r"(\d+) (handles|pipes|cells)", now["kernel"]))
+                counts = sysinfo_text.kernel(now["kernel"])
                 print(f"CPORTS DIAG ROUND {round_no} frames={self.allocated(now['memory'])} "
                       f"handles={counts['handles']} pipes={counts['pipes']} cells={counts['cells']} "
                       f"fsd_heap={now['fsd']} fsd_free={now.get('fsd_free')} settled={now.get('settled')} "
@@ -1774,7 +1814,7 @@ class CportsMatrix(ck.KitMatrix):
         return data
 
     def cut(self, case, p, label):
-        """Section 8 form (a) under the owner's storage fence (coordination record
+        """Section 8 form (a) under the owner's storage fence (absd-coord
         #63 (b)): QEMU stops while A holds the database, an unclean end; the
         image is copied as the stop left it. The same image booted again (as
         this matrix boots: plain `net fsd`) must be refused before any write:

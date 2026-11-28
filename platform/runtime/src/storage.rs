@@ -233,7 +233,9 @@ impl Device for RegionDevice {
         let base = WRITES.load(Ordering::Relaxed);
         let inside = |at: u64| at > base && at <= base + sectors;
         let stop_inside = inside(STOP_AT.load(Ordering::Relaxed));
-        let cut_inside = power_cut().as_ref().is_some_and(|cut| !cut.at_flush && inside(cut.at));
+        let cut_inside = power_cut()
+            .as_ref()
+            .is_some_and(|cut| !cut.at_flush && inside(cut.at));
         if stop_inside || cut_inside {
             for (index, chunk) in buffer.chunks_exact(SECTOR).enumerate() {
                 self.write(sector + index as u64, chunk.try_into().unwrap())?;
@@ -284,12 +286,11 @@ impl Device for RegionDevice {
         if FAIL_FLUSH_AT.load(Ordering::Relaxed) == number {
             return Err(Error::Device(-5));
         }
-        if let Some(cut) = power_cut() {
-            if cut.at_flush && device_writes() + 1 >= cut.at {
+        if let Some(cut) = power_cut()
+            && cut.at_flush && device_writes() + 1 >= cut.at {
                 let cut = power_cut().take().unwrap();
                 self.perform_cut(cut);
             }
-        }
         layout::flush(self.block).map_err(code)?;
         FLUSHED_AT.store(device_writes(), Ordering::Relaxed);
         if let Some(cut) = power_cut() {
@@ -299,6 +300,8 @@ impl Device for RegionDevice {
     }
 }
 
+// One process-wide static slot; boxing the filesystem would add a heap hop on every storage hook.
+#[allow(clippy::large_enum_variant)]
 enum Backend {
     None,
     Ledger(ledger::Ledger),
@@ -424,7 +427,9 @@ fn mount_handle(block: u64, format: bool, writable: bool) -> Result<Mounted, Err
         Err(layout::UNFORMATTED) => return Err(Error::Unformatted),
         Err(other) => return Err(Error::Device(other)),
     };
-    let region = layout.first_of_kind(layout::KIND_FS).ok_or(Error::NotFound)?;
+    let region = layout
+        .first_of_kind(layout::KIND_FS)
+        .ok_or(Error::NotFound)?;
     let device = || RegionDevice { block, region };
     let mut formatted = false;
     let fs = match Fs::mount(device(), writable) {
@@ -439,7 +444,11 @@ fn mount_handle(block: u64, format: bool, writable: bool) -> Result<Mounted, Err
         }
         other => other?,
     };
-    let mounted = Mounted { formatted, fs_id: fs.fs_id(), sequence: fs.sequence() };
+    let mounted = Mounted {
+        formatted,
+        fs_id: fs.fs_id(),
+        sequence: fs.sequence(),
+    };
     *backend() = Backend::Fs(fs);
     Ok(mounted)
 }
@@ -467,59 +476,100 @@ pub(crate) fn stat_kind(path: &[u8]) -> Option<Result<Kind, i64>> {
     with_fs(|fs| fs.stat(path).map(|attr| attr.kind).map_err(errno))
 }
 
-/// The whole content of the regular file at `path` (resolved against the
-/// working directory) on the mounted filesystem, refusing anything longer
-/// than `limit` bytes before reading it.
-pub(crate) fn read_file(path: &[u8], limit: u64) -> Result<Vec<u8>, i64> {
-    let mut bytes = Vec::new();
-    read_file_into(path, limit, &mut bytes)?;
+/// An executable open on one filesystem object for the whole staged load.
+/// Owning the handle also closes it on header/read/syscall refusal.
+pub(crate) struct ImageFile {
+    handle: u64,
+    length: u64,
+}
+
+impl ImageFile {
+    pub(crate) fn open(path: &[u8]) -> Result<Self, i64> {
+        if !crate::fsd::active() && !matches!(backend(), Backend::Fs(_)) {
+            return Err(-2);
+        }
+        let handle = unsafe { __absd_std_fs_open(path.as_ptr(), path.len(), 1) };
+        if handle < 0 {
+            return Err(handle);
+        }
+        let mut file = Self {
+            handle: handle as u64,
+            length: 0,
+        };
+        let mut attr = RawAttr::default();
+        let result = unsafe { __absd_std_fs_fstat(file.handle, &mut attr) };
+        if result < 0 {
+            return Err(result);
+        }
+        if attr.kind != 1 {
+            return Err(-21);
+        }
+        if attr.size > crate::staged_image::MAX_IMAGE_BYTES {
+            return Err(-27);
+        }
+        file.length = attr.size;
+        Ok(file)
+    }
+}
+
+impl crate::staged_image::Reader for ImageFile {
+    fn length(&self) -> u64 {
+        self.length
+    }
+    fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<usize, i64> {
+        let count =
+            unsafe { __absd_std_fs_read_at(self.handle, offset, bytes.as_mut_ptr(), bytes.len()) };
+        if count < 0 {
+            Err(count as i64)
+        } else {
+            Ok(count as usize)
+        }
+    }
+}
+
+impl Drop for ImageFile {
+    fn drop(&mut self) {
+        let _ = __absd_std_fs_close(self.handle);
+    }
+}
+
+/// The fixed maintenance-identity record for `handle` (syscall 47).
+pub fn maintenance_record(handle: u64) -> Result<[u8; 256], i64> {
+    const SYS_BLOCK_MAINTENANCE_INFO: u64 = 47;
+    let mut bytes = [0u8; 256];
+    let raw = unsafe {
+        crate::syscall3(
+            SYS_BLOCK_MAINTENANCE_INFO,
+            handle,
+            bytes.as_mut_ptr() as u64,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(raw);
+    }
     Ok(bytes)
 }
 
-/// [`read_file`] into `bytes`, which is cleared first and keeps its
-/// capacity: a caller that reads many files of a size (a parent reading
-/// program images) reuses one allocation instead of mapping and freeing
-/// an image-sized block each time.
-pub(crate) fn read_file_into(path: &[u8], limit: u64, bytes: &mut Vec<u8>) -> Result<(), i64> {
-    bytes.clear();
-    if crate::fsd::active() {
-        return crate::fsd::read_file_into(&resolve(path), limit, bytes);
-    }
-    let Backend::Fs(fs) = backend() else { return Err(-2) };
-    let path = normalize(path);
-    let attr = fs.stat(&path).map_err(errno)?;
-    if !matches!(attr.kind, Kind::File) {
-        return Err(-21);
-    }
-    if attr.size > limit {
-        return Err(-27);
-    }
-    let flags = OpenFlags { read: true, write: false, create: false, create_new: false, truncate: false };
-    let handle = fs.open(&path, flags).map_err(errno)?;
-    bytes.resize(attr.size as usize, 0);
-    let mut filled = 0usize;
-    let outcome = loop {
-        if filled == bytes.len() {
-            break Ok(());
-        }
-        match fs.read_at(handle, filled as u64, &mut bytes[filled..]) {
-            Ok(0) => break Err(-5),
-            Ok(count) => filled += count,
-            Err(error) => break Err(errno(error)),
-        }
-    };
-    let _ = fs.close(handle);
-    if outcome.is_err() {
-        bytes.clear();
-    }
-    outcome
+/// The layout's filesystem region as a read-only maintenance device.
+pub fn maintenance_device(handle: u64) -> Result<RegionDevice, Error> {
+    let layout = Layout::open(handle).map_err(code)?;
+    let region = layout
+        .first_of_kind(layout::KIND_FS)
+        .ok_or(Error::NotFound)?;
+    Ok(RegionDevice {
+        block: handle,
+        region,
+    })
 }
 
 /// Checks the committed filesystem state without mounting it.
 pub fn inspect() -> Result<(u64, u64, usize), Error> {
     let block = BLOCK.load(Ordering::Relaxed);
     let layout = Layout::open(block).map_err(code)?;
-    let region = layout.first_of_kind(layout::KIND_FS).ok_or(Error::NotFound)?;
+    let region = layout
+        .first_of_kind(layout::KIND_FS)
+        .ok_or(Error::NotFound)?;
     absd_fs::inspect(&mut RegionDevice { block, region })
 }
 
@@ -564,7 +614,11 @@ fn result(outcome: Result<(), Error>) -> i64 {
 }
 
 unsafe fn slice<'a>(bytes: *const u8, length: usize) -> &'a [u8] {
-    if length == 0 { &[] } else { unsafe { core::slice::from_raw_parts(bytes, length) } }
+    if length == 0 {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(bytes, length) }
+    }
 }
 
 /// V1 metadata ABI used by the existing C kit. Its 40-byte layout is fixed.
@@ -595,8 +649,14 @@ pub struct RawAttrV2 {
 
 impl From<RawAttrV2> for RawAttr {
     fn from(raw: RawAttrV2) -> Self {
-        Self { kind: raw.kind, readonly: raw.readonly, size: raw.size,
-            filesystem: raw.filesystem, serial: raw.serial, links: raw.links }
+        Self {
+            kind: raw.kind,
+            readonly: raw.readonly,
+            size: raw.size,
+            filesystem: raw.filesystem,
+            serial: raw.serial,
+            links: raw.links,
+        }
     }
 }
 
@@ -618,10 +678,23 @@ fn fill<T: From<RawAttrV2>>(out: *mut T, attr: Attr) {
 
 fn ledger_attr<T: From<RawAttrV2>>(out: *mut T, directory: bool, size: u64) {
     unsafe {
-        out.write(RawAttrV2 { kind: if directory { 2 } else { 1 }, readonly: 0, size, filesystem: 0, serial: 0, links: 1, mtime: 0 }.into())
+        out.write(
+            RawAttrV2 {
+                kind: if directory { 2 } else { 1 },
+                readonly: 0,
+                size,
+                filesystem: 0,
+                serial: 0,
+                links: 1,
+                mtime: 0,
+            }
+            .into(),
+        )
     };
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_fs_open(path: *const u8, length: usize, flags: u32) -> i64 {
     let path = unsafe { slice(path, length) };
@@ -675,15 +748,24 @@ pub extern "C" fn __absd_std_fs_close(handle: u64) -> i64 {
     }
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __absd_std_fs_read_at(handle: u64, offset: u64, bytes: *mut u8, length: usize) -> isize {
+pub unsafe extern "C" fn __absd_std_fs_read_at(
+    handle: u64,
+    offset: u64,
+    bytes: *mut u8,
+    length: usize,
+) -> isize {
     let buffer = unsafe { core::slice::from_raw_parts_mut(bytes, length) };
     if crate::fsd::active() {
         return crate::fsd::read_at(handle, offset, buffer);
     }
     let outcome = match backend() {
         Backend::Fs(fs) => fs.read_at(handle, offset, buffer).map_err(errno),
-        _ if handle == LEDGER_FILE => ledger().and_then(|opened| opened.read_at(offset, buffer).map(|count| count as usize)),
+        _ if handle == LEDGER_FILE => {
+            ledger().and_then(|opened| opened.read_at(offset, buffer))
+        }
         _ => Err(-21),
     };
     match outcome {
@@ -692,8 +774,15 @@ pub unsafe extern "C" fn __absd_std_fs_read_at(handle: u64, offset: u64, bytes: 
     }
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __absd_std_fs_write_at(handle: u64, offset: u64, bytes: *const u8, length: usize) -> isize {
+pub unsafe extern "C" fn __absd_std_fs_write_at(
+    handle: u64,
+    offset: u64,
+    bytes: *const u8,
+    length: usize,
+) -> isize {
     let data = unsafe { slice(bytes, length) };
     if crate::fsd::active() {
         return crate::fsd::write_at(handle, offset, data);
@@ -741,11 +830,15 @@ pub extern "C" fn __absd_std_fs_sync(handle: u64) -> i64 {
     }
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_fs_fstat(handle: u64, out: *mut RawAttr) -> i64 {
     unsafe { fstat(handle, out) }
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_fs_fstat_v2(handle: u64, out: *mut RawAttrV2) -> i64 {
     unsafe { fstat(handle, out) }
@@ -775,13 +868,25 @@ unsafe fn fstat<T: From<RawAttrV2>>(handle: u64, out: *mut T) -> i64 {
     }
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __absd_std_fs_stat(path: *const u8, length: usize, out: *mut RawAttr) -> i64 {
+pub unsafe extern "C" fn __absd_std_fs_stat(
+    path: *const u8,
+    length: usize,
+    out: *mut RawAttr,
+) -> i64 {
     unsafe { stat(path, length, out) }
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __absd_std_fs_stat_v2(path: *const u8, length: usize, out: *mut RawAttrV2) -> i64 {
+pub unsafe extern "C" fn __absd_std_fs_stat_v2(
+    path: *const u8,
+    length: usize,
+    out: *mut RawAttrV2,
+) -> i64 {
     unsafe { stat(path, length, out) }
 }
 
@@ -817,7 +922,10 @@ unsafe fn stat<T: From<RawAttrV2>>(path: *const u8, length: usize, out: *mut T) 
 
 /// A file server's attribute record for one object (stat, fstat). A kind
 /// outside 1..=2 is refused with -5 and nothing is written (SPEC A21).
-fn remote_attr<T: From<RawAttrV2>>(attr: Result<[u8; absd_fsd::proto::ATTR_BYTES], i64>, out: *mut T) -> i64 {
+fn remote_attr<T: From<RawAttrV2>>(
+    attr: Result<[u8; absd_fsd::proto::ATTR_BYTES], i64>,
+    out: *mut T,
+) -> i64 {
     match attr {
         Ok(bytes) => {
             let kind = match crate::wire_kind::of_attr(&bytes) {
@@ -840,7 +948,11 @@ fn entry_attr<T: From<RawAttrV2>>(bytes: &[u8; absd_fsd::proto::ATTR_BYTES], out
 
 /// The single wire decoder for both versions. V1 projects the first six
 /// fields; V2 also preserves mtime. The caller supplies the decoded kind.
-fn write_attr<T: From<RawAttrV2>>(bytes: &[u8; absd_fsd::proto::ATTR_BYTES], kind: u32, out: *mut T) {
+fn write_attr<T: From<RawAttrV2>>(
+    bytes: &[u8; absd_fsd::proto::ATTR_BYTES],
+    kind: u32,
+    out: *mut T,
+) {
     let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
     let half = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
     let raw = RawAttrV2 {
@@ -870,8 +982,14 @@ pub extern "C" fn __absd_std_fs_set_readonly(handle: u64, readonly: u32) -> i64 
     with_mounted(|fs| fs.set_readonly(handle, readonly != 0))
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __absd_std_fs_set_readonly_path(path: *const u8, length: usize, readonly: u32) -> i64 {
+pub unsafe extern "C" fn __absd_std_fs_set_readonly_path(
+    path: *const u8,
+    length: usize,
+    readonly: u32,
+) -> i64 {
     let path = unsafe { slice(path, length) };
     if crate::fsd::active() {
         return crate::fsd::set_readonly_path(&resolve(path), readonly != 0);
@@ -879,6 +997,8 @@ pub unsafe extern "C" fn __absd_std_fs_set_readonly_path(path: *const u8, length
     with_mounted(|fs| fs.set_readonly_path(&normalize(path), readonly != 0))
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_fs_mkdir(path: *const u8, length: usize) -> i64 {
     let path = unsafe { slice(path, length) };
@@ -888,6 +1008,8 @@ pub unsafe extern "C" fn __absd_std_fs_mkdir(path: *const u8, length: usize) -> 
     with_mounted(|fs| fs.mkdir(&normalize(path)))
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_fs_rmdir(path: *const u8, length: usize) -> i64 {
     let path = unsafe { slice(path, length) };
@@ -897,6 +1019,8 @@ pub unsafe extern "C" fn __absd_std_fs_rmdir(path: *const u8, length: usize) -> 
     with_mounted(|fs| fs.rmdir(&normalize(path)))
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_fs_unlink(path: *const u8, length: usize) -> i64 {
     let path = unsafe { slice(path, length) };
@@ -906,6 +1030,8 @@ pub unsafe extern "C" fn __absd_std_fs_unlink(path: *const u8, length: usize) ->
     with_mounted(|fs| fs.unlink(&normalize(path)))
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_fs_rename(
     from: *const u8,
@@ -921,17 +1047,42 @@ pub unsafe extern "C" fn __absd_std_fs_rename(
     with_mounted(|fs| fs.rename(&normalize(from), &normalize(to), noreplace != 0))
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __absd_std_fs_readdir(path: *const u8, length: usize, index: u64, name: *mut u8, capacity: usize, out: *mut RawAttr) -> isize {
+pub unsafe extern "C" fn __absd_std_fs_readdir(
+    path: *const u8,
+    length: usize,
+    index: u64,
+    name: *mut u8,
+    capacity: usize,
+    out: *mut RawAttr,
+) -> isize {
     unsafe { readdir(path, length, index, name, capacity, out) }
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __absd_std_fs_readdir_v2(path: *const u8, length: usize, index: u64, name: *mut u8, capacity: usize, out: *mut RawAttrV2) -> isize {
+pub unsafe extern "C" fn __absd_std_fs_readdir_v2(
+    path: *const u8,
+    length: usize,
+    index: u64,
+    name: *mut u8,
+    capacity: usize,
+    out: *mut RawAttrV2,
+) -> isize {
     unsafe { readdir(path, length, index, name, capacity, out) }
 }
 
-unsafe fn readdir<T: From<RawAttrV2>>(path: *const u8, length: usize, index: u64, name: *mut u8, capacity: usize, out: *mut T) -> isize {
+unsafe fn readdir<T: From<RawAttrV2>>(
+    path: *const u8,
+    length: usize,
+    index: u64,
+    name: *mut u8,
+    capacity: usize,
+    out: *mut T,
+) -> isize {
     let path = unsafe { slice(path, length) };
     if crate::fsd::active() {
         return match crate::fsd::read_dir_entry(&resolve(path), index) {
@@ -947,12 +1098,16 @@ unsafe fn readdir<T: From<RawAttrV2>>(path: *const u8, length: usize, index: u64
             Err(code) => code as isize,
         };
     }
-    let Backend::Fs(fs) = backend() else { return -95 };
+    let Backend::Fs(fs) = backend() else {
+        return -95;
+    };
     let entries: Vec<_> = match fs.read_dir(&normalize(path)) {
         Ok(entries) => entries,
         Err(error) => return errno(error) as isize,
     };
-    let Some((entry, attr)) = entries.get(index as usize) else { return 0 };
+    let Some((entry, attr)) = entries.get(index as usize) else {
+        return 0;
+    };
     if entry.len() > capacity {
         return -22;
     }
@@ -961,8 +1116,15 @@ unsafe fn readdir<T: From<RawAttrV2>>(path: *const u8, length: usize, index: u64
     entry.len() as isize
 }
 
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __absd_std_fs_canonical(path: *const u8, length: usize, out: *mut u8, capacity: usize) -> isize {
+pub unsafe extern "C" fn __absd_std_fs_canonical(
+    path: *const u8,
+    length: usize,
+    out: *mut u8,
+    capacity: usize,
+) -> isize {
     let path = unsafe { slice(path, length) };
     if crate::fsd::active() {
         return match crate::fsd::canonical(&resolve(path)) {
@@ -974,7 +1136,9 @@ pub unsafe extern "C" fn __absd_std_fs_canonical(path: *const u8, length: usize,
             Err(code) => code as isize,
         };
     }
-    let Backend::Fs(fs) = backend() else { return -95 };
+    let Backend::Fs(fs) = backend() else {
+        return -95;
+    };
     match fs.canonical(&normalize(path)) {
         Ok(canonical) if canonical.len() <= capacity => {
             unsafe { core::ptr::copy_nonoverlapping(canonical.as_ptr(), out, canonical.len()) };

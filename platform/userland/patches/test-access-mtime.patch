@@ -2,18 +2,18 @@ ABSD per-port patch for sbase 0.1 test (userland/README.md, "Patches").
 
 Failure: test.c answers -e -r -w -x with faccessat(AT_FDCWD, path, mode,
 AT_EACCESS). Neither the kit nor the POSIX adapter defines faccessat, so
-the link fails (userland/DEMAND.tsv: test faccessat MISSING). And -nt/-ot
-compare st_mtime, which is 0 for every file on ABSD (C-INTERFACE.md 11),
-so both would silently answer false.
+the link fails (userland/DEMAND.tsv: test faccessat MISSING). The -nt/-ot
+comparison policy remains unadmitted: C V2 now exposes whole-second
+st_mtime with zero meaning unknown (C-INTERFACE.md 11).
 
 Change: -e -r -w -x call access(path, mode) (the adapter's, over the file
 server: a probe open for R_OK/W_OK on a file). When access fails with
 ENOSYS (W_OK on a directory: refused, SPEC A11) or EINVAL (X_OK on a
 file: no execute permission exists), test reports the check as not
 supported and exits 2 instead of answering false. With ABSD_NO_MTIME
-defined (the ABSD build defines it while C-INTERFACE.md 11 holds), -nt
-and -ot are refused the same way; temporary until R3 brings file times
-to C, when the define and this hunk go.
+defined (the ABSD build), -nt and -ot are refused the same way. Keep
+this refusal until comparison behavior is admitted separately; exposing
+V2 metadata alone does not admit these comparisons.
 
 Preserved: every answer the platform can give is the one upstream gives.
 ABSD's identity is fixed (one uid, real == effective, SPEC A8), so
@@ -29,9 +29,9 @@ own error status (enprintf(2, ...)). No adapter or kit change.
  mtimecmp(struct stat *buf1, struct stat *buf2)
  {
 +#ifdef ABSD_NO_MTIME
-+	/* ABSD (userland/patches/test-access-mtime.patch): no modification time
-+	   reaches a program (st_mtime is 0 for every file, C-INTERFACE.md 11),
-+	   so -nt and -ot cannot be answered; they are refused, status 2. */
++	/* ABSD (userland/patches/test-access-mtime.patch): C V2 mtime is whole
++	   seconds with 0 unknown; comparison policy remains unadmitted.
++	   Preserve -nt and -ot refusal, status 2. */
 +	(void)buf1; (void)buf2;
 +	enprintf(2, "-nt/-ot: file modification times are not available on this system\n");
 +#endif

@@ -1,0 +1,4 @@
+status 0
+--- stdout
+lib/libm.a 5555
+--- stderr

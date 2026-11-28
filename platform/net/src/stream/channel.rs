@@ -1,40 +1,35 @@
 //! Bounded framing shared by a native stream or an explicitly paired DNS grant.
-use super::{Error, Grant, Session};
+use super::{Error, Grant, Service, Session};
+#[cfg(feature = "smoltcp")]
+use crate::{Link, Stack};
 use crate::{
-    Link, Stack,
     datagram::{
         MAX_MESSAGE,
         channel::{FRAME_TIMEOUT_MS, Pipe},
     },
 };
 
-pub trait Handler {
-    fn request<L: Link>(
-        &mut self,
-        stack: &mut Stack<L>,
-        request: &[u8],
-        reply: &mut [u8; MAX_MESSAGE],
-    ) -> usize;
-    fn revoke<L: Link>(&mut self, stack: &mut Stack<L>);
+/// A channel's request handler on engine `S` (`Stack`, or any
+/// [`Service`] for the plain stream contract).
+pub trait Handler<S: ?Sized> {
+    fn request(&mut self, stack: &mut S, request: &[u8], reply: &mut [u8; MAX_MESSAGE]) -> usize;
+    fn revoke(&mut self, stack: &mut S);
     /// Strict opt-in channels recheck endpoint authority around each pipe I/O.
-    fn authorized<L: Link>(&mut self, _stack: &mut Stack<L>) -> bool {
+    fn authorized(&mut self, _stack: &mut S) -> bool {
         true
     }
-    fn fence<L: Link>(&mut self, stack: &mut Stack<L>) {
+    fn fence(&mut self, stack: &mut S) {
         self.revoke(stack)
     }
 }
-impl Handler for Session {
-    fn request<L: Link>(
-        &mut self,
-        stack: &mut Stack<L>,
-        request: &[u8],
-        reply: &mut [u8; MAX_MESSAGE],
-    ) -> usize {
-        self.request(stack, request, reply)
+impl<S: Service + ?Sized> Handler<S> for Session {
+    #[inline(always)]
+    fn request(&mut self, stack: &mut S, request: &[u8], reply: &mut [u8; MAX_MESSAGE]) -> usize {
+        Session::request(self, stack, request, reply)
     }
-    fn revoke<L: Link>(&mut self, stack: &mut Stack<L>) {
-        self.revoke(stack)
+    #[inline(always)]
+    fn revoke(&mut self, stack: &mut S) {
+        Session::revoke(self, stack)
     }
 }
 pub struct Channel<H = Session> {
@@ -52,14 +47,15 @@ pub struct Channel<H = Session> {
 }
 
 impl Channel<Session> {
-    pub fn grant<L: Link>(stack: &mut Stack<L>, grant: Grant) -> Result<Self, Error> {
+    pub fn grant<S: Service + ?Sized>(stack: &mut S, grant: Grant) -> Result<Self, Error> {
         Ok(Self::new(Session::grant(stack, grant)?))
     }
+    #[cfg(feature = "smoltcp")]
     pub fn grant_mtu_refusal<L: Link>(stack: &mut Stack<L>, grant: Grant) -> Result<Self, Error> {
         Ok(Self::new(Session::grant_mtu_refusal(stack, grant)?))
     }
 }
-impl<H: Handler> Channel<H> {
+impl<H> Channel<H> {
     pub fn new(session: H) -> Self {
         Self {
             session,
@@ -81,7 +77,10 @@ impl<H: Handler> Channel<H> {
         self
     }
 
-    pub fn revoke<L: Link>(&mut self, stack: &mut Stack<L>) {
+    pub fn revoke<S: ?Sized>(&mut self, stack: &mut S)
+    where
+        H: Handler<S>,
+    {
         self.session.revoke(stack);
         self.live = false;
         self.pending = 0;
@@ -92,7 +91,14 @@ impl<H: Handler> Channel<H> {
         self.live
     }
 
-    fn fail<L: Link>(&mut self, stack: &mut Stack<L>) {
+    pub fn session(&self) -> &H {
+        &self.session
+    }
+
+    fn fail<S: ?Sized>(&mut self, stack: &mut S)
+    where
+        H: Handler<S>,
+    {
         if self.strict {
             self.session.fence(stack);
         }
@@ -101,7 +107,10 @@ impl<H: Handler> Channel<H> {
 
     /// Returns whether the channel remains usable. At false the owner must
     /// drop both pipe ends, and reap/stop its consumer under existing policy.
-    pub fn poll<L: Link, P: Pipe>(&mut self, stack: &mut Stack<L>, pipe: &mut P) -> bool {
+    pub fn poll<S: ?Sized, P: Pipe>(&mut self, stack: &mut S, pipe: &mut P) -> bool
+    where
+        H: Handler<S>,
+    {
         if !self.live {
             return false;
         }

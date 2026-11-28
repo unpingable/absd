@@ -27,6 +27,7 @@ pub enum Error {
     ExtraBody,
     HeadersIncomplete,
     BodyIncomplete,
+    Output,
 }
 
 impl Error {
@@ -49,6 +50,7 @@ impl Error {
             Self::ExtraBody => "extra_body",
             Self::HeadersIncomplete => "headers_incomplete",
             Self::BodyIncomplete => "body_incomplete",
+            Self::Output => "output",
         }
     }
 }
@@ -66,6 +68,7 @@ pub struct ResponseParser {
     body_read: usize,
     failed: Option<Error>,
     document: Option<Vec<u8>>,
+    stream_limit: Option<usize>,
 }
 
 impl ResponseParser {
@@ -82,6 +85,7 @@ impl ResponseParser {
             body_read: 0,
             failed: None,
             document: None,
+            stream_limit: None,
         })
     }
 
@@ -89,6 +93,12 @@ impl ResponseParser {
     pub fn document() -> Self {
         let mut parser = Self::new(0).expect("zero body length");
         parser.document = Some(Vec::new());
+        parser
+    }
+
+    pub fn streaming(limit: usize) -> Self {
+        let mut parser = Self::new(0).expect("zero body length");
+        parser.stream_limit = Some(limit);
         parser
     }
 
@@ -101,7 +111,19 @@ impl ResponseParser {
 
     /// Consume every available plaintext byte, including bytes after the body.
     /// A refusal is sticky: no later fragment can make this response valid.
-    pub fn feed(&mut self, mut input: &[u8]) -> Result<(), Error> {
+    pub fn feed(&mut self, input: &[u8]) -> Result<(), Error> {
+        self.feed_inner(input, None)
+    }
+
+    pub fn feed_to(&mut self, input: &[u8], sink: &mut dyn std::io::Write) -> Result<(), Error> {
+        self.feed_inner(input, Some(sink))
+    }
+
+    fn feed_inner(
+        &mut self,
+        mut input: &[u8],
+        sink: Option<&mut dyn std::io::Write>,
+    ) -> Result<(), Error> {
         if let Some(error) = self.failed {
             return Err(error);
         }
@@ -129,11 +151,25 @@ impl ResponseParser {
                     if line_len == 2 {
                         self.expected = parse_headers(
                             &self.headers[..self.used],
-                            self.document.is_none().then_some(self.expected),
+                            (self.document.is_none() && self.stream_limit.is_none())
+                                .then_some(self.expected),
+                            self.stream_limit.unwrap_or(MAX_BODY),
                         )?;
                         self.header_done = true;
                     }
                 }
+            }
+            if self.stream_limit.is_some() {
+                if input.len() > self.expected - self.body_read {
+                    return Err(Error::ExtraBody);
+                }
+                if !input.is_empty() {
+                    sink.ok_or(Error::Output)?
+                        .write_all(input)
+                        .map_err(|_| Error::Output)?;
+                    self.body_read += input.len();
+                }
+                return Ok(());
             }
             for &byte in input {
                 if self.body_read == self.expected {
@@ -179,7 +215,7 @@ impl ResponseParser {
     }
 }
 
-fn parse_headers(headers: &[u8], expected: Option<usize>) -> Result<usize, Error> {
+fn parse_headers(headers: &[u8], expected: Option<usize>, limit: usize) -> Result<usize, Error> {
     let mut lines = headers.split(|&byte| byte == b'\n');
     let status = lines.next().ok_or(Error::InvalidStatus)?;
     let status = status.strip_suffix(b"\r").ok_or(Error::InvalidLineEnding)?;
@@ -232,7 +268,7 @@ fn parse_headers(headers: &[u8], expected: Option<usize>) -> Result<usize, Error
                     .and_then(|n| n.checked_add((digit - b'0') as usize))
                     .ok_or(Error::InvalidLength)?;
             }
-            if number > MAX_BODY {
+            if number > limit {
                 return Err(Error::BodyLimit);
             }
             length = Some(number);
@@ -296,6 +332,30 @@ fn valid_value(byte: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_delivers_bounded_chunks_without_a_document_buffer() {
+        let mut parser = ResponseParser::streaming(32_768);
+        let wire = response(32_768);
+        let mut observed = Vec::new();
+        for chunk in wire.chunks(137) {
+            parser.feed_to(chunk, &mut observed).unwrap();
+        }
+        assert_eq!(parser.finish(), Ok(32_768));
+        assert_eq!(observed, &wire[wire.len() - 32_768..]);
+        assert!(parser.take_document().is_none());
+    }
+
+    #[test]
+    fn streaming_body_limit_refuses_before_writing_plaintext() {
+        let mut parser = ResponseParser::streaming(32_767);
+        let mut observed = Vec::new();
+        assert_eq!(
+            parser.feed_to(&response(32_768), &mut observed),
+            Err(Error::BodyLimit)
+        );
+        assert!(observed.is_empty());
+    }
 
     fn response(body_len: usize) -> Vec<u8> {
         let mut response =

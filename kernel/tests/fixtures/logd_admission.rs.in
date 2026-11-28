@@ -22,6 +22,7 @@ impl Cell{fn create(_:u64)->Result<Self,()>{Ok(Self)}fn raw(self)->u64{25}fn fro
 struct Pipe;
 impl Pipe{fn from_raw(_:u64)->Self{Self}fn write_all(self,_:&[u8])->Result<(),()>{Ok(())}}
 const MAX_WRITE:usize=256;
+const FSD_ACCOUNTED:bool=false;const ACCOUNTED_CLIENT_ARGS:&[u8]=b"\x01\x00\x0f\x00--fsd-client=v1";
 ACTUAL_BUFFER
 const RIGHT_READ:u64=1;const RIGHT_WRITE:u64=2;
 const SERVED_LOGD_FRAMES:u64=9291;
@@ -29,6 +30,7 @@ mod absd_user {pub mod broker {
  pub const ROLE_STDIN:u64=1;pub const ROLE_FS_REQUEST:u64=2;pub const ROLE_FS_REPLY:u64=3;pub const ROLE_LIVENESS:u64=21;
  pub fn startup_record(_:&mut[u8],_:&[(u64,u64)],_:&[u8])->Option<usize>{Some(8)}
  pub fn logd_startup_record(_:&mut[u8])->Option<usize>{Some(8)}
+ pub fn logd_startup_record_args(_:&mut[u8],_:&[u8])->Option<usize>{Some(8)}
 }}
 static mut LOGD_CHILD:u64=0;static mut LOGD_PID:u64=0;
 static mut LOGD_INPUT:u64=0;static mut LOGD_OUTPUT:u64=0;static mut LOGD_CELL:u64=0;
@@ -52,7 +54,7 @@ fn close(_:u64)->Result<(),()>{Ok(())}
 fn kill(_:Child)->Result<(),()>{Ok(())}
 fn wait_timeout(_:Option<Child>,_:u64)->Result<(),Error>{if unsafe{INFO_ERROR}{Err(Error(-110))}else{Ok(())}}
 fn info(_:Option<Child>)->Result<Info,()>{if unsafe{INFO_ERROR}{Err(())}else{Ok(Info{pid:4})}}
-fn split_pipe()->Result<(u64,u64),&'static str>{Ok((31,32))}
+fn split_pipe(_:Console)->Result<(u64,u64),&'static str>{Ok((31,32))}
 fn service_record(_:Console,_:u64,service:u64,_:u64,text:&[u8]){assert_eq!(service,3);RECORDS.lock().unwrap().push(text.to_vec());}
 fn service_outcome(_:Console,_:u64,_:u64,_:i64){}
 fn logd_output(_:Console){}

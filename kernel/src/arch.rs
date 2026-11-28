@@ -7,6 +7,13 @@ mod implementation;
 mod implementation;
 pub use implementation::*;
 
+/// Entry arguments a process receives in the ISA's integer argument
+/// registers, in the order `user/src/lib.rs` `entry!` names them: console,
+/// handed-over handle, argument word, and for init the NIC, the machine and
+/// the maintenance target (`init_entry`). Each ISA maps exactly this many
+/// slots, so a slot `init_entry` names past the table does not build.
+pub const ENTRY_ARGUMENTS: usize = 6;
+
 /// Semantic entry and completion access; no generic register indices.
 pub trait ExecutionState {
     fn argument(&self, index: usize) -> u64;

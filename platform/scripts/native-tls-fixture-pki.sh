@@ -2,7 +2,7 @@
 # First-party disposable fixture recipe. No private material belongs in the tree.
 set -eu
 umask 077
-exec python3 - "$0" "$@" <<'PY'
+exec python3 -I - "$0" "$@" <<'PY'
 import argparse, datetime, hashlib, json, os, pathlib, re, socket, stat, subprocess, sys
 
 def require(ok, why):

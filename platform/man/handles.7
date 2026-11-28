@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd September 27, 2026
+.Dd November 6, 2026
 .Dt HANDLES 7
 .Os ABSD
 .Sh NAME
@@ -13,7 +13,7 @@ or files.
 .Ss Handles
 A handle is an opaque value, private to one process, that names one kernel
 object: a pipe, a process, a cell (a small versioned value), the console,
-the block device, or the network card.
+the block device, the network card, or keyboard authority.
 The kernel looks a handle up only in the calling process's own table; a
 stale, guessed, or wrong-kind value is refused
 .Pq error \-9 .
@@ -21,11 +21,11 @@ stale, guessed, or wrong-kind value is refused
 Each handle carries rights: read, write, wait, and kill.
 An operation that needs a right the handle lacks is refused
 .Pq error \-1 .
-Rights only narrow: a process can make a second handle to the same object
+Rights only narrow: a process can make a second local handle to the same object
 with fewer rights, never more, and a handle copied into a child at start
 never has more rights than the parent's.
 .Pp
-Handles move only when a process is started, and always as copies.
+Copyable handles move only when a process is started, and always as copies.
 There is no passing of handles over pipes, and process handles are never
 given away: only the parent holds one for its child.
 .Pp
@@ -39,12 +39,24 @@ Without it a process cannot start anything.
 Parentage, adoption by init, a PID, or a restart never grants a right.
 .Ss Read readiness
 .Xr wait_readable 2
-waits on up to eleven Pipe or Console handles with READ rights.
+waits on up to eleven Pipe, Console, or keyboard READ handles with READ rights.
+It requires no WAIT right; keyboard claim-control views are not readable.
 It reports positional readiness bits without consuming bytes; a Pipe with
 no writers is ready even when empty.
 All handles are revalidated, so stale generations or missing rights refuse
 the whole wait.
 Readiness does not guarantee that a later read will succeed or avoid blocking.
+.Ss Keyboard authority
+.Xr keyboard 2
+provides original-init admin authority, explicit self designation,
+and an exclusive keyboard event lease.
+Keyboard objects support explicit rights-narrowed local aliases, but cannot be
+copied into a child, even with rights zero.
+There is no general interprocess keyboard transfer.
+Final READ-right alias closure retires its lease; final admin WRITE-right alias
+closure, revoke, owner
+retirement, or source fence retires affected authority and queued input.
+Physical keyboard events differ from Console text; UART remains Console input.
 .Ss Files are not handles
 A file is not a kernel object.
 A process reaches files through a file server channel, and the server keeps
@@ -90,6 +102,12 @@ The shell never gives it to a command.
 It gets no console, no network card, no block device handle of any kind,
 no machine handle, and no way to reach
 .Pa /ssh .
+A command the shell starts with
+.Ql net
+gets no network handle either: only a copy of one request channel (two
+pipes) whose other ends the SSH server holds; it decides each request under
+.Pa /etc/net-access.conf
+.Pq see Xr absd-sh 1 .
 Stopping or restarting the machine takes a machine handle, which only init
 holds; a session asks the SSH server, which ends its sessions and exits,
 and init decides.
@@ -116,6 +134,7 @@ refused; a later binding of the channel discards what predates it.
 .Sh SEE ALSO
 .Xr absd-sh 1 ,
 .Xr filesystem 7 ,
+.Xr keyboard 2 ,
 .Xr process 7
 .Pp
 In the kernel repository:

@@ -1,26 +1,51 @@
 //! COM1 diagnostics, mirrored to the framebuffer console when one exists.
 
 use absd_kernel::console_input::{Input, Source};
+use absd_kernel::serial_tx::{CAPACITY as TX_CAPACITY, Ending, Tx, Uart};
 use core::arch::asm;
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 const COM1: u16 = 0x3f8;
-/// A missing or non-progressing UART must not hold kernel serialization
-/// indefinitely. The bound counts port polls, not elapsed wall time.
-const TX_READY_POLLS: usize = 100_000;
-static TX_DROPPED: AtomicU64 = AtomicU64::new(0);
-// A transiently blocked emulator backend must not discard a diagnostic byte.
-// Current ordinary nonfatal paths serialize this boot-local FIFO. BSP/BKL
-// owner checks alone do not exclude same-CPU terminal reentry; fatal raw
-// output is independent of the FIFO and digest.
-const TX_CAPACITY: usize = 256;
-static mut TX_BYTES: [u8; TX_CAPACITY] = [0; TX_CAPACITY];
-static mut TX_HEAD: usize = 0;
-static mut TX_LEN: usize = 0;
-// Rounds that exhausted their polling budget with bytes still pending. This
-// is deferred work, not loss; keep it distinct from TX_DROPPED.
-static TX_DEFERRED: AtomicU64 = AtomicU64::new(0);
+/// How the boot is ending and what serial may still wait for, with the stall
+/// limit, the boot-wide fatal budget and the separate orderly budget
+/// (`serial_tx::{STALL_POLLS, FATAL_POLLS, ORDERLY_POLLS}`), shared with the
+/// aarch64 kernel. RUNNING never waits; FATAL is never lowered.
+static ENDING: Ending = Ending::new();
+// Ordinary output never waits for the UART while it holds kernel
+// serialization: it queues in this bounded boot-local FIFO and hands bytes to
+// COM1 only while the line status says ready at that instant; the BSP
+// scheduler pumps it again (`pump`). Current ordinary nonfatal paths serialize
+// the FIFO. BSP/BKL owner checks alone do not exclude same-CPU terminal
+// reentry; fatal raw output is independent of the FIFO and digest.
+static mut TX: Tx = Tx::new();
+/// Bytes `fatal_raw` could not hand to the UART. Atomic: an AP may still hold
+/// the BKL when the BSP writes its last refusal.
+static FATAL_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Bytes one empty-transmitter observation may write: 16 once `init` has seen
+/// a 16550A FIFO enabled (IIR bits 7:6 set), else 1. THRE then means the whole
+/// transmit FIFO is empty, so 16 writes cannot overrun it.
+static TX_BURST: AtomicUsize = AtomicUsize::new(1);
+
+struct Com1;
+
+impl Uart for Com1 {
+    fn room(&mut self) -> usize {
+        if unsafe { inb(COM1 + 5) } & 0x20 != 0 {
+            TX_BURST.load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    }
+    fn put(&mut self, byte: u8) {
+        unsafe { outb(COM1, byte) }
+    }
+}
+
+fn tx() -> &'static mut Tx {
+    unsafe { &mut *core::ptr::addr_of_mut!(TX) }
+}
+
 // Only root init can request managed ownership. Retention remains independent.
 static MANAGED_PRESENTATION: AtomicBool = AtomicBool::new(false);
 
@@ -36,7 +61,7 @@ pub(crate) fn presentation_request(
     let managed = absd_kernel::console_presentation::request(
         pid, parent, program, handles, console, mode, reserved,
     )?;
-    // Old queued diagnostics must finish or be accounted before a UI starts.
+    // Old queued diagnostics stay ahead of the UI's bytes in the same FIFO.
     if managed {
         finish_output();
     }
@@ -55,13 +80,15 @@ pub(crate) fn presenter_ended(pid: u64, parent: u64, program: usize) {
     }
 }
 
-/// Bytes omitted because the pending FIFO was full or the final bounded
-/// drain could not transmit them. An exhausted ordinary polling round retains
-/// bytes for the next call. Not verified UART acceptance: an absent UART reads
-/// the line status as 0xff (THRE set), so its bytes count as sent. The
-/// `EVIDENCE DIGEST` line reports this as `tx-dropped`.
+/// Bytes never handed to COM1: refused by the full pending FIFO, still pending
+/// when a terminal [`finish_output`] gave up on them, or lost by [`fatal_raw`].
+/// Not attempts, not delays, not bytes still queued. Not verified UART
+/// acceptance either: an absent UART reads the line status as 0xff (THRE set),
+/// so its bytes count as sent. The `EVIDENCE DIGEST` line reports this as
+/// `tx-dropped`, and the kernel log ring receives a `serial-tx` record when it
+/// changes.
 pub fn tx_dropped() -> u64 {
-    TX_DROPPED.load(Ordering::Relaxed)
+    tx().lost() + FATAL_DROPPED.load(Ordering::Relaxed)
 }
 
 fn assert_tx_owner() {
@@ -72,34 +99,53 @@ fn assert_tx_owner() {
     }
 }
 
-/// Returns the unused portion of one bounded polling round. Pending bytes
-/// retain their order across calls; a failed round changes no byte's custody.
-fn drain_pending(mut polls: usize) -> usize {
-    unsafe {
-        while TX_LEN != 0 && polls != 0 {
-            polls -= 1;
-            if inb(COM1 + 5) & 0x20 != 0 {
-                outb(COM1, TX_BYTES[TX_HEAD]);
-                TX_HEAD = (TX_HEAD + 1) % TX_CAPACITY;
-                TX_LEN -= 1;
-            } else {
-                core::hint::spin_loop();
-            }
-        }
-    }
-    polls
+/// An orderly end (exit, power-off, reset) after AP retirement: serial may
+/// wait within the short orderly budget. Does not lower a fatal end.
+pub(crate) fn enter_orderly() {
+    ENDING.enter_orderly();
 }
 
-/// Terminal transition: retry pending output once, then account every byte
-/// still unwritten as lost. No queue or unbounded wait survives this boundary.
+/// A fatal end (panic, kernel fault): serial may wait within the boot-wide
+/// fatal budget. Idempotent.
+pub(crate) fn enter_fatal() {
+    ENDING.enter_fatal();
+}
+
+/// Waits for the UART to finish shifting (TEMT) before power-off or reset,
+/// charging the current ending's budget: no wait while running, the short
+/// orderly budget in an orderly end, the shared fatal budget in a fatal one.
+pub(crate) fn settle_line() {
+    ENDING.settle(|| unsafe { inb(COM1 + 5) } & 0x40 != 0);
+}
+
+/// In a terminal path, waits for pending bytes within the boot-wide budget
+/// and the stall limit. Ordinary paths never wait.
+fn terminal_wait() {
+    ENDING.wait(tx(), &mut Com1);
+}
+
+/// Non-waiting drain from the BSP scheduler (each pass of the idle loop and
+/// each context switch, about once per timer tick): hands queued bytes to
+/// COM1 while it has room right now, so a burst leaves at line rate without
+/// further output, and publishes a changed loss count.
+pub(crate) fn pump() {
+    assert_tx_owner();
+    tx().pump(&mut Com1);
+    report_loss();
+}
+
+/// Outside a terminal path: an immediate drain; pending bytes stay queued, in
+/// order, ahead of later output, and are not loss. In a terminal path: a
+/// bounded wait, then every byte still pending is counted lost, so no queue
+/// survives the end of the boot.
 pub fn finish_output() {
     assert_tx_owner();
-    drain_pending(TX_READY_POLLS);
-    unsafe {
-        TX_DROPPED.fetch_add(TX_LEN as u64, Ordering::Relaxed);
-        TX_LEN = 0;
-        TX_HEAD = 0;
-    }
+    ENDING.finish(tx(), &mut Com1);
+    report_loss();
+}
+
+fn report_loss() {
+    tx().report_loss(crate::sched::now(), &absd_kernel::kernel_log::LOG);
 }
 
 /// No-UART evidence (docs/hardware/NO-UART-EVIDENCE.md): a running
@@ -107,7 +153,7 @@ pub fn finish_output() {
 /// order, from the first byte of the boot. Retained-only diagnostics during
 /// managed presentation are excluded; userspace display bytes are included.
 /// A host recomputes it over the captured serial log; a screen photograph of the line that prints it
-/// names that log. A byte counts whether or not the transmit wait ran out
+/// names that log. A byte counts whether or not it reached COM1
 /// ([`tx_dropped`]).
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -116,8 +162,8 @@ static DIGEST_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// `(bytes, FNV-1a-64)` of the console stream so far.
 pub fn evidence() -> (u64, u64) {
-    // Make pending prefix bytes either transmitted or explicitly lost before
-    // a digest record describes that prefix.
+    // Pending prefix bytes stay queued ahead of the digest line that
+    // describes them, so the line still follows its prefix on the wire.
     finish_output();
     (
         DIGEST_BYTES.load(Ordering::Relaxed),
@@ -141,6 +187,12 @@ pub fn init() {
         outb(COM1 + 3, 0x03);
         outb(COM1 + 2, 0xc7);
         outb(COM1 + 4, 0x0b);
+        // A 16550A reports its enabled FIFO in IIR bits 7:6; an 8250/16450
+        // (one-byte holding register) does not. An absent UART reads 0xff;
+        // its writes go nowhere either way.
+        if inb(COM1 + 2) & 0xc0 == 0xc0 {
+            TX_BURST.store(16, Ordering::Relaxed);
+        }
     }
 }
 
@@ -220,6 +272,19 @@ pub fn keyboard_input(bytes: &[u8]) -> usize {
     }
 }
 
+/// Remove pending keyboard text at an event-routing focus cut. UART bytes
+/// and overflow/loss bookkeeping survive. Already delivered bytes cannot be
+/// recalled. This bounded FIFO pass performs no MMIO or logger operation.
+pub fn purge_keyboard_input() -> usize {
+    crate::debug_assert_interrupts_disabled();
+    crate::kernel_lock::assert_bsp_device_access();
+    crate::kernel_lock::assert_held(crate::kernel_lock::BSP);
+    unsafe {
+        let ring = &mut *core::ptr::addr_of_mut!(INPUT);
+        ring.purge_keyboard_and_publish(&INPUT_READABLE)
+    }
+}
+
 pub fn input_counts(source: Source) -> (u64, u64) {
     unsafe {
         let ring = &*core::ptr::addr_of!(INPUT);
@@ -233,21 +298,35 @@ pub fn write(s: &str) {
     }
 }
 
+/// A whole record line for the kernel log only: the same `inferred` entry
+/// [`write`] makes (source from its first word), but never on COM1, the
+/// screen or the console digest. `SPAWN BINDING` goes here: its evidence
+/// channel is the kernel log (docs/OPERATOR-OBSERVATIONS.md), and every boot
+/// writes one per spawn. No boot word puts it back on the console.
+pub fn log_only(s: &str) {
+    for byte in s.bytes() {
+        absd_kernel::kernel_log::LOG.byte(
+            byte,
+            absd_kernel::kernel_log::timestamp(crate::sched::now()),
+        );
+    }
+}
+
 /// Last-resort operator refusal only: caller is the BSP with IF clear and
 /// must halt afterward. BKL may be retained by a failed AP. No ownership
 /// assertions, framebuffer, digest state, allocation or unbounded UART wait.
+/// Busy reads spend the boot-wide terminal budget; a stall of
+/// `serial_tx::STALL_POLLS` or an empty budget leaves one readiness check per byte.
+/// It bypasses the pending FIFO (another CPU may own it), so bytes queued
+/// before the fault can appear after this text, or be counted lost by the
+/// final drain.
 pub(crate) fn fatal_raw(bytes: &[u8]) {
+    enter_fatal();
     absd_kernel::kernel_log::LOG.emit(b"fatal", 2, None, bytes, absd_kernel::kernel_log::EMERGENCY);
     // Absolute per-call work bound, including a failed UART.
     for &byte in bytes.iter().take(1024) {
-        for _ in 0..TX_READY_POLLS {
-            unsafe {
-                if inb(COM1 + 5) & 0x20 != 0 {
-                    outb(COM1, byte);
-                    break;
-                }
-            }
-            core::hint::spin_loop();
+        if !ENDING.raw_byte(&mut Com1, byte) {
+            FATAL_DROPPED.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -268,6 +347,19 @@ pub fn byte_out(byte: u8) {
     }
 }
 
+/// E24 only (census lines, reservation exhaustion): the line reaches COM1
+/// even while userspace manages the console presentation (the kernel log
+/// keeps it too).
+#[cfg(any(feature = "e24-init-census", feature = "e24-headroom"))]
+pub fn com1_write(s: &str) {
+    for byte in s.bytes() {
+        byte_out(byte);
+        if MANAGED_PRESENTATION.load(Ordering::Acquire) {
+            display_byte_out(byte);
+        }
+    }
+}
+
 /// Console userspace output is a display consumer, never a kernel producer.
 pub fn display_byte_out(byte: u8) {
     // Qualification TX shares the BKL; RX IRQ ownership remains BSP.
@@ -279,22 +371,14 @@ pub fn display_byte_out(byte: u8) {
         Ordering::Relaxed,
     );
     DIGEST_BYTES.fetch_add(1, Ordering::Relaxed);
-    let mut polls = TX_READY_POLLS;
-    unsafe {
-        if TX_LEN == TX_CAPACITY {
-            polls = drain_pending(polls);
-        }
-        if TX_LEN == TX_CAPACITY {
-            TX_DROPPED.fetch_add(1, Ordering::Relaxed);
-        } else {
-            TX_BYTES[(TX_HEAD + TX_LEN) % TX_CAPACITY] = byte;
-            TX_LEN += 1;
-        }
+    if tx().pending() == TX_CAPACITY {
+        terminal_wait();
     }
-    drain_pending(polls);
-    if unsafe { TX_LEN != 0 } {
-        TX_DEFERRED.fetch_add(1, Ordering::Relaxed);
-    }
+    // Never waits outside a terminal path: a stalled consumer costs one
+    // line-status read here, and a full FIFO refuses (and counts) the byte.
+    tx().push(byte, &mut Com1);
+    terminal_wait();
+    report_loss();
     if !unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SCREEN_MUTED)) } {
         if unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SCREEN_DEFERRED)) } {
             unsafe { (*core::ptr::addr_of_mut!(DEFERRED)).push(byte) };

@@ -41,6 +41,9 @@ impl Link for End {
     fn read(&self) -> Option<LinkReading> {
         self.wire.borrow().reading
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 fn ip(last: u8) -> [u8; 16] {
     let mut b = [0; 16];
@@ -108,10 +111,7 @@ fn connected() -> (
     Endpoint,
 ) {
     let (wire, mut server, mut owner) = pair();
-    let mut socket = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; 8192]),
-        tcp::SocketBuffer::new(vec![0; 8192]),
-    );
+    let mut socket = server.tcp_socket(8192, 8192);
     socket.listen((Ipv6Address::from(ip(1)), 7000)).unwrap();
     let passive = server.sockets.add(socket);
     server.port.ipv6_tcp_peers[0] = Some(Flow {

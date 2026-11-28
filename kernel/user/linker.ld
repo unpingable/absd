@@ -16,6 +16,7 @@ SECTIONS
 {
   . = 0x0000008000400000;
   .text : ALIGN(0x1000) { *(.text .text.* .ltext .ltext.*) } :text
+  .absd_init_profile : ALIGN(1) { KEEP(*(.absd_init_profile)) } :text
   .rodata : ALIGN(16) { *(.rodata .rodata.* .lrodata .lrodata.*) } :text
   .data : ALIGN(0x1000) { *(.data .data.* .ldata .ldata.* .got .got.* .lgot .lgot.*) } :data
   .bss (NOLOAD) : ALIGN(0x1000) { *(.bss .bss.* .lbss .lbss.* COMMON) } :data

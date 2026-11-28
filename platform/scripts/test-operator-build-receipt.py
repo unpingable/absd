@@ -32,7 +32,10 @@ class ReceiptTests(unittest.TestCase):
         self.lookup = patch.object(m.shutil, 'which', return_value=str(self.tool))
         self.lookup.start()
         self.addCleanup(self.lookup.stop)
-        self.env = patch.dict(os.environ, {'ABSD_INCREMENTAL': '0', 'ABSD_HTTPS_DOCUMENT': '0'})
+        self.env = patch.dict(os.environ, {
+            'ABSD_INCREMENTAL': '0', 'ABSD_HTTPS_DOCUMENT': '0',
+            'ABSD_UTILS_COMMIT': 'fixture-utils-commit', 'ABSD_UTILS_TREE': 'fixture-utils-tree',
+        })
         self.env.start()
         self.addCleanup(self.env.stop)
 

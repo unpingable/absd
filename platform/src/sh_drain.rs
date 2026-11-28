@@ -1,6 +1,8 @@
 //! File endpoint buffering and the shell's bounded output copier.
 use std::io::{self, BufWriter, Write};
 pub const FILE_BUFFER_BYTES: usize = 4096;
+/// Largest partial pipe read offered by one drain step, matching the pipe capacity.
+pub const PIPE_CHUNK_BYTES: usize = 1024;
 /// Checked between IO operations; synchronous filesystem waits are unchanged.
 pub const MAX_BUFFER_TICKS: u64 = 16;
 
@@ -141,6 +143,7 @@ pub struct Drain<R, T: Target> {
     pub stage: usize,
     from: R,
     target: T,
+    pub(crate) read_buffer: Vec<u8>,
     finished: bool,
     failed: bool,
 }
@@ -150,6 +153,7 @@ impl<R, T: Target> Drain<R, T> {
             stage,
             from,
             target,
+            read_buffer: vec![0; PIPE_CHUNK_BYTES],
             finished: false,
             failed: false,
         }
@@ -174,14 +178,13 @@ impl<R, T: Target> Drain<R, T> {
             Err(e) => return self.fail(e),
         };
         let wait = self.target.wait_limit(ticks);
-        let mut buffer = [0; 256];
-        match read(&mut self.from, &mut buffer, wait) {
+        match read(&mut self.from, &mut self.read_buffer, wait) {
             Ok(Some(0)) => match self.finish(true) {
                 Ok(()) => Step::Done,
                 Err(e) => Step::Failed(e),
             },
-            Ok(Some(n)) if n <= buffer.len() => {
-                if let Err(e) = self.target.write_all(&buffer[..n]) {
+            Ok(Some(n)) if n <= self.read_buffer.len() => {
+                if let Err(e) = self.target.write_all(&self.read_buffer[..n]) {
                     return self.fail(e);
                 }
                 match self.target.flush_pending(false) {

@@ -28,7 +28,8 @@ def ssh_ready_output():
     [expression] = [node.value for node in function.body if isinstance(node, ast.Assign)
                     and any(isinstance(target, ast.Name) and target.id == 'expected'
                             for target in node.targets)]
-    marker = eval(compile(ast.Expression(expression), __file__, 'eval'), vars(ssh_absd))
+    marker = eval(compile(ast.Expression(expression), __file__, 'eval'),
+                  dict(vars(ssh_absd), slots=ssh_absd.FILE_SERVER_SLOTS))
     return ('SSH LISTENING\nSSH HOST KEY LOADED ssh-ed25519 AAAA SHA256:abc\n'
             + marker + '\n')
 
@@ -200,7 +201,10 @@ class CallSiteTests(unittest.TestCase):
         net = load('net-matrix.py')
         prepared = []
         ready = SimpleNamespace(group=lambda n: b'2')
-        def prepare(*args, **kw):
+        def prepare(log, *args, **kw):
+            # Real readiness reads QEMU's serial file. Keep that consumer
+            # precondition when replacing QEMU and readiness in this test.
+            Path(log).write_bytes(b'NETD TCP READY sockets=2\n')
             prepared.append(True)
             return ready
         def clock():
@@ -310,7 +314,7 @@ class IndependentBootPaths(unittest.TestCase):
     def test_recovery_does_not_return_a_generation_lost_during_setup(self):
         recovery = load('survival-recovery.py')
         identity = 'a' * 32
-        serial = (BOOT + NIC).decode() + f'FSD READY \nFSD CAPACITY boot={identity} \n'
+        serial = (BOOT + NIC).decode() + f'FSD READY \nFSD CAPACITY boot={identity} settled_releases=0 fs_objects=1 rotated_logs=0 bound=0 opens=0 draining=0 heap_pages_peak=1\n'
         worker = f'SSH LISTENING port=22 authorized_keys=1 preauth_per_source=2\nSERVED CAPACITY boot={identity} \n'
         parts = [(serial, worker)]
         target = SimpleNamespace(proc=Process(), serial=lambda: serial)

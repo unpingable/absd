@@ -13,6 +13,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parent.parent
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 RING_PATCHES = {"ring-absd.patch", "ring-absd-tls-fixture-rng.patch"}
+SMOLTCP_PATCH = "smoltcp-0.14-absd-isn.patch"
 
 
 def require(condition, message):
@@ -27,8 +28,10 @@ def inputs(root):
     tls = json.loads((root / "tls/PIN.json").read_bytes())
     ring = next(row for row in pin["packages"] if row["name"] == "ring")
     require(set(ring["existing_patches"]) == RING_PATCHES, "ring patch names differ")
+    smoltcp = next(row for row in pin["packages"] if row["name"] == "smoltcp")
+    require(set(smoltcp.get("existing_patches", {})) == {SMOLTCP_PATCH}, "smoltcp patch names differ")
     patches = {name: hashlib.sha256((root / "patches" / name).read_bytes()).hexdigest()
-               for name in ring["existing_patches"]}
+               for name in list(ring["existing_patches"]) + [SMOLTCP_PATCH]}
     return pin, lock, manifest, tls, patches
 
 
@@ -58,14 +61,25 @@ def verify(pin, lock, manifest, tls, patches):
                         if (item["name"], item["version"]) == key]
             require(len(admitted) == 1 and admitted[0]["checksum"] == row["archive_sha256"],
                     "ring archive differs from admitted TLS pin")
-            require(set(patches) == RING_PATCHES and row["existing_patches"] == patches,
+            ring_patches = {name: digest for name, digest in patches.items() if name in RING_PATCHES}
+            require(set(ring_patches) == RING_PATCHES and row["existing_patches"] == ring_patches,
                     "ring patches differ from declared admitted inputs")
+            path_patched.append({"name": key[0], "version": key[1], "archive_sha256": row["archive_sha256"]})
+        elif key[0] == "smoltcp":
+            # absd-net's smoltcp: the registry archive with the RFC 6528 ISN
+            # patch, staged by scripts/stage-smoltcp.sh.
+            require(key == ("smoltcp", "0.14.0") and "source" not in actual
+                    and "checksum" not in actual, "smoltcp must remain path patched")
+            require(manifest["patch"]["crates-io"]["smoltcp"] == {"path": "tree/smoltcp"},
+                    "smoltcp path differs")
+            require(row["existing_patches"] == {SMOLTCP_PATCH: patches.get(SMOLTCP_PATCH)},
+                    "smoltcp patch differs from its declared input")
             path_patched.append({"name": key[0], "version": key[1], "archive_sha256": row["archive_sha256"]})
         else:
             require(actual.get("source") == REGISTRY and actual.get("checksum") == row["archive_sha256"],
                     "PIN/lock checksum differs: " + repr(key))
             checked.append({"name": key[0], "version": key[1], "checksum": actual["checksum"]})
-    require(len(path_patched) == 1, "declared ring pin missing")
+    require(len(path_patched) == 2, "declared ring or smoltcp pin missing")
     for alias, item in manifest["dependencies"].items():
         if isinstance(item, dict) and "path" in item:
             continue
@@ -78,7 +92,7 @@ def verify(pin, lock, manifest, tls, patches):
                   if row.get("source") == REGISTRY and (name, version) not in declared]
     return {"schema_version": 1, "disposition": "PASS", "checked_registry_packages": checked,
             "path_patched_packages": path_patched, "lock_only_registry_packages": unselected,
-            "scope": "Every declared PIN and exact direct dependency agrees with lock; ring archive/patches agree with admitted TLS inputs. Lock-only entries are reported, not proven inactive. Target selection and licence inventory remain separate."}
+            "scope": "Every declared PIN and exact direct dependency agrees with lock; ring archive/patches agree with admitted TLS inputs; smoltcp is the declared archive with its pinned ISN patch. Lock-only entries are reported, not proven inactive. Target selection and licence inventory remain separate."}
 
 
 if __name__ == "__main__":

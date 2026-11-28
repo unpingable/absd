@@ -8,7 +8,7 @@
 
 use core::cell::UnsafeCell;
 
-use absd_broker::{Book, BookError, MAX_REQUEST, MAX_SLOTS, RequestError, encode_request};
+use absd_broker::{Book, BookError, MAX_REQUEST, MAX_SLOTS, RequestError, encode_request, outcome};
 
 use crate::syscall3;
 
@@ -167,15 +167,72 @@ pub unsafe extern "C" fn __absd_std_process_spawn(
 /// `nonblocking` and it has not arrived within about one tick; else an error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_process_wait(slot: u64, nonblocking: u64, value: *mut i64) -> i64 {
-    if slot & crate::process::IMAGE_CHILD != 0 {
-        return crate::process::wait(slot, nonblocking != 0, unsafe { &mut *value });
+    let mut record = [0u64; 5];
+    match unsafe { __absd_std_process_wait_outcome_pc(slot, nonblocking, value, &mut record) } {
+        result if result > 0 => 1,
+        result => result,
     }
+}
+
+/// [`__absd_std_process_wait`] that also stores the outcome record
+/// (`absd_broker::outcome`: kind, status or vector, fault address, error
+/// code): 1 when the record is the kernel's own (an image child this
+/// process waited on), 2 when it was rebuilt from init's EXITED value (a
+/// brokered child), whose fault address and error code are not known and
+/// read as zero; 0 and errors as there.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __absd_std_process_wait_outcome(
+    slot: u64,
+    nonblocking: u64,
+    value: *mut i64,
+    record: *mut [u64; 4],
+) -> i64 {
+    let mut full = [0u64; 5];
+    let result = unsafe { __absd_std_process_wait_outcome_pc(slot, nonblocking, value, &mut full) };
+    // Zero on 0 and errors too, as before (wait_pc zeroes `full` first).
+    unsafe { (*record).copy_from_slice(&full[..4]) };
+    if result == 3 { 1 } else { result }
+}
+
+/// [`__absd_std_process_wait_outcome`] with the faulting PC as a fifth
+/// record word (#231, kernel `wait_outcome_pc`): 1 when the record is the
+/// kernel's own and has the PC, 3 when it is the kernel's own without it
+/// (a kernel predating the call; the word is zero), 2 when rebuilt from
+/// init's EXITED value (a brokered child: address, error and PC unknown,
+/// zero); 0 and errors as there.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __absd_std_process_wait_outcome_pc(
+    slot: u64,
+    nonblocking: u64,
+    value: *mut i64,
+    record: *mut [u64; 5],
+) -> i64 {
+    let record = unsafe { &mut *record };
+    if slot & crate::process::IMAGE_CHILD != 0 {
+        let result = crate::process::wait_pc(slot, nonblocking != 0, record);
+        if result == 1 || result == 3 {
+            let words = [record[0], record[1], record[2], record[3]];
+            unsafe { *value = outcome::value(&words) };
+        }
+        return result;
+    }
+    let result = wait_slot(slot, nonblocking, unsafe { &mut *value });
+    if result == 1 {
+        let words = outcome::record(unsafe { *value });
+        *record = [words[0], words[1], words[2], words[3], 0];
+        return 2;
+    }
+    result
+}
+
+/// A brokered slot's wait: 1 with `*value` set once its EXITED has arrived.
+fn wait_slot(slot: u64, nonblocking: u64, value: &mut i64) -> i64 {
     let Some(broker) = broker() else { return SPAWN_NO_BROKER };
     let slot = slot as usize;
     loop {
         match broker.book.exit_value(slot) {
-            Ok(Some(outcome)) => {
-                unsafe { *value = outcome };
+            Ok(Some(exited)) => {
+                *value = exited;
                 return 1;
             }
             Ok(None) => {}

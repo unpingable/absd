@@ -16,7 +16,7 @@ if [ "${ABSD_SKIP_BUILD:-0}" != 1 ]; then
     "$root/scripts/prepare-and-build.sh"
 fi
 rm -rf "${work:?}"
-python3 "$root/scripts/pipeline-matrix.py" --kernel "$kernel" \
+python3 -I "$root/scripts/pipeline-matrix.py" --kernel "$kernel" \
     --importer "$root/fixture-import.elf" --writer "$root/nightshift-pipeline-writer.elf" \
     --resolver "$root/nightshift-resolver.elf" --nq "$root/nq.elf" \
     --pulse "$root/pulse-support-resolver.elf" --fixture "$root/fixtures/nightshift-pipeline" \

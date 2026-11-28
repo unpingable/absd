@@ -9,7 +9,7 @@ recovery procedure. A replacement-and-restore must independently satisfy its
 workload's state-preservation contract before it can be called recovery.
 P14f is at best accepted with these limits, never as satisfying the original
 writable crash-recovery guarantee. Bounded operator-attested writable recovery
-is platform 15's "Operator-authorized resume" below (coordination record #63): an
+is platform 15's "Operator-authorized resume" below (absd-coord #63): an
 explicit, recorded act bound to one committed state of one file, consumed
 once by the next serving boot; an operator assertion alone is still
 insufficient, and nothing is automatic.
@@ -117,9 +117,98 @@ contract. Candidate acceptance requires independent evidence for clean writable
 restart, zero-write refusal, refusal of stale or unauthorized authority, and
 read-only extraction, with the lost writable guarantee disclosed.
 
+## In-guest read-only inspection (absd-coord #63, slice 1)
+
+`maintenance-inspector.elf` (`src/bin/maintenance_inspector.rs`, library
+`fsd/src/maintenance.rs`) is the guest counterpart of the host reader above:
+init runs it once, as its private child, against the kernel's read-only
+maintenance target (kernel `docs/hardware/IGNER-CONTAINMENT.md`, "Read-only
+maintenance target"), after the file server has started and before sshd.
+It is the software slice only, exercised by host tests; its QEMU exercise
+against a dirty image is held with the steward, and no physical disk has
+been inspected with it.
+
+`prepare-and-build.sh` builds it into the artifact set, and
+`operator_image.py build --maintenance-inspector` embeds it in the boot
+image (the kernel's `MAINTENANCE_INSPECTOR_ELF` slot, recorded in the
+release manifest as `build.kernel_image.MAINTENANCE_INSPECTOR_ELF`); a boot
+line without a maintenance target never starts it. The preservation set is
+compiled in: `ABSD_MAINTENANCE_PRESERVE` at platform build time, up to eight
+absolute paths separated by spaces.
+
+The inspector holds the target under startup role 25, never as its block
+device, so its `std::fs` goes through the one file server channel init gives
+it; the server binds that channel (`--maintenance-channel=N`) to
+`/var/maintenance` read-write and nothing else, and sessions mount
+`/var/maintenance` read-only. Both exist only in a boot whose init passed
+that channel, which it does only when the kernel granted a target: the
+server prepares the directory at startup only then (a regular file in its
+place is fatal only then), and grants a session the read-only mount only
+then; an ordinary boot never touches the path and its sessions see what
+they saw before the inspector existed. The inspector reads the identity record
+(`block_maintenance_info`, syscall 47) before and after, mounts the layout's
+filesystem region with `Fs::mount(.., false)`, and hashes each preserved
+file through a 4 KiB buffer; it never collects file contents. It reads the
+runtime's and the kernel's write and flush counts around the mount and
+requires both deltas to agree and to be zero. The report, or the refusal
+line, is printed to the console and written to `/var/maintenance/report.txt`;
+the operator fetches it over SSH (`cat /var/maintenance/report.txt`, or
+SFTP). The report is a new file in a RAM filesystem that starts empty each
+boot, so it is this boot's.
+
+```
+ABSD_MAINTENANCE_REPORT v1
+device pci=BB:DD.F vendor=VVVV device=DDDD port=P serial=... model=... sectors=N
+identity boot_generation=G target_generation=T
+partition first_lba=L sectors=N disk_guid=<32 hex> partition_guid=<32 hex>
+selected fs=ID seq=S image=<64 hex>
+release <id>                     | release refused=<error>
+guard fresh|dirty|clean          | guard refused=<error>
+slot none | slot record id=<id> | slot missing | slot refused=<error>
+ledger seq=S boot=<id> previous=<name> | ledger missing previous=<name> | ledger refused=<error>
+file path=/... size=N sha256=<64 hex>   | file path=/... refused=<error>   (one per preserved path)
+target_writes=0 target_flushes=0
+ABSD_MAINTENANCE_REPORT_END
+ABSD_MAINTENANCE_EXPORTED path=/var/maintenance/report.txt bytes=N
+```
+
+`guard`, `slot` and `ledger` are read with the same decoders the writable
+entry uses (`write_guard::state`, `resume::read`, `recovery::history`); the
+report carries no admission, no authorization and no record id of its own.
+A refusal is one line, `ABSD_MAINTENANCE_REFUSED v1 reason=<reason>`, exit 3,
+also written to the report file:
+
+| Reason | Meaning |
+|---|---|
+| `no-target` | no maintenance target handle: init had none to give |
+| `identity-error=<code>` | syscall 47 refused the handle; it is not a live maintenance target of this boot |
+| `identity-malformed` | the record did not decode: wrong version, lengths or range |
+| `usage` | a preserved path is not absolute, or more than eight were given |
+| `preservation-set-required` | built without `ABSD_MAINTENANCE_PRESERVE` |
+| `layout=<error>` | the partition holds no ABSD layout with a filesystem region |
+| `mount=<error>` | the newest consecutive superblock did not validate; no older one is selected |
+| `recheck-error=<code>`, `recheck-malformed` | the identity could not be read back after the mount |
+| `identity-changed` | the target identity differed after the mount; the report is not trusted |
+| `effect-accounting-mismatch` | the runtime's and the kernel's write/flush deltas disagree |
+| `target-effects-not-zero` | printed after the report: the mount caused a target write or flush |
+
+`ABSD_MAINTENANCE_EXPORT_FAILED reason=<error>` follows a report or refusal
+that could not be written to `/var/maintenance/report.txt`; the inspector
+then exits 4 (after a report) or keeps the refusal's 3. Init reports the
+child's end as `MAINTENANCE INSPECTOR outcome=Exited(N)`, or its own
+`MAINTENANCE INSPECTOR REFUSED reason=...` when it could not run the
+inspector at all; the kernel then prints `MAINTENANCE TARGET retired
+target_generation=N` as init's close releases the last handle.
+
+Host tests: `cargo test --target x86_64-unknown-linux-gnu -p absd-fsd -p
+absd-broker maintenance` (`dirty_image_reports_state_and_bounded_hashes_without_target_effects`,
+`kernel_identity_record_decodes_exactly`,
+`maintenance_channel_writes_the_report_directory_and_nothing_else`,
+`maintenance_target_is_its_own_single_role_and_not_the_block_device`).
+
 ## Recovery budget under the fence
 
-Owner decision, 2026-10-19 (coordination record #63): init's three-reset served
+Owner decision, 2026-10-19 (absd-coord #63): init's three-reset served
 recovery budget is retained but inert. A served recovery reset is not a
 finalized end, so the next generation is refused before readiness (status 7,
 `RECOVERY WRITABLE REFUSED reason=storage_fence previous=failed fence=none`,
@@ -135,7 +224,7 @@ historical `WRITABLE RECOVERY UNSUPPORTED (owner 2026-10-19; #63)` text). That
 line discloses a capability that cannot be exercised; it is never a pass. The
 operator act of the next section is the only writable recovery.
 
-## Operator-authorized resume (coordination record #63)
+## Operator-authorized resume (absd-coord #63)
 
 Path (e) of the contract, platform 15: an explicit, recorded operator
 authorization that admits one unclean image once, for exactly the committed
@@ -264,7 +353,8 @@ TERM has a two-second grace period before KILL; reap still waits if the host
 cannot complete it. Closed terminal output cannot stop cleanup or change the
 classification. An interruption latched when wait returns selects 130 even
 when QEMU handles the same signal by exiting 0; guest halt status 3 still maps
-to wrapper 0. The selected outcome survives later cleanup signals. This attended
+to wrapper 0, and so does an ACPI S5 power-off (status 0 with the kernel's S5
+line in the latest boot of this launch's console). The selected outcome survives later cleanup signals. This attended
 launcher handles HUP even if inherited ignored, including under `nohup`.
 SIGKILL or host failure still requires reconciliation of the exact child and
 image holders; see

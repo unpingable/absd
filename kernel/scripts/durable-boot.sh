@@ -36,8 +36,8 @@ if [ "$#" -gt 0 ]; then shift; fi
 test -f "$iso"
 test -f "$image"
 if [ "${ABSD_BLOCK_ATTACH:-ata}" = laptop ]; then
-    result=$(python3 "$(dirname "$0")/laptop-boot.py" --qemu "$qemu" ${1:+--qemu-extra "$*"} \
-        --iso "$iso" --log "$output" --nvme "$image:absd" --timeout "$limit" 2>&1) || true
+    result=$(python3 -I "$(dirname "$0")/laptop-boot.py" --qemu "$qemu" ${1:+--qemu-extra "$*"} \
+        --iso "$iso" --log "$output" --nvme "$image:absd" --timeout "$limit" 2>&1) || { printf '%s\n' "$result" >&2; exit 1; }
     status=$(printf '%s\n' "$result" | sed -n 's/^LAPTOP BOOT boot status=\([0-9]*\) .*/\1/p')
     case $result in *" gaps=0 "*) ;; *) echo "durable-boot.sh: laptop transcript incomplete: $result" >&2; exit 1 ;; esac
     printf '%s\n' "${status:?laptop boot produced no status: $result}"

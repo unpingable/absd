@@ -90,6 +90,8 @@ import importlib.util
 
 here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
+import fsd_capacity
+import served_capacity
 import ssh_absd  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("served_matrix", here / "served-matrix.py")
@@ -101,26 +103,10 @@ PROMPT = b"\x1b[?2004habsd$ "
 SHUTDOWN_SECONDS = 240
 IDLE_SECONDS = 10
 LONG = "600000"
+RECLAIMED = r"^SSH SESSION RECLAIMED children_started=\d+(?: reclaim_ms=(?:\d+|unknown))?(?=\r?\n|$)"
 
-SSH_CAPACITY = re.compile(
-    r"^SERVED CAPACITY boot=(?P<boot>[0-9a-f]{32}) accepted_reclaimed=(?P<accepted_reclaimed>\d+) "
-    r"slots=(?P<slots>\d+) pool=(?P<pool>\d+) net_sockets=(?P<net_sockets>\d+) "
-    r"net_closing=(?P<net_closing>\d+) processes=(?P<processes>\d+) handles=(?P<handles>\d+) "
-    r"pipes=(?P<pipes>\d+) cells=(?P<cells>\d+) frames=(?P<frames>\d+) "
-    r"heap_pages_peak=(?P<heap_pages_peak>\d+) link=(?P<link>up|down|unknown)(?: heap_free_pages=(?P<heap_free_pages>\d+))?(?=\r?\n|$)", re.MULTILINE)
-FSD_CAPACITY = re.compile(
-    r"^FSD CAPACITY boot=(?P<boot>[0-9a-f]{32}) settled_releases=(?P<settled_releases>\d+) "
-    r"fs_objects=(?P<fs_objects>\d+) rotated_logs=(?P<rotated_logs>\d+) "
-    r"bound=(?P<bound>\d+) opens=(?P<opens>\d+) draining=(?P<draining>\d+) "
-    r"heap_pages_peak=(?P<heap_pages_peak>\d+)(?: heap_free_pages=(?P<heap_free_pages>\d+))?(?=\r?\n|$)", re.MULTILINE)
-
-
-def capacity_record(pattern, text):
-    matches = list(pattern.finditer(text))
-    if not matches:
-        return None
-    record = matches[-1].groupdict()
-    return {key: value if value is None or key in ("boot", "link") else int(value) for key, value in record.items()}
+def capacity_record(text):
+    return served_capacity.latest(text, require_link=True)
 
 
 class CaseFailed(Exception):
@@ -279,8 +265,8 @@ class Boot:
         deadline = time.monotonic() + timeout
         last = None
         while time.monotonic() < deadline:
-            ssh = capacity_record(SSH_CAPACITY, self.worker())
-            fsd = capacity_record(FSD_CAPACITY, self.serial())
+            ssh = capacity_record(self.worker())
+            fsd = fsd_capacity.latest(self.serial())
             last = (ssh, fsd)
             if ssh is not None and fsd is not None and \
                     ssh["accepted_reclaimed"] >= min_accepted and fsd["settled_releases"] >= min_settled:
@@ -301,7 +287,9 @@ class Boot:
         """Wait for one complete worker line emitted after `start`."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            match = re.search(pattern, self.worker()[start:], re.MULTILINE)
+            text = self.worker()[start:]
+            # Only complete lines: with MULTILINE, `$` also matches at the end of a half-written line.
+            match = re.search(pattern, text[:text.rfind("\n") + 1], re.MULTILINE)
             if match is not None:
                 return match
             time.sleep(0.1)
@@ -895,13 +883,27 @@ class Lab:
                     rc, out, err = boot.ssh("echo over-cap", timeout=15)
                 except subprocess.TimeoutExpired as e:
                     raise CaseFailed(f"{phase}: full-table connection was not refused within 15 s: {e}") from e
-                need(rc != 0, f"{phase}: full-table SSH connection refused",
+                need(rc != 0 and out == b"", f"{phase}: full-table SSH connection refused",
                      f"rc={rc} out={out!r} err={err!r}")
+                # Either sshd's pre-auth global refusal or #234's post-auth ordinary-capacity refusal
+                # (ssh/src/conn.rs "capacity refusal class=..."); the refused connection runs nothing and
+                # sshd does not restart.
+                window = boot.worker()[refusal_start:]
                 refusals = re.findall(
                     rf"^SSH GLOBAL REFUSED source=.* limit={sessions} slots={sessions} pool={sessions}(?=\r?\n|$)",
-                    boot.worker()[refusal_start:], re.MULTILINE)
-                need(refusals, f"{phase}: global limit refusal at full measured occupancy",
-                     boot.worker()[refusal_start:][-600:])
+                    window, re.MULTILINE)
+                post = re.findall(r"^sshd: conn (\d+): capacity refusal class=Ordinary(?=\r?\n|$)", window, re.MULTILINE)
+                need(len(refusals) + len(post) == 1, f"{phase}: global limit refusal at full measured occupancy",
+                     window[-600:])
+                # The client side per form: pre-auth drops the transport (rc 255); #234's post-auth refusal
+                # answers with its text and exit status 126 (ssh/src/conn.rs). A mismatched pair fails.
+                text = (f"sshd: ordinary session capacity is full ({sessions}); end a session, or use a management "
+                        f"key for recovery\n").encode()
+                need((rc == 255 and refusals) or (rc == 126 and post and err == text),
+                     f"{phase}: the refused client saw its form's outcome", f"rc={rc} err={err!r} pre={refusals} post={post}")
+                need(not any(re.search(rf'^sshd: conn {conn}: exec ', window, re.MULTILINE) for conn in post)
+                     and "SSH LISTENING" not in window,
+                     f"{phase}: the refused connection ran nothing and sshd kept serving", window[-600:])
                 need(len(boot.children()) == child_count, f"{phase}: refused connection created no child",
                      f"{child_count} -> {len(boot.children())}")
 
@@ -974,12 +976,20 @@ class Lab:
                 need(re.search(r"(?m)^sshd: conn \d+: from ", boot.worker()[start:]) is None,
                      "source-cap refusal created no SSH Slot")
                 try:
-                    data = conn.recv(1)
-                except ConnectionResetError:
                     data = b""
+                    while True:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                        need(len(data) <= 1024, "source-cap refusal is bounded", repr(data))
+                except ConnectionResetError as e:
+                    raise CaseFailed("source-cap refusal reset instead of delivering its reason") from e
                 except socket.timeout as e:
                     raise CaseFailed("source-cap refusal did not close its TCP socket within 10 s") from e
-                need(data == b"", "source-cap refusal closed its TCP socket", repr(data))
+                need(data.startswith(b"SSH-2.0-"), "source-cap refusal sent SSH identification", repr(data))
+                need(b"Too many unauthenticated connections from this source (limit 2)" in data,
+                     "source-cap refusal sent its explicit reason", repr(data))
                 conn.close()
 
             def group(phase):
@@ -991,7 +1001,7 @@ class Lab:
 
                 before = len(boot.worker())
                 a.close()
-                boot.await_worker(r"^SSH SESSION RECLAIMED children_started=\d+(?=\r?\n|$)", before)
+                boot.await_worker(RECLAIMED, before)
                 # B remains unauthenticated. Authentication frees its
                 # per-source allowance while D stays in the global table.
                 orphans, busy = boot.orphans(), boot.busy()
@@ -1003,10 +1013,10 @@ class Lab:
 
                 before = len(boot.worker())
                 b.close()
-                boot.await_worker(r"^SSH SESSION RECLAIMED children_started=\d+(?=\r?\n|$)", before)
+                boot.await_worker(RECLAIMED, before)
                 before = len(boot.worker())
                 e.close()
-                boot.await_worker(r"^SSH SESSION RECLAIMED children_started=\d+(?=\r?\n|$)", before)
+                boot.await_worker(RECLAIMED, before)
                 session.disconnect()
                 boot.settle(session, mark, orphans, busy)
                 rc, out, err = boot.ssh("echo source-reused", timeout=30)
@@ -1073,7 +1083,7 @@ class Lab:
                 boot.await_worker(r"^sshd: conn \d+: from .+(?=\r?\n|$)", start)
                 before = len(boot.worker())
                 later.close()
-                boot.await_worker(r"^SSH SESSION RECLAIMED children_started=\d+(?=\r?\n|$)", before)
+                boot.await_worker(RECLAIMED, before)
                 rc, out, err = boot.ssh("echo timeout-reused", timeout=30)
                 need(rc == 0 and out == b"timeout-reused\n", f"{phase}: authenticated service after timeouts",
                      f"rc={rc} out={out!r} err={err!r}")
@@ -1127,7 +1137,7 @@ class Lab:
                 # configured idle policy may end this accepted session now.
                 idle_start = len(boot.worker())
                 boot.await_worker(r"^sshd: conn \d+: end: idle timeout(?=\r?\n|$)", idle_start, timeout=35)
-                boot.await_worker(r"^SSH SESSION RECLAIMED children_started=\d+(?=\r?\n|$)",
+                boot.await_worker(RECLAIMED,
                                   idle_start, timeout=35)
                 boot.settle(session, mark, orphans, busy)
                 session.close_quietly()
@@ -1421,6 +1431,15 @@ def main():
     ap.add_argument("--before", dest="expect_end", action="store_false",
                     help="a platform from before the End protocol: residue is measured, End is not expected")
     args = ap.parse_args()
+    # An sshd carrying the ABSD engine must have the guarded build's record
+    # (#156 N4, scripts/check-native-netstack-elf.py --boot; an accident
+    # guard, not an integrity proof); checked before anything boots.
+    gate = subprocess.run([sys.executable, "-B", "-I", str(pathlib.Path(__file__).resolve().parent /
+                                                          "check-native-netstack-elf.py"), "--boot",
+                           *filter(None, (args.sshd, args.controls_sshd))], capture_output=True, text=True)
+    if gate.returncode:
+        raise SystemExit(gate.stderr.strip() or gate.stdout.strip() or "check-native-netstack-elf --boot failed")
+    print(gate.stdout.strip(), flush=True)
     check_fsd_group_settlements()
     print("E2 FSD ACCOUNTING PARSER OK direct=1 shell=3 negatives=3", flush=True)
     work = pathlib.Path(args.work)

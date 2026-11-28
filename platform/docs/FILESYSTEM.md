@@ -356,6 +356,151 @@ of a later unrelated child. `scripts/test-spawn-cwd.py` checks these boundaries
 against the runtime code and actual host FSD dispatcher; it does not prove a
 live guest login or hardware generation transfer.
 
+The in-development accounted spawn path has a separate, opt-in server lease
+mode. Its 48 reservation slots require an exact reservation generation and a
+kernel observation of committed publication before serving data. Preparation
+records filesystem effects before attempting them. Fencing closes the lease's
+open files and synchronizes accepted writes; failed settlement stays unknown.
+Root scratch cleanup waits for overlapping child views to be fenced, while
+unrelated views do not delay it. Retirement checks physical endpoint closure
+independently of process-record settlement. The service's internal
+`--fsd-leases=v1` mode requires its kernel-issued issuer, rejects pre-minted
+legacy client pipes, and places fixed logger/maintenance channels after the
+48 logical reservation slots. The registry owns fresh server ends and advances
+one management row before every data-channel visit, including visits with full
+reply output. Every channel in this mode preserves exact partial frames and
+refuses malformed framing instead of scanning payload bytes for headers.
+Normal boot profiles retain legacy channel allocation. Legacy exchanges now
+use one absolute 5000-tick transport deadline, or the caller's explicit budget,
+covering both writes and reads. They preserve partial frames across quiet
+intervals and never scan file payload for a replacement header. A transport
+failure fences that exact channel for the remainder of this startup
+installation: timeout returns `-110`, and subsequent requests return `-116`
+before writing. Restart the affected client through its normal supervisor;
+there is no automatic retry or resync. The refused operation may already have
+taken effect, so verify its result before retrying through a new client.
+This replaces the legacy indefinite wait following a borrower interrupted
+mid-reply; it does not claim effect rollback or filesystem settlement.
+Account-associated clients select an exact private conversation before VERSION;
+the unassociated constructor can select the same transport with
+`--fsd-client=v1`, consumed by the runtime before application argument parsing.
+A legacy spare vector refuses this selection, and switching after any legacy
+sequence was issued returns `-116`. Private
+exchanges default to 5000 ticks. Timeout preserves the exact written offset,
+sequence and partial reply, and subsequent operations return `-116` until
+`reconcile_private_channel` completes that saved exchange under a separate
+transport budget. Reconciliation does not submit a new operation or renew the
+original reservation deadline. Malformed framing or the wrong sequence keeps
+the channel refused. EOF mid-reply returns `-5`; loss of the transport returns
+its error (for example `-9`), and later reconciliation stays refused with
+`-116`. Silence past each reconciliation budget returns `-110`, preserving the
+original conversation and refusing new requests with `-116`. None of these
+results asserts whether the filesystem operation took effect. Loss of issuer
+status locally fences data and closes owned server ends without claiming
+retirement; the service exits on an authority failure. These bounds do not
+establish filesystem availability.
+The private logger channel is the one channel that outlives its holders: init
+hands the same pipe pair to every logd generation. In the lease profile the
+file server writes each reply on it delimited (`fsd/src/delimit.rs`): a zero
+byte, the frame with its zero bytes stuffed out, a zero byte. A zero on that
+pipe is therefore always a frame boundary, whatever a reply carries. logd's
+runtime reads this form. A new generation discards what precedes the first
+zero it reads, which can only be the rest of a reply an earlier generation had
+begun to read, and reports it once on stderr as `FSD CLIENT discarded
+predecessor partial reply bytes=N`. A whole late reply to an earlier generation
+is dropped and reported as `FSD CLIENT discarded predecessor replies count=N
+total=N last_seq=0x...`. After its first boundary a generation refuses anything
+between two zeros that is not one whole verified frame, as above. Requests on
+the logger channel are delimited the same way; both directions of every other
+channel keep plain frames.
+
+On the logger channel, a run between two zeros that is not one whole verified
+request is dropped, never parsed, and reported as `FSD CHANNEL DROPPED
+channel=N reason=damaged-request runs=N bytes=N last_claimed_pid=N
+(unauthenticated)`; the next whole verified request is served, whoever sends
+it. So what a dead generation left of a request it had begun to write costs its
+successor nothing; before, it ended the file server (`malformed fixed private
+channel frame`). The PID is the one the last whole request claimed. It is
+reported for diagnosis and never used to refuse a sender: logd is a trusted
+system service, and damage on its channel is what a crash leaves. The lease
+profile's CONTROL channel uses plain frames and the in-place release
+transport. A malformed frame fences that transport without ending fsd; other
+clients continue. The owning sshd can recover through its standby with REBIND.
+A replacement waits for any held durability reply to commit and records that
+reply before reporting it. The old physical pair becomes retiring input and
+is never dispatched; the client also discards buffered reply bytes from that
+pair before using its replacement. Immediate, held, and allocation-retry logger replies all
+retain the delimited wire form, with held replies sent only after their
+commit completes.
+
+Known recovery gap: the one-shot maintenance inspector has no standby pair.
+A malformed maintenance frame still ends fsd, and init's recovery runs. This
+is not channel-local recovery; adding it needs an explicit replacement
+contract and init provisioning. A legacy CONTROL channel without the release
+transport also retains the fatal malformed-frame behavior. A lease row is
+withdrawn on a malformed frame, as before. `scripts/test-fsd-reply-framing.py` and the fixed channel
+cases of `scripts/test-fsd-serving-turn.py` exercise this on the host; neither
+is a native run.
+`scripts/test-fsd-lease-bindings.py` exercises the actual dispatcher and sector
+device with host-supplied kernel observations and rejected transition changes;
+it makes no native scheduling or live replacement claim.
+
+Accounted runtime construction now reserves the actual Created process before
+ordinary pipes, attaches ordinary copies, and loads the complete image through
+the parent's own filesystem. Only then does it request the selected child view
+and publish through COMMIT_R. The two private FSD positions precede the final
+console in the startup vector and are absent from the ordinary copy list.
+Explicit cwd validation happens in that prepared child view. Root selection
+uses the enrolled constructor's one-spawn origin flags; request bytes carry no
+origin grant. Optional session, foreground and fresh network channels can be
+armed as process-local intent, then materialized with charged pipes after the
+actual Created target exists. Terminal size uses the same ordering for its
+existing cell and read-only copy. The controller takes its parent ends or
+publisher from the exact ticket after spawn; cancellation cannot affect a
+successor arm. Eager optional arms refuse on the accounted path. The SSH
+controller selects these deferred resources when its own channel is private.
+The paired kernel init offers the explicit experimental
+`ABSD_FSD_ACCOUNTED=1` bootstrap; default-profile promotion and native
+qualification remain pending. Accounted roots, including direct
+exec such as `ssh host make`, and descendants retain their inherited spawn
+ceiling for nested make/compiler execution. The kernel still refuses callers
+without spawn authority. The shell-only spawn restriction remains in the legacy
+profile. This is an authority-relevant policy change, bounded by the inherited
+kernel ceiling and the existing account, process and lease limits.
+
+The accounted SSH controller retains each original child or published failed
+start until its outcome is observed. It submits end intent for every pending
+accounted child before reaping any of that cohort. A refused intent or outcome
+query retains custody and retries on later loop visits, without synchronous
+kill/wait fallback. Parent-owned whole-tree end intent owns cancellation, with
+no cooperative make-interruption claim. `scripts/test-sshd-endings.py` exercises
+the actual controller driver with host child/status boundaries and deliberately
+broken ordering and ownership transitions; it does not establish native
+cross-CPU cancellation or complete filesystem settlement.
+
+Cancelled accounted Document children move their original child and binding
+into that same ender after networking is fenced. The Document issuer retains
+only completion metadata until the ender observes an outcome. Cancellation
+producers run before the cohort driver, including shutdown and connection
+reclamation. Accounted status polling uses exit-only `ChildExt::try_reap`,
+without the ordinary wait stream pump or EOF drain. The host Document custody
+and mixed-cohort tests cover these transitions; native scheduling remains
+unqualified. The private session-tree capacity probe likewise negotiates NoFs
+Construct before raw admission checks and never falls back to legacy BEGIN.
+
+In lease mode, CONTROL EOF stops new reservations and marks every owned row
+for management cleanup. The server continues its bounded management turns and
+records an orderly stopped fact only after all rows have retired. Logger grace
+does not override unresolved lease custody: after 2000 ticks, pending rows cause
+an explicit incomplete-cleanup failure, without a stopped fact. A failed close,
+unknown filesystem effect or missing authority cannot become a clean stop.
+This condition is independent of process-record reaping.
+`scripts/test-fsd-serving-turn.py` replays the production channel-visit loop
+with the actual Server, Registry, Inbox and sector device. A full A reply must
+allow B's CONTROL reservation, management rotation to row 47 and A retirement
+while B remains active. Pipes, time and kernel observations are explicit host
+boundaries; the replay excludes boot, shutdown and native scheduling.
+
 ## Failure model
 
 Two models are qualified. First, abrupt loss of all guest volatile state (or
@@ -412,3 +557,41 @@ the cut resolves each unit of it independently, as for single writes.
 - A sync whose superblock write lands before a reported flush error makes
   a transaction SQLite reported as failed durable: an ambiguous outcome, at
   most one admission ahead of what the worker acknowledged.
+
+## Whole-file replacement (#198)
+
+`Fs::replace_file(path, bytes)` creates a fresh same-directory sibling with
+`create_new`, writes the complete bytes, explicitly syncs, closes, and uses
+replacing rename. Configuration component files, selector updates and the
+reader-fence selection use this helper. The selector and fence already used
+temp/sync/rename; the shared helper removes their fixed staging-file reuse.
+`cp` uses the same protocol through std and `ed` through the existing C kit.
+There is no new disk format, ABI, or general data copy-on-write mechanism.
+
+For a previously synced destination, the proposition is complete old or
+complete new bytes after a crash under the existing flush/atomic-unit device
+law. Open readers keep the old object. Extra space and parent mutation authority
+are required; read-only and non-regular destinations are refused. An error at
+rename is uncertain. Cleanup only attempts the temporary created by that call,
+never the destination, and never repairs a poisoned mount. A crash or forced
+exit can retain that temporary. The Rust helpers try at most 64 exclusive
+`.absd-replace-0000` through `.absd-replace-0063` siblings; occupied names are
+preserved and exhaustion refuses the save. FSD is the sole writer of its private configuration directories. Before a
+config write, and during collection, it unlinks these orphan files within
+`/absd/config` and retained generation directories, so interrupted saves cannot
+permanently exhaust their staging slots. No replacement is in flight during
+that synchronous cleanup. It does not sweep the shared `/absd` parent or other
+writers' directories; occupied names there remain preserved.
+The editor uses exclusive `.ed-save-XXXXXX` siblings. These names are private
+staging, not coordination interfaces; the protocol does not serialize other
+writers or promise safety if another writer mutates the staging object.
+
+Ordinary in-place writes remain capable of changing previously synced data
+before the next commit. The byte witness and model scope are recorded in
+[FILESYSTEM-CRASH-OVERWRITE-198.md](FILESYSTEM-CRASH-OVERWRITE-198.md).
+The replacement test replays every write cut and unflushed unit-state outcomes
+for 512-byte and 4 KiB units. These are bounded models, not physical drive tests;
+torn atomic units remain outside the positive guarantee. The steward owns
+acceptance of this scope. Runtime status samplers were audited and left under
+their existing reconstructible-sample contracts; append streams and shell
+redirection are not whole-file replacement APIs.

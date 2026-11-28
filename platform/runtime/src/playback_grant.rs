@@ -7,6 +7,11 @@ pub struct Lease<'a> {
     handle: u64,
 }
 
+/// Whether [`claim`] would hand `path` the writer now, without taking it.
+pub fn available(slot: &AtomicU64, path: &[u8]) -> bool {
+    path == b"/bin/doomgeneric" && slot.load(Ordering::Acquire) != 0
+}
+
 pub fn claim<'a>(slot: &'a AtomicU64, path: &[u8]) -> Option<Lease<'a>> {
     if path != b"/bin/doomgeneric" {
         return None;

@@ -3,7 +3,9 @@
 //! This is advisory correlation, not authenticated provenance. The engine
 //! still implements IPv4, UDP and echo. No ICMP transmission or route change
 //! is exposed to a client. See docs/NATIVE-ICMP.md for the restricted scope.
+#[cfg(feature = "smoltcp")]
 use crate::datagram::{Address, MAX_DATAGRAM, MAX_ENDPOINTS};
+#[cfg(feature = "smoltcp")]
 use smoltcp::wire::{Icmpv4Packet, IpProtocol, Ipv4Packet};
 
 /// A quote must name one of the last four successful NIC submissions for
@@ -15,6 +17,7 @@ pub const MIN_MTU: u16 = 576;
 /// Advice can lower admission for one bounded episode, without refreshing
 /// this deadline when another quote arrives during the same episode.
 pub const CEILING_MS: u64 = 10_000;
+#[cfg(feature = "smoltcp")]
 const HISTORY: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +36,7 @@ pub enum Error {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(feature = "smoltcp")]
 struct Submitted {
     // Total length, identification, flags/offset, addresses, UDP header.
     // TTL, TOS and the IPv4 checksum may change in transit.
@@ -40,6 +44,7 @@ struct Submitted {
     at: u64,
 }
 
+#[cfg(feature = "smoltcp")]
 struct Flow {
     local: [u8; 4],
     mask: u32,
@@ -55,12 +60,14 @@ struct Flow {
 
 /// The NIC holder registers a slot only when it constructs a native grant.
 /// A slot is reset at every grant generation, revoke and link fence.
+#[cfg(feature = "smoltcp")]
 pub(super) struct Feedback {
     flows: [Option<Flow>; MAX_ENDPOINTS],
     last_ms: u64,
     mac: [u8; 6],
 }
 
+#[cfg(feature = "smoltcp")]
 impl Feedback {
     pub(super) fn new(mac: [u8; 6]) -> Self {
         Self {
@@ -262,10 +269,12 @@ impl Feedback {
     }
 }
 
+#[cfg(feature = "smoltcp")]
 fn word(bytes: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([bytes[at], bytes[at + 1]])
 }
 
+#[cfg(feature = "smoltcp")]
 fn key(ip: &[u8]) -> [u8; 22] {
     let mut result = [0; 22];
     result[..6].copy_from_slice(&ip[2..8]);
@@ -274,10 +283,12 @@ fn key(ip: &[u8]) -> [u8; 22] {
     result
 }
 
+#[cfg(feature = "smoltcp")]
 fn unicast(ip: &[u8]) -> bool {
     ip[0] != 0 && ip[0] != 127 && ip[0] < 224
 }
 
+#[cfg(feature = "smoltcp")]
 pub(super) fn ethernet_ipv4(frame: &[u8]) -> Option<&[u8]> {
     if frame.len() < 34 || frame[12..14] != [8, 0] {
         return None;

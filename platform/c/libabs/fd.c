@@ -92,7 +92,24 @@ int absd_stat_from_attr(const struct absd_raw_attr *attr, struct stat *out) {
     out->st_nlink = (nlink_t)attr->links;
     out->st_uid = ABSD_SYNTHETIC_ID;
     out->st_gid = ABSD_SYNTHETIC_ID;
-    out->st_mtime = 0;                          /* no timestamps yet (deferred, R3) */
+    out->st_mtime = 0;                          /* V1 has no timestamp; V2 callers use the converter below */
+    return 0;
+}
+
+/* V2 preserves V1's non-time fields while adding whole UTC seconds.
+   Convert privately so a refused kind/time never partly updates the caller. */
+int absd_stat_from_attr_v2(const struct absd_raw_attr_v2 *attr, struct stat *out) {
+    struct absd_raw_attr base = { attr->kind, attr->readonly, attr->size,
+        attr->filesystem, attr->serial, attr->links };
+    struct stat converted;
+    if (absd_stat_from_attr(&base, &converted) < 0) return -1;
+    _Static_assert((time_t)-1 < 0, "the C kit requires signed time_t");
+    if (attr->mtime > INT64_MAX || (uint64_t)(time_t)attr->mtime != attr->mtime) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    converted.st_mtime = (time_t)attr->mtime; /* 0 stays unknown; no nanoseconds */
+    *out = converted;
     return 0;
 }
 
@@ -251,10 +268,10 @@ int fstat(int fd, struct stat *out) {
         out->st_gid = ABSD_SYNTHETIC_ID;
         return 0;
     }
-    struct absd_raw_attr attr;
-    int64_t result = __absd_std_fs_fstat(entry->handle, &attr);
+    struct absd_raw_attr_v2 attr;
+    int64_t result = __absd_std_fs_fstat_v2(entry->handle, &attr);
     if (result < 0) return refuse((long)result);
-    return absd_stat_from_attr(&attr, out);
+    return absd_stat_from_attr_v2(&attr, out);
 }
 
 /* The POSIX lane's fcntl(F_SETLK) adapter calls this. Never waits: a

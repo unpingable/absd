@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 6, 2026
+.Dd November 11, 2026
 .Dt INTRO 1
 .Os ABSD
 .Sh NAME
@@ -12,10 +12,13 @@ The session service starts
 for an authenticated SSH or enrolled local login.
 For
 .Ql ssh host command ,
-it starts the native command directly or interprets shell syntax through
+it starts the native command directly or interprets shell syntax, and the
+installed
+.Xr cc 1
+script where present, through
 .Xr absd-sh 1 .
 Two enrolled local text sessions are available; see local-console(7).
-Files you read or write goes through one file server; see
+Files you read or write go through one file server; see
 .Xr filesystem 7 .
 .Pp
 ABSD is not a Unix.
@@ -40,9 +43,6 @@ when a scripted command needs a writable working directory.
 .Pp
 Start with
 .Xr afterboot 8 .
-For a downloaded preview, see its
-.Dq Downloaded preview
-subsection.
 .Ss Login banner
 An SSH shell with a terminal displays the static ABSD banner, the installed
 release id, and
@@ -90,10 +90,23 @@ For current process state use
 plain
 .Ql ps
 inside the shell lists only that session.
+.Xr hinv 1
+provides a partial hardware inventory.
 .Xr interfaces 1
-reports read-only interface observations, and
+reports read-only interface observations.
+For familiar read-only forms, use
+.Xr ifconfig 8
+or
+.Ql netstat -i ;
+see
+.Xr netstat 1 .
+These show the current selected interface, not a general interface or route
+table. Configuration changes remain with
+.Xr config 8 .
 .Xr dmesg 1
 reads retained kernel records from this boot.
+.Xr effects 1
+lists the file server's effect obligations and their settlement.
 These commands require an inherited read-only diagnostics grant;
 they provide neither process control nor device authority.
 For bounded retained service history, follow and export use
@@ -111,6 +124,20 @@ ports start more slowly than small native commands.
 .Pp
 For the host C application interface and staged SDK route, see
 .Xr porting 7 .
+The ordinary image has no compiler.
+The private native C development image adds a resident
+.Xr cc 1
+for editing, compiling and running C programs on ABSD; when
+.Ql man cc
+finds no page, this image does not carry it.
+.Ss Scoped observations
+.Xr alibi 1
+and its
+.Xr why 1
+alias answer two current reported-condition questions: selected interface
+availability and zero free data blocks.
+Missing evidence is UNKNOWN, and CLEAR does not establish whole-host health
+or explain an SSH failure.
 .Ss Deliberately absent
 These are not missing by accident; each would need a mechanism or an
 authority decision ABSD does not have:
@@ -152,8 +179,14 @@ identity; multiple sessions do not provide separate user accounts.
 .It
 A screen editor
 .Pq Nm vi , Nm nano :
-a program's keyboard is its standard input, which on a terminal session
-the session line discipline edits a line at a time (no raw mode);
+a program's text input is its standard input, which on a terminal session
+the session line discipline edits a line at a time; there is no raw mode
+or termios.
+.Xr more 1
+and
+.Xr man 1
+read single keys through a supervised foreground keyboard endpoint,
+which is not a general screen-control interface;
 terminal size is observable with
 .Xr terminal-size 1 ;
 see
@@ -165,8 +198,7 @@ signals, job control, process groups: see
 .Xr process 7 .
 .El
 .Pp
-There is no screen editor and no pager (above); the editor is the line
-editor
+There is no screen editor (above); the editor is the line editor
 .Xr ed 1 .
 Write files with
 .Nm ed ,
@@ -176,7 +208,10 @@ and
 .Ql > ,
 or with
 .Nm cp ;
-read long output a part at a time with
+page long output with
+.Xr more 1
+.Pq Ql dmesg | more ,
+read it a part at a time with
 .Nm head
 and
 .Nm tail ,
@@ -210,7 +245,7 @@ See
 .Xr afterboot 8 .
 .Sh ENGINEERING SCOPE
 The documented virtual operator profile is the ABSD kernel's
-.Ql net fsd
+.Ql net fsd served
 durable boot under QEMU (x86-64, TCG,
 .Ql -cpu max,vendor=GenuineIntel,+rdrand ,
 one e1000 network card, one IDE disk image) running the file server
@@ -238,6 +273,7 @@ see
 .Xr grep 1 ,
 .Xr health 1 ,
 .Xr man 1 ,
+.Xr more 1 ,
 .Xr od 1 ,
 .Xr printf 1 ,
 .Xr ps 1 ,

@@ -19,8 +19,10 @@ mod arch_runtime;
 mod ata;
 mod block;
 mod cpu;
+mod device_wait;
 mod dma;
 mod e1000;
+mod early_boot;
 mod framebuffer;
 mod i219_device;
 mod kernel_lock;
@@ -51,6 +53,7 @@ mod stack_growth_audit;
 mod suite;
 mod survey;
 mod syscalls;
+mod virtio_blk_pci;
 #[cfg(feature = "native-pcm-experiment")]
 mod virtio_sound;
 mod vm;
@@ -75,6 +78,7 @@ use serial::{Serial, write as serial_write};
 core::arch::global_asm!(
     include_str!("cpu_identity.S"),
     include_str!("smp_epoch.S"),
+    include_str!("boot_nx.S"),
     include_str!("boot.S"),
     cpu_local_bytes = const crate::cpu::LOCAL_BYTES,
     cpu_gdt = const crate::cpu::GDT_OFFSET,
@@ -91,6 +95,7 @@ core::arch::global_asm!(
     cpu_report_stack_top = const cpu::REPORT_STACK_TOP_OFFSET,
     cpu_transition_stack_top = const cpu::TRANSITION_STACK_TOP_OFFSET,
     cpu_return_frame = const cpu::RETURN_FRAME_OFFSET,
+    cpu_crash_frame = const cpu::CRASH_FRAME_OFFSET,
     options(att_syntax)
 );
 
@@ -105,6 +110,7 @@ static timer_ticks: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 fn panic(info: &PanicInfo) -> ! {
     contain::fatal();
     smp_operator::fatal_guard();
+    serial::enter_fatal();
     serial::emergency_presentation();
     absd_kernel::kernel_log::LOG.flush();
     serial::fatal_raw(b"ABSD PANIC emergency path\n");
@@ -259,7 +265,42 @@ pub extern "C" fn kernel_main(multiboot_info: *const u8) -> ! {
     enable_write_protect();
     serial::init();
     serial::write("KLOG early retention active (Rust console start; boot scoped)\n");
-    let total_size = unsafe { core::ptr::read_unaligned(multiboot_info.cast::<u32>()) };
+    let total_size = match early_boot::map_info(multiboot_info) {
+        Ok(size) => size,
+        Err(size) => refuse_boot_info(multiboot_info, size, "extent"),
+    };
+    // Mapping is established; now actually read and validate the complete tag
+    // list (including the command line) before claiming it was consumed.
+    if boot_line(multiboot_info, total_size as usize) == absd_kernel::boot_line::BootLine::Malformed
+    {
+        refuse_boot_info(multiboot_info, Some(total_size), "tags");
+    }
+    let _ = write!(
+        Serial,
+        "MULTIBOOT INFO at={:#018x} bytes={} ",
+        multiboot_info as u64, total_size
+    );
+    let pages = absd_kernel::boot_info::page_range(multiboot_info as u64, total_size).unwrap();
+    if pages.end <= 1 << 30 {
+        serial_write("map=first-gib ");
+    } else {
+        let _ = write!(
+            Serial,
+            "map=first-gib+boot-huge high-pages={:#018x}..{:#018x} ",
+            pages.start.max(1 << 30),
+            pages.end
+        );
+    }
+    // byte_out records this in early KLOG. It is deliberately bounded FIFO
+    // retention: 128 later records can evict it, even before userspace/dmesg.
+    let _ = writeln!(
+        Serial,
+        "tags=read-validated klog=last-{}-records",
+        absd_kernel::kernel_log::CAPACITY
+    );
+    // #188: refuse every fault word this build lacks before any device, PCI
+    // configuration read included, is touched.
+    refuse_unavailable_fixture_words(multiboot_info, total_size as usize);
     // Bus masters firmware left on, recorded before anything else touches
     // PCI (configuration reads only; nothing changes). Every boot reports
     // them; the AMD-Vi boots only after the unit is enabled, so no output
@@ -842,6 +883,7 @@ pub extern "C" fn kernel_main(multiboot_info: *const u8) -> ! {
             smp_user::set_mutant(id);
         }
     }
+    #[cfg(any(feature = "test-init", feature = "smp-user-test"))]
     if user_test
         && has_option(
             multiboot_info,
@@ -857,8 +899,9 @@ pub extern "C" fn kernel_main(multiboot_info: *const u8) -> ! {
         || has_option(multiboot_info, total_size as usize, b"smp-kernel-only")
         || has_command_line(multiboot_info, total_size as usize, b"smp-lifecycle")
         || has_command_line(multiboot_info, total_size as usize, b"smp-created-stop")
-        || has_command_line(multiboot_info, total_size as usize, b"smp-ap-user-refuse")
-        || has_command_line(multiboot_info, total_size as usize, b"smp-ap-rt-refuse");
+        || (cfg!(any(feature = "test-init", feature = "smp-user-test"))
+            && (has_command_line(multiboot_info, total_size as usize, b"smp-ap-user-refuse")
+                || has_command_line(multiboot_info, total_size as usize, b"smp-ap-rt-refuse")));
     let usb_keyboard = has_command_line(multiboot_info, total_size as usize, b"usb-keyboard")
         || has_option(multiboot_info, total_size as usize, b"usb-keyboard");
     let usb_console_test = has_option(multiboot_info, total_size as usize, b"usb-keyboard-test");
@@ -924,6 +967,8 @@ pub extern "C" fn kernel_main(multiboot_info: *const u8) -> ! {
         serial_write("SERVED KERNEL-ONLY AP REFUSED\n");
         exit_qemu(1);
     }
+    // #188 C1: qualification-only trigger for the mandatory AP refusal.
+    #[cfg(any(feature = "test-init", feature = "smp-user-test"))]
     if has_command_line(multiboot_info, total_size as usize, b"bsp-refusal-test") {
         serial_write("BSP REFUSAL FIXTURE\n");
         cpu::refuse_application_processor();
@@ -936,6 +981,12 @@ pub extern "C" fn kernel_main(multiboot_info: *const u8) -> ! {
     let framebuffer = framebuffer::init(multiboot_info, total_size as usize);
     let survey = has_command_line(multiboot_info, total_size as usize, b"survey");
     serial_write("ABSD KERNEL BOOT\n");
+    #[cfg(absd_igner_identity)]
+    serial_write(concat!(
+        "ABSD KERNEL IDENTITY ",
+        env!("ABSD_KERNEL_IDENTITY"),
+        "\n"
+    ));
     serial_write("boot protocol: multiboot2\n");
     serial_write("multiboot info: ");
     serial_hex(multiboot_info as usize as u64);
@@ -1212,7 +1263,7 @@ absd_kernel::dma_contain::check_options(
         );
     }
     if has_command_line(multiboot_info, total_size as usize, b"ahci-census") {
-        // coordination record #45 slice 1: a separate census entry, before storage or
+        // absd-coord #45 slice 1: a separate census entry, before storage or
         // userspace. IDENTIFY DEVICE only; RAID-class controllers refused.
         let totals = ahci::census(
             has_option(
@@ -1291,7 +1342,7 @@ absd_kernel::dma_contain::check_options(
         });
     }
     if has_command_line(multiboot_info, total_size as usize, b"rtl8125-probe") {
-        // coordination record #109 S1 (docs/RTL8125.md): identity by reads only,
+        // absd-coord #109 S1 (docs/RTL8125.md): identity by reads only,
         // bus mastering fenced off, before storage or userspace.
         exit_qemu(if rtl8125_device::probe() { 0 } else { 1 });
     }
@@ -1358,6 +1409,86 @@ absd_kernel::dma_contain::check_options(
         total_size as usize,
         b"storage-fence=",
     ));
+    // A boot structure `boot_line::find` calls malformed reads as an empty
+    // option list, which would leave `block-module` and containment
+    // unselected and fall through to storage probing. Refused before any
+    // controller is touched, as the RAM-module refusals below are.
+    if matches!(
+        boot_line(multiboot_info, total_size as usize),
+        absd_kernel::boot_line::BootLine::Malformed
+    ) {
+        serial_write("BOOT INFO REFUSED reason=malformed-boot-info\n");
+        exit_qemu(1);
+    }
+    // Experimental served-from-RAM profile (src/ram_block.rs): the boot
+    // module named `absd-block` is the device. The word without the module,
+    // or a malformed one, is a refused boot, not a fallback to a controller.
+    let block_module = if has_option(multiboot_info, total_size as usize, b"block-module") {
+        let info = boot_info_bytes(multiboot_info, total_size as usize);
+        // Defence in depth: the frame reservation above treated frames that
+        // were already unavailable as fine, so a module tag over the kernel,
+        // this block, the table block or non-usable memory is refused here.
+        let owned = absd_kernel::ram_block::BootOwned {
+            kernel: kernel_image_range(),
+            boot_info: (
+                multiboot_info as u64,
+                (multiboot_info as u64).saturating_add(u64::from(total_size)),
+            ),
+            table: whole_ram.block,
+        };
+        match absd_kernel::ram_block::find(info, |page| {
+            // find supplies one aligned 2 MiB page: overlap here proves the
+            // entire page was installed, including module ends and any holes.
+            whole_ram::overlaps_direct_map(page, page + absd_kernel::ram_plan::TWO_MIB)
+        })
+        .and_then(|module| absd_kernel::ram_block::admit(module, info, &owned).map(|()| module))
+        {
+            Ok(mut module) => {
+                // find/admit proved every byte is mapped, usable, reserved RAM
+                // disjoint from kernel/boot state. No controller or fsd yet.
+                let image = unsafe {
+                    core::slice::from_raw_parts(
+                        module.start as *const u8,
+                        (module.end - module.start) as usize,
+                    )
+                };
+                let observation = absd_kernel::ram_module::inspect(
+                    module.end - module.start,
+                    image[..512].try_into().unwrap(),
+                    |offset| {
+                        image[offset as usize..offset as usize + 512]
+                            .try_into()
+                            .unwrap()
+                    },
+                );
+                // serial's byte path retains this single line in early KLOG.
+                let _ = writeln!(Serial, "{observation}");
+                let Some(bytes) = observation.payload_bytes() else {
+                    exit_qemu(1);
+                };
+                module.end = module.start + bytes;
+                Some(module)
+            }
+            Err(refusal) => {
+                serial_write("BLOCK MODULE REFUSED reason=");
+                serial_write(refusal.name());
+                serial_write("\n");
+                exit_qemu(1);
+            }
+        }
+    } else {
+        None
+    };
+    let maintenance_serial =
+        option_value(multiboot_info, total_size as usize, b"maintenance-target=");
+    let maintenance_partition = option_value(
+        multiboot_info,
+        total_size as usize,
+        b"maintenance-partition=",
+    );
+    // The ordinary device first, exactly as without the maintenance options
+    // (the RAM module in the served profile); the one read-only target is
+    // added afterwards and refused on its own.
     match block::probe(
         option_value(multiboot_info, total_size as usize, b"nvme-write="),
         block::AhciOptions {
@@ -1375,10 +1506,15 @@ absd_kernel::dma_contain::check_options(
                 b"ahci-pretend-decode-off",
             ),
         },
+        block::VirtioOptions {
+            disk: option_value(multiboot_info, total_size as usize, b"virtio-blk="),
+            write: option_value(multiboot_info, total_size as usize, b"virtio-blk-write="),
+        },
         fence_declaration,
         // docs/hardware/GPT-PARTITION.md: the device becomes one GPT
         // partition of whichever disk the options above select.
         option_value(multiboot_info, total_size as usize, b"block-partition="),
+        block_module,
     ) {
         Ok(sectors) => {
             serial_write("BLOCK DEVICE OK sectors=");
@@ -1387,6 +1523,8 @@ absd_kernel::dma_contain::check_options(
             serial_write(match block::backend() {
                 Some(block::Backend::Nvme) => "BLOCK BACKEND nvme",
                 Some(block::Backend::Ahci) => "BLOCK BACKEND ahci",
+                Some(block::Backend::Ram) => "BLOCK BACKEND ram",
+                Some(block::Backend::Virtio) => "BLOCK BACKEND virtio",
                 _ => "BLOCK BACKEND ata",
             });
             serial_write(if block::writable() {
@@ -1415,6 +1553,31 @@ absd_kernel::dma_contain::check_options(
             exit_qemu(1);
         }
     }
+    // docs/hardware/IGNER-CONTAINMENT.md, "Read-only maintenance target":
+    // an additional identity, never the boot's device. A refused or failed
+    // target leaves the ordinary device and the boot exactly as above.
+    if maintenance_serial.is_some() || maintenance_partition.is_some() {
+        let target = match (maintenance_serial, maintenance_partition) {
+            (Some(serial), Some(partition)) => block::probe_maintenance(serial, partition),
+            _ => {
+                serial_write("MAINTENANCE TARGET REFUSED target-and-partition-required\n");
+                Err(block::BlockError::Absent)
+            }
+        };
+        match target {
+            Ok(sectors) => {
+                serial_write("MAINTENANCE TARGET OK sectors=");
+                serial_decimal(sectors);
+                serial_write(" access=read-only\n");
+            }
+            Err(block::BlockError::Absent) => serial_write("maintenance target: none\n"),
+            Err(error) => {
+                serial_write("MAINTENANCE TARGET FAILED: ");
+                let _ = write!(Serial, "{error:?}");
+                serial_write("\n");
+            }
+        }
+    }
     // The network interface exists for a boot only when asked for: `net` as
     // an option, or the NIC qualification boot `net-probe`.
     let net_probe = has_command_line(multiboot_info, total_size as usize, b"net-probe");
@@ -1434,7 +1597,8 @@ absd_kernel::dma_contain::check_options(
         contain::run_check(false);
     }
     contain::poll();
-    let ring_fault = has_option(multiboot_info, total_size as usize, b"nic-ring-fault");
+    let ring_fault = cfg!(feature = "fault-qualification")
+        && has_option(multiboot_info, total_size as usize, b"nic-ring-fault");
     // Qualification only (docs/NETWORK.md, "Verification"): hold a transmit
     // descriptor posted without carrier, so the §10 link outcome can be
     // reached on QEMU's device, which never holds one. Never on by default;
@@ -1500,10 +1664,16 @@ absd_kernel::dma_contain::check_options(
             }),
         };
         if !xhci_controller
-            && matches!(
-                fault,
-                xhci::Fault::MaskedVector | xhci::Fault::InterruptStorm | xhci::Fault::LateMsi
-            )
+            && (fault == xhci::Fault::MaskedVector || {
+                #[cfg(feature = "test-init")]
+                {
+                    matches!(fault, xhci::Fault::InterruptStorm | xhci::Fault::LateMsi)
+                }
+                #[cfg(not(feature = "test-init"))]
+                {
+                    false
+                }
+            })
         {
             serial_write("XHCI FAULT REFUSED: requires xhci-controller\n");
             exit_qemu(1);
@@ -1519,6 +1689,7 @@ absd_kernel::dma_contain::check_options(
         };
         // Qualification only (docs/xhci-hw-readiness-20261010/RECORD.md):
         // a modeled firmware owner, and substituted capability values.
+        #[cfg(feature = "test-init")]
         let firmware =
             option_value(multiboot_info, total_size as usize, b"xhci-firmware=").map(|name| {
                 xhci::Behaviour::parse(name).unwrap_or_else(|| {
@@ -1526,6 +1697,7 @@ absd_kernel::dma_contain::check_options(
                     exit_qemu(1)
                 })
             });
+        #[cfg(feature = "test-init")]
         let number = |prefix: &[u8]| {
             option_value(multiboot_info, total_size as usize, prefix).map(|digits| {
                 decimal_u32(digits).unwrap_or_else(|| {
@@ -1543,8 +1715,11 @@ absd_kernel::dma_contain::check_options(
             rounds,
             fault,
             hotplug: has_option(multiboot_info, total_size as usize, b"xhci-hotplug"),
+            #[cfg(feature = "test-init")]
             firmware,
+            #[cfg(feature = "test-init")]
             scratchpads: number(b"xhci-scratchpads="),
+            #[cfg(feature = "test-init")]
             pagesize: number(b"xhci-pagesize="),
             observe: has_option(multiboot_info, total_size as usize, b"xhci-observe"),
         });
@@ -1617,6 +1792,7 @@ absd_kernel::dma_contain::check_options(
             smp_fixture::arm_device_first_polls();
         }
     }
+    #[cfg(any(feature = "test-init", feature = "smp-user-test"))]
     let ap_return_probe =
         if has_command_line(multiboot_info, total_size as usize, b"smp-ap-user-refuse") {
             Some(ap::UserReturnKind::Ordinary)
@@ -1625,6 +1801,7 @@ absd_kernel::dma_contain::check_options(
         } else {
             None
         };
+    #[cfg(any(feature = "test-init", feature = "smp-user-test"))]
     if let Some(kind) = ap_return_probe {
         serial_write(match kind {
             ap::UserReturnKind::Ordinary => "SMP AP ORDINARY RETURN REFUSAL\n",
@@ -1662,6 +1839,7 @@ absd_kernel::dma_contain::check_options(
         }
         serial_write("PAGE FAULT OK\n");
     }
+    #[cfg(any(feature = "test-init", feature = "smp-user-test"))]
     if has_command_line(
         multiboot_info,
         total_size as usize,
@@ -1669,6 +1847,17 @@ absd_kernel::dma_contain::check_options(
     ) {
         serial_write("HANDOFF NEGATIVE FIXTURE\n");
         sched::arm_handoff_negative();
+    }
+    // Qualification of the kernel-stack red zone. Only a test-init kernel
+    // acts on the word; a production kernel has no fixture to arm.
+    #[cfg(feature = "test-init")]
+    if has_command_line(
+        multiboot_info,
+        total_size as usize,
+        b"kernel-stack-overflow-test",
+    ) {
+        serial_write("KERNEL STACK OVERFLOW FIXTURE armed\n");
+        sched::arm_kernel_stack_overflow_test();
     }
     let pcm_mode = if cfg!(feature = "native-pcm-experiment") {
         [
@@ -1811,49 +2000,146 @@ absd_kernel::dma_contain::check_options(
             u64::from(usb_console_test),
         )
     } else if fuzz {
-        sched::set_boot_mode(sched::BootMode::Fuzz);
-        absd_kernel::program::INIT_MODE_FUZZ
+        #[cfg(feature = "test-init")]
+        {
+            sched::set_boot_mode(sched::BootMode::Fuzz);
+            absd_kernel::program::INIT_MODE_FUZZ
+        }
+        #[cfg(not(feature = "test-init"))]
+        {
+            serial_write("INIT PROFILE REFUSED startup mode\n");
+            exit_qemu(1);
+        }
     } else if has_command_line(multiboot_info, total_size as usize, b"rt-class") {
-        sched::set_boot_mode(sched::BootMode::RtClass);
-        absd_kernel::program::INIT_MODE_RT_CLASS
+        #[cfg(feature = "test-init")]
+        {
+            sched::set_boot_mode(sched::BootMode::RtClass);
+            absd_kernel::program::INIT_MODE_RT_CLASS
+        }
+        #[cfg(not(feature = "test-init"))]
+        {
+            serial_write("INIT PROFILE REFUSED startup mode\n");
+            exit_qemu(1);
+        }
     } else if has_command_line(multiboot_info, total_size as usize, b"rt-test") {
-        sched::set_boot_mode(sched::BootMode::RtTest);
-        absd_kernel::program::INIT_MODE_RT_TEST
+        #[cfg(feature = "test-init")]
+        {
+            sched::set_boot_mode(sched::BootMode::RtTest);
+            absd_kernel::program::INIT_MODE_RT_TEST
+        }
+        #[cfg(not(feature = "test-init"))]
+        {
+            serial_write("INIT PROFILE REFUSED startup mode\n");
+            exit_qemu(1);
+        }
     } else if has_command_line(multiboot_info, total_size as usize, b"smp-lifecycle") {
-        if !kernel_only_ap {
-            serial_write("SMP LIFECYCLE REQUIRES KERNEL-ONLY AP\n");
+        #[cfg(feature = "test-init")]
+        {
+            if !kernel_only_ap {
+                serial_write("SMP LIFECYCLE REQUIRES KERNEL-ONLY AP\n");
+                exit_qemu(1);
+            }
+            #[cfg(feature = "test-init")]
+            smp_fixture::install();
+            sched::set_boot_mode(sched::BootMode::SmpLifecycle);
+            absd_kernel::program::INIT_MODE_SMP_LIFECYCLE
+        }
+        #[cfg(not(feature = "test-init"))]
+        {
+            serial_write("INIT PROFILE REFUSED startup mode\n");
             exit_qemu(1);
         }
-        smp_fixture::install();
-        sched::set_boot_mode(sched::BootMode::SmpLifecycle);
-        absd_kernel::program::INIT_MODE_SMP_LIFECYCLE
     } else if has_command_line(multiboot_info, total_size as usize, b"smp-created-stop") {
-        if !kernel_only_ap {
-            serial_write("SMP CREATED STOP REQUIRES KERNEL-ONLY AP\n");
+        #[cfg(feature = "test-init")]
+        {
+            if !kernel_only_ap {
+                serial_write("SMP CREATED STOP REQUIRES KERNEL-ONLY AP\n");
+                exit_qemu(1);
+            }
+            #[cfg(feature = "test-init")]
+            smp_fixture::install_created_stop();
+            sched::set_boot_mode(sched::BootMode::SmpCreatedStop);
+            absd_kernel::program::INIT_MODE_SMP_CREATED_STOP
+        }
+        #[cfg(not(feature = "test-init"))]
+        {
+            serial_write("INIT PROFILE REFUSED startup mode\n");
             exit_qemu(1);
         }
-        smp_fixture::install_created_stop();
-        sched::set_boot_mode(sched::BootMode::SmpCreatedStop);
-        absd_kernel::program::INIT_MODE_SMP_CREATED_STOP
     } else if fpu_test {
-        sched::set_boot_mode(sched::BootMode::FpuTest);
-        absd_kernel::program::INIT_MODE_FPU_TEST
+        #[cfg(feature = "test-init")]
+        {
+            sched::set_boot_mode(sched::BootMode::FpuTest);
+            absd_kernel::program::INIT_MODE_FPU_TEST
+        }
+        #[cfg(not(feature = "test-init"))]
+        {
+            // Recognize the option only to refuse it, never fall back to suite.
+            serial_write("INIT PROFILE REFUSED startup mode\n");
+            exit_qemu(1);
+        }
     } else if hostile {
-        sched::set_boot_mode(sched::BootMode::Hostile);
-        absd_kernel::program::INIT_MODE_HOSTILE
+        #[cfg(feature = "test-init")]
+        {
+            sched::set_boot_mode(sched::BootMode::Hostile);
+            absd_kernel::program::INIT_MODE_HOSTILE
+        }
+        #[cfg(not(feature = "test-init"))]
+        {
+            serial_write("INIT PROFILE REFUSED startup mode\n");
+            exit_qemu(1);
+        }
     } else if has_command_line(multiboot_info, total_size as usize, b"machine-recover-test") {
         absd_kernel::program::INIT_MODE_MACHINE_RECOVER_TEST
-    } else {
+    } else if user_test {
+        // SMP_USER replaces init below; this word is never passed or admitted.
         absd_kernel::program::INIT_MODE_SUITE
+    } else {
+        // No explicit startup mode: test-init keeps the suite for every such
+        // line; production starts the authority-free console shell only for
+        // an exactly empty line and refuses unknown, fall-through, explicit
+        // `suite`, absent and malformed lines (docs/INIT-TEST-SEPARATION.md).
+        use absd_kernel::boot_line::{DefaultStart, default_start};
+        match default_start(
+            boot_line(multiboot_info, total_size as usize),
+            cfg!(feature = "test-init"),
+        ) {
+            DefaultStart::Suite => absd_kernel::program::INIT_MODE_SUITE,
+            DefaultStart::Shell => {
+                sched::set_boot_mode(sched::BootMode::Shell);
+                absd_kernel::program::init_arg(absd_kernel::program::INIT_MODE_SHELL, 0)
+            }
+            DefaultStart::Refuse => {
+                serial_write("INIT PROFILE REFUSED startup mode\n");
+                exit_qemu(1);
+            }
+        }
     };
+    if !user_test && !absd_kernel::init_profile::accepts(init_mode, cfg!(feature = "test-init")) {
+        serial_write("INIT PROFILE REFUSED startup mode\n");
+        exit_qemu(1);
+    }
     unsafe {
         if !startup_pressure {
             sched::init();
         }
+        let target_before_probe = block::maintenance_target_live();
         if !startup_pressure && !sched::exhaustion_test(INIT_PROGRAM) {
             exit_qemu(1);
         }
         serial_write("SPAWN EXHAUSTION OK\n");
+        // The construction probe receives no root grant, so a published
+        // target is still init's to receive: the same identity, and the
+        // registry still resolving it (not retired). A boot that lost it
+        // here would start init without the inspection it was booted for.
+        if target_before_probe.is_some() {
+            if block::maintenance_target_live() == target_before_probe {
+                serial_write("MAINTENANCE TARGET HELD stage=self-tests\n");
+            } else {
+                serial_write("MAINTENANCE TARGET LOST stage=self-tests\n");
+                exit_qemu(1);
+            }
+        }
         smp_operator::begin_users();
         #[cfg(feature = "frame-admission-v0")]
         if !user_test
@@ -1868,12 +2154,9 @@ absd_kernel::dma_contain::check_options(
             let total: u64 = env!("ABSD_SERVED_TOTAL_FRAMES")
                 .parse()
                 .expect("build budget");
-            let minimum = absd_kernel::frame_admission::boot_minimum_bytes(
-                usable,
-                vm::frames().free_frames() as u64,
-                total,
-            )
-            .expect("bounded physical memory and service budgets");
+            let minimum =
+                absd_kernel::frame_admission::served_boot_minimum(vm::frames(), usable, total)
+                    .expect("bounded physical memory and service budgets");
             if usable < minimum {
                 serial_write("SERVED FRAME BOOT REFUSED reason=ram_below_minimum usable_bytes=");
                 serial_decimal(usable);
@@ -1883,6 +2166,8 @@ absd_kernel::dma_contain::check_options(
                 exit_qemu(1);
             }
         }
+        // The one spawn the kernel's root grants go to: init, or the
+        // controller that stands in for it in the SMP user test.
         let init_result = sched::spawn_with(
             if user_test {
                 absd_kernel::program::SMP_USER as usize
@@ -1896,6 +2181,8 @@ absd_kernel::dma_contain::check_options(
             } else {
                 init_mode
             },
+            absd_kernel::init_entry::RootGrants::Granted,
+            absd_kernel::process::SpawnBinding::Inherit,
         );
         let init_pid = match init_result {
             Ok(pid) => pid,
@@ -1917,7 +2204,11 @@ absd_kernel::dma_contain::check_options(
         {
             syscalls::designate_frame_bootstrap(init_pid);
         }
+        if !user_test {
+            sched::table().register_keyboard_init(init_pid);
+        }
         sched::activate_spawn(init_pid);
+        #[cfg(feature = "test-init")]
         if sched::boot_mode() == sched::BootMode::SmpLifecycle {
             smp_fixture::stopped_pipe_wake_control();
         }
@@ -1929,6 +2220,7 @@ absd_kernel::dma_contain::check_options(
                         absd_kernel::program::SMP_USER as usize,
                         absd_kernel::process::KERNEL_PARENT,
                         role,
+                        absd_kernel::init_entry::RootGrants::Withheld,
                     )
                     .expect("multicore AP pressure fixture");
                 }
@@ -1937,6 +2229,7 @@ absd_kernel::dma_contain::check_options(
                     absd_kernel::program::SMP_USER as usize,
                     absd_kernel::process::KERNEL_PARENT,
                     31,
+                    absd_kernel::init_entry::RootGrants::Withheld,
                 )
                 .expect("AP pressure fixture");
                 if ap_preempt {
@@ -1944,6 +2237,7 @@ absd_kernel::dma_contain::check_options(
                         absd_kernel::program::SMP_USER as usize,
                         absd_kernel::process::KERNEL_PARENT,
                         45,
+                        absd_kernel::init_entry::RootGrants::Withheld,
                     )
                     .expect("AP preemptible pressure fixture");
                 }
@@ -1962,6 +2256,7 @@ absd_kernel::dma_contain::check_options(
 /// Probes the e1000 and reports it. A NIC that is absent or refused is
 /// reported by name and the boot goes on without one: nothing is granted.
 /// A NIC whose link is down is granted all the same and reported as such.
+#[cfg_attr(not(feature = "fault-qualification"), allow(unused_variables))]
 fn probe_nic(inject_ring_fault: bool, tx_hold: Option<e1000::TxHold>) {
     match nic_device::probe() {
         Ok(identity) => {
@@ -1996,11 +2291,13 @@ fn probe_nic(inject_ring_fault: bool, tx_hold: Option<e1000::TxHold>) {
             serial_write(" buffer_bytes=");
             serial_decimal(buffer_bytes as u64);
             serial_write("\n");
+            #[cfg(feature = "fault-qualification")]
             if inject_ring_fault && let Some(head) = nic_device::inject_rx_head_fault() {
                 serial_write("NIC RING FAULT INJECTED rdh=");
                 serial_decimal(u64::from(head));
                 serial_write("\n");
             }
+            #[cfg(feature = "fault-qualification")]
             if let Some(mode) = tx_hold
                 && nic_device::arm_tx_hold(mode)
             {
@@ -2760,6 +3057,56 @@ fn framebuffer_probe() -> bool {
     }
 }
 
+/// #188: words naming test-only fault hooks this build does not contain are
+/// refused at entry, before any storage, NIC, xHCI or PCI access.
+#[cfg_attr(
+    all(feature = "test-init", feature = "fault-qualification"),
+    allow(unused_variables)
+)]
+fn refuse_unavailable_fixture_words(info: *const u8, total_size: usize) {
+    #[cfg(not(feature = "fault-qualification"))]
+    {
+        for word in [
+            b"nic-ring-fault".as_slice(),
+            b"nic-tx-hold",
+            b"nic-tx-hold-stuck",
+        ] {
+            if has_option(info, total_size, word) {
+                serial_write("FAULT FIXTURE UNAVAILABLE nic\n");
+                exit_qemu(1);
+            }
+        }
+        if has_option(info, total_size, b"usb-keyboard-test")
+            || option_value(info, total_size, b"usb-keyboard-recovery-test=").is_some()
+            || option_value(info, total_size, b"usb-keyboard-fault=").is_some()
+        {
+            serial_write("FAULT FIXTURE UNAVAILABLE usb-keyboard\n");
+            exit_qemu(1);
+        }
+    }
+    #[cfg(not(feature = "test-init"))]
+    {
+        // fault-qualification keeps only masked-vector; production none.
+        if option_value(info, total_size, b"xhci-fault=")
+            .is_some_and(|name| !cfg!(feature = "fault-qualification") || name != b"masked-vector")
+        {
+            serial_write("XHCI FAULT UNKNOWN\n");
+            exit_qemu(1);
+        }
+        if option_value(info, total_size, b"xhci-firmware=").is_some() {
+            serial_write("XHCI FIRMWARE MODEL UNKNOWN\n");
+            exit_qemu(1);
+        }
+        if [b"xhci-scratchpads=".as_slice(), b"xhci-pagesize="]
+            .iter()
+            .any(|name| option_value(info, total_size, name).is_some())
+        {
+            serial_write("XHCI OPTION VALUE INVALID\n");
+            exit_qemu(1);
+        }
+    }
+}
+
 /// The first space-separated word of the command line selects the boot
 /// mode; later words are options.
 fn mode_word(info: *const u8, total_size: usize) -> Option<&'static [u8]> {
@@ -2869,23 +3216,53 @@ fn command_line_number(info: *const u8, total_size: usize, prefix: &[u8]) -> Opt
     Some(value)
 }
 
-/// The Multiboot2 command line tag's bytes without the terminating NUL.
-fn command_line(info: *const u8, total_size: usize) -> Option<&'static [u8]> {
-    let mut offset = 8usize;
-    while offset.checked_add(8).is_some_and(|end| end <= total_size) {
-        let tag = unsafe { info.add(offset) };
-        let kind = unsafe { core::ptr::read_unaligned(tag.cast::<u32>()) };
-        let size = unsafe { core::ptr::read_unaligned(tag.add(4).cast::<u32>()) } as usize;
-        if kind == 0 || size < 8 || offset.checked_add(size).is_none_or(|end| end > total_size) {
-            return None;
-        }
-        if kind == 1 && size > 8 {
-            let bytes = unsafe { core::slice::from_raw_parts(tag.add(8), size - 9) };
-            return Some(bytes);
-        }
-        offset += (size + 7) & !7;
+/// Physical `[start, end)` of the kernel image, as the linker placed it.
+fn kernel_image_range() -> (u64, u64) {
+    unsafe extern "C" {
+        static __kernel_start: u8;
+        static __kernel_end: u8;
     }
-    None
+    (
+        core::ptr::addr_of!(__kernel_start) as u64,
+        core::ptr::addr_of!(__kernel_end) as u64,
+    )
+}
+
+/// The whole Multiboot2 information block, for readers that take bytes
+/// (`absd_kernel::ram_block::find`). `total_size` is the block's own first
+/// word, read by `kernel_main`; the loader placed that many bytes there.
+fn boot_info_bytes(info: *const u8, total_size: usize) -> &'static [u8] {
+    unsafe { core::slice::from_raw_parts(info, total_size) }
+}
+
+fn refuse_boot_info(info: *const u8, size: Option<u32>, reason: &str) -> ! {
+    let _ = write!(
+        Serial,
+        "MULTIBOOT INFO REFUSED at={:#018x} bytes=",
+        info as u64
+    );
+    match size {
+        Some(size) => {
+            let _ = write!(Serial, "{size}");
+        }
+        None => serial_write("unread"),
+    }
+    let _ = writeln!(Serial, " reason={reason}");
+    exit_qemu(1)
+}
+
+/// The Multiboot2 command line tag's bytes without the terminating NUL;
+/// `None` when the structure has no well-formed command line.
+fn command_line(info: *const u8, total_size: usize) -> Option<&'static [u8]> {
+    boot_line(info, total_size).bytes()
+}
+
+/// The command line as `boot_line::find` classifies the whole structure.
+fn boot_line(info: *const u8, total_size: usize) -> absd_kernel::boot_line::BootLine<'static> {
+    // SAFETY: the boot assembly passes the loader's information structure,
+    // whose header gives `total_size`; it is never written while parsed.
+    let bytes = unsafe { core::slice::from_raw_parts(info, total_size) };
+    absd_kernel::boot_line::find(bytes)
 }
 
 unsafe extern "C" {
@@ -2904,6 +3281,7 @@ pub extern "C" fn serial_input_interrupt() {
 pub extern "C" fn kernel_exception_report(vector: u64, error: u64, rip: u64) -> ! {
     contain::fatal();
     smp_operator::fatal_guard();
+    serial::enter_fatal();
     serial::emergency_presentation();
     // A fault while reporting must not loop through the report path again.
     if !cpu::begin_fault_report() {
@@ -2940,7 +3318,11 @@ use serial::{decimal as serial_decimal, hex as serial_hex};
 pub(crate) fn machine_reset() -> ! {
     use absd_kernel::acpi::{ResetStep, reset_sequence};
     reset_sequence(acpi_boot::reset_plan, |step| match step {
-        ResetStep::Retire => smp_operator::retire(),
+        ResetStep::Retire => {
+            smp_operator::retire();
+            // Nothing unrelated runs after retirement.
+            serial::enter_orderly();
+        }
         ResetStep::DisableInterrupts => unsafe { asm!("cli", options(nomem, nostack)) },
         ResetStep::Unavailable(error) => {
             use core::fmt::Write;
@@ -2952,12 +3334,7 @@ pub(crate) fn machine_reset() -> ! {
         ResetStep::Attempt => serial_write("ACPI RESET ATTEMPT port=0xcf9 value=0x0f\n"),
         ResetStep::Drain => {
             serial::finish_output();
-            for _ in 0..1_000_000 {
-                if unsafe { serial::inb(0x3f8 + 5) } & 0x40 != 0 {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
+            serial::settle_line();
         }
         ResetStep::Write { port, value } => unsafe { serial::outb(port, value) },
         ResetStep::Wait => {
@@ -3003,6 +3380,17 @@ fn legacy_machine_reset() -> ! {
     }
 }
 
+/// Writes `code` to QEMU's debug-exit port unless `halt-on-exit` is set. With
+/// the device QEMU ends with status `(code << 1 | 1) << 1 | 1`; without it the
+/// write has no effect and the caller continues.
+fn debug_exit(code: u32) {
+    unsafe {
+        if !core::ptr::read_volatile(core::ptr::addr_of!(HALT_ON_EXIT)) {
+            asm!("out dx, eax", in("dx") DEBUG_EXIT, in("eax") ((code << 1) | 1), options(nomem, nostack));
+        }
+    }
+}
+
 /// `halt-on-exit`: skip the debug-exit device and halt instead, as a
 /// machine without one would, so the host can inspect the final screen.
 static mut HALT_ON_EXIT: bool = false;
@@ -3015,18 +3403,24 @@ pub(crate) fn exit_qemu(code: u32) -> ! {
     serial::emergency_presentation();
     serial::flush_screen();
     smp_operator::retire();
-    // An armed RTL8125 must not outlive this kernel (coordination record #109 F4).
+    // Nothing unrelated runs after retirement. A fatal caller already
+    // entered the fatal ending; this does not lower it.
+    serial::enter_orderly();
+    // An armed RTL8125 must not outlive this kernel (absd-coord #109 F4).
     if !contain::skip_driver_shutdown() {
         rtl8125_device::shutdown();
     }
     contain::poll();
     serial::finish_output();
-    let mut code = if code == 0 && serial::tx_dropped() != 0 {
-        1
-    } else {
-        code
-    };
-    if code == 0 {
+    let plan = absd_kernel::serial_tx::exit_plan(code, serial::tx_dropped() != 0);
+    if let Some(report) = plan.report_first {
+        // Serial lost bytes: a QEMU run with debug-exit ends here with the
+        // failure status. Without the device this has no effect, and the
+        // orderly power-off below still happens (merge43).
+        debug_exit(report);
+    }
+    let mut code = plan.report_first.unwrap_or(code);
+    if plan.power_off {
         // Opt-in only (`acpi-poweroff`); returns if S5 was not armed or
         // did not take effect.
         acpi_boot::poweroff_if_armed();
@@ -3040,11 +3434,7 @@ pub(crate) fn exit_qemu(code: u32) -> ! {
         framebuffer::fault_colors();
     }
     framebuffer::notice("ABSD HALT code=", u64::from(code));
-    unsafe {
-        if !core::ptr::read_volatile(core::ptr::addr_of!(HALT_ON_EXIT)) {
-            asm!("out dx, eax", in("dx") DEBUG_EXIT, in("eax") ((code << 1) | 1), options(nomem, nostack));
-        }
-    }
+    debug_exit(code);
     loop {
         unsafe {
             asm!("cli", "hlt", options(nomem, nostack));

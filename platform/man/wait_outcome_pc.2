@@ -1,0 +1,90 @@
+.\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
+.Dd November 16, 2026
+.Dt WAIT_OUTCOME_PC 2
+.Os ABSD
+.Sh NAME
+.Nm wait_outcome_pc
+.Nd reap a child and learn where it faulted
+.Sh SYNOPSIS
+.In absd/runtime.h
+.Ft int64_t
+.Fn __absd_std_process_wait_outcome_pc "uint64_t slot" "uint64_t nonblocking" "int64_t *value" "uint64_t (*record)[5]"
+.Sh DESCRIPTION
+.Nm
+is the kernel's
+.Ql wait
+with a longer record: the four 64-bit outcome words
+.Ql wait
+writes (kind: 1 exited, 2 faulted, 3 killed; exit status or exception
+vector; fault address; error code), then a fifth, the address of the
+instruction that faulted.
+The fifth word is zero unless the child faulted.
+.Pp
+For a fault other than a page fault (AArch64: an instruction or data
+abort), the fault address already is the faulting instruction, and the
+PC equals it.
+For a page fault or abort, the fault address is the data the program
+touched, and the PC is the instruction that touched it.
+On x86-64, for the traps 1, 3 and 4 the PC is the instruction after the
+trap, as the fault address is.
+.Pp
+The PC is the child's own, delivered only to the parent that holds the
+child's wait right, exactly as the fault address is.
+It is never part of the system observation record, and the kernel prints
+it on the serial console only in the builder profile.
+.Pp
+Programs reach it through the runtime:
+.Fn __absd_std_process_wait_outcome_pc
+waits for the child in
+.Fa slot ,
+stores its outcome value in
+.Fa value
+and the five words in
+.Fa record .
+Rust programs read the PC as
+.Fn std::os::absd::process::Fault::pc .
+absd-sh and sshd print it in a page fault's report:
+.Dl absd-sh: /bin/prog: fault: page fault writing 0x10000000010 (not mapped, error 0x6) at pc 0x8000401a2b, vector 14
+.Sh RETURN VALUES
+The runtime hook returns 1 when
+.Fa record
+is the kernel's record with the PC, 3 when it is the kernel's record
+without it (the kernel predates
+.Nm ;
+the fifth word is zero), 2 for a child started through init's broker
+(only the vector is known; address, error and PC are zero), 0 when
+.Fa nonblocking
+is set and the child has not ended, or a negative error.
+.Sh ERRORS
+As
+.Ql wait ,
+and:
+.Bl -tag -width "-14"
+.It \-14
+The 40-byte record is not writable user memory: all 40 bytes are checked
+before anything is reaped.
+.It \-38
+The kernel does not implement the call.
+Nothing has been reaped; the runtime makes the same wait as
+.Ql wait
+instead, and does so for every later wait in the process.
+No other error is retried.
+.El
+.Sh ABI
+This is syscall 0x7faa
+.Pq Dv ABSD_SYS_WAIT_OUTCOME_PC ,
+additive to kernel ABI generation 2: the record is
+.Dv ABSD_OUTCOME_PC_BYTES
+(40) bytes.
+.Ql wait
+(syscall 6) is unchanged and never writes more than 32 bytes, so existing
+programs are unaffected.
+On x86-64, use int 0x80 with RAX holding the number, RDI the child handle
+(0 for any child), RSI the record address, RDX the timeout in ticks
+(0 for none), and RAX receiving the reaped child's PID or a negative error.
+On AArch64, use svc 0 with x8 holding the number and x0, x1, x2 the
+arguments.
+.Sh SEE ALSO
+.Xr wait_readable 2 ,
+.Xr absd-sh 1 ,
+.Xr process 7

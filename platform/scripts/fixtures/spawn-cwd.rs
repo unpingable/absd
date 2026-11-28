@@ -6,6 +6,8 @@ mod common;
 mod fsd;
 #[path = "@ROOT@/runtime/src/wire_kind.rs"]
 mod wire_kind;
+#[path = "@ROOT@/runtime/src/fsd_escrow.rs"]
+mod fsd_escrow;
 fn sim_enter() {}
 fn sim_exit() {}
 use absd_fs::Fs;
@@ -33,6 +35,7 @@ struct Backend {
     stat_pending: Option<usize>,
     local: Option<Fs<common::Disk>>,
 }
+static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 thread_local! {static BACKEND:RefCell<Option<Backend>>=const{RefCell::new(None)};}
 fn channel(handle: u64) -> usize {
     (handle as usize - 101) / 2
@@ -85,11 +88,11 @@ fn request(handle: u64, bytes: &[u8]) -> Result<usize, i64> {
     })
 }
 fn write_within(handle: u64, bytes: &[u8], budget: u64) -> Result<usize, i64> {
-    assert!((1..=1000).contains(&budget));
+    assert!((1..=60_000).contains(&budget));
     request(handle, bytes)
 }
 fn read_within(handle: u64, bytes: &mut [u8], budget: u64) -> Result<usize, i64> {
-    assert!((1..=1000).contains(&budget));
+    assert!((1..=60_000).contains(&budget));
     BACKEND.with_borrow_mut(|slot| {
         let b = slot.as_mut().unwrap();
         let at = channel(handle);
@@ -119,6 +122,18 @@ unsafe fn syscall3(number: u64, handle: u64, address: u64, length: u64) -> i64 {
                 .map(|n| n as i64)
                 .unwrap_or_else(|e| e)
         }
+        21 => {
+            let [address, transfer_length, budget] = unsafe { core::ptr::read(address as *const [u64; 3]) };
+            if length == 1 {
+                let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, transfer_length as usize) };
+                write_within(handle, bytes, budget)
+            } else {
+                let bytes = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, transfer_length as usize) };
+                read_within(handle, bytes, budget)
+            }
+            .map(|n| n as i64)
+            .unwrap_or_else(|e| e)
+        }
         36 => {
             let data = unsafe { &mut *(address as *mut [u64; 4]) };
             let n = BACKEND.with_borrow(|s| {
@@ -134,8 +149,9 @@ unsafe fn syscall3(number: u64, handle: u64, address: u64, length: u64) -> i64 {
         4 => 7,
         9 => 0,
         13 => 90,
+        // A child holding a lent channel is still running while RUNNING.
         19 => {
-            unsafe { (*(address as *mut [u64; 4]))[3] = 2 };
+            unsafe { (*(address as *mut [u64; 4]))[3] = if RUNNING.load(Ordering::Relaxed) { 1 } else { 2 } };
             0
         }
         _ => panic!("unexpected syscall {number}"),
@@ -180,19 +196,53 @@ mod terminal {
         None
     }
 }
+mod foreground {
+    pub struct ChildEnds;
+    pub fn take_next() -> Option<ChildEnds> {
+        None
+    }
+}
+mod netchan {
+    pub struct ChildEnds;
+    pub fn take_next() -> Option<ChildEnds> {
+        None
+    }
+}
 unsafe fn spawn(
     _: &RawSpawn,
-    _: Option<&session::ChildEnds>,
-    _: Option<&terminal::Child>,
+    _: Option<&mut session::ChildEnds>,
+    _: Option<&mut terminal::Child>,
+    _: Option<&mut foreground::ChildEnds>,
+    _: Option<&mut netchan::ChildEnds>,
+    _: u64,
 ) -> Result<[u64; 5], i64> {
     Err(-2)
 }
+// This fixture exercises the legacy cwd path; accounted admission has its
+// own actual construction controls.
+fn take_child_flags() -> u64 { 0 }
+mod construction {
+    pub fn admit() -> Result<(), i64> { Ok(()) }
+    pub fn refused() {}
+}
+// #234: no resumable construction exists in this host fixture.
+fn resumable_outstanding() -> bool { false }
 @WRAPPER@
 fn prepare(directory: &[u8], explicit: bool) -> Result<fsd::Plan, i64> {
     let child_cwd = directory;
     let request = RawSpawn {
         cwd_length: usize::from(explicit),
     };
+    let accounted_plan: Option<fsd::Plan> = None;
+    // As the spawn wrapper does, a refusal spends the one-shot policy.
+    let checked = (|| -> Result<(), i64> {
+    @CWDCHECK@
+        Ok(())
+    })();
+    if let Err(code) = checked {
+        fsd::cancel_next_child();
+        return Err(code);
+    }
     @PREPARE@
     Ok(plan)
 }
@@ -260,6 +310,9 @@ fn slot() {
 }
 fn mode(m: &'static str) {
     BACKEND.with_borrow_mut(|s| s.as_mut().unwrap().mode = m)
+}
+fn derives() -> usize {
+    BACKEND.with_borrow(|s| s.as_ref().unwrap().ops.iter().filter(|(_, op)| *op == op::DERIVE).count())
 }
 fn underives() -> usize {
     BACKEND.with_borrow(|s| {
@@ -347,20 +400,72 @@ fn main() {
     let p = prepare(b"/home/operator", true).unwrap();
     assert!(matches!(p, fsd::Plan::Spare(_)));
     fsd::child_failed(&p);
-    assert_eq!(underives(), 1);
+    assert_eq!((derives(), underives()), (1, 1));
+    // A refused cwd is asked on the own channel before any DERIVE: no
+    // Derived event, nothing to UNDERIVE.
     assert_eq!(prepare(b"/home/operator/missing", true).err(), Some(-2));
-    assert_eq!(underives(), 2);
     mode("denied");
     assert_eq!(prepare(b"/home/operator", true).err(), Some(-13));
-    assert_eq!(underives(), 3);
+    mode("happy");
+    // A mount list is applied as the server will apply it to the spare.
+    fsd::set_next_child(fsd::ChildFs::Mounts(vec![Mount::new(b"/bin", false)]));
+    assert_eq!(prepare(b"/home/operator", true).err(), Some(-2));
+    assert_eq!((derives(), underives()), (1, 1));
+    fsd::set_next_child(fsd::ChildFs::Mounts(vec![Mount::new(b"/home/operator", true)]));
+    let p = prepare(b"/home/operator", true).unwrap();
+    assert!(matches!(p, fsd::Plan::Spare(_)));
+    fsd::child_failed(&p);
+    assert_eq!((derives(), underives()), (2, 2));
+    // A stalled STAT fences the channel it was asked on; still no DERIVE.
     mode("stall");
     assert_eq!(prepare(b"/home/operator", true).err(), Some(-110));
-    assert_eq!(underives(), 4);
     mode("happy");
+    assert_eq!(prepare(b"/home/operator", true).err(), Some(-116));
+    assert_eq!((derives(), underives()), (2, 2));
+    setup(true, true);
+    fsd::set_default_child(fsd::ChildFs::SpareOnly);
     let p = prepare(b"/home/operator", true).unwrap();
     fsd::child_failed(&p);
-    assert_eq!(underives(), 5);
-    println!("Spare failures UNDERIVE exactly once and permit actual reuse");
+    assert_eq!(underives(), 1);
+    println!("refused Spare cwd derives nothing; mount list filters; fenced channel refuses; fresh startup works");
+    // The cwd STAT on the own channel waits as long as an ordinary request
+    // and fences no more: a stall costs the parent what any request's would.
+    setup(true, true);
+    fsd::set_default_child(fsd::ChildFs::SpareOnly);
+    mode("stall");
+    let begin = ticks();
+    assert_eq!(prepare(b"/home/operator", true).err(), Some(-110));
+    let cwd_wait = ticks() - begin;
+    mode("happy");
+    let after_cwd = fsd::stat(b"/home/operator").err();
+    setup(true, true);
+    mode("stall");
+    let begin = ticks();
+    assert_eq!(fsd::stat(b"/home/operator").err(), Some(-110));
+    let ordinary_wait = ticks() - begin;
+    mode("happy");
+    let after_ordinary = fsd::stat(b"/home/operator").err();
+    assert!(cwd_wait + 20 >= ordinary_wait && ordinary_wait + 20 >= cwd_wait, "cwd {cwd_wait} ticks, ordinary {ordinary_wait}");
+    assert_eq!(after_cwd, after_ordinary, "a cwd stall must leave the parent as an ordinary stall does");
+    println!("own-channel cwd stall: ordinary budget, ordinary aftermath");
+    // Own lent to a running child, a spare free: the parent never talks on
+    // the child's channel. DERIVE travels on it too, so the spawn is refused
+    // as the plan alone would refuse it, whatever the cwd.
+    setup(true, true);
+    let own = fsd::channels()[0];
+    RUNNING.store(true, Ordering::Relaxed);
+    fsd::child_started(&fsd::Plan::Lend(own), 777);
+    fsd::set_default_child(fsd::ChildFs::SpareOnly);
+    let own_ops = || BACKEND.with_borrow(|s| s.as_ref().unwrap().ops.iter().filter(|(at, _)| *at == 1).count());
+    let before = own_ops();
+    let present = prepare(b"/home/operator", true).err();
+    let missing = prepare(b"/home/operator/missing", true).err();
+    fsd::set_default_child(fsd::ChildFs::SpareOnly);
+    let planned = fsd::plan_child().err();
+    RUNNING.store(false, Ordering::Relaxed);
+    assert_eq!(own_ops(), before, "a request on the lent own channel would share the child's reply pipe");
+    assert_eq!((present, missing, planned), (Some(-11), Some(-11), Some(-11)));
+    println!("lent own channel: refused as the plan would be, nothing sent on the child's channel");
     setup(true, false);
     fsd::set_default_child(fsd::ChildFs::Inherit);
     let p = prepare(b"/home/operator", true).unwrap();

@@ -14,7 +14,7 @@ import sys
 import uuid
 from datetime import datetime, timezone
 
-COMMANDS = 'echo pwd ls cat printenv uname mkdir rm mv cp head tail wc sha256sum stat df sync man date uptime release sysinfo health net-status terminal-size ps interfaces dmesg logs absd-sh sh sh-probe absd-sftp'.split()
+COMMANDS = 'echo pwd ls cat printenv uname mkdir rm mv cp head tail wc sha256sum stat df sync man more date uptime release sysinfo health net-status terminal-size ps interfaces ifconfig netstat dmesg effects logs owe hinv alibi why absd-sh sh sh-probe absd-sftp'.split()
 OUTPUTS = ['absd-logd.elf', 'sshd.elf', 'absd-sftp.elf', 'absd-fsd.elf', 'fixture-import.elf', 'exec-probe.elf', 'fsd-probe.elf', 'sshtest.elf', 'absd-enroll.elf'] + ['commands/' + name for name in COMMANDS]
 
 
@@ -71,9 +71,11 @@ def begin(root, receipt, toolchain):
         path = Path(resolved).resolve()
         tools[name] = {'path': str(path), 'sha256': digest(path)}
     record = {'schema_version': 1, 'status': 'started', 'run': str(uuid.uuid4()), 'started': now(),
-              'root': str(root), 'source': identity, 'producer': {'pid': os.getppid(), 'script': 'scripts/prepare-and-build.sh',
+              'root': str(root), 'source': identity,
+              'utils': {'revision': os.environ['ABSD_UTILS_COMMIT'], 'tree': os.environ['ABSD_UTILS_TREE']},
+              'producer': {'pid': os.getppid(), 'script': 'scripts/prepare-and-build.sh',
               'script_sha256': digest(root / 'scripts/prepare-and-build.sh'), 'tools': tools},
-              'environment': {k: os.environ[k] for k in ('ABSD_PROFILE', 'ABSD_RELEASE_ID', 'ABSD_INCREMENTAL', 'ABSD_RUST_TOOLCHAIN', 'ABSD_CARGO_LOCKED', 'ABSD_HTTPS_DOCUMENT', 'CARGO_HOME', 'RUSTUP_HOME') if k in os.environ},
+              'environment': {k: os.environ[k] for k in ('ABSD_PROFILE', 'ABSD_RELEASE_ID', 'ABSD_INCREMENTAL', 'ABSD_RUST_TOOLCHAIN', 'ABSD_CARGO_LOCKED', 'ABSD_HTTPS_DOCUMENT', 'CARGO_HOME', 'RUSTUP_HOME', 'ABSD_UTILS_COMMIT', 'ABSD_UTILS_TREE') if k in os.environ},
               'required_outputs': required,
               'scope': 'prepare-and-build outputs only; C kit and ports require their separate provenance receipts',
               'limits': ['Source cleanliness is sampled at begin and finish; transient concurrent mutations are not excluded.', 'Tool hashes identify selected executables, not their shared libraries or compiler correctness.', 'Pinned external inputs remain governed by canonical verify-inputs; this receipt is not a replacement.']}

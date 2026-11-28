@@ -34,7 +34,7 @@ done
 test "$built" -eq "$expected"
 rm -rf "${work:?}"
 mkdir -p "$work"
-python3 "$root/scripts/compat-matrix.py" --kernel "$kernel" \
+python3 -I "$root/scripts/compat-matrix.py" --kernel "$kernel" \
     --importer "$root/fixture-import.elf" --launcher "$root/compat-launch.elf" \
     --commands "$root/compat-commands" --linux "$root/compat-linux" \
     --compat "$root/compat" --expected "$root/compat-expected.txt" \

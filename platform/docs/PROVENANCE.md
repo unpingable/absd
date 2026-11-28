@@ -287,7 +287,12 @@ relinks every port from its recorded inputs and requires the relinked ELF
 to be the gated ELF byte for byte, taking the members from that link's own
 map (a recorded map is never read); compares every linked object with the
 pinned libc.a member and every build source with the tarball; and preprocesses
-each linked member with its recorded command (`-E -H`). The real include trace
+each linked member with its recorded command (`-E -H`). In receipt schema 2,
+`relinked_map_sha256` replaces the supplied userland-build, C-kit and POSIX-
+adapter paths with the fixed tokens `<USERLAND_BUILD>`, `<C_KIT>` and
+`<POSIX_ADAPTER>` before hashing each map. Every other map byte still
+contributes, so real symbol and layout changes alter the hash while an
+otherwise identical generation from another prep path does not. The real include trace
 defines consumption. The dependency record must contain every consumed input
 or the collector refuses it as incomplete; additional dependencies are probes.
 A consumed host file needs its exact reviewed path and hash. An unconsumed
@@ -372,7 +377,8 @@ conservatively follows every locked edge. Benchmark crates reported through
 that fallback are unknown inputs, not proof that a benchmark was linked.
 Restore the original manifests before interpreting the closure or updating
 its inventory. The installed-program workspace check also keeps `absd-sftp`
-in the SSH package's unit rather than the root command package's unit.
+in its own package's unit (`sftp`) rather than the root command package's
+unit.
 
 ### Notice destinations
 
@@ -589,6 +595,29 @@ python3 scripts/provenance.py notices operator-image-document \
   --out "$DOCUMENT_NOTICE_DIR"
 ```
 
+The release operator image's `https-fetch` has the same arrangement under
+its own artifact. Generate its bundle from the checkout the client and the
+image were built in, still clean and at that commit:
+
+```sh
+python3 scripts/provenance.py notices operator-image-fetch \
+  --fetch-image-manifest "$IMAGE_OUT/MANIFEST" \
+  --fetch-build-receipt "$FETCH_RECEIPT" \
+  --fetch-deps "$FETCH_TARGET_DEPS" \
+  --out "$FETCH_NOTICE_DIR"
+```
+
+`MANIFEST` is the one `build-operator-image.sh --https-fetch-receipt` wrote;
+it must list the checkout's `https-fetch.elf` at `/bin/https-fetch` of its
+release. `FETCH_RECEIPT` is the receipt of
+`build-native-tls-fixture.py --fetch-app`, and `FETCH_TARGET_DEPS` that
+build's `tls/target/x86_64-unknown-absd/release/deps`. Everything said below
+about the ring stage, registry sources and dep-info applies to both
+commands. `FETCH-COMPOSITION.json` is the fetch bundle's binding record.
+The command refuses a notice text the client's closure lacks. A text the
+plain `operator-image` bundle also lacks is listed in the record as
+`base_image_missing_texts` and left to that bundle's own review.
+
 `DOCUMENT_BUILD_RECEIPT` is the actual JSON receipt emitted by
 `build-native-tls-fixture.py --document-app`. `DOCUMENT_TARGET_DEPS` contains
 that build's `tls/target/x86_64-unknown-absd/release/deps/*.d`, retained together
@@ -605,6 +634,11 @@ source hashes remain authoritative. Cargo's `tree/ring/` dep-info spelling is
 accepted only when `tls/Cargo.toml` declares that exact patch path and the
 staging link resolves to the same receipt-verified patched tree. Unrelated
 paths with a matching suffix are refused.
+The `tree/<crate>/` spelling of a first-party crate (`tree/net/`,
+`tree/runtime/` and the others `stage-native-tls-fixture.py` links) is
+accepted only while `tls/tree/<crate>` is a symlink resolving to that crate's
+own directory in the checkout; a link retargeted elsewhere, a missing link or
+a symlinked `tls/tree` is refused.
 Dependency rules are checked on their source-side entries; output target paths
 do not establish source identity. Relative TLS library and command entries must
 match their exact declared Cargo entry paths within the selected source tree.

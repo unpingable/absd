@@ -1,0 +1,6 @@
+release: dev (kernel_abi 2, fsd_protocol 3, fs_format 2, app_abi 1)
+boot: c337593234304fd8b3eb45fd7c42b25d, up 0 days 00:00:30 (30578 ticks)
+memory: 2080980 KiB free, 3504 KiB allocated (520245 + 876 frames of 4096 bytes)
+kernel: 5 process slots, 124 handles, 52 pipes, 2 cells
+limits: unknown (kernel capacity query refused: -1)
+filesystem: absd:5d984a4808598256, 9576 KiB, 7808 KiB used (82%), 1768 KiB free, commit 1047

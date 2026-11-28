@@ -49,7 +49,8 @@ if [ -z "${ABSD_RUN_CLANG_CHILD:-}" ]; then
     load=$(cut -d' ' -f1 /proc/loadavg)
     awk -v l="$load" 'BEGIN { exit !(l <= 10) }' ||
         { echo "run-clang-guest: the 1-minute load is $load (above 10): not starting" >&2; exit 1; }
-    if full && [ -n "$(git -C "$root" status --porcelain)" ]; then
+    source_status=$(git -C "$root" status --porcelain) || exit 1
+    if full && [ -n "$source_status" ]; then
         git -C "$root" status --short >&2
         echo "run-clang-guest: a full run needs a clean tree (the receipt names HEAD)" >&2; exit 1
     fi

@@ -5,6 +5,10 @@ edition = "2024"
 description = "Freestanding ABSD userspace: syscall wrappers and the embedded programs"
 
 [features]
+test-init = []
+# #188 slice 4: the shell's USB console qualification mode; passed by the
+# kernel's fault-qualification build only (build.rs, ABSD_USER_FAULT_QUAL).
+fault-qualification = []
 reservation-fixture = []
 input-close-fixture = []
 # Private #96 PCM producers and playback grant in init; selected only by
@@ -12,9 +16,11 @@ input-close-fixture = []
 native-pcm-experiment = []
 mwm-experiment = []
 mwm-successor = ["mwm-experiment"]
+mwm-session = ["mwm-successor", "dep:absd-fbcon"]
 
 [dependencies]
 absd-abi = { path = "../abi" }
+absd-fbcon = { path = "../fbcon", optional = true }
 
 [[bin]]
 name = "smp_user"
@@ -118,6 +124,8 @@ bench = false
 
 [[bin]]
 name = "fuzz"
+path = "src/test_init/fuzz.rs"
+required-features = ["test-init"]
 test = false
 bench = false
 
@@ -239,17 +247,22 @@ bench = false
 
 [[bin]]
 name = "hostile_probe"
+path = "src/test_init/hostile_probe.rs"
+required-features = ["test-init"]
 test = false
 bench = false
 
 [[bin]]
 name = "rt_probe"
-path = "src/bin/rt_probe.rs"
+path = "src/test_init/rt_probe.rs"
+required-features = ["test-init"]
 test = false
 bench = false
 
 [[bin]]
 name = "fpu_mxcsr"
+path = "src/test_init/fpu_mxcsr.rs"
+required-features = ["test-init"]
 test = false
 bench = false
 
@@ -299,5 +312,17 @@ bench = false
 [[bin]]
 name = "mwm_successor_producer"
 required-features = ["mwm-successor"]
+test = false
+bench = false
+
+[[bin]]
+name = "mwm_session_client"
+required-features = ["mwm-session"]
+test = false
+bench = false
+
+[[bin]]
+name = "test_init"
+required-features = ["test-init"]
 test = false
 bench = false

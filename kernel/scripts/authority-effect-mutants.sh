@@ -3,7 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 qemu=${1:-qemu-system-x86_64}
-work=build/authority-effect-mutants/$(python3 -c 'import uuid;print(uuid.uuid4())')
+work=build/authority-effect-mutants/$(python3 -I -c 'import uuid;print(uuid.uuid4())')
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
 sh scripts/authority-effect-test.sh --prepare "$work/fixture"
@@ -29,7 +29,7 @@ for variant in positive absd_mutant_denied_cell_effect absd_mutant_handle_ignore
         echo "authority-effect-mutants: control escaped $variant" >&2; exit 1
     fi
     stage=denied-effect; test "$variant" = absd_mutant_denied_cell_effect || stage=aba-effect
-    python3 - "$work/$variant/serial.log" "$stage" "$work/$variant/captured.txt" <<'PYCONTROL'
+    python3 -I - "$work/$variant/serial.log" "$stage" "$work/$variant/captured.txt" <<'PYCONTROL'
 import re,sys
 from pathlib import Path
 lines=Path(sys.argv[1]).read_bytes().splitlines()

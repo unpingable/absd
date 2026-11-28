@@ -58,7 +58,7 @@ def inspect_media(out, kernel, build):
     config = kernel / "build/durable/iso-0/boot/grub/grub.cfg"
     # Exact canonical step-zero loader command, not a release/version label.
     grub = config.read_bytes()
-    ob.validate_operator_grub(grub)
+    loader = ob.validate_operator_grub(grub)
     iso = ob.verify_iso((out / op.ISO).read_bytes(), binary.read_bytes(), grub)
     catalog = ob.verify_kernel_catalog(binary.read_bytes(), {
         "external-workload": (ROOT / "sshd.elf").read_bytes(),
@@ -98,7 +98,10 @@ def inspect_media(out, kernel, build):
     return {"iso_structure": iso, "catalog": catalog, "selected_release": selected,
             "executed_files": executed, "installed_apps": installed_apps, "disk_files": actual,
             "iso_sha256": ba.sha(out / op.ISO), "disk_sha256": ba.sha(out / op.IMAGE),
-            "manifest_sha256": ba.sha(out / "MANIFEST")}
+            "manifest_sha256": ba.sha(out / "MANIFEST"),
+            # The orderly end the ISO's boot line promises: ACPI S5 for the
+            # canonical `acpi-poweroff` build, debug-exit halt otherwise.
+            "orderly_end": "poweroff" if loader["acpi_poweroff"] else "halt"}
 
 
 def build(args):
@@ -185,7 +188,8 @@ def boot(args):
                     ba.need(done.returncode == 0, "guest command failed: " + word)
             status = process.wait(timeout=180)
             result["qemu_status"] = status
-            ba.need(status == 3, "guest did not halt cleanly")
+            result["end"] = ob.orderly_end(status, console.read_bytes())
+            ba.need(result["end"] == media["orderly_end"], "guest did not end cleanly the way its boot line promises")
             observed = result["sessions"]["sha256sum /bin/uname /bin/sha256sum /bin/absd-sh /bin/release"]["stdout"]
             for name, expected in media["executed_files"].items():
                 logical = "/bin/" + name.rsplit("/", 1)[1]
@@ -216,10 +220,15 @@ def execution_status(out, results, binding_pin):
     binding = read_pinned(out / "BOOT-BINDING.json", binding_pin)
     result = json.loads((results / "RESULT.json").read_text())
     ba.need(result.get("passed") is True and result.get("binding_sha256") == binding_pin
-            and result.get("qemu_status") == 3 and result.get("disk_retired") is True,
+            and result.get("end") in ("halt", "poweroff") and result.get("end") == binding["media"].get("orderly_end")
+            and result.get("qemu_status") == {"halt": 3, "poweroff": 0}[result["end"]]
+            and result.get("disk_retired") is True,
             "operator media has no successful terminal execution")
     ba.need(result.get("console_sha256") and ba.sha(results / "console.log") == result["console_sha256"],
             "operator console identity differs")
+    # The receipt's end is a claim; reclassify the bound console itself.
+    ba.need(ob.orderly_end(result["qemu_status"], (results / "console.log").read_bytes()) == result["end"],
+            "operator console does not show the recorded end")
     launch = read_pinned(results / "LAUNCH.json", result["launch_sha256"])
     ba.need(launch.get("admitted") is True and launch.get("iso_sha256") == binding["media"]["iso_sha256"]
             and launch.get("disk_before_sha256") == binding["media"]["disk_sha256"]

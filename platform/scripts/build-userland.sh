@@ -46,7 +46,7 @@ done
 # this build's own source directories, never compile a mutable upstream copy.
 toybox_archive=$up/toybox/dl/toybox-0.8.15.tar.gz
 rm -rf "$out/toybox-src"; mkdir -p "$out/toybox-src"
-for utility in diff hexdump; do
+for utility in diff hexdump patch; do
     python3 -I "$root/scripts/stage-$utility.py" "$toybox_archive" "$out/toybox-src/$utility"
 done
 mk() {
@@ -59,7 +59,7 @@ for round in 1 2; do
     sh "$root/scripts/build-posix.sh" >/dev/null
     rm -rf "$out/obj/absd" "$out/absd"
     mk absd >/dev/null
-    (cd "$out" && sha256sum "$cports/lib/libabsd-posix.a" | sed "s#$cports/##" && for u in $utils; do sha256sum "absd/$u"; done) > "$out/repro/round$round.sha256"
+    (cd "$out" && adapter_sum=$(sha256sum "$cports/lib/libabsd-posix.a") && printf '%s\n' "$adapter_sum" | sed "s#$cports/##" && for u in $utils; do sha256sum "absd/$u" || exit 1; done) > "$out/repro/round$round.sha256"
 done
 cmp -s "$out/repro/round1.sha256" "$out/repro/round2.sha256" ||
     { diff "$out/repro/round1.sha256" "$out/repro/round2.sha256" || true; echo "build-userland: the two ABSD builds differ" >&2; exit 1; }
@@ -70,6 +70,16 @@ if ! python3 -I "$root/scripts/check-userland.py" > "$out/check-userland.log" 2>
     cat "$out/check-userland.log" >&2
     exit 1
 fi
+# The actual reference editor must refuse a failed pre-publication sync.
+# The test owns this one fresh directory and removes it after the check.
+python3 -I - "$root" "$out" <<'PY'
+from pathlib import Path
+import subprocess, sys, tempfile
+root, out = map(Path, sys.argv[1:])
+with tempfile.TemporaryDirectory(prefix='ed-replacement-', dir=out) as work:
+    subprocess.run([sys.executable, '-B', '-I', str(root / 'scripts/test-ed-replacement.py'),
+                    '--ed', str(out / 'linux/ed'), '--work', str(Path(work) / 'cases')], check=True)
+PY
 # Receipt publication follows both reproducible rounds and all host gates.
 # Kit/source identity must still match the captured values at publication.
 python3 -I "$root/scripts/c_kit_source.py" stamp "$root" "$kit" "$out" --posix "$cports/lib/libabsd-posix.a"

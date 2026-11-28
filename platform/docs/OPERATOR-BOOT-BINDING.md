@@ -51,7 +51,10 @@ and clean shutdown. The host independently checks the selected on-disk command
 bytes before and after execution. The mutated disk copy (including its generated
 host key) is deleted; its digest, serial, launch and terminal records remain.
 `LAUNCH.json` alone is not execution success: require `RESULT.json` passed,
-QEMU status 3, its bound serial/session evidence and unchanged executed files.
+the end its loader line promises (`orderly_end`: `poweroff`, QEMU status 0 with
+the kernel's `ACPI S5 POWEROFF` line, for the canonical `acpi-poweroff` build;
+`halt`, status 3, for a halt-only ISO), its bound serial/session evidence and
+unchanged executed files.
 
 The execution claim assumes the reviewed kernel/init/filesystem/ELF-loader and
 compiler semantics. It establishes exact artifacts and observed execution of

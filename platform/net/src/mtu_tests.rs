@@ -30,6 +30,9 @@ impl Link for End {
             f.len()
         }))
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 fn stack(mtu: usize) -> (Rc<RefCell<Wire>>, Stack<End>) {
     let w = Rc::new(RefCell::new(Wire::default()));
@@ -69,6 +72,9 @@ fn invalid_mtu_refuses_before_observing_the_link() {
         }
         fn receive(&mut self, _: &mut [u8; FRAME_MAX], _: u64) -> Result<Option<usize>, i64> {
             panic!("invalid config received")
+        }
+        fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+            crate::predictable_test_entropy(bytes)
         }
     }
     for mtu in [0, 1279, 1281, 1499, 1501, usize::MAX] {

@@ -1,6 +1,6 @@
 //! RTL8125B ring rules for the opt-in `net-rtl8125` NIC (docs/RTL8125.md,
 //! "Ring state"), kept apart from the MMIO backend (`src/rtl8125_device.rs`)
-//! so they run under `cargo test` on the host. coordination record #109 corrective
+//! so they run under `cargo test` on the host. absd-coord #109 corrective
 //! increment: findings F1, F2, F5, F6 and F10 of the 2026-10-30 review.
 //!
 //! - RX: every refill writes the slot's own buffer address and a zero
@@ -37,7 +37,7 @@ pub const FCS: usize = 4;
 /// ISR bits that mean the receive ring can no longer be trusted to be in
 /// step with the chip (review F2; runs x1-x5 of the corrective log).
 /// What ends the NIC for the boot, whatever the ring holds. Descriptor-unavailable
-/// alone does not: on reference_host-vfio the chip raised it with free slots and every frame
+/// alone does not: on larry-vfio the chip raised it with free slots and every frame
 /// intact. It does when no slot is left: see [`Nic::take`].
 pub const ISR_RX_TROUBLE: u32 = ISR_RX_FIFO_OFLOW | ISR_SYSTEM_ERR;
 /// Polls in a row that may see descriptor-unavailable with no frame to show for
@@ -411,7 +411,7 @@ impl Nic {
             let unavailable = isr & ISR_RX_DESC_UNAVAIL != 0;
             if unavailable {
                 // The bit alone does not say the ring ran out: the chip raises it
-                // with slots free. No slot left does, and past that point reference_host
+                // with slots free. No slot left does, and past that point larry
                 // showed frames out of order, so that stays terminal. A slot handed
                 // back since the last ISR read may have come after the chip ran out,
                 // so it does not count as free.
@@ -693,7 +693,7 @@ impl<P: Port> TxPort for Tx<'_, P> {
 #[cfg(test)]
 pub(crate) mod model {
     //! A model of the chip's ring behaviour, including the defects the
-    //! review and the corrective experiments observed on reference_host.
+    //! review and the corrective experiments observed on larry.
     extern crate std;
     use super::*;
     pub use crate::rtl8125::OWN;
@@ -790,7 +790,7 @@ pub(crate) mod model {
             f
         }
 
-        /// The chip receives one frame from the wire, as reference_host's 8125B was
+        /// The chip receives one frame from the wire, as larry's 8125B was
         /// seen to: into the descriptor at its head if offered, writing the
         /// frame to that descriptor's address, then writing the descriptor
         /// back with the address quadword cleared. With no offered
@@ -1079,7 +1079,7 @@ mod tests {
         assert_eq!(chip.rx.map(|d| (d.cmdsts, d.address)), rx_before);
     }
 
-    /// Descriptor-unavailable alone is not loss: on reference_host-vfio the chip raised it
+    /// Descriptor-unavailable alone is not loss: on larry-vfio the chip raised it
     /// with free slots left and every frame intact (lane rtl8125-rx-diag). The
     /// frames waiting are delivered, in order, and the NIC stays up.
     #[test]
@@ -1150,7 +1150,7 @@ mod tests {
         assert_eq!(nic.fault(), None);
     }
 
-    /// reference_host, overloaded past the ring with only this bit set: frames came back
+    /// Larry, overloaded past the ring with only this bit set: frames came back
     /// out of order. So the bit does not mark real exhaustion; the ring does. With
     /// no slot left for the chip it stops, as for any overflow, and what is waiting
     /// is not delivered.

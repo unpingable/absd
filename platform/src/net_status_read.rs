@@ -1,31 +1,52 @@
-//! Shared bounded acquisition used by the native command and host path cases.
+//! Shared bounded-byte acquisition used by the native command and host path cases.
 use absd_fsd::net_status::{self as sample, Record, View};
 use absd_fsd::recovery;
 use std::io::{self, Read};
+use std::path::Path;
 
 pub struct Retained {
     pub record: Record,
     pub age: u64,
 }
 
-fn bounded(path: &std::path::Path, limit: usize) -> io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "oversized observation",
-        ));
-    }
-    Ok(bytes)
+/// The acquisition's byte source. A byte limit alone is not a time deadline;
+/// callers that need one supply a transport that bounds every operation.
+pub trait ByteSource {
+    fn read(&mut self, path: &Path, limit: usize) -> io::Result<Vec<u8>>;
+    fn end(&mut self) -> u64;
 }
 
-fn current_recovery(directory: &std::path::Path, boot: &[u8; 32]) -> Result<u64, &'static str> {
-    let name = std::path::Path::new(recovery::PROJECTION)
+// Unused in the Linux host build; used on ABSD or by other includers of this file.
+#[allow(dead_code)]
+struct Files<F>(Option<F>);
+impl<F: FnOnce() -> u64> ByteSource for Files<F> {
+    fn read(&mut self, path: &Path, limit: usize) -> io::Result<Vec<u8>> {
+        let file = std::fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversized observation",
+            ));
+        }
+        Ok(bytes)
+    }
+    fn end(&mut self) -> u64 {
+        self.0.take().expect("one acquisition end")()
+    }
+}
+
+fn current_recovery(
+    source: &mut impl ByteSource,
+    directory: &Path,
+    boot: &[u8; 32],
+) -> Result<u64, &'static str> {
+    let name = Path::new(recovery::PROJECTION)
         .file_name()
         .expect("fixed recovery filename");
-    let bytes = bounded(&directory.join(name), recovery::LEDGER_BYTES)
+    let bytes = source
+        .read(&directory.join(name), recovery::LEDGER_BYTES)
         .map_err(|_| "recovery_unavailable")?;
     if bytes.len() != recovery::LEDGER_BYTES {
         return Err("recovery_malformed");
@@ -39,28 +60,29 @@ fn current_recovery(directory: &std::path::Path, boot: &[u8; 32]) -> Result<u64,
     Ok(ledger.seq)
 }
 
-pub fn acquire(
-    directory: &std::path::Path,
+pub fn acquire_from(
+    source: &mut impl ByteSource,
+    directory: &Path,
     boot: &[u8; 32],
     start: u64,
-    end: impl FnOnce() -> u64,
 ) -> Result<Retained, &'static str> {
-    let before = current_recovery(directory, boot)?;
-    let bytes = bounded(
-        &directory.join(
-            std::path::Path::new(sample::PATH)
-                .file_name()
-                .expect("fixed sample filename"),
-        ),
-        sample::BYTES,
-    )
-    .map_err(|_| "sample_unavailable")?;
+    let before = current_recovery(source, directory, boot)?;
+    let bytes = source
+        .read(
+            &directory.join(
+                Path::new(sample::PATH)
+                    .file_name()
+                    .expect("fixed sample filename"),
+            ),
+            sample::BYTES,
+        )
+        .map_err(|_| "sample_unavailable")?;
     let record = Record::parse(&bytes).ok_or("sample_malformed")?;
-    let after = current_recovery(directory, boot)?;
+    let after = current_recovery(source, directory, boot)?;
     if before != after {
         return Err("recovery_changed_during_acquisition");
     }
-    let age = match record.bind(Some(boot), Some(after), start, end()) {
+    let age = match record.bind(Some(boot), Some(after), start, source.end()) {
         View::Retained { age } => age,
         View::Stale => return Err("stale"),
         View::WrongBoot => return Err("wrong_boot"),
@@ -68,4 +90,17 @@ pub fn acquire(
         _ => return Err("binding_unavailable"),
     };
     Ok(Retained { record, age })
+}
+
+/// Existing file-based API. This preserves byte and binding checks; its
+/// ordinary std file I/O does not promise a transport deadline.
+// Unused in the Linux host build; used on ABSD or by other includers of this file.
+#[allow(dead_code)]
+pub fn acquire(
+    directory: &Path,
+    boot: &[u8; 32],
+    start: u64,
+    end: impl FnOnce() -> u64,
+) -> Result<Retained, &'static str> {
+    acquire_from(&mut Files(Some(end)), directory, boot, start)
 }

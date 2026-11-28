@@ -45,7 +45,8 @@ if [ -z "${ABSD_RUN_CPORTS_CHILD:-}" ]; then
     load=$(cut -d' ' -f1 /proc/loadavg)
     awk -v l="$load" 'BEGIN { exit !(l <= 10) }' ||
         { echo "run-cports: the 1-minute load is $load (above 10): not starting" >&2; exit 1; }
-    if [ -z "${ABSD_CPORTS_ONLY:-}" ] && [ "${ABSD_SKIP_BUILD:-0}" != 1 ] && [ -n "$(git -C "$root" status --porcelain)" ]; then
+    source_status=$(git -C "$root" status --porcelain) || exit 1
+    if [ -z "${ABSD_CPORTS_ONLY:-}" ] && [ "${ABSD_SKIP_BUILD:-0}" != 1 ] && [ -n "$source_status" ]; then
         git -C "$root" status --short >&2
         echo "run-cports: a full run needs a clean tree (the receipt names HEAD)" >&2; exit 1
     fi

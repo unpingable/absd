@@ -64,6 +64,13 @@ def build_id_flipped(src, dest, text_too=False):
 
 
 def make_iso(kernel, cfg, out, work):
+    import kernel_artifacts
+    debug, manifest = kernel_artifacts.sidecars(out)
+    shutil.copyfile(kernel, debug)
+    record = dict(schema=kernel_artifacts.SCHEMA, transformation=["objcopy", "--strip-debug"],
+                  original=kernel_artifacts.identity(debug), debug=kernel_artifacts.identity(debug),
+                  boot=kernel_artifacts.identity(kernel))
+    manifest.write_text(json.dumps(record))
     tree = pathlib.Path(work) / ("iso-" + out.stem)
     write(tree / "boot" / "absd-kernel", kernel.read_bytes())
     write(tree / "boot" / "grub" / "grub.cfg", cfg)
@@ -149,7 +156,16 @@ class ReleaseManifestTest(unittest.TestCase):
         write(r / "release", "absd-release 1\nrelease=t1\nkernel_abi=1\nfsd_protocol=2\nfs_format=2\napp_abi=1\n"
                              "check=0\n")
         self.cfg = "set timeout=0\n"
-        make_iso(ELF, self.cfg, r / rm.ISO, self.work)
+        import kernel_artifacts
+        debug, manifest = kernel_artifacts.sidecars(r / rm.ISO)
+        shutil.copyfile(ELF, debug)
+        boot = self.work / "kernel.boot"
+        subprocess.run(["objcopy", "--strip-debug", str(debug), str(boot)], check=True)
+        record = dict(schema=kernel_artifacts.SCHEMA, transformation=["objcopy", "--strip-debug"],
+                      original=kernel_artifacts.identity(debug), debug=kernel_artifacts.identity(debug),
+                      boot=kernel_artifacts.identity(boot))
+        manifest.write_text(json.dumps(record))
+        make_iso(boot, self.cfg, r / rm.ISO, self.work)
 
     def tearDown(self):
         shutil.rmtree(self.work)
@@ -157,6 +173,15 @@ class ReleaseManifestTest(unittest.TestCase):
     def build(self):
         return rm.build(self.release, self.platform, self.kernel, partial=True, built="2026-10-02T00:00:00Z",
                         toolchain=FAKE_TOOLCHAIN, components=None)
+
+    def test_manifest_binds_original_full_and_boot_artifacts(self):
+        doc = tomllib.loads(self.build())
+        self.assertEqual(doc["artifacts"]["kernel"]["schema"], "absd-kernel-boot/1")
+        self.assertEqual(doc["artifacts"]["kernel"]["original_sha256"], rm.sha256_file(
+            self.release / (rm.ISO + ".kernel.debug")))
+        (self.release / (rm.ISO + ".kernel.debug")).write_bytes(b"substituted")
+        with self.assertRaises((ValueError, rm.Failed)):
+            self.build()
 
     def test_manifest_is_deterministic_and_parses(self):
         first = self.build()
@@ -174,10 +199,10 @@ class ReleaseManifestTest(unittest.TestCase):
         self.assertEqual(doc["source"]["kernel_tree_clean"], True)
         self.assertEqual(doc["source"]["coordination_pins"]["pulse_commit"], "1" * 40)
         self.assertEqual(doc["build"]["rustflags"], ["-C", "x"])
-        self.assertEqual(doc["build"]["kernel_image"]["EXTERNAL_KERNEL_FEATURES"], served_kernel.FEATURES)
+        self.assertEqual(doc["build"]["kernel_image"]["EXTERNAL_KERNEL_FEATURES"], served_kernel.RELEASE_FEATURES)
         self.assertEqual(doc["build"]["kernel_image"]["ABSD_LOCAL_CONSOLE"], "1")
         self.assertEqual(doc["build"]["kernel_image"]["EXTERNAL_INPUT_sha256"], rm.sha256_bytes(b""))
-        self.assertEqual(doc["schema"], "absd-release-manifest/2")
+        self.assertEqual(doc["schema"], "absd-release-manifest/3")
         self.assertEqual(doc["artifacts"]["iso"]["boot/absd-kernel"], rm.sha256_file(ELF))
         self.assertEqual(doc["artifacts"]["iso"]["boot/grub/grub.cfg"], rm.sha256_bytes(self.cfg.encode()))
         self.assertNotIn(rm.MANIFEST, files)
@@ -185,7 +210,7 @@ class ReleaseManifestTest(unittest.TestCase):
     def test_recorded_features_equal_the_effective_served_build(self):
         # Exercise the live builder prefix with a real make, never a compiler.
         write(self.kernel / "Makefile", 'durable-iso:\n\t@printf \'%s\\n\' "$(EXTERNAL_KERNEL_FEATURES)"\n')
-        result = subprocess.run([*served_kernel.kernel_make(), "--no-print-directory", "-C", str(self.kernel),
+        result = subprocess.run([*served_kernel.kernel_make(release=True), "--no-print-directory", "-C", str(self.kernel),
                                  "durable-iso"], env=dict(os.environ, EXTERNAL_KERNEL_FEATURES="ambient-feature"),
                                 check=True, capture_output=True, text=True)
         doc = tomllib.loads(self.build())
@@ -209,6 +234,13 @@ class ReleaseManifestTest(unittest.TestCase):
         problems = rm.verify(self.release)
         self.assertIn(f"digest mismatch {rm.ISO}:boot/absd-kernel", problems)
         self.assertIn(f"digest mismatch {rm.ISO}:kernel_normalized", problems)
+
+    def test_reconstruction_refuses_missing_or_substituted_full_artifact(self):
+        self.build()
+        debug = self.release / (rm.ISO + ".kernel.debug")
+        debug.unlink()
+        with self.assertRaises((ValueError, rm.Failed)):
+            rm.compare(self.release / rm.MANIFEST, self.platform, self.release / rm.ISO)
 
     def test_compare_kernel_bytes_stripped_and_differs(self):
         self.build()
@@ -347,7 +379,7 @@ elif sys.argv[1] != "toolchain-check":
         return result, clone, work
 
     def test_reconstruction_replays_recorded_features_without_current_policy(self):
-        for features in (served_kernel.FEATURES, "fixture-feature,other-feature", ""):
+        for features in (served_kernel.RELEASE_FEATURES, "fixture-feature,other-feature", ""):
             with self.subTest(features=features), tempfile.TemporaryDirectory() as directory:
                 result, clone, work = self.reconstruction(directory, features)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -358,7 +390,7 @@ elif sys.argv[1] != "toolchain-check":
         self.assertEqual(rm.KERNEL_MAKE["LOGD_ELF"], "absd-logd.elf")
         self.assertEqual(rm.KERNEL_MAKE["LOGD_FAULT"], "0")
         with tempfile.TemporaryDirectory() as directory:
-            result, clone, _ = self.reconstruction(directory, served_kernel.FEATURES)
+            result, clone, _ = self.reconstruction(directory, served_kernel.RELEASE_FEATURES)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((clone / "build/durable/logger.flags").read_text().splitlines(),
                              [str(pathlib.Path(directory) / "products/absd-logd.elf"), "0"])
@@ -367,14 +399,14 @@ elif sys.argv[1] != "toolchain-check":
         self.assertEqual(rm.KERNEL_MAKE["ABSD_LOCAL_CONSOLE"], "1")
         for flag in ("0", "1"):
             with self.subTest(flag=flag), tempfile.TemporaryDirectory() as directory:
-                result, clone, _ = self.reconstruction(directory, served_kernel.FEATURES, local_console=flag)
+                result, clone, _ = self.reconstruction(directory, served_kernel.RELEASE_FEATURES, local_console=flag)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual((clone / "build/durable/local-console.flag").read_text(), flag + "\n")
 
     def test_unrecorded_or_invalid_console_policy_refuses_before_cloning(self):
         for flag in (None, "yes", "2", ""):
             with self.subTest(flag=flag), tempfile.TemporaryDirectory() as directory:
-                result, clone, work = self.reconstruction(directory, served_kernel.FEATURES, local_console=flag)
+                result, clone, work = self.reconstruction(directory, served_kernel.RELEASE_FEATURES, local_console=flag)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("ABSD_LOCAL_CONSOLE", result.stderr)
                 self.assertFalse(clone.exists())
@@ -382,7 +414,7 @@ elif sys.argv[1] != "toolchain-check":
 
     def test_enabled_app_preflight_accepts_exact_stage_metadata(self):
         with tempfile.TemporaryDirectory() as directory:
-            result, _, _ = self.reconstruction(directory, served_kernel.FEATURES, document=True)
+            result, _, _ = self.reconstruction(directory, served_kernel.RELEASE_FEATURES, document=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_unbound_app_and_missing_or_wrong_stage_refused_before_build(self):
@@ -423,7 +455,7 @@ elif sys.argv[1] != "toolchain-check":
 
     def test_unknown_or_missing_schema_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
-            for schema in ("absd-release-manifest/3", None):
+            for schema in ("absd-release-manifest/999", None):
                 manifest = pathlib.Path(directory) / "manifest.toml"
                 doc = {"release": {"id": "x"}} if schema is None else {"schema": schema, "release": {"id": "x"}}
                 manifest.write_text(rm.toml_dump(doc))

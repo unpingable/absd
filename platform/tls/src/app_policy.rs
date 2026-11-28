@@ -14,6 +14,8 @@ use std::{
 const MAX_AGE_MS: u64 = 15 * 60 * 1000;
 const MAX_UNCERTAINTY_MS: u64 = 1000;
 const MAX_CLOCK_DIFFERENCE_MS: u64 = 2000;
+// Allow for the RTC advancing by its maximum lead plus one tick of quantization.
+pub(crate) const COVERAGE_CLOCK_MARGIN_MS: u64 = MAX_CLOCK_DIFFERENCE_MS + 1000;
 const MAX_INTERVAL_MS: u64 = 5000;
 
 #[derive(Clone, Copy, Debug)]

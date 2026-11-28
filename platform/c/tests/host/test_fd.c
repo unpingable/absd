@@ -69,6 +69,22 @@ int main(void) {
     struct stat st;
     assert(absd_fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0644 && st.st_blksize == 65536);
     assert(st.st_size == 12 && st.st_nlink == 1 && st.st_uid == 1000 && st.st_gid == 1000 && st.st_mtime == 0);
+    mock_v2_mtime(UINT64_C(1700000123));
+    assert(absd_fstat(fd, &st) == 0 && st.st_mtime == (time_t)1700000123);
+    mock_v2_mtime(UINT64_C(4102444800)); /* beyond signed32-bit time */
+    assert(absd_fstat(fd, &st) == 0 && st.st_mtime == (time_t)4102444800LL);
+    assert(st.st_mtim.tv_nsec == 0 && st.st_atime == 0 && st.st_ctime == 0);
+    struct stat before = st;
+    mock_v2_mtime(UINT64_MAX);
+    errno = 0; assert(absd_fstat(fd, &st) == -1 && errno == EOVERFLOW);
+    assert(memcmp(&before, &st, sizeof st) == 0);
+    mock_v2_mtime(UINT64_C(1700000123));
+    mock_fail_next_fstat(1);
+    errno = 0; assert(absd_fstat(fd, &st) == -1 && errno == EIO);
+    assert(memcmp(&before, &st, sizeof st) == 0);
+    assert(absd_fstat(1, &st) == 0 && S_ISCHR(st.st_mode) && st.st_mtime == 0);
+    mock_v2_mtime(0);
+    assert(absd_fstat(fd, &st) == 0 && st.st_mtime == 0);
     mock_next_fstat_kind(3); errno = 0; assert(absd_fstat(fd, &st) == -1 && errno == EIO);   /* kind 3: refused */
     assert(absd_fstat(fd, &st) == 0 && S_ISREG(st.st_mode));                                 /* one-shot */
     assert(absd_close(fd) == 0);

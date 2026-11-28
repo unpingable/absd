@@ -1,0 +1,33 @@
+.Dd November 22, 2026
+.Dt SPONGE 1
+.Os ABSD
+.Sh NAME
+.Nm sponge
+.Nd read all standard input before writing a file
+.Sh SYNOPSIS
+.Nm
+.Ar file
+.Sh DESCRIPTION
+.Nm
+reads standard input to temporary storage before it opens
+.Ar file
+for writing.
+This permits a pipeline that reads from
+.Ar file
+and then writes its result back to the same path.
+Run
+.Nm
+from a writable working directory with space for the input.
+An existing destination is preserved if reading input fails.
+After opening the destination, an output failure can leave partial
+contents.
+.Sh EXIT STATUS
+Zero on success, one on a usage, input, scratch, or output error.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+cd /home/operator
+sort notes.txt | sponge notes.txt
+.Ed
+.Sh SEE ALSO
+.Xr sort 1 ,
+.Xr sbase 7

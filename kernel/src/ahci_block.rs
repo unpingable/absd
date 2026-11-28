@@ -1,4 +1,4 @@
-//! One SATA disk behind one AHCI port as the block device (coordination record #45,
+//! One SATA disk behind one AHCI port as the block device (absd-coord #45,
 //! #123 step 3): polled, one command at a time, no NCQ.
 //!
 //! Probed only when the boot names a disk by its IDENTIFY serial number:
@@ -1097,6 +1097,17 @@ fn stage_failed(function: pci::Function, index: u64, stage: &str) {
 /// port is retired (engine stopped, bus mastering off) and no backend is
 /// published. The PCI claim and, if its stop failed, the buffers stay held.
 pub fn withdraw_failed_probe() {
+    withdraw_port("first-read");
+}
+
+/// The maintenance target's retirement (`block::released`): its last live
+/// handle is gone, so the port is stopped and the containment retired, as
+/// for a failed probe, under its own name.
+pub fn withdraw_retired_target() {
+    withdraw_port("retired");
+}
+
+fn withdraw_port(reason: &str) {
     let Some(found) = port() else {
         return;
     };
@@ -1110,10 +1121,12 @@ pub fn withdraw_failed_probe() {
     if !stopped {
         BUFFERS_RETIRED.store(true, Ordering::Relaxed);
     }
+    serial::write("AHCI PORT WITHDRAWN reason=");
+    serial::write(reason);
     serial::write(if stopped {
-        "AHCI PORT WITHDRAWN reason=first-read stop=confirmed"
+        " stop=confirmed"
     } else {
-        "AHCI PORT WITHDRAWN reason=first-read stop=failed"
+        " stop=failed"
     });
     serial::write(if pci::bus_master(found.identity.pci) {
         " dma=on\n"
@@ -1268,8 +1281,19 @@ pub fn installer_identity() -> Option<(Identity, bool)> {
             controllers += 1;
         }
     });
-    let mut disks = 0;
+    let disks = present_ports()?;
+    Some((found.identity, controllers == 1 && disks == 1))
+}
+
+/// The occupied-port census of the selected disk's controller: every
+/// implemented port whose link reports a device (`installer_port_present`,
+/// only DET=0 proves absence), the selected port included. `None` before
+/// a disk is selected. The maintenance target requires exactly one: a
+/// second present port, whatever it holds, is an ambiguous controller.
+pub fn present_ports() -> Option<u32> {
+    let found = port()?;
     let pi = unsafe { core::ptr::read_volatile((found.regs.registers + REG_PI) as *const u32) };
+    let mut disks = 0;
     for index in (0..MAX_PORTS).filter(|index| pi & (1 << index) != 0) {
         let regs = Regs {
             registers: found.regs.registers,
@@ -1279,5 +1303,5 @@ pub fn installer_identity() -> Option<(Identity, bool)> {
             disks += 1;
         }
     }
-    Some((found.identity, controllers == 1 && disks == 1))
+    Some(disks)
 }

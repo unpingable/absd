@@ -12,5 +12,14 @@ def bound(file, name):
 MAX_PROCESS_SLOTS = bound('abi/src/syscall.rs', 'MAX_PROCESS_SLOTS')
 MAX_PROCESS_HANDLES = bound('abi/src/syscall.rs', 'MAX_PROCESS_HANDLES')
 FILE_SERVER_SLOTS = bound('abi/src/program.rs', 'FILE_SERVER_SLOTS')
+HOSTILE_FORK_BOMB_OCCUPANTS = bound('abi/src/program.rs', 'HOSTILE_FORK_BOMB_OCCUPANTS')
+HOSTILE_NON_BOMB_KILLS = bound('abi/src/program.rs', 'HOSTILE_NON_BOMB_KILLS')
+BOUNDS = ('MAX_PROCESS_SLOTS', 'MAX_PROCESS_HANDLES', 'FILE_SERVER_SLOTS',
+          'HOSTILE_FORK_BOMB_OCCUPANTS', 'HOSTILE_NON_BOMB_KILLS')
 if __name__ == '__main__':
-    print(MAX_PROCESS_SLOTS)
+    import sys
+    # No argument keeps the original output: the process-slot capacity.
+    name = sys.argv[1] if len(sys.argv) == 2 else 'MAX_PROCESS_SLOTS'
+    if len(sys.argv) > 2 or name not in BOUNDS:
+        raise SystemExit('usage: kernel_capacities.py [' + '|'.join(BOUNDS) + ']')
+    print(globals()[name])

@@ -1,0 +1,34 @@
+#![allow(dead_code,unused_imports)]
+extern crate self as absd_runtime;
+use std::{cell::RefCell,rc::Rc};
+thread_local!{static END_CALLS:RefCell<usize>=const{RefCell::new(0)};static REACHED_REAP:RefCell<bool>=const{RefCell::new(false)};static REVOKED:RefCell<usize>=const{RefCell::new(0)};}
+mod conn{#[derive(Clone,Copy,Debug,PartialEq)]pub enum Exit{Code(u32),Abnormal}}
+mod fsd{pub fn private_channel_active()->bool{true}}
+struct Child;impl Child{fn request_end(&mut self)->Result<(),i64>{END_CALLS.with(|n|*n.borrow_mut()+=1);Ok(())}fn kill(&mut self)->Result<(),i64>{panic!("no synchronous accounted kill")}}
+struct Stack<T>(std::marker::PhantomData<T>);type NicLink=();
+// The handoff takes any engine through the service trait (absd_net::serve::Service).
+trait Service{}impl<T> Service for Stack<T>{}
+struct Channel;impl Channel{fn revoke(&mut self,_:&mut impl Service) {REVOKED.with(|n|*n.borrow_mut()+=1);}}
+mod absd{pub struct Binding;pub type Engine=super::Stack<super::NicLink>;}
+@STATE@
+@COMPLETION@
+struct Active{child:Option<Child>,state:Rc<RefCell<State>>,channel:Option<Channel>,protocol:Option<()>,killed:bool,_binding:Option<absd::Binding>}
+struct Issuer{active:Option<Active>}
+impl Issuer{@HANDOFF@}
+fn actual_cancel(active:&mut Active,stack:&mut Stack<NicLink>,cancel:bool){
+ @CANCEL@
+ REACHED_REAP.with(|v|*v.borrow_mut()=true); // next production operation is try_wait
+}
+#[test]fn cancelled_accounted_document_cannot_request_or_reap_ahead_of_other_roots(){
+ let mut active=Active{child:Some(Child),state:Rc::new(RefCell::new(State{cancel:false,exit:None})),channel:Some(Channel),protocol:Some(()),killed:false,_binding:Some(absd::Binding)};
+ actual_cancel(&mut active,&mut Stack(std::marker::PhantomData),true);
+ assert!(!REACHED_REAP.with(|v|*v.borrow()),"Document must defer to the existing SSH cohort before any wait");assert_eq!(END_CALLS.with(|n|*n.borrow()),0);assert!(active.state.borrow().cancel);assert!(active.channel.is_none()&&active.protocol.is_none());assert_eq!(REVOKED.with(|n|*n.borrow()),1);
+}
+#[test]fn handoff_moves_original_child_and_binding_once_and_completion_is_only_metadata(){
+ let state=Rc::new(RefCell::new(State{cancel:false,exit:None}));let mut owner=Issuer{active:Some(Active{child:Some(Child),state:state.clone(),channel:Some(Channel),protocol:Some(()),killed:false,_binding:Some(absd::Binding)})};let mut stack=Stack::<NicLink>(std::marker::PhantomData);
+ assert!(owner.take_cancelled(&mut stack).is_none());assert!(owner.active.as_ref().unwrap().child.is_some());
+ state.borrow_mut().cancel=true;let(child,binding,completion)=owner.take_cancelled(&mut stack).unwrap();
+ let active=owner.active.as_ref().unwrap();assert!(active.child.is_none()&&active._binding.is_none()&&active.channel.is_none()&&active.protocol.is_none());assert!(state.borrow().exit.is_none());assert!(owner.take_cancelled(&mut stack).is_none());assert_eq!(REVOKED.with(|n|*n.borrow()),1);
+ completion.finished(conn::Exit::Code(7));assert_eq!(state.borrow().exit,Some(conn::Exit::Code(7)));drop((child,binding));
+}
+#[test]fn dropping_completion_cannot_invent_a_terminal_child_outcome(){let state=Rc::new(RefCell::new(State{cancel:true,exit:None}));drop(Completion(state.clone()));assert!(state.borrow().exit.is_none());}

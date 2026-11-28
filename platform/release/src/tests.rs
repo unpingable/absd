@@ -34,7 +34,7 @@ fn sealed(body: &str) -> Vec<u8> {
 #[test]
 fn encoding_is_the_pinned_bytes_and_round_trips() {
     let bytes = encode(&record());
-    let body = "absd-release 1\nrelease=2026.10.02-a\nkernel_abi=1\nfsd_protocol=2\nfs_format=2\napp_abi=1\n";
+    let body = "absd-release 1\nrelease=2026.10.02-a\nkernel_abi=2\nfsd_protocol=3\nfs_format=2\napp_abi=1\n";
     assert_eq!(text(&bytes), text(&sealed(body)));
     assert_eq!(parse(&bytes), Ok(record()));
     assert_eq!(verify(&bytes, &record()), Ok(record()));
@@ -42,7 +42,7 @@ fn encoding_is_the_pinned_bytes_and_round_trips() {
 
 #[test]
 fn compiled_identity_is_the_documented_generations() {
-    assert_eq!((KERNEL_ABI, FSD_PROTOCOL, FS_FORMAT, APP_ABI), (1, 2, 2, 1));
+    assert_eq!((KERNEL_ABI, FSD_PROTOCOL, FS_FORMAT, APP_ABI), (2, 3, 2, 1));
     assert!(valid_id(RELEASE_ID.as_bytes()));
     if option_env!("ABSD_RELEASE_ID").is_none() {
         assert_eq!(RELEASE_ID, "dev");
@@ -73,7 +73,7 @@ fn release_ids_follow_the_grammar() {
 #[test]
 fn every_malformation_is_malformed_record() {
     let good = text(&encode(&record()));
-    let body = "absd-release 1\nrelease=2026.10.02-a\nkernel_abi=1\nfsd_protocol=2\nfs_format=2\napp_abi=1\n";
+    let body = "absd-release 1\nrelease=2026.10.02-a\nkernel_abi=2\nfsd_protocol=3\nfs_format=2\napp_abi=1\n";
     let mut cases: Vec<Vec<u8>> = Vec::new();
     // Framing: no final newline, a blank line after, CRLF, trailing space,
     // a second check line, an empty file, a non-UTF-8 byte.
@@ -91,7 +91,7 @@ fn every_malformation_is_malformed_record() {
     cases.push(sealed(&body.replace("absd-release 1", "absd-release 2")));
     cases.push(sealed(&body.replace("absd-release 1\n", "")));
     cases.push(sealed(
-        "absd-release 1\nkernel_abi=1\nrelease=2026.10.02-a\nfsd_protocol=2\nfs_format=2\napp_abi=1\n",
+        "absd-release 1\nkernel_abi=2\nrelease=2026.10.02-a\nfsd_protocol=3\nfs_format=2\napp_abi=1\n",
     ));
     cases.push(sealed(&body.replace("app_abi=1\n", "")));
     cases.push(sealed(&format!("{body}extra=1\n")));
@@ -104,10 +104,10 @@ fn every_malformation_is_malformed_record() {
     for (from, to) in [
         ("release=2026.10.02-a", "release=Release"),
         ("release=2026.10.02-a", "release="),
-        ("kernel_abi=1", "kernel_abi=+1"),
-        ("kernel_abi=1", "kernel_abi=01"),
-        ("kernel_abi=1", "kernel_abi="),
-        ("fsd_protocol=2", "fsd_protocol=4294967296"),
+        ("kernel_abi=2", "kernel_abi=+1"),
+        ("kernel_abi=2", "kernel_abi=01"),
+        ("kernel_abi=2", "kernel_abi="),
+        ("fsd_protocol=3", "fsd_protocol=4294967296"),
         ("fs_format=2", "fs_format=0x2"),
         ("app_abi=1", "app_abi=-1"),
     ] {
@@ -143,7 +143,7 @@ fn every_malformation_is_malformed_record() {
 fn a_changed_byte_is_a_check_mismatch() {
     let good = text(&encode(&record()));
     for (from, to) in [
-        ("kernel_abi=1", "kernel_abi=7"),
+        ("kernel_abi=2", "kernel_abi=7"),
         ("release=2026.10.02-a", "release=2026.10.02-b"),
         ("app_abi=1", "app_abi=2"),
     ] {
@@ -160,7 +160,8 @@ fn a_changed_byte_is_a_check_mismatch() {
 #[test]
 fn each_field_has_its_own_mismatch_reason_in_record_order() {
     let mine = record();
-    let cases: [(fn(&mut Record), Refusal, &str); 5] = [
+    type MismatchCase = (fn(&mut Record), Refusal, &'static str);
+    let cases: [MismatchCase; 5] = [
         (
             |r| r.release = b"other".to_vec(),
             Refusal::ReleaseMismatch,
@@ -232,14 +233,40 @@ fn abi_refusal_line_needs_no_allocation() {
     let mut buffer = [0u8; ABI_LINE_BYTES];
     assert_eq!(
         abi_refusal_line(-38, &mut buffer),
-        b"ABI REFUSED kernel=-38 required=1\n"
+        b"ABI REFUSED kernel=-38 required=2\n"
     );
     assert_eq!(
-        abi_refusal_line(2, &mut buffer),
-        b"ABI REFUSED kernel=2 required=1\n"
+        abi_refusal_line(1, &mut buffer),
+        b"ABI REFUSED kernel=1 required=2\n"
     );
     assert_eq!(
         abi_refusal_line(i64::MIN, &mut buffer),
-        b"ABI REFUSED kernel=-9223372036854775808 required=1\n"
+        b"ABI REFUSED kernel=-9223372036854775808 required=2\n"
     );
+}
+
+#[test]
+fn selected_marker_shared_vectors_and_reader_requirement() {
+    for line in include_str!("../selected.vectors")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+    {
+        let fields: Vec<_> = line.split('\t').collect();
+        let bytes: Vec<u8> = fields[4]
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|h| u8::from_str_radix(core::str::from_utf8(h).unwrap(), 16).unwrap())
+            .collect();
+        if fields[1] == "valid" {
+            let (id, required) = parse_selection(&bytes).unwrap();
+            assert_eq!(id, fields[2].as_bytes());
+            assert_eq!(required, fields[3] == "1");
+            assert_eq!(
+                parse_selection(&selected_bytes(id, required).unwrap()),
+                Ok((id, required))
+            );
+        } else {
+            assert_eq!(parse_selection(&bytes), Err(Refusal::MalformedSelected));
+        }
+    }
 }

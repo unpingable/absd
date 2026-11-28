@@ -1,4 +1,5 @@
 #!/bin/sh
+boot_iso_tool=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/boot_iso.py
 # One KVM-only case. All substantial artifacts are in the named scratch root.
 set -eu
 kernel=${1:?qualified kernel ELF}
@@ -21,23 +22,23 @@ mkdir -p "$out/iso/boot/grub"
 cp "$kernel" "$out/iso/boot/absd-kernel"
 printf '%s\n' 'set timeout=0' 'menuentry "ABSD SMP user test" {' \
     "  multiboot2 /boot/absd-kernel $option" '  boot' '}' > "$out/iso/boot/grub/grub.cfg"
-grub-mkrescue -o "$out/boot.iso" "$out/iso" > "$out/iso.log" 2>&1
+python3 -I "$boot_iso_tool" -o "$out/boot.iso" "$out/iso" > "$out/iso.log" 2>&1
 printf '%s\n' running-kvm > "$out/phase"
 qstatus=0
-python3 scripts/smp-user-qemu.py "$out" || qstatus=$?
+python3 -I scripts/smp-user-qemu.py "$out" || qstatus=$?
 printf '%s\n' "$qstatus" > "$out/qemu.status"
 test "$qstatus" -eq 3
 case "$option" in
     *smp-scheduler-test*)
-        python3 scripts/check-smp-user.py "$out/serial.log" --preemptive --modern > "$out/oracle.log"
-        python3 scripts/check-modern-smp.py "$out/serial.log" >> "$out/oracle.log"
+        python3 -I scripts/check-smp-user.py "$out/serial.log" --preemptive --modern > "$out/oracle.log"
+        python3 -I scripts/check-modern-smp.py "$out/serial.log" >> "$out/oracle.log"
         expected_cases=25
         ;;
     *smp-user-preempt*)
-        python3 scripts/check-smp-user.py "$out/serial.log" --preemptive > "$out/oracle.log"
+        python3 -I scripts/check-smp-user.py "$out/serial.log" --preemptive > "$out/oracle.log"
         expected_cases=21 ;;
     *)
-        python3 scripts/check-smp-user.py "$out/serial.log" > "$out/oracle.log"
+        python3 -I scripts/check-smp-user.py "$out/serial.log" > "$out/oracle.log"
         expected_cases=17 ;;
 esac
 test "$(grep -cx 'SMP USER COOPERATIVE STRUCTURAL OK' "$out/serial.log")" -eq 1

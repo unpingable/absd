@@ -38,7 +38,7 @@ fn actual_boot_and_typed_saturation_cannot_starve_managed_capture_or_legacy_proj
     let mut server = Server::new(fs, 6, Vec::new());
     assert!(server.attach_logger(6));
     let boot = *b"0123456789abcdef0123456789abcdef";
-    let (written, flushed, suppressed);
+    let (written, flushed, suppressed, sources);
     {
         let mut store = RpcStore::new(|frame| Ok(request(&mut server, frame)));
         store.begin().unwrap();
@@ -94,7 +94,10 @@ fn actual_boot_and_typed_saturation_cannot_starve_managed_capture_or_legacy_proj
             .map(|record| record.source.as_str())
             .collect();
         assert_eq!(journal::MAX_SOURCES, 16);
-        assert_eq!(names.len(), 16);
+        // service.svcmgr (diag-231 G8b) keeps a reserved slot that nothing in this boot writes.
+        assert!(journal::RESERVED_SOURCES.contains(&"service.svcmgr") && !names.contains("service.svcmgr"));
+        assert_eq!(names.len(), journal::MAX_SOURCES - 1);
+        sources = names.len();
         assert!(collector.journal.suppressed >= 10);
         assert!(collector.journal.memory_bytes() <= journal::MEMORY_LIMIT);
         collector.journal.sync(&mut store).unwrap();
@@ -120,7 +123,7 @@ fn actual_boot_and_typed_saturation_cannot_starve_managed_capture_or_legacy_proj
             .any(|s| s == b"managed SSH stream survived")
     );
     println!(
-        "JOURNAL SOURCE ADMISSION written={written} flushed={flushed} suppressed={suppressed} legacy_bytes={} sources=16",
+        "JOURNAL SOURCE ADMISSION written={written} flushed={flushed} suppressed={suppressed} legacy_bytes={} sources={sources}",
         legacy.len()
     );
 }

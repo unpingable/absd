@@ -1,7 +1,7 @@
 //! SPEC A13/A21 (R12): a file server attribute record whose kind word is
 //! outside 1..=2 is refused with -5 by the runtime's one kind decoder,
-//! which stat_kind, remote_attr (the std and C hooks' stat and fstat) and
-//! read_file_into all go through; a directory listing entry of such a kind
+//! which stat_kind, child_cwd_kind and remote_attr (the std and C hooks'
+//! stat and fstat) all go through; a directory listing entry of such a kind
 //! is marked unknown (0) by entry_word, the readdir hook's alone, and the
 //! listing goes on. scripts/check-fs-kinds.py holds that those sites call
 //! them. Records are built as the server's

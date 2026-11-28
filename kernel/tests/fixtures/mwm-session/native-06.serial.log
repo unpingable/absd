@@ -1,0 +1,125 @@
+KLOG early retention active (Rust console start; boot scoped)
+MULTIBOOT INFO at=0x00000000009e3c30 bytes=2208 map=first-gib tags=read-validated klog=last-128-records
+DMA INHERITED bdf=00:04.0 vendor:device=1b36:000d bme=1 class=0x0c0330 command=0x0107 containment=uncontained
+DMA INHERITED total=1
+ABSD KERNEL BOOT
+boot protocol: multiboot2
+multiboot info: 0x00000000009e3c30
+multiboot bytes: 0x00000000000008a0
+FRAMEBUFFER PROBE !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~
+FRAMEBUFFER CONSOLE OK width=1024 height=768 pitch=4096 bpp=32 rgb=16:8,8:8,0:8 columns=128 rows=59 scale=1 probe_row=4 cells=112 address=0x00000000fd000000
+IDT BREAKPOINT OK
+FRAMES TRACKED usable=130942 limit=536735744 clipped=0 bound=68719476736 table=boot direct_map_pages=0
+usable memory regions: 0x0000000000000002
+free frames: 128468
+allocated frame 0: 0x0000000000989000
+allocated frame 1: 0x000000000098a000
+FRAME OWNER CHECK OK
+paging probe pml4 index: 0x0000000000000100
+paging entry frame: 0x0000000000989000
+PAGE MAP OK
+TIMER OK ticks=5
+TIMER CALIBRATION tsc_per_tick=3311425 min=3311068 max=3312766 samples=5 ticks=100 tsc_hz=3311929254 virtualized=yes cpuid15=absent cpuid16=absent invariant=no
+HEAP OK
+block: no device
+XHCI CANDIDATE bdf=00:04.0
+XHCI SELECTED bdf=00:04.0 source=default
+XHCI CLAIMED pci_command=0107
+XHCI FOUND usbcmd=00000001 usbsts=00000008 pci_command=0107
+XHCI SCRATCHPADS required=0 spr=0 hcsparams2=0000000f device_hcsparams2=0000000f source=device
+XHCI EXTCAP offset=0020 id=2 header=02000402 source=device
+XHCI EXTCAP offset=0030 id=2 header=03000002 source=device
+XHCI OWNERSHIP os-default legacy_capability=none
+XHCI LAPIC MMIO regions_added=1 regions_used=3
+XHCI PAGESIZE round=1 value=00000001 source=device
+USB KEYBOARD ENDPOINT slot=1 port=5 dci=3 packet=8 interval=6 ring=0x00000000008e9000 context=0x00000000008e8060 report=0x00000000008ed000
+USB KEYBOARD READY
+SPAWN OK pid=1 parent=0 program=init
+SPAWN EXHAUSTION frames_per_process=196
+SPAWN EXHAUSTION OK
+SPAWN OK pid=1 parent=0 program=init
+PROCESS MODEL OK
+KLOG userspace handoff retained early message
+USER INIT STARTED
+MWM SESSION BOOT elf_sha256=c6bf0a65aa7184c400100650557ed67d8671ca24b03ea0dacd8acb07bd0974f6 tick=532
+MWM INPUT ENROLL pid=1 outcome=claimed code=0
+SPAWN OK pid=2 parent=1 program=external-workload
+USER PREEMPT pid=1 -> pid=2
+USER PREEMPT pid=2 -> pid=1
+USER PREEMPT pid=1 -> pid=2
+USER PREEMPT pid=2 -> pid=1
+USER PREEMPT pid=1 -> pid=2
+USER PREEMPT pid=2 -> pid=1
+USER PREEMPT pid=1 -> pid=2
+USER PREEMPT pid=2 -> pid=1
+SPAWN OK pid=3 parent=1 program=external-workload
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=1 kind=sync
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=2 kind=release
+MWM INPUT FOCUS session=17 epoch=1
+MWM SESSION FRAME session=17 sequence=1 hash=3485867190871361173 tick=1116
+MWM SESSION LEDGER client=0 accepted=1 presented=1 failed=0 unknown=0 discarded=0 revoked=0 refused_revoked=0 queued=0 balanced=true end=None last=Some(1)
+MWM SESSION FRAME session=29 sequence=1 hash=656685139254410197 tick=1134
+MWM SESSION OPERATOR sequence=1 redraw=0 epoch=1
+MWM SESSION LEDGER client=1 accepted=1 presented=1 failed=0 unknown=0 discarded=0 revoked=0 refused_revoked=0 queued=0 balanced=true end=None last=Some(1)
+MWM SESSION READY
+MWM SESSION FRAME session=29 sequence=2 hash=2579516340609106373 tick=1422
+MWM SESSION OPERATOR sequence=2 redraw=0 epoch=1
+MWM SESSION LEDGER client=1 accepted=2 presented=2 failed=0 unknown=0 discarded=0 revoked=0 refused_revoked=0 queued=0 balanced=true end=None last=Some(2)
+MWM SESSION FRAME session=29 sequence=3 hash=18305476552458966773 tick=1717
+MWM SESSION OPERATOR sequence=3 redraw=0 epoch=1
+MWM SESSION LEDGER client=1 accepted=3 presented=3 failed=0 unknown=0 discarded=0 revoked=0 refused_revoked=0 queued=0 balanced=true end=None last=Some(3)
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=3 kind=press
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=4 kind=release
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=5 kind=press
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=6 kind=release
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=7 kind=press
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=8 kind=release
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=9 kind=press
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=10 kind=release
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=11 kind=press
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=12 kind=release
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=13 kind=press
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=14 kind=release
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=15 kind=press
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=16 kind=release
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=17 kind=press
+SPAWN OK pid=4 parent=2 program=hello-b
+MWM SESSION JOB session=17 job=1 event=started program=2
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=18 kind=release
+MWM SESSION FRAME session=29 sequence=4 hash=4188343893769993909 tick=2274
+MWM SESSION OPERATOR sequence=4 redraw=0 epoch=1
+MWM SESSION LEDGER client=1 accepted=4 presented=4 failed=0 unknown=0 discarded=0 revoked=0 refused_revoked=0 queued=0 balanced=true end=None last=Some(4)
+MWM SESSION FRAME session=17 sequence=2 hash=831423175319643637 tick=2815
+MWM SESSION LEDGER client=0 accepted=2 presented=2 failed=0 unknown=0 discarded=0 revoked=0 refused_revoked=0 queued=0 balanced=true end=None last=Some(2)
+USER EXIT pid=4 status=0
+MWM SESSION JOB session=17 job=1 event=outcome outcome=Exited(0)
+MWM SESSION FRAME session=29 sequence=5 hash=9688032376257112181 tick=3250
+MWM SESSION OPERATOR sequence=5 redraw=0 epoch=1
+MWM SESSION LEDGER client=1 accepted=5 presented=5 failed=0 unknown=0 discarded=0 revoked=0 refused_revoked=0 queued=0 balanced=true end=None last=Some(5)
+MWM SESSION FRAME session=17 sequence=3 hash=6745918328418152085 tick=3588
+MWM SESSION LEDGER client=0 accepted=3 presented=3 failed=0 unknown=0 discarded=0 revoked=0 refused_revoked=0 queued=0 balanced=true end=None last=Some(3)
+MWM SESSION FRAME session=29 sequence=6 hash=7310863460404703877 tick=3838
+MWM SESSION OPERATOR sequence=6 redraw=0 epoch=1
+MWM SESSION LEDGER client=1 accepted=6 presented=6 failed=0 unknown=0 discarded=0 revoked=0 refused_revoked=0 queued=0 balanced=true end=None last=Some(6)
+MWM SESSION FRAME session=17 sequence=4 hash=2450313845068698261 tick=4176
+MWM SESSION LEDGER client=0 accepted=4 presented=4 failed=0 unknown=0 discarded=0 revoked=0 refused_revoked=0 queued=0 balanced=true end=None last=Some(4)
+MWM SESSION FRAME session=29 sequence=7 hash=2290746077296690693 tick=4303
+MWM SESSION OPERATOR sequence=7 redraw=0 epoch=1
+MWM SESSION LEDGER client=1 accepted=7 presented=7 failed=0 unknown=0 discarded=0 revoked=0 refused_revoked=0 queued=0 balanced=true end=None last=Some(7)
+MWM SESSION FRAME session=29 sequence=8 hash=1427821389945658981 tick=4589
+MWM SESSION OPERATOR sequence=8 redraw=0 epoch=1
+MWM SESSION LEDGER client=1 accepted=8 presented=8 failed=0 unknown=0 discarded=0 revoked=0 refused_revoked=0 queued=0 balanced=true end=None last=Some(8)
+MWM SESSION FRAME session=29 sequence=9 hash=5971129576690356389 tick=4875
+MWM SESSION OPERATOR sequence=9 redraw=0 epoch=1
+MWM SESSION LEDGER client=1 accepted=9 presented=9 failed=0 unknown=0 discarded=0 revoked=0 refused_revoked=0 queued=0 balanced=true end=None last=Some(9)
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=19 kind=press
+MWM INPUT FOCUS session=29 epoch=2
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=20 kind=release
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=21 kind=press
+MWM INPUT RECORD seat=1 attachment=1 lease=1 sequence=22 kind=release
+MWM SESSION FRAME session=29 sequence=10 hash=4142834220254231157 tick=5192
+MWM SESSION OPERATOR sequence=10 redraw=1 epoch=2
+MWM SESSION LEDGER client=1 accepted=10 presented=10 failed=0 unknown=0 discarded=0 revoked=0 refused_revoked=0 queued=0 balanced=true end=None last=Some(10)
+MWM SESSION FRAME session=29 sequence=11 hash=17777714207474237061 tick=5484
+MWM SESSION OPERATOR sequence=11 redraw=1 epoch=2
+MWM SESSION LEDGER client=1 accepted=11 presented=11 failed=0 unknown=0 discarded=0 revoked=0 refused_revoked=0 queued=0 balanced=true end=None last=So

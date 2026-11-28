@@ -1,0 +1,4 @@
+status 1
+--- stdout
+--- stderr
+/bin/sponge: creat missing/sponge.out: No such file or directory

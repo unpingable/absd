@@ -22,5 +22,5 @@ if [ "${ABSD_SKIP_BUILD:-0}" != 1 ]; then
 fi
 rm -rf "${work:?}"
 mkdir -p "$work"
-python3 "$root/scripts/net-matrix.py" "$kernel" "$root/netd-probe.elf" "$work" "$@"
+python3 -I "$root/scripts/net-matrix.py" "$kernel" "$root/netd-probe.elf" "$work" "$@"
 rm -rf "${work:?}"

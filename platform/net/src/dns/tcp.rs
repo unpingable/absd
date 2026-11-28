@@ -1,14 +1,18 @@
 //! Explicitly paired UDP/TCP DNS authority on one serialized native channel.
 //! Grant construction, not request bytes, chooses both exact peers.
 use super::*;
-use crate::{Link, Stack, stream};
+use crate::stream;
+#[cfg(feature = "smoltcp")]
+use crate::{Link, Stack};
 use alloc::rc::Rc;
 use core::cell::RefCell;
 
+#[cfg(feature = "smoltcp")]
 pub struct Session {
     udp: d::Session,
     tcp: stream::Session,
 }
+#[cfg(feature = "smoltcp")]
 impl Session {
     pub fn grant<L: Link>(
         stack: &mut Stack<L>,
@@ -54,8 +58,9 @@ impl Session {
         }
     }
 }
-impl stream::channel::Handler for Session {
-    fn request<L: Link>(
+#[cfg(feature = "smoltcp")]
+impl<L: Link> stream::channel::Handler<Stack<L>> for Session {
+    fn request(
         &mut self,
         stack: &mut Stack<L>,
         request: &[u8],
@@ -70,11 +75,12 @@ impl stream::channel::Handler for Session {
             self.udp.request(stack, request, reply)
         }
     }
-    fn revoke<L: Link>(&mut self, stack: &mut Stack<L>) {
+    fn revoke(&mut self, stack: &mut Stack<L>) {
         self.udp.revoke(stack);
         self.tcp.revoke(stack);
     }
 }
+#[cfg(feature = "smoltcp")]
 pub type Channel = stream::channel::Channel<Session>;
 
 struct Shared<P>(Rc<RefCell<P>>);

@@ -32,10 +32,27 @@ unchanged: fresh directory, host-reader formatting, judging, pins, census.
 7. GRAMMAR: summary() and od_bytes().
 8. DEMO: the demo rehearsal's sessions answered as the guest should;
    hello.c gone afterwards.
+9. ENV: inherited-variable and child-output controls reject no-op env mutants;
+   the startup probe rejects a fake cd that exports PWD. Only native execution
+   establishes the real shell's unset/cd semantics.
+10. LOG SCAN: the real scanner accepts clean matrix, wrapper and manifest-listed
+    serial logs, and rejects panic/fault markers or deleted/missing boot evidence.
+11. PROFILES: explicit one-vCPU accounted/default builds keep importer and
+    served ISO profiles separate, /bin/sh aliases the selected shell, the
+    default refusal rejects a running child, and the wrapper propagates both.
+12. NATIVE BOOT: accounted sshd_iso derives an accepted served mode from init;
+    default keeps its prior mode, failed SSH boots enter the serial manifest,
+    and the real r2 transcript checks storage, capacities, child and spawn.
+13. RECLAIM REPLAY: conn 19 arrives after 60 seconds and succeeds at 300;
+    conn 35 is still required rather than accepted absent. Synthetic 90/120-second
+    samples check the per-session latency, maximum and full distribution.
+14. MAKE FIXTURES: a separate make root is imported without entering shared
+    fixtures; a missing plan.mk fails validation, and make divergence rows keep
+    their three baseline files.
 
 Usage: userland-matrix-selftest.py --work <empty dir>
 Prints USERLAND SELFTEST OK checks=<n>."""
-import argparse, contextlib, hashlib, importlib.util, io, pathlib, re, struct, sys, tarfile
+import argparse, contextlib, hashlib, importlib.util, io, os, pathlib, re, struct, subprocess, sys, tarfile, types
 
 here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
@@ -70,6 +87,8 @@ class FakeTarget:
         self.files, self.dirs = {}, {um.HOME, um.BASE}
         for name, data in um.FIXTURES.items():
             self.put(f"{um.TEMPLATE}/{name}", data)
+        for name, data in um.MAKE_FIXTURES.items():
+            self.put(f"{um.MAKE_TEMPLATE}/{name}", data)
 
     def put(self, path, data):
         self.files[path] = data
@@ -98,17 +117,29 @@ class FakeTarget:
 class FakeGuest:
     """Answers the matrix's sessions; `answers` overrides a case's result
     (bytes, or a function of the run number), `corrupt` flips a byte of
-    bin.dat in cp, `no_status_line` drops absd-sh's line."""
-    def __init__(self, m, answers=None, corrupt=False, no_status_line=False):
+    bin.dat in cp, `no_status_line` drops absd-sh's line, and `cd_exports`
+    models a shell that wrongly exports PWD while changing directory."""
+    def __init__(self, m, answers=None, corrupt=False, no_status_line=False, cd_exports=False):
         self.m, self.answers, self.corrupt, self.no_status_line = m, answers or {}, corrupt, no_status_line
+        self.cd_exports = cd_exports
         self.runs = {}
 
     def __call__(self, text, stdin=b"", timeout=None, baseline=0):
+        prefix = "unset HOME PATH PWD TMPDIR TERM COLUMNS LINES; "
+        cleared = text.startswith(prefix)
+        if cleared:
+            text = text[len(prefix):]
         t = self.m.t
+        if text == '"printenv"':
+            out = b"" if cleared else b"HOME=/\nPATH=/bin\nPWD=/\nTMPDIR=/tmp/session-1\n"
+            return 0, out, b"", "1", ["2"]
         cwd, rest = re.fullmatch(r"cd (\S+); (.*)", text, re.S).groups()
         words = unquote(rest)
-        if words == ["printenv"]:
-            return 0, b"", b"", "1", ["2"]
+        if cwd not in t.dirs:
+            return 1, b"", f"absd-sh: cd: {cwd}: No such file or directory\n".encode(), "1", []
+        if cleared and cwd == um.RUN and words == ["printenv"]:
+            out = f"PWD={um.RUN}\n".encode() if self.cd_exports else b""
+            return 0, out, b"", "1", ["2"]
         if words[0] == "mkdir":
             for d in words[1:]:
                 if d == "-p":
@@ -116,6 +147,10 @@ class FakeGuest:
                 t.dirs.add(f"{cwd}/{d}")
                 if "-p" in words:
                     t.dirs |= {str(p) for p in pathlib.PurePosixPath(f"{cwd}/{d}").parents if str(p).startswith(cwd)}
+            return 0, b"", b"", "1", ["2"]
+        if cwd == um.MAKE_TEMPLATE and words == ["cp", *sorted(um.MAKE_FIXTURES), um.RUN]:
+            for name in um.MAKE_FIXTURES:
+                t.put(f"{um.RUN}/{name}", t.files[f"{cwd}/{name}"])
             return 0, b"", b"", "1", ["2"]
         if words[:2] == ["cp", "-r"]:
             src, dst = f"{cwd}/{words[2]}", f"{cwd}/{words[3]}"
@@ -133,6 +168,7 @@ class FakeGuest:
             return 0, b"", b"", "1", ["2"]
         if cwd == um.HOME:
             return self.demo(words, stdin) + ("1", ["2"])
+        ok(cleared, f"case ran with the inherited session environment: {text}")
         match = [c for c in self.m.all_cases if c.util == words[0] and c.args == words[1:]
                  and (b"" if c.stdin == "-" else um.FIXTURES[c.stdin]) == stdin]
         assert len(match) == 1, (words, stdin, [c.name for c in match])
@@ -196,11 +232,14 @@ class FakeGuest:
         raise AssertionError(f"the fake guest has no answer for {words}")
 
 
-def matrix(work, label, only=None, **guest):
+def matrix(work, label, only=None, profile="accounted", **guest):
     m = um.UserlandMatrix.__new__(um.UserlandMatrix)
+    m.profile = profile
     m.pins = work / label / "pins"
     m.load_tables(only)
     m.all_cases = um.load_cases(um.REPO / "userland" / "cases.tsv")
+    if profile == "default":
+        m.all_cases.append(um.default_refusal_case())
     m.t = FakeTarget()
     m.work = work / label
     m.work.mkdir(parents=True, exist_ok=True)
@@ -210,6 +249,52 @@ def matrix(work, label, only=None, **guest):
     m.census = lambda: CENSUS
     m.shell_ssh = FakeGuest(m, **guest)
     return m
+
+
+def wrapper_profile(work, label, profile_marker):
+    root = work / f"wrapper-{label}"
+    (root / "kernel").mkdir(parents=True)
+    (root / "platform" / "ports").mkdir(parents=True)
+    (root / "platform" / "commands").mkdir()
+    (root / "platform" / "commands" / "absd-sh").write_bytes(b"shell")
+    (root / "bin").mkdir()
+    (root / "out").mkdir()
+    (root / "out" / "run-userland-matrix.log").write_text("ordinary wrapper output\n")
+    log = root / "python.log"
+    python = root / "bin" / "python3"
+    python.write_text("#!/bin/sh\n"
+                      "printf '%s|%s\\n' \"$ABSD_FSD_ACCOUNTED\" \"$*\" >> \"$PYTHON_LOG\"\n"
+                      "case $* in\n"
+                      "  *userland-log-scan.py*) exec \"$PYTHON_REAL\" \"$@\" ;;\n"
+                      "  *\"--profile default\"*\"--only \"*) echo 'default profile rejects --only' >&2; exit 2 ;;\n"
+                      "esac\n"
+                      "work=; previous=\n"
+                      "for argument in \"$@\"; do\n"
+                      "  case $argument in -smp|-smp=*) echo 'configure_profile rejects an existing -smp' >&2; exit 2 ;; esac\n"
+                      "  if [ \"$previous\" = --work ]; then work=$argument; fi\n"
+                      "  previous=$argument\n"
+                      "done\n"
+                      "case $* in *userland-matrix.py*)\n"
+                      "  mkdir -p \"$work\"\n"
+                      "  printf '%s\\n' matrix/import-001.serial.log matrix/sshd-002.serial.log > \"$work/expected-serial-logs.txt\"\n"
+                      "  printf '%s\\n' 'ordinary import boot' > \"$work/import-001.serial.log\"\n"
+                      "  printf '%s\\n' 'ordinary SSH boot' > \"$work/sshd-002.serial.log\"\n"
+                      "  printf '%s\\n' "
+                      "'ABSD USERLAND GUEST OK cases=0 agree=0 diverge=0 defects=0 demo=not_run notrun=none';; esac\n")
+    python.chmod(0o755)
+    env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}", PYTHON_LOG=str(log),
+               PYTHON_REAL=sys.executable,
+               ABSD_RUN_USERLAND_CHILD="1", ABSD_KERNEL_RUN=str(root / "kernel"),
+               ABSD_USERLAND_PLATFORM=str(root / "platform"), ABSD_USERLAND_WORK=str(root / "out"))
+    env.pop("ABSD_USERLAND_PROFILE", None)
+    env.pop("ABSD_USERLAND_ONLY", None)
+    if profile_marker != "default":
+        env["ABSD_USERLAND_ONLY"] = "env-"
+    if profile_marker is not None:
+        env["ABSD_USERLAND_PROFILE"] = profile_marker
+    result = subprocess.run(["/bin/sh", str(here / "run-userland-matrix.sh")], env=env,
+                            capture_output=True, text=True, timeout=30)
+    return result, log.read_text() if log.exists() else ""
 
 
 def quiet(fn, *args):
@@ -227,15 +312,43 @@ def run_cases(m):
     return quiet(m.run_cases)
 
 
-def fails(fn, *args):
+def fails(fn, *args, **kwargs):
     """Whether fn fails as the matrix fails (its output, expected to end in
     a FAIL line, is kept out of the log)."""
     try:
         with contextlib.redirect_stdout(io.StringIO()):
-            fn(*args)
+            fn(*args, **kwargs)
     except um.FAILED:
         return True
     return False
+
+
+def replay_reclaim(m, serial, marker, full_at, timeout, observed=None, earlier_numeric=False):
+    full = um.ssh_absd.captured(serial)
+    if earlier_numeric:
+        full = re.sub(r"(?m)^(SSH SESSION RECLAIMED children_started=\d+)",
+                      r"\1 reclaim_ms=1", full, count=1)
+    if marker in full:
+        value = full_at * 1000 if observed is None else observed
+        full = full.replace(marker, f"{marker} reclaim_ms={value}")
+    prefix = full.split(marker, 1)[0] if marker in full else full
+    prefix = "\n".join(line for line in prefix.splitlines()
+                       if not line.startswith(("SSH SESSION CHILD pid=34 ", "SPAWN OK pid=34 ", "SPAWN OK pid=35 ")))
+    clock = types.SimpleNamespace(now=0)
+    m.t.output = lambda: full if clock.now >= full_at else prefix
+    m.t.serial = lambda: serial.decode()
+    m.t.all_images = lambda: 0
+    m.t.census_detail = lambda: "replay"
+    m.ssh = lambda *args, **kwargs: (0, b"", b"")
+    m.reclaim_timeout = timeout
+    original_time = um.cm.ck.time, um.cm.time
+    um.cm.ck.time = um.cm.time = types.SimpleNamespace(
+        monotonic=lambda: clock.now, sleep=lambda seconds: setattr(clock, "now", clock.now + seconds))
+    m.shell_ssh = um.cm.CportsMatrix.shell_ssh.__get__(m, um.UserlandMatrix)
+    try:
+        return m.shell_ssh("cd /home/operator/userland; true")
+    finally:
+        um.cm.ck.time, um.cm.time = original_time
 
 
 def with_files(pin, files, case_id=None):
@@ -256,6 +369,354 @@ def main():
     ap.add_argument("--work", required=True)
     work = pathlib.Path(ap.parse_args().work).resolve()
     work.mkdir(parents=True, exist_ok=True)
+
+    ok(hasattr(um, "configure_profile"), "the matrix has no explicit accounted/default profile configuration")
+    previous_accounted = os.environ.get("ABSD_FSD_ACCOUNTED")
+    try:
+        for profile, accounted in (("accounted", "1"), ("default", "0")):
+            target = types.SimpleNamespace(qemu="qemu-system-x86_64 -cpu max")
+            um.configure_profile(target, profile)
+            ok(os.environ["ABSD_FSD_ACCOUNTED"] == accounted, f"{profile} selected the wrong FSD build profile")
+            ok(target.fsd_accounted == accounted, f"{profile} did not retain its served-ISO profile")
+            ok(target.qemu.endswith(" -smp 1"), f"{profile} did not pin one vCPU")
+        ok(fails(um.configure_profile, types.SimpleNamespace(qemu="qemu"), "unknown"),
+           "an unknown profile was accepted")
+        ok(fails(um.configure_profile, types.SimpleNamespace(qemu="qemu -smp 2"), "accounted"),
+           "an accounted run accepted a conflicting CPU count")
+    finally:
+        if previous_accounted is None:
+            os.environ.pop("ABSD_FSD_ACCOUNTED", None)
+        else:
+            os.environ["ABSD_FSD_ACCOUNTED"] = previous_accounted
+
+    boot_target = um.UserlandTarget.__new__(um.UserlandTarget)
+    boot_target.qemu = "qemu-system-x86_64"
+    um.configure_profile(boot_target, "accounted")
+    boot_events = []
+    parent_setup, parent_start = um.ssh_absd.AbsdTarget.setup, um.ssh_absd.AbsdTarget.start
+    um.ssh_absd.AbsdTarget.setup = lambda self, work, authorized: boot_events.append(
+        ("setup", os.environ["ABSD_FSD_ACCOUNTED"]))
+    um.ssh_absd.AbsdTarget.start = lambda self, *args, **kwargs: boot_events.append(
+        ("start", os.environ["ABSD_FSD_ACCOUNTED"]))
+    try:
+        boot_target.setup("", "")
+        boot_target.start()
+    finally:
+        um.ssh_absd.AbsdTarget.setup, um.ssh_absd.AbsdTarget.start = parent_setup, parent_start
+        if previous_accounted is None:
+            os.environ.pop("ABSD_FSD_ACCOUNTED", None)
+        else:
+            os.environ["ABSD_FSD_ACCOUNTED"] = previous_accounted
+    ok(boot_events == [("setup", "0"), ("start", "1")],
+       f"importer and served ISO profiles crossed: {boot_events}")
+
+    ok(hasattr(um, "accounted_served_options"), "the matrix has no kernel-derived accounted boot mode")
+    kernel = work / "accepted-init"
+    (kernel / "user/src/bin").mkdir(parents=True)
+    init = kernel / "user/src/bin/init.rs"
+    accepted = """fn accounted_bootstrap(mode: u64) {
+    if !matches!(mode, program::INIT_MODE_SERVED_FSD
+        | program::INIT_MODE_SERVED_FSD_EXIT_TEST
+        | program::INIT_MODE_SERVED_FSD_HANG_TEST) { return; }
+}
+"""
+    init.write_text(accepted)
+    ok(um.accounted_served_options(kernel) == "net fsd served", "accounted boot did not select served FSD")
+    init.write_text(accepted.replace("INIT_MODE_SERVED_FSD", "INIT_MODE_DURABLE_FSD"))
+    ok(fails(um.accounted_served_options, kernel), "an init without served FSD accepted the accounted boot")
+    init.write_text(accepted)
+    target = um.UserlandTarget.__new__(um.UserlandTarget)
+    target.kernel, target.root, target.fsd_accounted = kernel, kernel, "1"
+    target.iso = lambda *args, **kwargs: kwargs
+    ok(target.sshd_iso()["options"] == "net fsd served", "accounted sshd_iso did not use the accepted mode")
+    target.fsd_accounted = "0"
+    ok(target.sshd_iso()["options"] == "net fsd", "default sshd_iso changed after its native pass")
+
+    boot_serial = (here / "fixtures/userland-accounted-r2-boot.serial.log").read_bytes()
+    boot_text = um.ssh_absd.captured(boot_serial)
+    ok(um.ssh_absd.file_server_storage(boot_text, slots=0), "the accounted r2 boot storage record was rejected")
+    ok(not um.ssh_absd.file_server_storage(boot_text), "the legacy 18-slot expectation accepted accounted storage")
+    ok("FSD READY" in boot_serial.decode() and "SSH ENTROPY OK source=rdrand" in boot_text,
+       "the r2 boot lacks its file-server or entropy evidence")
+    served = um.cm.ck.SERVED.findall(boot_text)
+    ok(served == [("0", "3", "38", "9", "4", "695")], f"unexpected r2 SERVED CAPACITY parse: {served}")
+    capacity = um.cm.fsd_capacity.latest(boot_serial.decode())
+    ok((capacity["heap_pages_peak"], capacity["opens"], capacity["draining"]) == (28, 0, 0),
+       f"unexpected r2 FSD CAPACITY parse: {capacity}")
+    session = (here / "fixtures/userland-accounted-session.txt").read_text()
+    children = re.findall(r"SSH SESSION CHILD pid=(\d+) spawn_right=(\w+) argv0=(\S+) [^\n]*control=(\w+)", session)
+    ok(children == [("61", "true", "/bin/absd-sh", "true")], f"accounted child shape rejected: {children}")
+    spawned = re.findall(r"SPAWN OK pid=(\d+) parent=61 program=image", session)
+    ok(spawned == ["62"], f"accounted spawn shape rejected: {spawned}")
+    print("USERLAND SELFTEST ACCOUNTED TRANSCRIPT OK :: real r2 boot, storage, capacities, child and spawn",
+          flush=True)
+
+    ok(um.reclaim_timeout("accounted") == um.CASE_TIMEOUT and um.reclaim_timeout("default") == 60,
+       "the profile reclaim timeout is not accounted=300/default=60")
+    replay = matrix(work, "reclaim-r3", profile="accounted")
+    r3 = (here / "fixtures/userland-accounted-r3-reclaim.serial.log").read_bytes()
+    ok(fails(replay_reclaim, replay, r3, "SSH SESSION RECLAIMED children_started=19", 90, 60),
+       "the 60-second bound accepted conn 19 before its late reclaim")
+    result, text = quiet(replay_reclaim, replay, r3, "SSH SESSION RECLAIMED children_started=19", 90, 300)
+    ok(result[4] == ["35"], f"the 300-second accounted bound missed conn 19's actual child: {result}")
+    ok("USERLAND RECLAIM LATENCY session=34 ms=90000 max_ms=90000 samples=1" in text,
+       f"the replay did not report its synthetic close-to-reclaim latency: {text}")
+    _, text = quiet(replay_reclaim, replay, r3, "SSH SESSION RECLAIMED children_started=19", 120, 300)
+    ok("ms=120000 max_ms=120000 samples=2 distribution_ms=90000,120000" in text,
+       f"the replay did not report its latency distribution: {text}")
+    ok(fails(replay_reclaim, replay, r3, "SSH SESSION RECLAIMED children_started=19", 120, 300,
+             observed="unknown", earlier_numeric=True),
+       "an earlier numeric latency satisfied the current session's reclaim_ms=unknown")
+    make_replay = matrix(work, "make-reclaim-r3", profile="accounted")
+    make_r3 = (here / "fixtures/userland-make-r3-reclaim.serial.log").read_bytes()
+    ok(fails(replay_reclaim, make_replay, make_r3, "SSH SESSION RECLAIMED children_started=35", 120, 300),
+       "make's missing session 35 was accepted without its reclaim record")
+    print("USERLAND SELFTEST RECLAIM REPLAY OK :: late conn 19 succeeds at 300 seconds; conn 35 stays required",
+          flush=True)
+
+    def exercise_timeout(label, fail_ps=False, unexpected=False, capture_error=False):
+        m = matrix(work, label)
+        calls = []
+        answers = {
+            "/bin/ps -A -json": (0, b"ps-json", b""),
+            "/bin/sysinfo": (0, b"sysinfo-census", b""),
+            "/bin/logs --volatile --export": (0, b"volatile-journal", b""),
+        }
+
+        def injected(text, **kwargs):
+            calls.append(text)
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired(text, 1, output=b"partial", stderr=b"problem")
+            if fail_ps and text == "/bin/ps -A -json":
+                raise subprocess.TimeoutExpired(text, 30, output=b"", stderr=b"")
+            if unexpected and text == "/bin/sysinfo":
+                raise RuntimeError("unexpected diagnostic failure")
+            return answers[text]
+
+        m.ssh = injected
+        m.t.output = lambda: ""
+        m.shell_ssh = um.cm.CportsMatrix.shell_ssh.__get__(m, um.UserlandMatrix)
+        if capture_error:
+            m.capture_timeout_state = lambda: (_ for _ in ()).throw(RuntimeError("whole capture failure"))
+        try:
+            m.shell_ssh("cd /home/operator/userland; true", timeout=1)
+        except um.cm.SessionTimeout as error:
+            timeout = error
+        else:
+            raise AssertionError("the injected session timeout did not propagate")
+        m.keep_timeout(m.cases[0], timeout)
+        return m, calls, timeout
+
+    timed, calls, timeout = exercise_timeout("timeout-state")
+    ok(calls == ["cd /home/operator/userland; true", "/bin/ps -A -json", "/bin/sysinfo",
+                 "/bin/logs --volatile --export"],
+       f"timeout did not capture process, census and journal state first: {calls}")
+    ok(timeout.seconds == 1, "the diagnostic sessions changed the original timeout")
+    for name, expected in (("ps", b"ps-json"), ("sysinfo", b"sysinfo-census"),
+                           ("logs", b"volatile-journal")):
+        ok((timed.work / f"{timed.cases[0].name}.timeout-{name}.out").read_bytes() == expected,
+           f"timeout {name} evidence missing")
+    failed, calls, timeout = exercise_timeout("timeout-state-diagnostic-failure", fail_ps=True)
+    ok(len(calls) == 4 and timeout.seconds == 1, "a diagnostic timeout masked the original session timeout")
+    ok((failed.work / f"{failed.cases[0].name}.timeout-ps.error").is_file(),
+       "an unavailable process census was not disclosed")
+    ok((failed.work / f"{failed.cases[0].name}.timeout-logs.out").read_bytes() == b"volatile-journal",
+       "a failed process census prevented the volatile journal capture")
+    unexpected, calls, timeout = exercise_timeout("timeout-state-unexpected", unexpected=True)
+    ok(len(calls) == 4 and timeout.seconds == 1, "an unexpected diagnostic exception replaced SessionTimeout")
+    ok((unexpected.work / f"{unexpected.cases[0].name}.timeout-sysinfo.error").is_file(),
+       "an unexpected diagnostic exception was not retained")
+    guarded, calls, timeout = exercise_timeout("timeout-state-capture-guard", capture_error=True)
+    ok(timeout.seconds == 1, "a whole-capture exception replaced SessionTimeout")
+    ok(all((guarded.work / f"{guarded.cases[0].name}.timeout-{name}.error").is_file()
+           for name in ("ps", "sysinfo", "logs")), "a whole-capture failure was not disclosed")
+    print("USERLAND SELFTEST TIMEOUT STATE OK :: process, census and volatile journal precede abort", flush=True)
+
+    target = um.UserlandTarget.__new__(um.UserlandTarget)
+    parent_files = um.cm.CportsTarget.files
+    extra = um.EXTRA
+    um.cm.CportsTarget.files = lambda self, authorized: [("/bin/absd-sh", b"selected-shell")]
+    um.EXTRA = []
+    try:
+        installed = dict(target.files(""))
+    finally:
+        um.cm.CportsTarget.files = parent_files
+        um.EXTRA = extra
+    ok(installed.get("/bin/sh") == b"selected-shell", "/bin/sh is not the selected absd-sh bytes")
+
+    ok(hasattr(um, "default_refusal_case"), "the default profile has no separate spawn-refusal case")
+    default = matrix(work, "default-refusal", profile="default")
+    counts, _ = run_cases(default)
+    ok(counts == {"agree": 1, "diverge": 0, "defect": 0}, f"default refusal counted {counts}")
+    ok(default.shell_ssh.runs == {"default-spawn-refusal": 2}, "the default refusal did not run twice")
+    rc, out, err, _ = um.parse_pin(default.want(default.cases[0])[0])
+    ok((rc, out, err) == (126, b"", b"/bin/env: sh: cannot run commands here: process accounting is not enabled "
+       b"(accounted FSD profile required)\n"), "the default refusal pin is not the exact observed refusal")
+    child = um.cu.format_result(7, b"child-ran\n", b"", dict(um.FIXTURES))
+    broken = matrix(work, "default-refusal-child", profile="default",
+                    answers={"default-spawn-refusal": child})
+    ok(run_cases(broken)[0]["defect"] == 1, "a running child passed as the default-profile refusal")
+    ok(hasattr(um, "default_refusal_marker"), "the default refusal has no defect-aware OK marker")
+    ok(um.default_refusal_marker(1) is None, "a defective refusal printed an OK marker")
+    ok(um.default_refusal_marker(0) ==
+       "USERLAND DEFAULT REFUSAL OK case=default-spawn-refusal status=126 repeats=2 child=not-started",
+       "a clean refusal did not print its OK marker")
+    print("USERLAND SELFTEST PROFILES OK :: explicit one-vCPU build profile, sh alias, exact default refusal",
+          flush=True)
+
+    missing, log = wrapper_profile(work, "missing", None)
+    ok(missing.returncode != 0 and not log, "the wrapper accepted an unstated profile")
+    invalid, log = wrapper_profile(work, "invalid", "two-cpus")
+    ok(invalid.returncode != 0 and not log, "the wrapper accepted an invalid profile")
+    for profile, accounted in (("accounted", "1"), ("default", "0")):
+        result, log = wrapper_profile(work, profile, profile)
+        matrix_calls = [line for line in log.splitlines() if "/userland-matrix.py --work" in line]
+        ok(result.returncode == 0 and len(matrix_calls) == 1,
+           f"{profile} wrapper failed: {result.stdout} {result.stderr} {log}")
+        ok(matrix_calls[0].startswith(accounted + "|") and f"--profile {profile}" in matrix_calls[0]
+           and " -smp" not in matrix_calls[0], f"{profile} wrapper propagated a duplicate CPU argument: {matrix_calls}")
+        if profile == "default":
+            ok("--only" not in matrix_calls[0], f"default wrapper supplied a forbidden case filter: {matrix_calls}")
+    fake = work / "wrapper-accounted" / "bin" / "python3"
+    for word in ("-smp=2", "-smp"):
+        ok(fails(um.configure_profile, types.SimpleNamespace(qemu=f"qemu {word}"), "accounted"),
+           f"production accepted conflicting CPU word {word}")
+        result = subprocess.run([str(fake), "-I", str(here / "userland-matrix.py"), "--work",
+                                 str(work / "wrapper-accounted" / "out" / "matrix"),
+                                 "--profile", "accounted", "--qemu", "qemu-system-x86_64", word],
+                                env=dict(os.environ, PYTHON_LOG=str(work / "wrapper-accounted" / "python.log"),
+                                         PYTHON_REAL=sys.executable, ABSD_FSD_ACCOUNTED="1"),
+                                capture_output=True, text=True, timeout=30)
+        ok(result.returncode != 0, f"the fake accepted conflicting CPU word {word}: {result.stdout} {result.stderr}")
+    print("USERLAND SELFTEST WRAPPER PROFILES OK :: required profile, build environment, no duplicate CPU argument",
+          flush=True)
+
+    startup = matrix(work, "startup")
+    quiet(startup.make_template)
+    ok(hasattr(startup, "check_environment") and not fails(startup.check_environment),
+       "the startup probe establishes an empty environment with merge69's session variables")
+    ok(um.RUN not in startup.t.dirs, "the startup probe left its case directory behind")
+    startup_cd = matrix(work, "startup-cd", cd_exports=True)
+    quiet(startup_cd.make_template)
+    ok(fails(startup_cd.check_environment), "the startup probe misses PWD exported by cd")
+
+    env = {c.name: c for c in um.load_cases(um.REPO / "userland" / "cases.tsv") if c.name.startswith("env-")}
+    expected_args = {
+        "env-run": ["X=leak", "env", "B=2", "printenv", "X", "B"],
+        "env-ignore": ["X=leak", "env", "-i", "B=2", "printenv", "X", "B"],
+        "env-unset": ["X=leak", "env", "-u", "X", "B=2", "printenv", "X", "B"],
+        "env-status": ["sh", "-c", "echo status-child; exit 7"],
+    }
+    for name, args in expected_args.items():
+        ok(env[name].args == args, f"{name} does not establish its discriminating setup: {env[name].args}")
+    expected_results = {
+        "env-run": (0, b"leak\n2\n", b""),
+        "env-ignore": (1, b"2\n", b""),
+        "env-unset": (1, b"2\n", b""),
+        "env-status": (7, b"status-child\n", b""),
+    }
+    for name, result in expected_results.items():
+        pin = (um.REPO / "userland" / "expected" / name).read_bytes()
+        ok(um.parse_pin(pin)[:3] == result, f"{name} has the wrong independently derived host result")
+    leaked = um.cu.format_result(0, b"leak\n2\n", b"", dict(um.FIXTURES))
+    for name in ("env-ignore", "env-unset"):
+        broken = matrix(work, f"{name}-noop", only=[name], answers={name: leaked})
+        ok(run_cases(broken)[0]["defect"] == 1, f"{name} passes when its removal option is a no-op")
+    printed = um.cu.format_result(0, b"X=leak\nB=2\n", b"", dict(um.FIXTURES))
+    broken = matrix(work, "env-run-no-child", only=["env-run"], answers={"env-run": printed})
+    ok(run_cases(broken)[0]["defect"] == 1, "env-run cannot distinguish a child from env printing its environment")
+    silent = um.cu.format_result(1, b"", b"", dict(um.FIXTURES))
+    broken = matrix(work, "env-status-silent", only=["env-status"], answers={"env-status": silent})
+    ok(run_cases(broken)[0]["defect"] == 1, "env-status accepts its old silent failure")
+    print("USERLAND SELFTEST ENV DISCRIMINATION OK :: inherited-variable controls, spawned-child output and status 7",
+          flush=True)
+
+    def scan_fixture(label, fault=None, serial=True, delete=None):
+        root = work / f"log-scan-{label}"
+        (root / "matrix").mkdir(parents=True)
+        for name in ("matrix.log", "run-userland-matrix.log"):
+            (root / name).write_bytes(b"ordinary output\n")
+        expected = ["matrix/import-001.serial.log", "matrix/sshd-002.serial.log"]
+        (root / "matrix" / "expected-serial-logs.txt").write_text("\n".join(expected) + "\n")
+        if serial:
+            for name in ("import-001.serial.log", "sshd-002.serial.log"):
+                (root / "matrix" / name).write_bytes(b"ordinary boot\n")
+        if delete:
+            (root / "matrix" / delete).unlink()
+        if fault:
+            name, data = fault
+            (root / name).write_bytes(data)
+        return subprocess.run([sys.executable, "-I", str(here / "userland-log-scan.py"), "--work", str(root)],
+                              capture_output=True, text=True, timeout=30)
+
+    clean = scan_fixture("clean")
+    ok(clean.returncode == 0 and "USERLAND LOG SCAN OK logs=4 serial=2" in clean.stdout,
+       f"clean logs did not pass: {clean.stdout} {clean.stderr}")
+    faults = [
+        ("matrix.log", b"ABSD PANIC fixture\n"),
+        ("run-userland-matrix.log", b"KERNEL FAULT vector=14 error=2\n"),
+        ("matrix/import-001.serial.log", b"ABSD PANIC import fixture\n"),
+        ("matrix/sshd-002.serial.log", b"KERNEL FAULT vector=13 error=0\n"),
+    ]
+    for i, fault in enumerate(faults):
+        result = scan_fixture(f"fault-{i}", fault)
+        ok(result.returncode != 0 and "USERLAND LOG SCAN FAILED" in result.stdout,
+           f"fault in {fault[0]} passed: {result.stdout} {result.stderr}")
+    missing = scan_fixture("missing-serial", serial=False)
+    ok(missing.returncode != 0, "a scan with no per-boot serial logs passed")
+    deleted = scan_fixture("deleted-boot", delete="sshd-002.serial.log")
+    ok(deleted.returncode != 0 and "sshd-002.serial.log" in deleted.stdout,
+       f"a deleted expected boot log passed: {deleted.stdout} {deleted.stderr}")
+    manifest = matrix(work, "serial-manifest")
+    ok(hasattr(manifest, "record_serial_boot"), "the matrix has no expected serial-boot recorder")
+    manifest.record_serial_boot("import", 1)
+    manifest.record_serial_boot("sshd", 2)
+    ok((manifest.work / "expected-serial-logs.txt").read_text()
+       == "matrix/import-001.serial.log\nmatrix/sshd-002.serial.log\n", "the expected serial manifest is wrong")
+    failed_start = matrix(work, "failed-start")
+    failed_start.t.boots = 13
+    failed_start.t.start = lambda fresh: (_ for _ in ()).throw(um.cm.sm.Failed("boot failed"))
+    ok(hasattr(failed_start, "start_served"), "the matrix has no pre-start serial registration")
+    ok(fails(failed_start.start_served), "the failed start did not propagate its failure")
+    ok((failed_start.work / "expected-serial-logs.txt").read_text() == "matrix/sshd-014.serial.log\n",
+       "a failed SSH boot was not named in the expected serial manifest")
+    print("USERLAND SELFTEST LOG SCAN OK :: matrix, wrapper and every expected serial log; "
+          "panic/fault/deleted/missing evidence fails", flush=True)
+    make_fixtures = matrix(work, "make-fixtures", only=["make-dry"])
+    ok(hasattr(um, "MAKE_TEMPLATE"), "the matrix has no separate make fixture root")
+    quiet(make_fixtures.make_template)
+    plan = f"{um.MAKE_TEMPLATE}/plan.mk"
+    ok(make_fixtures.t.files.get(plan) == um.cu.MAKE_FIXTURES["plan.mk"], "plan.mk was not imported")
+    ok(f"{um.TEMPLATE}/plan.mk" not in make_fixtures.t.files, "make fixtures leaked into shared fixtures")
+    del make_fixtures.t.files[plan]
+    ok(fails(make_fixtures.make_template), "a missing plan.mk passed template validation")
+    print("USERLAND SELFTEST MAKE FIXTURES OK :: separate imported make root and missing-plan failure", flush=True)
+
+    messages = um.load_divergences(um.REPO / "userland" / "divergences.tsv")
+    ok("xargs-name-too-long" in messages and messages["xargs-name-too-long"][1].endswith(
+        ": File or path name too long"), "the observed Picolibc xargs strerror text is not pinned")
+    ok("make-usage" in messages, "the observed Picolibc make getopt text is not pinned")
+    expected_xargs = (um.REPO / "userland" / "expected" / "xargs-name-too-long").read_bytes().replace(
+        b": File name too long\n", b": File or path name too long\n")
+    ok(um.predicted(*messages["xargs-name-too-long"][:2]) == expected_xargs,
+       "the complete xargs prediction is not byte-exact")
+    expected_make = (um.REPO / "userland" / "expected" / "make-usage").read_bytes().replace(
+        b"invalid option -- 'Q'", b"invalid option -- `-Q'")
+    if "plan.mk" not in um.FIXTURES:
+        expected_make = expected_make.split(b"--- files\n", 1)[0]
+    ok(um.predicted(*messages["make-usage"][:2]) == expected_make,
+       "the complete multiline make prediction is not byte-exact")
+    ok(hasattr(um, "decode_divergence_stderr"), "the divergence reader has no strict escape decoder")
+    if hasattr(um, "decode_divergence_stderr"):
+        ok(um.decode_divergence_stderr(r"literal\\n and \\t") == "literal\\n and \\t",
+           "literal backslash-n/backslash-t were rewritten as control characters")
+        for malformed in (r"\q", "trailing\\"):
+            ok(fails(um.decode_divergence_stderr, malformed), f"malformed escape accepted: {malformed!r}")
+    ok(b"File name too long" in (um.REPO / "userland" / "expected" / "xargs-name-too-long").read_bytes()
+       and b"invalid option -- 'Q'" in (um.REPO / "userland" / "expected" / "make-usage").read_bytes(),
+       "the glibc reference pins were overwritten by the native divergence oracle")
+    print("USERLAND SELFTEST PICOLIBC MESSAGES OK :: native predictions and multiline stderr, glibc pins intact",
+          flush=True)
 
     # 1. FORMAT
     pins = sorted((um.REPO / "userland" / "expected").iterdir())

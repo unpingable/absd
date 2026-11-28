@@ -33,6 +33,21 @@ versions recorded in MEDIA-RECEIPT.json give the same bytes. Nothing here
 claims other compiler, GRUB, dosfstools, mtools or gdisk versions.
 """
 
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("media: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
+
 import argparse
 import datetime
 import hashlib
@@ -48,6 +63,8 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PROFILES = ROOT / "media"
@@ -486,14 +503,14 @@ def normalize_fat_dates(image, start, epoch):
         base = start * 512
         f.seek(base)
         boot = f.read(512)
-        assert boot[510:] == b"\x55\xaa"
+        _oracle_require((boot[510:] == b"\x55\xaa"))
         bps = struct.unpack_from("<H", boot, 11)[0]
         spc = boot[13]
         reserved = struct.unpack_from("<H", boot, 14)[0]
         nfats = boot[16]
         fatsz = struct.unpack_from("<I", boot, 36)[0]
         root = struct.unpack_from("<I", boot, 44)[0]
-        assert bps == 512 and nfats == 2 and spc > 0 and fatsz > 0
+        _oracle_require((bps == 512 and nfats == 2 and spc > 0 and fatsz > 0))
         f.seek(base + reserved * bps)
         fat = f.read(fatsz * bps)
         data = base + (reserved + nfats * fatsz) * bps
@@ -506,7 +523,7 @@ def normalize_fat_dates(image, start, epoch):
         def directory(first):
             cluster = first
             while cluster < 0x0ffffff8:
-                assert 2 <= cluster < len(fat) // 4 and cluster not in seen
+                _oracle_require((2 <= cluster < len(fat) // 4 and cluster not in seen))
                 seen.add(cluster)
                 offset = data + (cluster - 2) * cluster_bytes
                 f.seek(offset)
@@ -623,7 +640,7 @@ def image(args):
     n = names(record["kernel_commit"], record["platform_commit"])
     disk = out / profile["image_name"].format(**n)
     with open(disk, "xb") as f:
-        assert stat.S_ISREG(os.fstat(f.fileno()).st_mode)
+        _oracle_require((stat.S_ISREG(os.fstat(f.fileno()).st_mode)))
         f.truncate(geometry["image_bytes"])
     prefix = identity["guid_prefix"]
     run(tool("sgdisk"), "--clear", f"--disk-guid={guid(prefix, record['kernel_commit'], record['platform_commit'], 1)}",
@@ -908,8 +925,6 @@ def main(argv=None):
                  "--authorized-keys", "--out"):
         o.add_argument(name, required=True)
     o.add_argument("--etc")
-    o.add_argument("--no-local-login", action="store_true",
-                   help="omit local-console enrollment for distributable preview media")
     o.add_argument("--release-id", default="dev")
     o.add_argument("--bound-boot-inputs")
     o.add_argument("--bound-boot-inputs-sha256")

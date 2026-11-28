@@ -7,8 +7,12 @@
 # QEMU forwards 127.0.0.1:HOST_PORT (default 2222) to the guest address
 # and port the image's /etc/network.conf and /etc/sshd.conf set (read
 # from the image by the host's own reader). The console (serial) goes to
-# OUT/console.log. `shutdown` from a session halts the machine and this
-# script exits 0; `reboot` resets it and the same image boots again.
+# OUT/console.log. `shutdown` from a session ends the machine and this
+# script exits 0: an `acpi-poweroff` ISO (the build-operator-image.sh
+# default) powers off through ACPI S5 ("the machine powered off (ACPI S5)",
+# QEMU status 0 with the kernel's S5 line in this launch's console), a
+# halt-only ISO halts through debug-exit ("the machine halted", status 3).
+# `reboot` resets it and the same image boots again.
 # Other QEMU exit statuses are reported and returned (7: the boot failed,
 # for instance sshd refused a malformed /etc file; see OUT/console.log).
 #
@@ -27,7 +31,7 @@
 # with this console as witness, an intact one stays, a launch that never
 # printed ABSD KERNEL BOOT is `launch_failed`). Ctrl-C ends the wrapper:
 # the script kills its QEMU and classifies the same way. Exit statuses:
-# 0 halted; 7 refused before QEMU (precheck, lock) or a boot that failed;
+# 0 halted or powered off; 7 refused before QEMU (precheck, lock) or a failed boot;
 # 6 an authorized launch that never booted (launch_failed, authorization
 # intact); 1 the launcher's own bookkeeping failed; otherwise QEMU's.
 set -eu
@@ -57,7 +61,7 @@ qemu=${ABSD_QEMU:-qemu-system-x86_64}
 test -f "$out/absd-operator.iso"
 test -f "$out/absd-operator.img"
 # Validate profile and, for SMP, the actual ISO before launch bookkeeping.
-python3 "$root/scripts/operator_cpus.py" check "$out/absd-operator.iso" $qemu || exit 7
+python3 -I "$root/scripts/operator_cpus.py" check "$out/absd-operator.iso" $qemu || exit 7
 mkdir -p "$out/recovery"
 # The recovery lock, held on descriptor 9 until this script exits.
 exec 9>>"$out/recovery/lock"
@@ -92,7 +96,8 @@ fi
 if [ "$local_only" = 1 ]; then
     printf '%s\n' "boot-operator: local-only UART console; no network device; console in $console"
 else
-    set -- $(python3 "$root/scripts/operator_image.py" endpoint "$out/absd-operator.img")
+    endpoint=$(python3 -I "$root/scripts/operator_image.py" endpoint "$out/absd-operator.img") || { printf '%s\n' "$endpoint" >&2; exit 7; }
+    set -- $endpoint
     guest=$1 guest_port=$2
     net=$(printf '%s\n' "$guest" | awk -F. '{print $1 "." $2 "." $3 ".0/24"}')
     printf '%s\n' "boot-operator: ssh -p $port operator@127.0.0.1 reaches $guest:$guest_port; console in $console"
@@ -114,6 +119,6 @@ set -- "$@" -device isa-debug-exit,iobase=0xf4,iosize=0x04
 # classification. QEMU never inherits descriptor 9; stdin is inherited only
 # for the explicitly requested UART console.
 exec python3 -I "$root/scripts/boot_operator_supervisor.py" "$out" "$console" "$id" "$console_stdio" \
-    python3 "$root/scripts/served_ram.py" -- python3 "$root/scripts/operator_cpus.py" launch $qemu \
+    python3 -I "$root/scripts/served_ram.py" -- python3 -I "$root/scripts/operator_cpus.py" launch $qemu \
     -cdrom "$out/absd-operator.iso" -drive file="$out/absd-operator.img",format=raw,if=ide,index=0 \
     "$@"

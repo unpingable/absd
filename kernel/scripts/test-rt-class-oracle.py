@@ -53,6 +53,37 @@ def truncate_final_teardown(text):
 
 
 controls['truncated history'] = truncate_final_teardown
+# The check each negative control must fail (scripts/check-rt-class.py message text), in both modes.
+EXPECTED = {
+    'wake reset': "f['consumed'] == r['consumed'] and f['remaining'] == r['budget'] - r['consumed']",
+    'budget overrun': "f['consumed'] == r['consumed'] + 1 <= r['budget']",
+    'exhaustion bypass': "f['to'] == expected",
+    'queued instance': "f['seq'] == r['seq'] + f['skipped'] + 1",
+    'wrong priority': "f['priority'] == r['priority']",
+    'missing miss': "f['total_missed'] == r['missed'] + f['missed']",
+    'missing teardown': 'not active',
+    'missing exhaustion': "r['exhausts'] and r['exhausts'][-1]['tick'] == f['tick']",
+    'missing case ledger': "owner[pid] == 12 and 'vector=6 ' in line",
+    'missing task records': "len(c['pids']) == expected",
+    'truncated history': 'not active',
+}
+assert set(EXPECTED) == set(controls)
+
+
+def rejected(name, expected, call):
+    """A negative control counts only when the oracle rejects it by its own check: an AssertionError naming
+    EXPECTED. Any other exception is the oracle crashing on the input, not rejecting it."""
+    try:
+        call()
+    except AssertionError as error:
+        if expected not in str(error):
+            raise AssertionError(f'negative control {name!r} rejected for another reason: {error}') from None
+        return
+    except Exception as error:
+        raise AssertionError(f'oracle crashed on negative control {name!r}: {type(error).__name__}: {error}') from None
+    raise AssertionError(f'oracle accepted negative control {name!r}')
+
+
 check(args[0], report=False, structural_only=structural_only)
 check(args[0], report=False, structural_only=True)
 with tempfile.TemporaryDirectory(prefix='absd-rtc-oracle-') as directory:
@@ -62,25 +93,16 @@ with tempfile.TemporaryDirectory(prefix='absd-rtc-oracle-') as directory:
         assert changed != source, name
         path.write_text(changed)
         for structural_only in (False, True):
-            try:
-                check(path, report=False, structural_only=structural_only)
-            except (AssertionError, IndexError, KeyError):
-                pass
-            else:
-                mode = 'structural' if structural_only else 'strict'
-                raise AssertionError(f'accepted {mode} negative control: {name}')
+            mode = 'structural' if structural_only else 'strict'
+            rejected(f'{name} ({mode})', EXPECTED[name],
+                     lambda: check(path, report=False, structural_only=structural_only))
 
     # Workload-progress minima are intentionally omitted in structural mode,
     # while strict mode continues to reject the same altered record.
     changed = re.sub(r'(RT PERIOD[^\n]* normal=)\d+', r'\g<1>0', source, count=1)
     assert changed != source, 'normal progress mutation'
     path.write_text(changed)
-    try:
-        check(path, report=False)
-    except (AssertionError, IndexError, KeyError):
-        pass
-    else:
-        raise AssertionError('strict mode accepted missing normal progress')
+    rejected('missing normal progress (strict)', "p['normal'] >= 8", lambda: check(path, report=False))
     check(path, report=False, structural_only=True)
 print(f'RT class oracle: strict and structural modes rejected {len(controls)} structural negatives; '
       'structural mode skipped the normal-progress negative')

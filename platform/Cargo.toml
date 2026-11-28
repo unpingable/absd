@@ -6,6 +6,10 @@ edition = "2024"
 [features]
 native-udp-probe = []
 native-dns-probe = ["dep:absd-broker"]
+# The native DNS client on the ABSD-written engine (#156); opt-in only.
+native-netstack-dns-probe = ["dep:absd-broker", "dep:absd-netstack"]
+# #156 N2: TCP services on the ABSD-written engine for the Linux-peer wire loop.
+native-netstack-tcp-probe = ["dep:absd-netstack"]
 native-tcp-probe = ["dep:absd-broker"]
 native-icmp-probe = ["dep:absd-broker"]
 native-ipv6-probe = ["dep:absd-broker"]
@@ -33,6 +37,10 @@ fs-sizing = []
 name = "fs_sizing"
 path = "src/bin/fs_sizing.rs"
 required-features = ["fs-sizing"]
+
+[[bin]]
+name = "maintenance-inspector"
+path = "src/bin/maintenance_inspector.rs"
 
 [[bin]]
 name = "net-status"
@@ -229,6 +237,16 @@ path = "src/bin/dns_service_probe.rs"
 required-features = ["native-dns-probe"]
 
 [[bin]]
+name = "netstack_dns_service_probe"
+path = "src/bin/netstack_dns_service_probe.rs"
+required-features = ["native-netstack-dns-probe"]
+
+[[bin]]
+name = "netstack_tcp_service_probe"
+path = "src/bin/netstack_tcp_service_probe.rs"
+required-features = ["native-netstack-tcp-probe"]
+
+[[bin]]
 name = "tcp_client"
 path = "src/bin/tcp_client.rs"
 required-features = ["native-tcp-probe"]
@@ -244,9 +262,11 @@ glob = { path = "vendor/shell-glob" }
 absd-broker = { path = "broker", optional = true }
 absd-runtime = { path = "runtime" }
 absd-net = { path = "net" }
+absd-netstack = { path = "netstack", optional = true }
 absd-fs = { path = "fs" }
 absd-fsd = { path = "fsd" }
 absd-release = { path = "release" }
+absd-utils = { path = "target/absd-utils-source" }
 # The features below are the ones these crates were built with while the
 # integration programs (integration/) shared this manifest and their
 # dependencies enabled them for the whole package. They are stated here so
@@ -261,13 +281,22 @@ sha2 = "0.10"
 # through the target cfg in .cargo/config.toml).
 getrandom-0-2 = { package = "getrandom", version = "0.2", features = ["rdrand"] }
 
+# smoltcp 0.14.0 (absd-net) with patches/smoltcp-0.14-absd-isn.patch: RFC 6528
+# initial sequence numbers. scripts/stage-smoltcp.sh (run by stage-utils.sh)
+# stages it inside this workspace, so Cargo hashes the path relatively.
+[patch.crates-io]
+smoltcp = { path = ".staged-smoltcp/smoltcp" }
+
 [workspace]
-members = ["runtime", "fs", "fsd", "sqlite", "broker", "net", "release"]
+# `sftp` is the SSH sftp worker (absd-sftp): it shares no code with the SSH
+# server, so it is built and tested here, without sunset (ssh/ is its own
+# workspace; scripts/build-ssh.sh packages both).
+members = ["runtime", "fs", "fsd", "sqlite", "broker", "net", "netstack", "release", "sftp"]
 # `integration` is the separate workspace of the programs that exercise other
 # projects' code on ABSD (README, "Profiles and inputs"), and
 # `durable`, whose AG image module needs AG's crates, belongs to it. Nothing
 # in this workspace depends on either.
-exclude = ["durable", "integration", "sh", "vendor/conch-parser", "vendor/shell-glob"]
+exclude = ["durable", "integration", "sh", "vendor/conch-parser", "vendor/shell-glob", "target/absd-utils-source"]
 
 [profile.dev]
 panic = "abort"

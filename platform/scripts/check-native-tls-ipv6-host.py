@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Type-check all four TLS binaries without linking target binaries or booting.
+"""Type-check all six TLS binaries without linking target binaries or booting.
 
 Usage: check-native-tls-ipv6-host.py --stage RING --cargo-home CARGO --work FRESH
 Uses the existing native ring/std recipe and Rust 1.95.0. The target is ABSD:
 Linux-target checking omits native-only dependencies, NicLink and KernelPipe.
 FRESH must be an admitted private scratch path outside the source worktree.
+The pinned utils input is staged first (scripts/stage-utils.sh; set ABSD_UTILS_SOURCE).
 It retains the command log, dummy inputs and result for the caller's custody;
 the caller owns retirement after readback. No private keys or real PKI needed.
 The dummy DER is intentionally invalid and the ELF is only an include buffer.
@@ -14,6 +15,7 @@ dependencies. This helper never executes the TLS binaries.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -23,7 +25,11 @@ import subprocess
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
-BINS = {"https_get", "tls_service_probe", "https_get_ipv6", "tls_ipv6_service_probe"}
+# The one pinned staged-std identity and the worktree ring lock (python3 -I keeps scripts/ off sys.path).
+_staged_std_spec = importlib.util.spec_from_file_location("staged_std", ROOT / "scripts/staged_std.py")
+staged_std = importlib.util.module_from_spec(_staged_std_spec)
+_staged_std_spec.loader.exec_module(staged_std)
+BINS = {"https_document", "https_fetch", "https_get", "tls_service_probe", "https_get_ipv6", "tls_ipv6_service_probe"}
 
 
 def identity(path):
@@ -47,15 +53,11 @@ def main():
     library = ROOT / ".staged-sysroot/lib/rustlib/src/rust/library"
     if not library.is_dir():
         parser.error("stage the established ABSD standard-library source first")
-    # Match the established builder's patched std identity, not an ambient SDK.
-    files = sorted((p for p in library.rglob("*") if p.is_file()),
-                   key=lambda p: p.relative_to(library).as_posix().encode())
-    if any(p.is_symlink() for p in library.rglob("*")):
-        parser.error("staged std contains a symlink")
-    lines = "".join(f"{identity(p)['sha256']}  library/{p.relative_to(library).as_posix()}\n" for p in files)
-    std_sha = hashlib.sha256(lines.encode()).hexdigest()
-    if std_sha != "c35493ccdf6cb87a81767902413ad4487caa1bff401d5ccecb1cce9e7a18760c" or len(files) != 2251 or sum(p.stat().st_size for p in files) != 45920288:
-        parser.error("staged std differs from the existing native TLS recipe")
+    # Match the builders' pinned patched std identity (scripts/staged_std.py), not an ambient SDK.
+    try:
+        std_sha = staged_std.require_pinned(library)["sha256"]
+    except staged_std.Mismatch as error:
+        parser.error(str(error))
     toolchain = args.toolchain.resolve()
     cc, ar = shutil.which("clang-18"), shutil.which("llvm-ar-18")
     if not cc or not ar or not (toolchain / "bin/rustc").is_file():
@@ -63,6 +65,7 @@ def main():
     include = Path(subprocess.check_output([cc, "-print-resource-dir"], text=True).strip()) / "include"
     if not include.is_absolute() or not include.is_dir():
         parser.error("Clang builtin headers unavailable")
+    ring_lock = staged_std.hold_ring_lock(ROOT)  # held until exit: staging replaces tls/tree/ring
     work.mkdir(parents=True)
     dummy_der, dummy_elf = work / "dummy-root.der", work / "dummy-child.elf"
     dummy_der.write_bytes(bytes([0x30, 0]))
@@ -95,10 +98,14 @@ def main():
                "--target", "x86_64-unknown-absd", "--message-format=json"]
     lock = identity(ROOT / "tls/Cargo.lock")
     log = work / "check.log"
+    utils_command = ["sh", str(ROOT / "scripts/stage-utils.sh")]
     with log.open("xb") as output:
         stage_command = ["python3", str(ROOT / "scripts/stage-native-tls-fixture.py"),
                          "--stage", str(stage), "--cargo-home", str(cargo)]
-        stage_result = subprocess.run(stage_command, cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT)
+        # runtime includes absd-utils sources (runtime/src/authority_trace.rs): stage the pinned input first.
+        utils_result = subprocess.run(utils_command, cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT)
+        stage_result = (subprocess.run(stage_command, cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT)
+                        if utils_result.returncode == 0 else utils_result)
         checked = subprocess.run(command, cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT) if stage_result.returncode == 0 else None
     records = []
     for line in log.read_text().splitlines():
@@ -111,7 +118,7 @@ def main():
     code = checked.returncode if checked is not None else stage_result.returncode
     passed = code == 0 and checked_names == BINS and any(x.get("reason") == "build-finished" and x.get("success") is True for x in records)
     result = {"schema_version": 1, "disposition": "PASS" if passed else "FAIL", "scope": "ABSD-target cargo check only; no target-binary link, guest, kernel build or runtime evidence; host build scripts may compile, link and execute",
-              "stage_command": stage_command, "command": command, "exit": code, "removed_environment": removed,
+              "utils_command": utils_command, "stage_command": stage_command, "command": command, "exit": code, "removed_environment": removed,
               "explicit_environment": {k: env[k] for k in ["CARGO_HOME", "CARGO_TARGET_DIR", "RUSTC", "ABSD_REAL_RUSTC", "ABSD_STAGED_SYSROOT", "RUSTC_BOOTSTRAP", "RUST_TARGET_PATH", "ABSD_TLS_ROOT_DER", "ABSD_TLS_CLIENT_ELF", "ABSD_TLS_IPV6_CLIENT_ELF", "ABSD_TLS_CASE", "ABSD_TLS_IPV6_CASE", "ABSD_TLS_UNIX_SECONDS", "CC_x86_64_unknown_absd", "AR_x86_64_unknown_absd", "CRATE_CC_NO_DEFAULTS", "CFLAGS_x86_64_unknown_absd"]},
               "expected_bins": sorted(BINS), "checked_bins": sorted(checked_names), "compiler_artifacts": artifacts,
               "log": identity(log), "dummy_der": identity(dummy_der), "dummy_elf": identity(dummy_elf),

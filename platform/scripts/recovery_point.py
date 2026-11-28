@@ -17,6 +17,7 @@ from typing import NamedTuple
 import absd_fs
 import absd_image
 import release_record as rr
+import config_generation
 import storage_fence_state as guard
 
 SCHEMA = "absd-recovery-point/1"
@@ -250,8 +251,11 @@ def validate(backup, expected_pin, expected_release, *, image_name, image_bytes,
                 or fs["seq"] != disk["commit_sequence"] or len(tree) != disk["files"]
                 or files_digest(tree) != disk.get("files_digest")):
             refuse("state_mismatch", "filesystem state differs from the pinned inventory")
-        if tree.get(rr.SELECTED) != rr.selected_bytes(selected):
-            refuse("release_mismatch", "filesystem selection differs from the recovery point")
+        try:
+            config_generation.requires_reader(tree)
+            selected_id=rr.parse_selected(tree.get(rr.SELECTED))
+        except (rr.Malformed,config_generation.Refused):refuse("release_mismatch","invalid selected reader fence")
+        if selected_id!=selected:refuse("release_mismatch", "filesystem selection differs from the recovery point")
         require_release(tree, selected)
         require_clean(tree)
         iso = _member(root_fd, ("releases", selected, iso_name), MAX_ISO,

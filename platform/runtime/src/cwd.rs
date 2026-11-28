@@ -22,9 +22,17 @@ pub fn get() -> &'static [u8] {
     slot().as_deref().unwrap_or(b"/")
 }
 
-/// Replaces the working directory. The caller has resolved and checked it.
-pub(crate) fn set(directory: Vec<u8>) {
+/// Replaces the working directory with `directory` when
+/// `absd_broker::valid_cwd` accepts it (absolute, normal form, at most
+/// `MAX_CWD`), and says whether it did; otherwise nothing changes. This is
+/// the only writer of the slot (private to this module, as `slot` is), so
+/// the working directory is always `"/"` or a valid one.
+pub(crate) fn set(directory: Vec<u8>) -> bool {
+    if !absd_broker::valid_cwd(&directory) {
+        return false;
+    }
     *slot() = Some(directory);
+    true
 }
 
 /// `path` as an absolute path: unchanged when already absolute (the
@@ -72,6 +80,8 @@ fn lexical(base: &[u8], path: &[u8]) -> Vec<u8> {
 
 /// `std::env::current_dir`: copies the working directory into `out` and
 /// returns its length, or `-22` when `capacity` is too small.
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_getcwd(out: *mut u8, capacity: usize) -> isize {
     let cwd = get();
@@ -86,6 +96,8 @@ pub unsafe extern "C" fn __absd_std_getcwd(out: *mut u8, capacity: usize) -> isi
 /// directory on the mounted filesystem (only `/` without one), and makes it
 /// the working directory. The result names the directory the filesystem
 /// holds under that path, so `set_current_dir("..")` works as on Unix.
+// C ABI entry point called from C and the std shim; pointer validity is the caller's contract.
+#[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __absd_std_chdir(path: *const u8, length: usize) -> i64 {
     let path = if length == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(path, length) } };
@@ -106,9 +118,8 @@ pub unsafe extern "C" fn __absd_std_chdir(path: *const u8, length: usize) -> i64
     if result != 0 {
         return result;
     }
-    if !absd_broker::valid_cwd(&resolved) {
+    if !set(resolved) {
         return -22;
     }
-    set(resolved);
     0
 }

@@ -117,7 +117,7 @@ step_source() {
         patch -s -p1 -d "$src" --no-backup-if-mismatch < "$p" || die "patch $p does not apply"
     done
     # The pass registry of the -O0-only image (alternatives step).
-    python3 "$root/scripts/llvm-o0-registry.py" "$src/llvm/lib/Passes/PassRegistry.def" \
+    python3 -I "$root/scripts/llvm-o0-registry.py" "$src/llvm/lib/Passes/PassRegistry.def" \
         "$src/llvm/lib/Passes/PassRegistryO0.def"
     ls "$root"/cxx/patches/llvm/*.patch 2>/dev/null | xargs -r -n1 basename > "$src/ABSD-PATCHES"
     echo "LLVM SOURCE OK $src patches=$(wc -l < "$src/ABSD-PATCHES")"
@@ -250,10 +250,11 @@ step_support() {
     # the port is complete (cxx/README.md lists what each one became).
     defs=$(mktemp); trap 'rm -f "$defs"' EXIT
     llvm-nm-18 --defined-only "$kit"/lib/*.a "$out"/cxx/lib/*.a "$out/posix/lib/libabsd-posix.a" \
-        "$kitb/lib/libLLVMSupport.a" "$kitb/lib/libLLVMDemangle.a" 2>/dev/null |
-        awk 'NF == 3 { print $3 }' | sort -u > "$defs"
-    llvm-nm-18 -A -u "$kitb/lib/libLLVMSupport.a" 2>/dev/null | awk '{ print $NF }' | sort -u |
-        comm -23 - "$defs" > "$kitb/support-audit.txt"
+        "$kitb/lib/libLLVMSupport.a" "$kitb/lib/libLLVMDemangle.a" > "$kitb/support-defs.raw" || { cat "$kitb/support-defs.raw" >&2; exit 1; }
+    awk 'NF == 3 { print $3 }' "$kitb/support-defs.raw" | sort -u > "$defs"
+    llvm-nm-18 -A -u "$kitb/lib/libLLVMSupport.a" > "$kitb/support-undefined.raw" || { cat "$kitb/support-undefined.raw" >&2; exit 1; }
+    awk '{ print $NF }' "$kitb/support-undefined.raw" | sort -u > "$kitb/support-undefined.txt"
+    comm -23 "$kitb/support-undefined.txt" "$defs" > "$kitb/support-audit.txt"
     [ ! -s "$kitb/support-audit.txt" ] || { cat "$kitb/support-audit.txt"; die "LLVMSupport needs symbols the kit does not provide"; }
     echo "LLVM SUPPORT OK undefined-beyond-kit=0"
 }
@@ -275,8 +276,8 @@ gate_one() {   # image
     [ -f "$img" ] || { echo "GATE $img absent" | tee "$g"; return 0; }
     llvm-strip-18 -o "$img.stripped" "$img"
     {
-        python3 "$root/scripts/check-c-elf.py" "$img" --map "$img.map" || true
-        python3 "$root/scripts/check-c-elf.py" "$img.stripped" || true
+        python3 -I "$root/scripts/check-c-elf.py" "$img" --map "$img.map" || true
+        python3 -I "$root/scripts/check-c-elf.py" "$img.stripped" || true
         printf 'bytes %s stripped %s spawn-cap %s\n' "$(stat -c %s "$img")" "$(stat -c %s "$img.stripped")" $((32 << 20))
         printf 'sha256 %s stripped-sha256 %s\n' "$(sha256sum "$img" | cut -d' ' -f1)" "$(sha256sum "$img.stripped" | cut -d' ' -f1)"
         llvm-readelf-18 -lW "$img.stripped" | grep -E '^ +(LOAD|TLS|DYNAMIC|INTERP|GNU)'
@@ -393,7 +394,7 @@ measure_twin() {
                     "$(sed -n 's/^.*Elapsed (wall clock) time (h:mm:ss or m:ss): //p' "$m/time.$f.$i.txt")"
             done
             ( cd "$m" && strace -f -o "$m/strace.$f.txt" -e trace=brk,mmap,munmap,mremap,openat,close "$tc" $flags -O0 -c "$f.c" -o "$f.o" )
-            printf 'cc1 %s %s object_bytes=%s sha256=%s\n' "$f" "$(python3 "$root/scripts/llvm-heap-peak.py" "$m/strace.$f.txt")" \
+            printf 'cc1 %s %s object_bytes=%s sha256=%s\n' "$f" "$(python3 -I "$root/scripts/llvm-heap-peak.py" "$m/strace.$f.txt")" \
                 "$(stat -c %s "$m/$f.o")" "$(sha256sum "$m/$f.o" | cut -d' ' -f1)"
         done
         builtins=$(clang-18 -print-resource-dir)/lib/linux/libclang_rt.builtins-x86_64.a
@@ -405,14 +406,14 @@ measure_twin() {
                 "$(sed -n 's/^.*Elapsed (wall clock) time (h:mm:ss or m:ss): //p' "$m/time.link.$i.txt")"
         done
         ( cd "$m" && strace -f -o "$m/strace.link.txt" -e trace=brk,mmap,munmap,mremap,openat,close "$twin/bin/ld.lld" $link -Map=hello.elf.map -o hello.elf )
-        printf 'lld hello %s\n' "$(python3 "$root/scripts/llvm-heap-peak.py" "$m/strace.link.txt")"
-        python3 "$root/scripts/check-c-elf.py" "$m/hello.elf" --map "$m/hello.elf.map" || true
+        printf 'lld hello %s\n' "$(python3 -I "$root/scripts/llvm-heap-peak.py" "$m/strace.link.txt")"
+        python3 -I "$root/scripts/check-c-elf.py" "$m/hello.elf" --map "$m/hello.elf.map" || true
         # The -O0-only image compiles to the same object, and refuses -O2.
         for f in hello c500; do
             ( cd "$m" && "$twin/bin/clang-o0" $flags -O0 -c "$f.c" -o "$f.o0.o" )
             if cmp -s "$m/$f.o" "$m/$f.o0.o"; then same=identical; else same=DIFFERENT; fi
             ( cd "$m" && strace -f -o "$m/strace.$f.o0.txt" -e trace=brk,mmap,munmap,mremap,openat,close "$twin/bin/clang-o0" $flags -O0 -c "$f.c" -o "$f.o0.o" )
-            printf 'clang-o0 %s object %s %s\n' "$f" "$same" "$(python3 "$root/scripts/llvm-heap-peak.py" "$m/strace.$f.o0.txt")"
+            printf 'clang-o0 %s object %s %s\n' "$f" "$same" "$(python3 -I "$root/scripts/llvm-heap-peak.py" "$m/strace.$f.o0.txt")"
         done
         if ( cd "$m" && "$twin/bin/clang-o0" $flags -O2 -c hello.c -o hello.o2.o ) 2> "$m/o0-refuses-O2.txt"; then
             echo "clang-o0 -O2 ACCEPTED (unexpected)"
@@ -423,7 +424,7 @@ measure_twin() {
         # the driver would use, llc writes the object, lld links it.
         for f in hello c500; do
             "$tc" $flags -O0 -c "$m/$f.c" -o "$m/$f.split.o" -emit-llvm -### 2>&1 |
-                python3 -c 'import shlex,sys
+                python3 -I -c 'import shlex,sys
 for l in sys.stdin:
     a = shlex.split(l)
     if len(a) > 2 and a[1] == "-cc1":
@@ -434,11 +435,11 @@ for l in sys.stdin:
                 "$twin/bin/llc" -O0 -filetype=obj -mtriple=x86_64-unknown-none-elf -code-model=large \
                 -relocation-model=static -mcpu=x86-64 -mattr=-avx -function-sections -data-sections \
                 "$f.bc" -o "$f.split.o" )
-            printf 'split %s cc1-fe %s bitcode_bytes=%s\n' "$f" "$(python3 "$root/scripts/llvm-heap-peak.py" "$m/strace.$f.fe.txt")" "$(stat -c %s "$m/$f.bc")"
-            printf 'split %s llc %s object_bytes=%s\n' "$f" "$(python3 "$root/scripts/llvm-heap-peak.py" "$m/strace.$f.llc.txt")" "$(stat -c %s "$m/$f.split.o")"
+            printf 'split %s cc1-fe %s bitcode_bytes=%s\n' "$f" "$(python3 -I "$root/scripts/llvm-heap-peak.py" "$m/strace.$f.fe.txt")" "$(stat -c %s "$m/$f.bc")"
+            printf 'split %s llc %s object_bytes=%s\n' "$f" "$(python3 -I "$root/scripts/llvm-heap-peak.py" "$m/strace.$f.llc.txt")" "$(stat -c %s "$m/$f.split.o")"
         done
         ( cd "$m" && "$twin/bin/ld.lld" $(printf '%s' "$link" | sed 's| hello.o | hello.split.o |') -Map=hello.split.elf.map -o hello.split.elf )
-        python3 "$root/scripts/check-c-elf.py" "$m/hello.split.elf" --map "$m/hello.split.elf.map" || true
+        python3 -I "$root/scripts/check-c-elf.py" "$m/hello.split.elf" --map "$m/hello.split.elf.map" || true
     } > "$twin/MEASURE" 2>&1
     cat "$twin/MEASURE"
 }

@@ -1,0 +1,4 @@
+status 2
+--- stdout
+--- stderr
+/bin/expr: error: expected integer, got a

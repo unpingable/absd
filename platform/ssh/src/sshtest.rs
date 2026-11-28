@@ -10,6 +10,8 @@
 //!   fault         executes an invalid instruction
 //!   exit N        exits with status N
 //!   ticks         the kernel's tick count since boot (ABSD)
+//!   tmpdir        check inherited TMPDIR and atomic scratch-file creation
+//!   tmpdir-refused check that a hidden/unmounted TMPDIR remains NotFound
 //!   stop          tries to stop the machine without the right (ABSD): the
 //!                 runtime's `stop`, the retired `stop` syscall, and
 //!                 `machine_stop` through every small handle value; prints
@@ -35,6 +37,25 @@ fn main() {
     let number = |i: usize| args.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
     let mut out = std::io::stdout();
     match args.first().map(String::as_str) {
+        Some("tmpdir" | "tmpdir-refused") => {
+            let path = std::env::temp_dir();
+            assert_eq!(Some(path.clone().into_os_string()), std::env::var_os("TMPDIR"));
+            let file = path.join(format!("std-tmpdir-{}", std::process::id()));
+            let opened = std::fs::OpenOptions::new().write(true).create_new(true).open(&file);
+            if args[0] == "tmpdir-refused" {
+                // The matrix overrides TMPDIR to /ssh, outside the session mounts.
+                // FSD hides unmounted paths; this is not a read-only mount refusal.
+                assert_eq!(opened.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+                println!("TMPDIR REFUSED OK");
+            } else {
+                assert!(path.as_os_str().as_encoded_bytes().starts_with(b"/tmp/session-"));
+                drop(opened.unwrap());
+                assert_eq!(std::fs::OpenOptions::new().write(true).create_new(true).open(&file).unwrap_err().kind(),
+                           std::io::ErrorKind::AlreadyExists);
+                std::fs::remove_file(file).unwrap();
+                println!("TMPDIR OK");
+            }
+        }
         Some("stderr") => {
             out.write_all(b"out\n").unwrap();
             out.flush().unwrap();

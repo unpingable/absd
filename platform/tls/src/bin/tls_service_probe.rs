@@ -415,6 +415,9 @@ impl<L: absd_net::Link> absd_net::Link for PreparationLink<L> {
     fn mac(&self) -> [u8; 6] {
         self.inner.mac()
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        self.inner.fill_entropy(bytes)
+    }
     fn send(&mut self, frame: &[u8]) -> Result<(), i64> {
         if let Some(r) = &self.readiness {
             r.check(&self.inner)?;

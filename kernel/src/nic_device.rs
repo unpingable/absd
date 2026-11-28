@@ -183,6 +183,19 @@ pub fn take_frame(deliver: impl FnOnce(&[u8]) -> bool) -> Result<Option<usize>, 
     crate::contain::poll();
     result
 }
+/// `take_frame` for the scheduler pass (`wake_nic_receivers`). Only the
+/// legacy e1000 throttles its register reads there; the other backends
+/// poll as they do for a caller.
+pub fn poll_frame(deliver: impl FnOnce(&[u8]) -> bool) -> Result<Option<usize>, ()> {
+    crate::contain::poll();
+    let result = match backend() {
+        Backend::I219 => i219_device::take_frame(deliver).map_err(|_| ()),
+        Backend::Rtl8125 => rtl8125_device::nic_take_frame(deliver).map_err(|_| ()),
+        Backend::Legacy => e1000::poll_frame(deliver).map_err(|_| ()),
+    };
+    crate::contain::poll();
+    result
+}
 pub fn link_up() -> bool {
     crate::contain::poll();
     let up = match backend() {
@@ -215,6 +228,7 @@ pub fn disabled() -> bool {
         Backend::Legacy => e1000::disabled(),
     }
 }
+#[cfg(feature = "fault-qualification")]
 pub fn inject_rx_head_fault() -> Option<u32> {
     // This fixture is specific to QEMU e1000. Never write a native ring head.
     match backend() {
@@ -227,6 +241,7 @@ pub fn inject_rx_head_fault() -> Option<u32> {
 /// it is specific to QEMU e1000: refused under `net-i219` and
 /// `net-rtl8125`, where it would be inert, so a native boot never reports
 /// it armed.
+#[cfg(feature = "fault-qualification")]
 pub fn arm_tx_hold(mode: e1000::TxHold) -> bool {
     match backend() {
         Backend::Legacy => {

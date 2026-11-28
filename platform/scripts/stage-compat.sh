@@ -36,7 +36,7 @@ grep -v '^#' "$root/compat/programs.tsv" | while IFS="$(printf '\t')" read -r cr
         "[target.'cfg(target_os = \"absd\")'.dependencies.absd-runtime]" \
         "path = \"$root/runtime\"" >> "$dir/Cargo.toml"
     cp "$root/pins/compat/$crate-$version.Cargo.lock" "$dir/Cargo.lock"
-    python3 - "$stage/linux/$crate-$version/Cargo.lock" "$dir/Cargo.lock" <<'PY'
+    python3 -I - "$stage/linux/$crate-$version/Cargo.lock" "$dir/Cargo.lock" <<'PY'
 import os, sys, tomllib
 upstream, pinned = sys.argv[1], sys.argv[2]
 if not os.path.exists(upstream):

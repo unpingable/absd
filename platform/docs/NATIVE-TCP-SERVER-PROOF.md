@@ -54,7 +54,7 @@ zero, QEMU exited 3, sockets were zero and terminal workload accounting
 was zero. All three source snapshots are clean and identical before/after.
 
 Collector `f0ea5a0e-1d40-4f7c-a9af-728193b57902` retains the exact archive
-under `archived-occurrence`:
+in the qualification evidence. Its size and digest are
 31,174,253 bytes, SHA-256
 `32145d8fdd9b65a3e0a90896bd5e56faa90dc706219ea7fcd284a44edb5295cf`.
 Root independently verified all 82 regular members, 81 index rows, modes,
@@ -166,7 +166,7 @@ Collector `6187ba81-8320-44c3-92b9-9f8a15285d68` retains
 Root verified all 97 member sizes, modes, hashes and the exact set; its
 `c3a3c538-4ba3-4b81-9cc6-e0b7a51eb703/SUCCESSOR-CUSTODY-READBACK.json`
 has SHA-256 `51ab2e599e6acfd26569d6545e32807d0bcfc5109f9c660fdce459b63901b017`
-under `archived-occurrence`.
+in the qualification evidence.
 
 Exact retained build and capture identities are:
 
@@ -281,7 +281,7 @@ the oracle's 30 artifact methods and two unchanged cleanup methods, then
 both ordinary net host suites in fresh targets, retaining actual JSON
 compiler output, executed harness ELF identity, method names and full raw
 summaries. All nine `tests::server_telemetry_cases::*` methods must execute
-and pass in both variants; report actual full counts. No test runs on build_host.
+and pass in both variants; report actual full counts.
 
 ```sh
 # From the exact oracle successor checkout:
@@ -378,7 +378,7 @@ sizes/hashes/modes and the raw correspondence. Exact retained identities are:
 | Full PCAP | 8500 | `c56076ff2464bee89b0cc919b354ef110467661130e59c214a08003f9927327d` |
 | Raw serial | 2871 | `7f1f4ed41be75a7a67fd7d273a22c38afd504433ceacd2f8e0467150eb8dfd88` |
 
-The shared registry is `archived-occurrence`.
+The archived qualification records preserve the evidence for this occurrence.
 Its immutable pointers retain the complete build, source, socket, packet and
 resource records:
 
@@ -411,7 +411,7 @@ mechanism, general proof or live-generation transfer claim.
 
 ## Historical 2026-10-18 source freeze (runtime UNRUN at that time)
 
-Coordination issue 29
+Coordination issue 29 (absd-coord)
 already records the missing sustained wrong-source interval. The new oracle
 source is a separate commit on `lane/native-tcp-server-refusal-codex-20261018`;
 its exact identity and source-only checks belong to registry
@@ -492,7 +492,7 @@ On the fresh isolated disposable Linux VM, with absolute paths bound to the
 new occurrence, the minimal command sequence is:
 
 ```sh
-# Run from the oracle checkout; these 25 authored controls are not run on build_host.
+# Run these 25 controls from the oracle checkout on the admitted test host.
 python3 -B scripts/native-tcp-server-matrix-test.py -v
 python3 -B scripts/native-tcp-server-cleanup-test.py -v
 

@@ -1,0 +1,895 @@
+// Host boundary fixture: real staged syscall, scheduler ownership, ELF parser,
+// admission geometry and page-scatter logic. The physical VM, table and ordinary
+// constructor/publication boundaries below replace hardware, not staging logic.
+#![allow(dead_code)]
+extern crate self as absd_kernel;
+#[path = "@ELF@"]
+mod elf;
+#[path = "@GEOMETRY@"]
+mod frame_geometry;
+#[path = "@LAYOUT@"]
+mod layout;
+#[path = "@STATE@"]
+mod staged_spawn;
+#[path = "@SYSCALL@"]
+mod syscall;
+mod arch {
+    pub const ELF_MACHINE: u16 = 62;
+}
+mod user_memory {
+    pub fn check_user_range(_: &super::AddressSpace, _: u64, _: usize, _: bool) -> Result<(), ()> {
+        panic!("issuer-only range validation belongs to real-table escrow fixture")
+    }
+}
+mod init_entry {
+    #[derive(PartialEq, Debug)]
+    pub enum RootGrants {
+        Withheld,
+    }
+}
+use elf::ImageSource;
+use std::collections::BTreeMap;
+use syscall::*;
+use layout::USER_STACK_TOP;
+// Admission itself is exercised by production ProcessTable host tests.
+// This VM constructor substitution only routes the validated request.
+#[derive(Clone, Copy)]
+enum SpawnBinding { Inherit, ParentBoundV1 }
+impl SpawnBinding {
+    fn from_flags(flags: u64) -> Result<Self, i64> {
+        if flags & !(SPAWN_CONSOLE | SPAWN_NO_SPAWN | SPAWN_PARENT_BOUND_V1) != 0 {
+            return Err(ERROR_INVALID);
+        }
+        Ok(if flags & SPAWN_PARENT_BOUND_V1 != 0 { Self::ParentBoundV1 } else { Self::Inherit })
+    }
+}
+const MAX_PROCESSES: usize = 8;
+const IMAGE_PROGRAM: usize = 999;
+#[derive(Clone, Copy, Default)]
+struct AddressSpace(usize);
+#[derive(Default)]
+struct Handles {
+    full: bool,
+}
+// Legacy VM substitution refuses if a new attachment path is accidentally
+// exercised here. New dispatch/HandleTable behavior has separate real-code controls.
+mod handle { pub type ReservedPipePair = usize; }
+// These paths are outside the legacy VM substitution. Actual account/identity
+// checks execute against ProcessTable and EscrowTable in fsd_enrollment tests.
+mod fsd_escrow {
+    pub type AccountRef = ();
+    pub struct ConstructionReservation;
+    #[derive(Clone, Copy)]
+    pub struct TargetIdentity { pub account: (), pub process: u64, pub token: u64 }
+    impl ConstructionReservation {
+        pub fn target(&self) -> TargetIdentity { panic!("account context outside legacy fixture") }
+    }
+}
+mod fsd_enrollment {
+    pub fn validate_constructed_target(_: &super::Table, _: usize, _: super::fsd_escrow::TargetIdentity) -> Result<(), ()> {
+        panic!("real target validation outside legacy fixture")
+    }
+    pub fn construction_binding(flags: u64) -> Result<(super::SpawnBinding, Option<()>), i64> {
+        super::SpawnBinding::from_flags(flags).map(|binding| (binding, None))
+    }
+}
+
+unsafe fn pipes() -> &'static () { panic!("physical pipe table outside legacy fixture") }
+fn now()->u64{0}
+mod authority_trace {
+    #[derive(Clone, Copy)] pub struct Incarnations { pub subject: u64, pub related: u64 }
+}
+mod staged_attachment {
+    pub fn record_staged_delegation(_: u64, _: u64, _: u64, _: crate::authority_trace::Incarnations, _: &super::Transfer, _: u64, _: [u8; 16], _: u64) -> bool { false }
+    pub fn ordinary_transfers_allowed(_: &(), _: (), _: &[super::Transfer]) -> bool {
+        panic!("physical account checks outside legacy fixture")
+    }
+    pub enum AttachError { Invalid, Handles, Write }
+    pub fn attach_without_fsd(_: &mut super::Handles, _: u64, _: &[super::Transfer],
+        _: impl FnOnce(&[u64])->Result<(),()>, _: impl FnMut((),u8)) -> Result<u64,AttachError> {
+        panic!("NoFs attachment outside legacy VM substitution scope")
+    }
+
+    pub fn attach(_: &mut super::Handles, _: u64, _: &[super::Transfer],
+        _: impl FnOnce(&[u64])->Result<(),()>, _: impl FnMut((),u8)) -> Result<u64,AttachError> {
+        panic!("new attachment not in legacy VM substitution scope")
+    }
+}
+#[derive(Default)] struct Context;
+impl Context {
+    fn argument(&self, _: usize)->u64 { panic!("new construction outside legacy fixture scope") }
+    fn set_argument(&mut self, _:usize, _:u64) { panic!("new construction outside legacy fixture scope") }
+    fn set_stack(&mut self, _:u64) { panic!("new construction outside legacy fixture scope") }
+}
+#[derive(Default)] struct Task { context: Context }
+unsafe fn copy_to_user(_: &AddressSpace, _:u64, _: &[u8])->Result<(),()> {
+    panic!("new vector write outside legacy fixture scope")
+}
+unsafe fn retain_object(_:(), _:u8) { panic!("new retain outside legacy fixture scope") }
+impl Handles {
+    fn mark_traced(&mut self, _: u64) { panic!("traced attachment outside legacy fixture scope") }
+    fn reserve_fsd_pair(&mut self)->Result<usize,()> { panic!("new pair outside legacy fixture scope") }
+    fn owns_fsd_pair(&self,_:usize)->bool { panic!("new pair outside legacy fixture scope") }
+    fn reserved_count(&self)->usize { panic!("receiver count outside legacy fixture scope") }
+    fn has_free_slot(&self) -> bool {
+        !self.full
+    }
+}
+struct Process {
+    pid: u64,
+    incarnation: u64,
+    parent: u64,
+    address_space: AddressSpace,
+    may_spawn: bool,
+    handles: Handles,
+    memory: Vec<u8>,
+    retained: usize,
+    published: bool,
+    task: Task,
+    display_label: DisplayLabel,
+    crash_record: bool,
+}
+impl Process {
+    fn empty() -> Self {
+        Self {
+            pid: 0,
+            incarnation: 0,
+            parent: 0,
+            address_space: AddressSpace(0),
+            may_spawn: true,
+            handles: Handles::default(),
+            memory: Vec::new(),
+            retained: 0,
+            published: false,
+            task: Task::default(),
+            display_label: DisplayLabel::NONE,
+            crash_record: false,
+        }
+    }
+}
+struct Table {
+    entries: [Process; MAX_PROCESSES],
+}
+impl Table {
+    fn can_publish(&self, pid: u64) -> bool {
+        self.slot_of(pid).is_some_and(|i| !self.entries[i].published)
+    }
+    fn slot_of(&self, pid: u64) -> Option<usize> {
+        self.entries.iter().position(|p| p.pid == pid)
+    }
+}
+#[derive(Default)]
+struct Stats {
+    pointer_refusals: usize,
+    aborts: usize,
+    publications: usize,
+    executable_syncs: usize,
+    copies: usize,
+}
+struct Host {
+    table: Table,
+    stats: Stats,
+    ranges: BTreeMap<usize, Vec<(u64, usize)>>,
+    next: u64,
+    fail_construct: bool,
+    fail_copy: bool,
+    legacy_allowed: bool,
+}
+static mut HOST: Option<Host> = None;
+unsafe fn host() -> &'static mut Host {
+    unsafe { (&mut *core::ptr::addr_of_mut!(HOST)).as_mut().unwrap() }
+}
+unsafe fn table() -> &'static mut Table {
+    unsafe { &mut host().table }
+}
+unsafe fn stats() -> &'static mut Stats {
+    unsafe { &mut host().stats }
+}
+unsafe fn check_user_range(
+    space: &AddressSpace,
+    address: u64,
+    bytes: usize,
+    _write: bool,
+) -> Result<(), ()> {
+    let end = address.checked_add(bytes as u64).ok_or(())?;
+    if unsafe { host() }
+        .ranges
+        .get(&space.0)
+        .is_some_and(|ranges| {
+            ranges
+                .iter()
+                .any(|(a, n)| address >= *a && end <= *a + *n as u64)
+        })
+    {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+unsafe fn copy_from_user(space: &AddressSpace, address: u64, out: &mut [u8]) -> Result<(), ()> {
+    unsafe { check_user_range(space, address, out.len(), false) }?;
+    out.copy_from_slice(unsafe { std::slice::from_raw_parts(address as *const u8, out.len()) });
+    Ok(())
+}
+fn register<T>(current: usize, slice: &[T]) {
+    unsafe { host() }
+        .ranges
+        .entry(current + 1)
+        .or_default()
+        .push((slice.as_ptr() as u64, std::mem::size_of_val(slice)));
+}
+#[derive(Clone, Copy)]
+struct Transfer {
+    rights: u64,
+}
+impl Transfer {
+    const EMPTY: Self = Self { rights: 0 };
+}
+#[derive(Clone, Copy)]
+struct UserImage {
+    space: AddressSpace,
+    address: u64,
+    length: usize,
+}
+impl ImageSource for UserImage {
+    fn len(&self) -> usize {
+        self.length
+    }
+    fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), elf::ElfError> {
+        if offset
+            .checked_add(out.len())
+            .is_none_or(|end| end > self.length)
+        {
+            return Err(elf::ElfError::Unreadable);
+        }
+        unsafe { copy_from_user(&self.space, self.address + offset as u64, out) }
+            .map_err(|_| elf::ElfError::Unreadable)
+    }
+}
+#[derive(Debug)]
+enum SpawnError {
+    BadImage,
+    NoMemory,
+    NoSlot,
+}
+impl SpawnError {
+    fn code(&self) -> i64 {
+        match self {
+            Self::BadImage => ERROR_NOT_EXECUTABLE,
+            Self::NoMemory => ERROR_NO_MEMORY,
+            Self::NoSlot => ERROR_AGAIN,
+        }
+    }
+}
+unsafe fn discard_unpublished(pid: u64) {
+    if unsafe { table() }.slot_of(pid).is_some() { unsafe { abort_spawn(pid) }; }
+}
+unsafe fn abort_spawn(pid: u64) {
+    let h = unsafe { host() };
+    let i = h.table.slot_of(pid).expect("abort live unpublished child");
+    assert!(!h.table.entries[i].published, "half-spawn was published");
+    h.table.entries[i] = Process::empty();
+    if pid + 1 == h.next {
+        h.next = pid;
+    }
+    h.stats.aborts += 1;
+}
+#[allow(clippy::too_many_arguments)]
+unsafe fn spawn_from<S: ImageSource + ?Sized>(
+    _program: usize,
+    source: &S,
+    parent: u64,
+    transfers: &[Transfer],
+    _arg: u64,
+    vector: bool,
+    root: init_entry::RootGrants,
+    _binding: SpawnBinding,
+) -> Result<u64, SpawnError> {
+    assert_eq!(root, init_entry::RootGrants::Withheld);
+    assert!(vector);
+    let image = elf::parse_source(source).map_err(|_| SpawnError::BadImage)?;
+    let h = unsafe { host() };
+    if h.fail_construct {
+        return Err(SpawnError::NoMemory);
+    }
+    let i = (2..MAX_PROCESSES)
+        .find(|i| h.table.entries[*i].pid == 0)
+        .ok_or(SpawnError::NoSlot)?;
+    let pid = h.next;
+    h.next += 1;
+    let total = image.segments[..image.segment_count]
+        .iter()
+        .map(|s| (s.virtual_address - layout::USER_IMAGE_MIN) as usize + s.memory_size)
+        .max()
+        .unwrap();
+    let mut p = Process::empty();
+    p.pid = pid;
+    p.address_space = AddressSpace(i + 1);
+    p.retained = transfers.len();
+    p.memory = vec![0; total];
+    assert!(parent == 1 || parent == 2);
+    h.table.entries[i] = p;
+    // Read the construction source through the same page-at-a-time scatter.
+    unsafe { copy_image_chunk(&AddressSpace(i + 1), &image, 0, source) }?;
+    Ok(pid)
+}
+unsafe fn copy_image_chunk<S: ImageSource + ?Sized>(
+    space: &AddressSpace,
+    image: &elf::Image,
+    offset: usize,
+    source: &S,
+) -> Result<(), SpawnError> {
+    if unsafe { host() }.fail_copy {
+        return Err(SpawnError::BadImage);
+    }
+    staged_spawn::copy_chunk(image, offset, source.len(), |src, address, n| {
+        let dst = (address - layout::USER_IMAGE_MIN) as usize;
+        let mut page = [0u8; 4096];
+        source
+            .read(src, &mut page[..n])
+            .map_err(|_| SpawnError::BadImage)?;
+        let h = unsafe { host() };
+        h.stats.copies += 1;
+        h.table.entries[space.0 - 1].memory[dst..dst + n].copy_from_slice(&page[..n]);
+        Ok(())
+    })
+}
+mod arch_runtime {
+    pub fn sync_executable(_space: &super::AddressSpace, _image: &super::elf::Image) {
+        unsafe { super::stats() }.executable_syncs += 1;
+    }
+}
+mod sched {
+    use super::*;
+    #[path = "@SCHED@"]
+    pub(crate) mod staged;
+}
+unsafe fn read_transfers(current: usize, address: u64, out: &mut [Transfer]) -> Result<(), i64> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    let mut bytes = vec![0; out.len() * 24];
+    unsafe { copy_from_user(&AddressSpace(current + 1), address, &mut bytes) }
+        .map_err(|_| ERROR_FAULT)?;
+    for (index, transfer) in out.iter_mut().enumerate() {
+        let b = &bytes[index * 24..];
+        let handle = u64::from_le_bytes(b[..8].try_into().unwrap());
+        let rights = u64::from_le_bytes(b[8..16].try_into().unwrap());
+        let flags = u64::from_le_bytes(b[16..24].try_into().unwrap());
+        if handle != 11 || rights & !1 != 0 || flags != 0 {
+            return Err(ERROR_RIGHTS);
+        }
+        transfer.rights = rights;
+    }
+    Ok(())
+}
+unsafe fn publish_child(current: usize, pid: u64, no_spawn: bool) -> i64 {
+    if unsafe { table() }.entries[current].handles.full {
+        unsafe { abort_spawn(pid) };
+        return ERROR_TOO_MANY_HANDLES;
+    }
+    let h = unsafe { host() };
+    let i = h.table.slot_of(pid).unwrap();
+    h.table.entries[i].published = true;
+    h.table.entries[i].may_spawn = !no_spawn;
+    h.stats.publications += 1;
+    pid as i64 + 1000
+}
+mod syscalls {
+    use super::*;
+    pub(crate) fn boot_identity()->Option<[u8;16]>{Some([0;16])}
+    pub(crate) unsafe fn fsd_legacy_spawn_allowed(_:usize)->bool{unsafe{host()}.legacy_allowed}
+    pub(crate) unsafe fn fsd_construction_preflight(_: usize, _: u64) -> Result<(), i64> {
+        panic!("account admission outside legacy fixture")
+    }
+    pub(crate) unsafe fn fsd_construction_created(_: usize, _: u64, _: u64, _: u64)
+        -> Result<Option<fsd_escrow::ConstructionReservation>, i64>
+    { panic!("account construction outside legacy fixture") }
+    pub(crate) unsafe fn fsd_construction_discard(_: fsd_escrow::TargetIdentity) {
+        panic!("account cancellation outside legacy fixture")
+    }
+    pub(crate) unsafe fn fsd_construction_live(_: fsd_escrow::TargetIdentity) -> Result<(), i64> {
+        panic!("account publication belongs to real-table escrow fixture")
+    }
+
+    #[path = "@HANDLER@"]
+    mod staged_spawn;
+    pub(super) fn call(c: usize, op: u64, a: u64, b: u64, d: u64) -> i64 {
+        unsafe { staged_spawn::call(c, op, a, b, d) }
+    }
+}
+fn reset() {
+    // Dispose real static staging before replacing the hardware model.
+    if unsafe { (&*core::ptr::addr_of!(HOST)).is_some() } {
+        for i in 0..MAX_PROCESSES {
+            unsafe { sched::staged::discard(i) };
+        }
+    }
+    let mut entries = std::array::from_fn(|_| Process::empty());
+    for (i, p) in entries[..2].iter_mut().enumerate() {
+        p.pid = i as u64 + 1;
+        p.address_space = AddressSpace(i + 1);
+    }
+    unsafe {
+        HOST = Some(Host {
+            table: Table { entries },
+            stats: Stats::default(),
+            ranges: BTreeMap::new(),
+            next: 3,
+            fail_construct: false,
+            fail_copy: false,
+            legacy_allowed: true,
+        });
+    }
+}
+fn image() -> Vec<u8> {
+    let mut b = vec![0u8; 8192];
+    b[..8].copy_from_slice(&[127, b'E', b'L', b'F', 2, 1, 1, 0]);
+    b[16..18].copy_from_slice(&2u16.to_le_bytes());
+    b[18..20].copy_from_slice(&62u16.to_le_bytes());
+    b[20..24].copy_from_slice(&1u32.to_le_bytes());
+    b[24..32].copy_from_slice(&layout::USER_IMAGE_MIN.to_le_bytes());
+    b[32..40].copy_from_slice(&64u64.to_le_bytes());
+    b[54..56].copy_from_slice(&56u16.to_le_bytes());
+    b[56] = 1;
+    b[64..68].copy_from_slice(&1u32.to_le_bytes());
+    b[68] = 5;
+    b[72..80].copy_from_slice(&4096u64.to_le_bytes());
+    b[80..88].copy_from_slice(&layout::USER_IMAGE_MIN.to_le_bytes());
+    b[96..104].copy_from_slice(&4096u64.to_le_bytes());
+    b[104..112].copy_from_slice(&8192u64.to_le_bytes());
+    b[112..120].copy_from_slice(&4096u64.to_le_bytes());
+    for (i, v) in b[4096..].iter_mut().enumerate() {
+        *v = (i % 251) as u8;
+    }
+    b
+}
+fn begin(current: usize, b: &[u8], flags: u64) -> u64 {
+    begin_file(current, b, b.len(), flags)
+}
+fn begin_file(current: usize, b: &[u8], length: usize, flags: u64) -> u64 {
+    register(current, b);
+    let request = [b.as_ptr() as u64, b.len() as u64, length as u64, 0, 0];
+    register(current, &request);
+    let token = syscalls::call(current, SYS_SPAWN_BEGIN, request.as_ptr() as u64, flags, 0);
+    assert!(token > 0, "begin: {token}");
+    token as u64
+}
+fn load(current: usize, token: u64, b: &[u8], offset: u64) -> i64 {
+    register(current, b);
+    let request = [offset, b.as_ptr() as u64, b.len() as u64];
+    register(current, &request);
+    syscalls::call(current, SYS_SPAWN_LOAD, token, request.as_ptr() as u64, 0)
+}
+fn empty() {
+    let h = unsafe { host() };
+    assert_eq!(
+        h.table.entries[2..].iter().filter(|p| p.pid != 0).count(),
+        0
+    );
+    assert_eq!(h.stats.publications, 0);
+}
+fn pass(name: &str) {
+    println!("PASS {name}");
+}
+fn main() {
+    let b = image();
+    reset();
+    register(0,&b);let request=[b.as_ptr()as u64,b.len()as u64,b.len()as u64,0,0];register(0,&request);
+    unsafe{host()}.legacy_allowed=false;
+    assert_eq!(syscalls::call(0,SYS_SPAWN_BEGIN,request.as_ptr()as u64,0,0),ERROR_RIGHTS);
+    empty();pass("accounted-caller-cannot-use-legacy-begin");
+    reset();
+    let mut label=[0u8;SPAWN_DISPLAY_LABEL_RECORD_BYTES];label[..8].copy_from_slice(&4u64.to_le_bytes());label[8..12].copy_from_slice(b"make");
+    register(0,&b);register(0,&label);let request=[b.as_ptr()as u64,b.len()as u64,b.len()as u64,0,0];register(0,&request);
+    let token=syscalls::call(0,SYS_SPAWN_BEGIN,request.as_ptr()as u64,0,label.as_ptr()as u64);assert!(token>0,"labelled begin: {token}");
+    let child=unsafe{host()}.table.entries[2..].iter().find(|p|p.pid!=0).expect("created child");
+    assert_eq!(child.display_label.as_bytes(),b"make");
+    assert_eq!(syscalls::call(0,SYS_SPAWN_ABORT,token as u64,0,0),0);
+    empty();pass("begin-label-reaches-the-created-child-and-leaves-with-it");
+    // #231: SPAWN_CRASH_RECORD reaches the Created child, and only when asked.
+    for (flags, expected) in [(SPAWN_CRASH_RECORD, true), (0, false), (SPAWN_CRASH_RECORD | SPAWN_NO_SPAWN, true)] {
+        reset();
+        register(0,&b);let request=[b.as_ptr()as u64,b.len()as u64,b.len()as u64,0,0];register(0,&request);
+        let token=syscalls::call(0,SYS_SPAWN_BEGIN,request.as_ptr()as u64,flags,0);assert!(token>0,"crash begin {flags:#x}: {token}");
+        let child=unsafe{host()}.table.entries[2..].iter().find(|p|p.pid!=0).expect("created child");
+        assert_eq!(child.crash_record,expected,"flags {flags:#x}");
+        assert_eq!(syscalls::call(0,SYS_SPAWN_ABORT,token as u64,0,0),0);
+        empty();
+    }
+    pass("begin-crash-record-reaches-only-the-requesting-child");
+    // #231 INHERIT: the child's flag is the caller's LIVE flag at
+    // publication. (begin flag, caller at begin, caller at commit, child.)
+    // A clear between begin and commit is adoption by init; nothing ever
+    // sets a caller's flag after its own spawn.
+    for (flags, at_begin, at_commit, expected) in [
+        (SPAWN_CRASH_RECORD_INHERIT, true, true, true),
+        (SPAWN_CRASH_RECORD_INHERIT, false, false, false),
+        (SPAWN_CRASH_RECORD_INHERIT, true, false, false),
+        (0, true, true, false),
+        (SPAWN_CRASH_RECORD, false, false, true),
+    ] {
+        reset();
+        unsafe{host()}.table.entries[0].crash_record=at_begin;
+        let token=begin(0,&b,flags);assert_eq!(load(0,token,&b,0),0);
+        unsafe{host()}.table.entries[0].crash_record=at_commit;
+        let handle=syscalls::call(0,SYS_SPAWN_COMMIT,token,0,0);assert!(handle>0,"inherit commit {flags:#x}: {handle}");
+        let child=unsafe{host()}.table.entries[2..].iter().find(|p|p.pid!=0&&p.published).expect("published child");
+        assert_eq!(child.crash_record,expected,"flags {flags:#x} caller {at_begin}->{at_commit}");
+        // The caller's own flag is never changed by its child's request.
+        assert_eq!(unsafe{host()}.table.entries[0].crash_record,at_commit);
+    }
+    reset();
+    unsafe{host()}.table.entries[0].crash_record=true;
+    register(0,&b);let request=[b.as_ptr()as u64,b.len()as u64,b.len()as u64,0,0];register(0,&request);
+    assert_eq!(syscalls::call(0,SYS_SPAWN_BEGIN,request.as_ptr()as u64,SPAWN_CRASH_RECORD|SPAWN_CRASH_RECORD_INHERIT,0),ERROR_INVALID);
+    empty();
+    pass("inherit-reads-the-callers-live-flag-at-publication");
+    reset();let token=begin(0,&b,0);assert_eq!(load(0,token,&b,0),0);
+    unsafe{host()}.legacy_allowed=false;
+    assert_eq!(syscalls::call(0,SYS_SPAWN_COMMIT,token,0,0),ERROR_RIGHTS);
+    empty();pass("pre-enrollment-legacy-stage-cannot-publish-after-policy-activation");
+    reset();
+    let token = begin(0, &b, SPAWN_NO_SPAWN);
+    assert_eq!(load(0, token, &b, 0), 0);
+    assert_eq!(unsafe { stats() }.publications, 0);
+    assert!(syscalls::call(0, SYS_SPAWN_COMMIT, token, 0, 0) > 0);
+    let h = unsafe { host() };
+    let child = h.table.entries[2..].iter().find(|p| p.pid != 0).unwrap();
+    assert!(!child.may_spawn);
+    assert_eq!(&child.memory[..4096], &b[4096..]);
+    assert!(child.memory[4096..].iter().all(|x| *x == 0));
+    assert_eq!(h.stats.executable_syncs, 1);
+    pass("complete-commit-scatter-bss-no-spawn");
+    for (name, offset, len) in [
+        ("out-of-order", 1, 1),
+        ("zero", 0, 0),
+        ("oversize", 0, 65537),
+        ("past-end", 0, 8193),
+        ("overflow", u64::MAX, 2),
+    ] {
+        reset();
+        let token = begin_file(0, &b, if name == "oversize" { 131072 } else { b.len() }, 0);
+        let data = vec![1; len];
+        assert!(load(0, token, &data, offset) < 0);
+        empty();
+        pass(name);
+    }
+    for (name, offset) in [("duplicate", 0), ("overlap", 3), ("gap", 5)] {
+        reset();
+        let token = begin(0, &b, 0);
+        assert_eq!(load(0, token, &b[..4], 0), 0);
+        assert!(load(0, token, &b[..1], offset) < 0);
+        empty();
+        pass(name);
+    }
+    reset();
+    let token = begin(0, &b, 0);
+    assert!(syscalls::call(0, SYS_SPAWN_COMMIT, token, 0, 0) < 0);
+    empty();
+    pass("early-commit");
+    reset();
+    let token = begin(0, &b, 0);
+    assert_eq!(load(0, token, &b[..1], 0), 0);
+    assert_eq!(syscalls::call(0, SYS_SPAWN_ABORT, token, 0, 0), 0);
+    empty();
+    assert!(syscalls::call(0, SYS_SPAWN_COMMIT, token, 0, 0) < 0);
+    pass("abort-mid-load-stale-token");
+    reset();
+    let token = begin(0, &b, 0);
+    assert_eq!(load(0, token, &b[..1], 0), 0);
+    unsafe { sched::staged::discard(0) };
+    empty();
+    pass("terminal-cleanup-entrypoint");
+    // Fault injection: some other cleanup has already reclaimed the child.
+    // Neither the lookup nor Unpublished::drop may panic or abort it twice.
+    for complete in [false, true] {
+        reset();
+        let token = begin(0, &b, 0);
+        if complete {
+            assert_eq!(load(0, token, &b, 0), 0);
+        }
+        let pid = unsafe { table() }.entries[2].pid;
+        unsafe { abort_spawn(pid) };
+        let answer = if complete {
+            syscalls::call(0, SYS_SPAWN_COMMIT, token, 0, 0)
+        } else {
+            load(0, token, &b, 0)
+        };
+        assert_eq!(answer, ERROR_INVALID);
+        empty();
+        assert!(syscalls::call(0, SYS_SPAWN_ABORT, token, 0, 0) < 0);
+        let fresh = begin(0, &b, 0);
+        assert_eq!(syscalls::call(0, SYS_SPAWN_ABORT, fresh, 0, 0), 0);
+        empty();
+        pass(if complete { "missing-child-commit-refuses" } else { "missing-child-load-refuses" });
+    }
+    reset();
+    let old = begin(0, &b, 0);
+    assert_eq!(syscalls::call(0, SYS_SPAWN_ABORT, old, 0, 0), 0);
+    let new = begin(0, &b, 0);
+    assert_ne!(old, new, "aborted PID reuse must not reuse a staging token");
+    assert!(syscalls::call(0, SYS_SPAWN_ABORT, old, 0, 0) < 0);
+    empty();
+    pass("token-generation-survives-pid-reuse");
+    reset();
+    let token = begin(0, &b, 0);
+    assert!(load(0, token + 100, &b[..1], 0) < 0);
+    empty();
+    pass("wrong-token-clears-own");
+    reset();
+    let _a = begin(0, &b, 0);
+    let z = begin(1, &b, 0);
+    assert!(syscalls::call(0, SYS_SPAWN_ABORT, z, 0, 0) < 0);
+    assert_eq!(
+        unsafe { table() }.entries[2..]
+            .iter()
+            .filter(|p| p.pid != 0)
+            .count(),
+        1
+    );
+    assert_eq!(syscalls::call(1, SYS_SPAWN_ABORT, z, 0, 0), 0);
+    empty();
+    pass("two-callers-token-isolation");
+    reset();
+    let _ = begin(0, &b, 0);
+    register(0, &b);
+    let request = [b.as_ptr() as u64, b.len() as u64, b.len() as u64, 0, 0];
+    register(0, &request);
+    assert_eq!(
+        syscalls::call(0, SYS_SPAWN_BEGIN, request.as_ptr() as u64, 0, 0),
+        ERROR_AGAIN
+    );
+    empty();
+    pass("second-begin-clears-first");
+    reset();
+    register(0, &b);
+    let request = [b.as_ptr() as u64, 8192, 8192, 0, 0];
+    register(0, &request);
+    assert_eq!(
+        syscalls::call(0, SYS_SPAWN_BEGIN, request.as_ptr() as u64, 1, 0),
+        ERROR_INVALID
+    );
+    empty();
+    pass("unknown-begin-flags");
+    reset();
+    let token = begin(0, &b, 0);
+    register(0, &b);
+    let request = [0, b.as_ptr() as u64, 1];
+    register(0, &request);
+    assert_eq!(
+        syscalls::call(0, SYS_SPAWN_LOAD, token, request.as_ptr() as u64, 1),
+        ERROR_INVALID
+    );
+    empty();
+    pass("reserved-word-on-valid-load");
+    for (name, op, arg1, arg2) in [
+        ("commit-reserved", SYS_SPAWN_COMMIT, 1, 0),
+        ("abort-reserved", SYS_SPAWN_ABORT, 1, 0),
+    ] {
+        reset();
+        let token = begin(0, &b, 0);
+        assert!(syscalls::call(0, op, token, arg1, arg2) < 0);
+        empty();
+        pass(name);
+    }
+    for op in [SYS_SPAWN_BEGIN, SYS_SPAWN_LOAD, SYS_SPAWN_COMMIT] {
+        reset();
+        let token = begin(0, &b, 0);
+        unsafe { table() }.entries[0].may_spawn = false;
+        assert_eq!(syscalls::call(0, op, token, 0, 0), ERROR_RIGHTS);
+        empty();
+    }
+    pass("authority-withdrawal-all-operations");
+    reset();
+    let token = begin(0, &b, 0);
+    unsafe { table() }.entries[0].may_spawn = false;
+    assert_eq!(syscalls::call(0, SYS_SPAWN_ABORT, token, 0, 0), 0);
+    empty();
+    pass("abort-without-spawn-authority");
+    for op in [SYS_SPAWN_BEGIN, SYS_SPAWN_LOAD] {
+        reset();
+        let token = if op == SYS_SPAWN_LOAD {
+            begin(0, &b, 0)
+        } else {
+            0
+        };
+        let args = if op == SYS_SPAWN_BEGIN {
+            (1, 0)
+        } else {
+            (token, 1)
+        };
+        assert_eq!(syscalls::call(0, op, args.0, args.1, 0), ERROR_FAULT);
+        empty();
+    }
+    pass("invalid-request-pointers");
+    reset();
+    let token = begin(0, &b, 0);
+    let request = [0, 1, 1];
+    register(0, &request);
+    assert_eq!(
+        syscalls::call(0, SYS_SPAWN_LOAD, token, request.as_ptr() as u64, 0),
+        ERROR_FAULT
+    );
+    empty();
+    pass("invalid-chunk-pointer");
+    for (name, prefix, length, count) in [
+        ("empty-image", 1, 0, 0),
+        ("image-cap", 1, (60 << 20) + 1, 0),
+        ("empty-prefix", 0, 8192, 0),
+        ("prefix-cap", 65537, 65537, 0),
+        ("prefix-past-file", 8192, 1, 0),
+        ("transfer-count", 8192, 8192, MAX_SPAWN_HANDLES as u64 + 1),
+    ] {
+        reset();
+        register(0, &b);
+        let request = [b.as_ptr() as u64, prefix, length, 0, count];
+        register(0, &request);
+        assert_eq!(
+            syscalls::call(0, SYS_SPAWN_BEGIN, request.as_ptr() as u64, 0, 0),
+            ERROR_INVALID
+        );
+        empty();
+        pass(name);
+    }
+    reset();
+    let request = [1, 1, 8192, 0, 0];
+    register(0, &request);
+    assert_eq!(
+        syscalls::call(0, SYS_SPAWN_BEGIN, request.as_ptr() as u64, 0, 0),
+        ERROR_FAULT
+    );
+    empty();
+    pass("invalid-prefix-pointer");
+    for (name, mutated) in [
+        ("bad-elf-magic", 0),
+        ("outside-image-window", 80),
+        ("missing-program-header", 32),
+    ] {
+        reset();
+        let mut bad = b.clone();
+        bad[mutated] = if mutated == 0 { 0 } else { 255 };
+        if mutated == 80 {
+            bad[80..88].copy_from_slice(&0x8000_0000u64.to_le_bytes());
+        }
+        register(0, &bad);
+        let request = [
+            bad.as_ptr() as u64,
+            if mutated == 32 { 64 } else { 8192 },
+            8192,
+            0,
+            0,
+        ];
+        register(0, &request);
+        assert_eq!(
+            syscalls::call(0, SYS_SPAWN_BEGIN, request.as_ptr() as u64, 0, 0),
+            ERROR_NOT_EXECUTABLE
+        );
+        empty();
+        pass(name);
+    }
+    for (name, handle, rights) in [
+        ("transfer-pointer", 0, 1),
+        ("transfer-authority", 11, 2),
+        ("valid-transfer-retention", 11, 1),
+    ] {
+        reset();
+        register(0, &b);
+        let transfers: [u64; 3] = [handle, rights, 0];
+        register(0, &transfers);
+        let request = [
+            b.as_ptr() as u64,
+            8192,
+            8192,
+            if handle == 0 {
+                1
+            } else {
+                transfers.as_ptr() as u64
+            },
+            1,
+        ];
+        register(0, &request);
+        let result = syscalls::call(0, SYS_SPAWN_BEGIN, request.as_ptr() as u64, 0, 0);
+        if rights == 1 && handle == 11 {
+            assert!(result > 0);
+            let h = unsafe { host() };
+            assert_eq!(
+                h.table.entries[2..]
+                    .iter()
+                    .find(|p| p.pid != 0)
+                    .unwrap()
+                    .retained,
+                1
+            );
+            assert_eq!(syscalls::call(0, SYS_SPAWN_ABORT, result as u64, 0, 0), 0);
+        } else {
+            assert!(result < 0);
+        }
+        empty();
+        pass(name);
+    }
+    reset();
+    unsafe { host() }.fail_construct = true;
+    register(0, &b);
+    let request = [b.as_ptr() as u64, 8192, 8192, 0, 0];
+    register(0, &request);
+    assert_eq!(
+        syscalls::call(0, SYS_SPAWN_BEGIN, request.as_ptr() as u64, 0, 0),
+        ERROR_NO_MEMORY
+    );
+    empty();
+    unsafe { host() }.fail_construct = false;
+    let token = begin(0, &b, 0);
+    assert_eq!(syscalls::call(0, SYS_SPAWN_ABORT, token, 0, 0), 0);
+    empty();
+    pass("construction-exhaustion-recovery");
+    reset();
+    for (i, p) in unsafe { table() }.entries[2..].iter_mut().enumerate() {
+        p.pid = 100 + i as u64;
+    }
+    register(0, &b);
+    let request = [b.as_ptr() as u64, 8192, 8192, 0, 0];
+    register(0, &request);
+    assert_eq!(
+        syscalls::call(0, SYS_SPAWN_BEGIN, request.as_ptr() as u64, 0, 0),
+        ERROR_AGAIN
+    );
+    assert_eq!(
+        unsafe { table() }.entries[2..]
+            .iter()
+            .filter(|p| p.pid != 0)
+            .count(),
+        MAX_PROCESSES - 2
+    );
+    assert_eq!(unsafe { stats() }.publications, 0);
+    pass("process-slot-exhaustion-preserves-others");
+    reset();
+    let total = (33usize << 20) + 17;
+    register(0, &b);
+    let request = [b.as_ptr() as u64, 8192, total as u64, 0, 0];
+    register(0, &request);
+    let token = syscalls::call(0, SYS_SPAWN_BEGIN, request.as_ptr() as u64, 0, 0);
+    assert!(token > 0);
+    let mut buffer = vec![0u8; 65536];
+    buffer[..b.len()].copy_from_slice(&b);
+    let mut offset = 0;
+    while offset < total {
+        let n = buffer.len().min(total - offset);
+        assert_eq!(load(0, token as u64, &buffer[..n], offset as u64), 0);
+        offset += n;
+        assert_eq!(unsafe { stats() }.publications, 0);
+    }
+    assert!(syscalls::call(0, SYS_SPAWN_COMMIT, token as u64, 0, 0) > 0);
+    assert_eq!(unsafe { stats() }.publications, 1);
+    pass("large-file-over-32mib-bounded-chunk-stream");
+    reset();
+    let token = begin(0, &b, 0);
+    unsafe { host() }.fail_copy = true;
+    assert!(load(0, token, &b, 0) < 0);
+    empty();
+    pass("copy-failure-releases");
+    for when in ["begin", "commit"] {
+        reset();
+        if when == "begin" {
+            unsafe { table() }.entries[0].handles.full = true;
+            register(0, &b);
+            let request = [b.as_ptr() as u64, 8192, 8192, 0, 0];
+            register(0, &request);
+            assert_eq!(
+                syscalls::call(0, SYS_SPAWN_BEGIN, request.as_ptr() as u64, 0, 0),
+                ERROR_TOO_MANY_HANDLES
+            );
+        } else {
+            let token = begin(0, &b, 0);
+            assert_eq!(load(0, token, &b, 0), 0);
+            unsafe { table() }.entries[0].handles.full = true;
+            assert_eq!(
+                syscalls::call(0, SYS_SPAWN_COMMIT, token, 0, 0),
+                ERROR_TOO_MANY_HANDLES
+            );
+        }
+        empty();
+    }
+    pass("parent-handle-exhaustion-begin-and-commit");
+    println!("STAGED SPAWN HOST OK");
+}

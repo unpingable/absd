@@ -8,6 +8,21 @@ Both sockets stay open after both rows finish, until the runner publishes
 its stop file after the guest has ended and the router capture has closed
 (PEER-STOP), so no peer close is ever ordered against guest speed.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-tcp-mtu-peer: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 import hashlib
 import json
@@ -43,7 +58,7 @@ def atomic(path, value):
 
 
 def run(output, stop_file, timeout=60, zero_window=1.5):
-    assert 2 <= timeout <= 90 and 1 <= zero_window <= 3
+    _oracle_require((2 <= timeout <= 90 and 1 <= zero_window <= 3))
     started = time.monotonic_ns()
     deadline = time.monotonic() + timeout
     listeners, streams, rows, events = {}, {}, {}, []
@@ -54,7 +69,7 @@ def run(output, stop_file, timeout=60, zero_window=1.5):
               "runner_stop_received": False}
 
     def event(kind, port, **values):
-        assert len(events) < 64, "peer event bound"
+        _oracle_require((len(events) < 64), lambda: ("peer event bound"))
         events.append({"event": kind, "port": port, "monotonic_ns": time.monotonic_ns(), **values})
 
     try:
@@ -72,7 +87,7 @@ def run(output, stop_file, timeout=60, zero_window=1.5):
             "ready_monotonic_ns": time.monotonic_ns()})
         while len(rows) != 2 or not all(row["finished"] for row in rows.values()):
             now = time.monotonic()
-            assert now < deadline, "peer absolute deadline"
+            _oracle_require((now < deadline), lambda: ("peer absolute deadline"))
             readable, writable, _ = select.select(
                 list(listeners) + [s for s, r in streams.items() if not r["finished"] and not r["eof"]],
                 [s for s, r in streams.items() if r["port"] == POSITIVE_PORT and r["sent"] < len(r["received"])],
@@ -84,7 +99,7 @@ def run(output, stop_file, timeout=60, zero_window=1.5):
                     stream.setblocking(False)
                     stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                     try:
-                        assert port not in rows and source == (GUEST, 7100 if port == ERROR_PORT else 7101), "exact single connection tuple"
+                        _oracle_require((port not in rows and source == (GUEST, 7100 if port == ERROR_PORT else 7101)), lambda: ("exact single connection tuple"))
                     except BaseException:
                         stream.close()
                         raise
@@ -108,7 +123,7 @@ def run(output, stop_file, timeout=60, zero_window=1.5):
                     row["received"].extend(data)
                     if row["port"] == ERROR_PORT:
                         raise AssertionError("MTU-refused connection delivered application bytes")
-                    assert len(row["received"]) <= 64 and POSITIVE.startswith(row["received"]), "positive literal prefix"
+                    _oracle_require((len(row["received"]) <= 64 and POSITIVE.startswith(row["received"])), lambda: ("positive literal prefix"))
                 else:
                     row["eof"] = not row["reset"]
                     if row["port"] == ERROR_PORT:
@@ -116,14 +131,14 @@ def run(output, stop_file, timeout=60, zero_window=1.5):
                         row["completion"] = "reset" if row["reset"] else "eof"
                         row["finished_monotonic_ns"] = time.monotonic_ns()
                     else:
-                        assert row["received"] == POSITIVE and not row["reset"], "positive complete request/half-close"
+                        _oracle_require((row["received"] == POSITIVE and not row["reset"]), lambda: ("positive complete request/half-close"))
             for current in writable:
                 row = streams[current]
                 try:
                     count = current.send(bytes(row["received"])[row["sent"]:])
                 except BlockingIOError:
                     continue
-                assert count > 0
+                _oracle_require((count > 0))
                 event("write", POSITIVE_PORT, offset=row["sent"], bytes=count,
                       hex=bytes(row["received"])[row["sent"]:row["sent"] + count].hex())
                 row["sent"] += count
@@ -138,7 +153,7 @@ def run(output, stop_file, timeout=60, zero_window=1.5):
                         last = None
                     except ConnectionResetError:
                         row["reset"], last = True, b""
-                    assert last in (None, b""), "error connection late application byte"
+                    _oracle_require((last in (None, b"")), lambda: ("error connection late application byte"))
                     row["finished"], row["completion"] = True, "bounded-no-data"
                     event("zero-window-ended", ERROR_PORT, pending_read_would_block=last is None,
                           bytes=0, elapsed_ns=time.monotonic_ns() - row["accepted_monotonic_ns"])
@@ -149,13 +164,13 @@ def run(output, stop_file, timeout=60, zero_window=1.5):
                 if row["finished"]:
                     row["finished_monotonic_ns"] = time.monotonic_ns()
             # Listeners stay open to detect an unrequested reconnect.
-        assert rows[ERROR_PORT]["received"] == b"" and rows[POSITIVE_PORT]["received"] == POSITIVE
+        _oracle_require((rows[ERROR_PORT]["received"] == b"" and rows[POSITIVE_PORT]["received"] == POSITIVE))
         # Hold every socket open until the runner's stop; a reconnect still fails.
         while not stop_file.exists():
             now = time.monotonic()
-            assert now < deadline, "peer absolute deadline before runner stop"
+            _oracle_require((now < deadline), lambda: ("peer absolute deadline before runner stop"))
             readable, _, _ = select.select(list(listeners), [], [], min(0.02, deadline - now))
-            assert not readable, "unrequested reconnect after both rows finished"
+            _oracle_require((not readable), lambda: ("unrequested reconnect after both rows finished"))
         report["runner_stop_received"] = True
         report["runner_stop_monotonic_ns"] = time.monotonic_ns()
         report["disposition"] = "PASS"

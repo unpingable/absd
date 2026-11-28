@@ -10,6 +10,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 absd_user::entry!(main);
 #[path = "../smp_app_scale_fixture.rs"]
 mod app_scale;
+#[path = "shared/crash_sentinel.rs"]
+mod crash_sentinel;
+/// #231 crash-record roles: 230 + 2 * kind index + CPU, so each sentinel
+/// fault runs once on the BSP and once on the AP (fixed actor placement).
+const CRASH_ROLES: core::ops::Range<u64> = 230..236;
 const PROGRAM: u64 = absd_abi::program::SMP_USER;
 const ADDRESS: u64 = absd_abi::layout::USER_REGION_BASE + 0x0c00_0000;
 static XMM_SENTINELS: [[u64; 2]; 2] = [
@@ -423,7 +428,34 @@ fn benchmark_scale_actor(start: Start) -> Result<(), &'static str> {
     store(120 + index, units);
     Ok(())
 }
-fn root() -> Result<(), &'static str> {
+/// Every sentinel register comes back from a fault on either CPU, through
+/// both exception stubs (BSP boot.S, AP ap_user.S).
+fn crash_records(console: absd_user::Console) -> Result<(), &'static str> {
+    use absd_abi::syscall::{CRASH_RECORD_BYTES, SPAWN_CRASH_RECORD, SYS_WAIT_CRASH_RECORD};
+    for role in CRASH_ROLES {
+        let kind = crash_sentinel::ROLES[((role - CRASH_ROLES.start) / 2) as usize];
+        let child = spawn_with(PROGRAM | SPAWN_CRASH_RECORD, 0, role).map_err(|_| "crash spawn")?;
+        let mut record = [0u64; CRASH_RECORD_BYTES / 8];
+        let raw = unsafe {
+            syscall3(
+                SYS_WAIT_CRASH_RECORD,
+                child.raw(),
+                record.as_mut_ptr() as u64,
+                0,
+            )
+        };
+        require(raw > 0, "crash record wait")?;
+        let (outcome, pc, regs) = Outcome::from_crash_words(record).ok_or("crash record form")?;
+        crash_sentinel::check(kind, outcome, pc, &regs)?;
+    }
+    console
+        .line(format_args!(
+            "SMP USER CRASH RECORD OK roles={} cpus=2\n",
+            CRASH_ROLES.end - CRASH_ROLES.start
+        ))
+        .map_err(|_| "crash record line")
+}
+fn root(console: absd_user::Console) -> Result<(), &'static str> {
     require(cpu() == 0, "controller placement")?;
     let child = spawn(1, 0)?;
     overlap()?;
@@ -469,6 +501,7 @@ fn root() -> Result<(), &'static str> {
         "AP fault containment",
     )?;
     require(getpid() == 1, "BSP after AP fault")?;
+    crash_records(console)?;
     case(5)?;
     exited(spawn(27, 0)?, 7)?;
     case(6)?;
@@ -784,6 +817,9 @@ fn actor(start: Start) -> Result<(), &'static str> {
                 },
         "fixed actor placement",
     )?;
+    if CRASH_ROLES.contains(&start.arg) {
+        crash_sentinel::run(crash_sentinel::ROLES[((start.arg - CRASH_ROLES.start) / 2) as usize]);
+    }
     match start.arg {
         56..=60 => modern_actor(start)?,
         50..=55 => benchmark_actor(start)?,
@@ -1235,7 +1271,7 @@ fn main(start: Start) -> i32 {
                 _ => Err("benchmark mode"),
             }
         } else {
-            root()
+            root(start.console)
         }
     } else {
         actor(start)

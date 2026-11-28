@@ -23,10 +23,10 @@ impl NetWatch {
         self.disabled == Some(true)
     }
 }
-mod etc {
-    pub struct Network {
+pub mod serve {
+    pub struct Ipv4State {
         pub address: [u8; 4],
-        pub prefix_len: u8,
+        pub prefix: u8,
         pub gateway: Option<[u8; 4]>,
     }
 }
@@ -45,17 +45,22 @@ use absd_fsd::net_status::{Carrier as SampleCarrier, Listener, Record};
 
 fn owner() -> diagnostics::Diagnostics {
     oplog::take();
-    diagnostics::Diagnostics::new(
-        *b"0123456789abcdef0123456789abcdef",
-        7,
-        etc::Network {
+    diagnostics::Diagnostics::new(*b"0123456789abcdef0123456789abcdef", 7, false, 22)
+}
+
+fn observation(start: u64, end: u64, changed: bool, draining: bool) -> diagnostics::Sample {
+    diagnostics::Sample {
+        start,
+        end,
+        device_changed: changed,
+        listening: true,
+        draining,
+        ipv4: Some(serve::Ipv4State {
             address: [10, 0, 2, 15],
-            prefix_len: 24,
+            prefix: 24,
             gateway: Some([10, 0, 2, 2]),
-        },
-        false,
-        22,
-    )
+        }),
+    }
 }
 fn directory(name: &str) -> std::path::PathBuf {
     let path =
@@ -72,13 +77,12 @@ fn draining_precedes_disabled_fault_in_actual_diagnostics_projection() {
         carrier: Carrier::Down,
         disabled: Some(true),
     };
-    diagnostics.fresh_to(&path, &watch, 1000, 1001, true, true);
+    diagnostics.fresh_to(&path, &watch, observation(1000, 1001, true, true));
     let record = Record::parse(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(record.listener, Listener::Draining);
     assert_eq!(record.carrier, SampleCarrier::Down);
     assert_eq!(record.disabled, Some(true));
     assert!(oplog::take().is_empty());
-    drop(diagnostics);
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
@@ -92,17 +96,17 @@ fn actual_diagnostics_forwards_device_changed_and_keeps_notice_across_skipped_pa
         disabled: Some(false),
     };
     let mut diagnostics = owner();
-    diagnostics.fresh_to(&path, &watch, 1000, 1000, false, false); // failed open: first notice
-    diagnostics.fresh_to(&path, &watch, 1001, 1001, false, false); // skipped: must not clear notice
-    diagnostics.fresh_to(&path, &watch, 1002, 1002, true, false); // forwarded change forces failed retry
+    diagnostics.fresh_to(&path, &watch, observation(1000, 1000, false, false)); // failed open: first notice
+    diagnostics.fresh_to(&path, &watch, observation(1001, 1001, false, false)); // skipped: must not clear notice
+    diagnostics.fresh_to(&path, &watch, observation(1002, 1002, true, false)); // forwarded change forces failed retry
     assert_eq!(oplog::take().len(), 1);
     std::fs::create_dir(&parent).unwrap();
-    diagnostics.fresh_to(&path, &watch, 1003, 1003, true, false); // forwarded change forces success
+    diagnostics.fresh_to(&path, &watch, observation(1003, 1003, true, false)); // forwarded change forces success
     assert_eq!(
         Record::parse(&std::fs::read(&path).unwrap()).unwrap().end,
         1003
     );
-    diagnostics.fresh_to(&path, &watch, 1004, 1004, false, false);
+    diagnostics.fresh_to(&path, &watch, observation(1004, 1004, false, false));
     assert_eq!(
         Record::parse(&std::fs::read(&path).unwrap()).unwrap().end,
         1003
@@ -114,14 +118,43 @@ fn actual_diagnostics_forwards_device_changed_and_keeps_notice_across_skipped_pa
         carrier: Carrier::Up,
         disabled: None,
     };
-    diagnostics.fresh_to(&path, &malformed, 1005, 1005, true, false);
+    diagnostics.fresh_to(&path, &malformed, observation(1005, 1005, true, false));
     assert_eq!(oplog::take().len(), 1); // Ok(true) cleared the previous streak
     assert_eq!(
         Record::parse(&std::fs::read(&path).unwrap()).unwrap().end,
         1003
     );
-    drop(diagnostics);
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(parent).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn owner_readback_change_republishes_and_unknown_clears_prior_binding() {
+    use absd_fsd::net_status::Ipv4Source;
+    let dir = directory("effective");
+    let path = dir.join("sample");
+    let mut diagnostics = owner();
+    let watch = NetWatch {
+        carrier: Carrier::Up,
+        disabled: Some(false),
+    };
+    diagnostics.fresh_to(&path, &watch, observation(1000, 1000, false, false));
+    let mut next = observation(1001, 1001, false, false);
+    next.ipv4.as_mut().unwrap().gateway = None;
+    diagnostics.fresh_to(&path, &watch, next);
+    let record = Record::parse(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record.ipv4_source, Ipv4Source::Engine);
+    assert_eq!(record.gateway, None);
+    assert_eq!(record.end, 1001);
+    let mut next = observation(1002, 1002, false, false);
+    next.ipv4 = None;
+    next.listening = false;
+    diagnostics.fresh_to(&path, &watch, next);
+    let record = Record::parse(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record.ipv4_source, Ipv4Source::Unknown);
+    assert_eq!(record.address, [0; 4]);
+    assert_eq!(record.listener, Listener::Fault);
+    std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }

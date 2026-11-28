@@ -29,7 +29,8 @@ cleanup() {
             *) printf '%s\n' "refusing unexpected cleanup path: $run" >&2; status=1 ;;
         esac
     fi
-    if ps -eo args= | awk -v w="$work" '$1 ~ /qemu-system/ && index($0, w) {found=1} END {exit !found}'; then
+    processes=$(ps -eo args=) || { printf '%s\n' "$processes" >&2; exit 1; }
+    if printf '%s\n' "$processes" | awk -v w="$work" '$1 ~ /qemu-system/ && index($0, w) {found=1} END {exit !found}'; then
         printf '%s\n' 'FSD RELEASE LOAD CLEANUP qemu=present' >&2
         status=1
     fi
@@ -60,7 +61,7 @@ case "${ABSD_LOAD_ACCEL:-tcg}" in
 esac
 rm -rf "${work:?}"
 mkdir -p "$work"
-python3 "$root/scripts/fsd-release-load.py" --work "$work" --kernel "$kernel" --shell "$root/commands/absd-sh" \
+python3 -I "$root/scripts/fsd-release-load.py" --work "$work" --kernel "$kernel" --shell "$root/commands/absd-sh" \
     --qemu "$qemu" --rounds "${ABSD_LOAD_ROUNDS:-40}" --hogs "${ABSD_LOAD_HOGS:-12}" --cpus "${ABSD_LOAD_CPUS:-0-3}" "$@"
 rm -rf "${work:?}"
 printf '%s\n' "ABSD RUST FSD RELEASE LOAD OK accel=${ABSD_LOAD_ACCEL:-tcg}"

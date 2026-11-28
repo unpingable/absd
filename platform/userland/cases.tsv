@@ -190,3 +190,158 @@ paste-bad-option	paste	-	-Z
 rmdir-nested	rmdir	-	empty-tree/child
 paste-nul-parallel	paste	-	-d '\0' words.txt words-short.txt
 paste-nul-serial	paste	-	-s -d '\0' words-short.txt
+comm-all	comm	-	sorted-a.txt sorted-b.txt
+comm-common	comm	-	-12 sorted-a.txt sorted-b.txt
+comm-only-first	comm	-	-23 sorted-a.txt sorted-b.txt
+comm-stdin	comm	sorted-b.txt	sorted-a.txt -
+comm-missing	comm	-	sorted-a.txt missing
+comm-one-file	comm	-	sorted-a.txt
+comm-bad-option	comm	-	-Z sorted-a.txt sorted-b.txt
+cksum-file	cksum	-	words.txt
+cksum-empty	cksum	-	empty.txt
+cksum-stdin	cksum	words.txt	--
+cksum-several	cksum	-	words.txt bin.dat
+cksum-missing	cksum	-	words.txt missing
+cksum-bad-option	cksum	-	-Z
+expr-add	expr	-	2 + 3
+expr-precedence	expr	-	2 + 3 \* 4
+expr-compare	expr	-	10 \> 9
+expr-false	expr	-	3 = 4
+expr-match-length	expr	-	main.c : '.*\.c'
+expr-match-group	expr	-	main.c : '\(.*\)\.c'
+expr-no-match	expr	-	main.h : '\(.*\)\.c'
+expr-div-zero	expr	-	1 / 0
+expr-not-integer	expr	-	a + 1
+expr-syntax	expr	-	1 +
+expr-overflow-add	expr	-	9223372036854775807 + 1
+expr-overflow-sub	expr	-	-9223372036854775808 - 1
+expr-overflow-mul	expr	-	4294967296 \* 4294967296
+expr-overflow-div	expr	-	-9223372036854775808 / -1
+expr-mod-minus-one	expr	-	-9223372036854775808 % -1
+expr-bad-regex	expr	-	abc : '\('
+split-lines	split	-	-l 2 words.txt
+split-bytes	split	-	-b 5 words.txt part.
+split-numeric	split	-	-d -l 4 words.txt n
+split-stdin	split	words.txt	-l 3 - in.
+split-suffix-exhausted	split	-	-a 1 -b 1 lines.txt
+split-missing	split	-	missing
+split-bad-option	split	-	-Z words.txt
+strings-default	strings	-	strings.dat
+strings-min	strings	-	-n 2 strings.dat
+strings-offset	strings	-	-t x strings.dat
+strings-stdin	strings	strings.dat	
+strings-bad-format	strings	-	-t q strings.dat
+strings-missing	strings	-	missing
+strings-bad-option	strings	-	-Z strings.dat
+expr-literal-too-large	expr	-	9223372036854775808 + 0
+expr-literal-too-small	expr	-	-9223372036854775809 + 0
+expr-literal-min	expr	-	-9223372036854775808 + 0
+make-dry	make	-	-n -r -f plan.mk
+make-dry-target	make	-	-n -r -f plan.mk clean
+make-macro	make	-	-n -r -f plan.mk OUT=x.txt all
+make-jobs	make	-	-j 2 -r -f plan.mk
+make-touch	make	-	-t -r -f plan.mk
+make-nofile	make	-	-n -r -f missing.mk
+make-notarget	make	-	-n -r -f plan.mk nosuch
+make-usage	make	-	-Q -f plan.mk
+make-capture	make	-	-r -f capture.mk
+make-capture-environment	make	-	-r -f capture.mk M00=0 M01=1 M02=2 M03=3 M04=4 M05=5 M06=6 M07=7 M08=8 M09=9 M10=10 M11=11 M12=12 M13=13 M14=14 M15=15 M16=16 M17=17 M18=18 M19=19 M20=20 M21=21 M22=22 M23=23 M24=24 M25=25 M26=26 M27=27 M28=28 M29=29 M30=30 M31=31 M32=32
+patch-apply	patch	-	-p1 -i pt-good.diff
+patch-stdin	patch	pt-good.diff	-p1
+patch-default-strip	patch	-	-i pt-good.diff
+patch-dry-run	patch	-	--dry-run -p1 -i pt-good.diff
+patch-reverse-file	patch	-	-R -i pt-good.diff pt-patched.c
+patch-offset	patch	-	-p1 -i pt-offset.diff
+patch-fuzz-strict	patch	-	-p1 -i pt-fuzz.diff
+patch-fuzz-allowed	patch	-	-p1 -F 2 -i pt-fuzz.diff
+patch-hunk-fails	patch	-	-p1 -i pt-fail.diff
+patch-traversal	patch	-	-p1 -i pt-trav.diff
+patch-absolute	patch	-	-p0 -i pt-abs.diff
+patch-bad-header	patch	-	-p1 -i pt-badhdr.diff
+patch-short-hunk	patch	-	-p1 -i pt-short.diff
+patch-junk-body	patch	-	-p1 -i pt-junk.diff
+patch-no-file-header	patch	-	-i pt-nofile.diff
+patch-not-unified	patch	-	-i words.txt
+patch-create	patch	-	-p1 -i pt-create.diff
+patch-create-exists	patch	-	-p1 -i pt-create-exists.diff
+patch-delete	patch	-	-p1 -i pt-delete.diff
+patch-delete-mismatch	patch	-	-p1 -i pt-delete-mismatch.diff
+patch-no-newline	patch	-	-p1 -i pt-noeol.diff
+patch-missing-target	patch	-	-p1 -i pt-missing.diff
+patch-missing-patch	patch	-	-i nope.diff
+patch-strip-too-deep	patch	-	-p5 -i pt-good.diff
+patch-binary-target	patch	-	-p1 -i pt-bin.diff
+patch-bad-option	patch	-	-Z
+patch-interior-context	patch	-	-p1 -i pt-interior.diff
+patch-alias-dot	patch	-	-p0 -i pt-alias-dot.diff
+patch-alias-slash	patch	-	-p0 -i pt-alias-slash.diff
+patch-date-next-line	patch	-	-p1 -i pt-date-next-line.diff
+patch-date-epoch	patch	-	-p1 -i pt-date-epoch.diff
+expand-default	expand	-	tabs.txt
+expand-width	expand	-	-t 4 tabs.txt
+expand-list	expand	-	-t 4,8 stops.txt
+expand-initial	expand	-	-i tabs.txt
+expand-stdin	expand	tabs.txt	-
+expand-bad-list	expand	-	-t 8,4 tabs.txt
+expand-empty-field	expand	-	-t 4,,8 tabs.txt
+expand-missing	expand	-	missing
+expand-bad-option	expand	-	-Z tabs.txt
+unexpand-leading	unexpand	-	spaces.txt
+unexpand-all	unexpand	-	-a spaces.txt
+unexpand-width	unexpand	-	-a -t 4 spaces.txt
+unexpand-past-last-stop	unexpand	-	-a -t 4,8 stops.txt
+unexpand-stdin	unexpand	spaces.txt	-
+unexpand-bad-list	unexpand	-	-t 8,4 spaces.txt
+unexpand-missing	unexpand	-	missing
+unexpand-bad-option	unexpand	-	-Z spaces.txt
+unexpand-empty-field	unexpand	-	-t 4,,8 spaces.txt
+unexpand-past-last-stop-leading	unexpand	-	-t 4,8 lead-stops.txt
+expand-utf8-backspace	expand	-	utf8-tabs.txt
+unexpand-utf8-backspace	unexpand	-	-a utf8-tabs.txt
+join-pair	join	-	build-a.sha build-b.sha
+join-unpaired-both	join	-	-a 1 -a 2 build-a.sha build-b.sha
+join-only-second	join	-	-v 2 build-a.sha build-b.sha
+join-only-first	join	-	-v 1 build-a.sha build-b.sha
+join-outlist-missing	join	-	-a 1 -a 2 -e - -o 0,1.2,2.2 build-a.sha build-b.sha
+join-colon-prefix	join	-	-t : colon-a.txt colon-b.txt
+join-key-only	join	-	build-a.sha key-only.txt
+join-many	join	-	dup-a.txt dup-b.txt
+join-field	join	-	-1 2 build-a.sha digest-names.txt
+join-stdin	join	build-a.sha	- build-b.sha
+join-missing	join	-	build-a.sha missing
+join-one-file	join	-	build-a.sha
+join-bad-option	join	-	-Z build-a.sha build-b.sha
+xargs-default	xargs	words-short.txt	
+xargs-quoting	xargs	xargs-quoted.txt	printf '<%s>\n'
+xargs-batch-limit	xargs	xargs-40.txt	-t echo
+xargs-n	xargs	words.txt	-n 2 printf '%s,%s\n'
+xargs-s	xargs	words.txt	-s 10 echo
+xargs-replace	xargs	xargs-lines.txt	-I {} printf '[%s]\n' {}
+xargs-eof-string	xargs	xargs-eof.txt	-E STOP echo
+xargs-empty-input	xargs	empty.txt	echo ran
+xargs-status-123	xargs	xargs-tests.txt	-n 1 test 1 =
+xargs-too-long	xargs	xargs-long.txt	echo
+xargs-not-found	xargs	words.txt	no-such-command
+xargs-name-too-long	xargs	words.txt	xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+xargs-missing-path	xargs	words.txt	./missing
+xargs-not-image	xargs	words.txt	./words.txt
+xargs-directory	xargs	words.txt	./dir
+xargs-child-stdin	xargs	xargs-many.txt	-n 30 sh -c 'printf "arg=%s stdin=" "$0"; /bin/cat'
+xargs-unterminated-quote	xargs	xargs-open-quote.txt	echo
+xargs-bad-option	xargs	words.txt	-Z echo
+env-print	env	-	A=1 B=2
+env-run	env	-	X=leak env B=2 printenv X B
+env-replace	env	-	A=1 A=2 printenv
+env-ignore	env	-	X=leak env -i B=2 printenv X B
+env-unset	env	-	X=leak env -u X B=2 printenv X B
+env-status	env	-	sh -c 'echo status-child; exit 7'
+env-path-search	env	-	PATH=dir:tree/sub leaf.txt
+env-not-found	env	-	PATH=dir leaf.txt
+env-name-too-long	env	-	xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+env-not-image	env	-	./words.txt
+env-bad-option	env	-	-Z printenv
+
+# sponge: create bytes, reuse the input filename, refuse missing parent.
+sponge-create	sponge	bin.dat	sponge.out
+sponge-same-file	sponge	bin.dat	bin.dat
+sponge-missing-parent	sponge	bin.dat	missing/sponge.out

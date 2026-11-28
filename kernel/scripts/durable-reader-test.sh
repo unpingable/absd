@@ -26,7 +26,7 @@ boot() {
 status=$(boot 1)
 test "$status" -eq 3
 printf 'DURABLE PROBE WORKER step=1 machine=stop-only\nDURABLE PROBE READER write=refused flush=refused\n' > "$work/expected-1"
-python3 scripts/check-external-output.py "$work/1.log" "$work/expected-1"
+python3 -I scripts/check-external-output.py "$work/1.log" "$work/expected-1"
 grep -q 'DURABLE READER START pid=[0-9]* rights=read' "$work/1.log"
 grep -q 'DURABLE READER OUTCOME pid=[0-9]* status=0' "$work/1.log"
 

@@ -4,8 +4,9 @@
 //! standard streams. Pure and platform-independent; `/bin/absd-sh`
 //! includes this file by path.
 //!
-//! A frame is `u8 kind, u16 length (little-endian), length bytes`, at most
-//! [`MAX_PAYLOAD`] bytes of payload.
+//! A frame is `u8 kind, u16 length (little-endian), length bytes`.
+//! CONFIG permits [`MAX_APPLY_REQUEST`] payload bytes; other kinds, including
+//! bounded replies, permit at most [`MAX_PAYLOAD`].
 //!
 //! sshd to the shell (the events pipe):
 //!
@@ -27,8 +28,11 @@
 //! * [`LIST`]: this session's processes (no payload). The channel names
 //!   the session: there is no way to ask about another.
 //! * [`INPUT_MODE`]: one byte, 1 for the primary prompt, 2 for a continuation, 0 for
-//!   program/script input. The acknowledgement precedes the prompt/read or
-//!   command. Commands never inherit these ends; no shared reply race.
+//!   program/script input. A primary-prompt request may append NUL and sorted
+//!   newline-separated UTF-8 command names read by the shell from /bin. The
+//!   terminal uses them only for command-name completion; no draft is sent to
+//!   the shell. Other modes carry no candidates. The acknowledgement precedes
+//!   the prompt/read or command. Commands never inherit these ends; no shared reply race.
 //!   Value 3 acknowledges a just-read shell line: disarm collection while
 //!   retaining pending shell input for a possible continuation. It is not
 //!   program mode; a matched shell enters mode 0 before execution.
@@ -46,6 +50,14 @@
 //!   before mode 0 can acknowledge recovery with INPUT_PAUSED. The shell drains
 //!   while paused. Mode 1/2 refuses rearm until the local pending input is empty.
 //!
+//! * [`NET_RELEASE`]: one byte, the index (0 or 1) of one of the shell's
+//!   #225 network request channels (startup roles 26/27). sshd answers with
+//!   a [`REPLY`] once it has *observed* that no command holds that channel
+//!   any more (and revoked the scope that ended with it), so the shell
+//!   never hands a channel to a new command while the old scope is live.
+//!   The message defines no scope boundary: those come from the channel's
+//!   holders as the kernel counts them (`appnet_session.rs`).
+//!
 //! A malformed frame ends the conversation: the reader stops using the
 //! channel.
 
@@ -56,35 +68,68 @@ pub const MACHINE: u8 = 16;
 pub const LIST: u8 = 17;
 /// Program input (0), primary prompt (1), continuation prompt (2). Acknowledged.
 pub const INPUT_MODE: u8 = 18;
-pub const CLOCK:u8=19;
+pub const CLOCK: u8 = 19;
 pub const INPUT_REFUSED: u8 = 3;
 /// The server has actually paused its stdin producer. Only this reply
 /// permits the shell to drain that pipe before rearming input.
 pub const INPUT_PAUSED: u8 = 4;
+/// Shell-only bounded administration request, validated by the actual owner.
+pub const CONFIG: u8 = 20;
+pub const FOREGROUND: u8 = 21;
+pub const FOREGROUND_EVENT: u8 = 4;
+/// #225 channel release (see the module text).
+pub const NET_RELEASE: u8 = 22;
+/// Operator service control (absd-coord #134): one whole request frame of
+/// `service_request.rs`, relayed by sshd to init, which decides.
+pub const SERVICE: u8 = 23;
+/// A service request frame is exactly this long.
+pub const SERVICE_PAYLOAD: usize = 32;
 
 /// Kinds sshd sends.
-pub const EVENTS: &[u8] = &[INTERRUPT, REPLY, END];
+pub const EVENTS: &[u8] = &[INTERRUPT, REPLY, END, FOREGROUND_EVENT];
 /// Kinds the shell sends.
-pub const REQUESTS: &[u8] = &[MACHINE, LIST, INPUT_MODE, CLOCK];
+pub const REQUESTS: &[u8] = &[MACHINE, LIST, INPUT_MODE, CLOCK, CONFIG, FOREGROUND, NET_RELEASE, SERVICE];
 
-pub const MAX_PAYLOAD: usize = 4096;
+pub const MAX_PAYLOAD: usize = 8192;
+// Each includer keeps its own copy of the constants, so the file is loaded twice on purpose.
+#[allow(clippy::duplicate_mod)]
+#[allow(dead_code)]
+#[path = "../../fsd/src/config_components.rs"]
+mod config_bounds;
+pub use config_bounds::MAX_APPLY_REQUEST;
+fn payload_limit(kind: u8) -> usize {
+    if matches!(kind, FOREGROUND | FOREGROUND_EVENT) {
+        60
+    } else if kind == NET_RELEASE {
+        1
+    } else if kind == SERVICE {
+        SERVICE_PAYLOAD
+    } else if kind == CONFIG {
+        MAX_APPLY_REQUEST
+    } else {
+        MAX_PAYLOAD
+    }
+}
 const HEADER: usize = 3;
 
-pub fn encode(kind: u8, payload: &[u8]) -> Vec<u8> {
-    let length = payload.len().min(MAX_PAYLOAD);
+pub fn encode(kind: u8, payload: &[u8]) -> Result<Vec<u8>, Malformed> {
+    if payload.len() > payload_limit(kind) {
+        return Err(Malformed);
+    }
+    let length = payload.len();
     let mut frame = Vec::with_capacity(HEADER + length);
     frame.push(kind);
     frame.extend_from_slice(&(length as u16).to_le_bytes());
     frame.extend_from_slice(&payload[..length]);
-    frame
+    Ok(frame)
 }
 
 pub fn interrupt() -> Vec<u8> {
-    encode(INTERRUPT, b"")
+    encode(INTERRUPT, b"").expect("empty interrupt")
 }
 
 pub fn end() -> Vec<u8> {
-    encode(END, b"")
+    encode(END, b"").expect("empty end")
 }
 
 pub fn reply(status: u8, text: &str) -> Vec<u8> {
@@ -95,7 +140,7 @@ pub fn reply(status: u8, text: &str) -> Vec<u8> {
         end -= 1;
     }
     payload.extend_from_slice(&text.as_bytes()[..end]);
-    encode(REPLY, &payload)
+    encode(REPLY, &payload).expect("bounded reply")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,7 +151,12 @@ pub enum Frame {
     Machine(String),
     Clock(String),
     List,
-    InputMode(u8),
+    InputMode(u8, Vec<String>),
+    Configuration(Vec<u8>),
+    Foreground(Vec<u8>),
+    ForegroundEvent(Vec<u8>),
+    NetRelease(u8),
+    Service(Vec<u8>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,7 +171,10 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn new(allowed: &'static [u8]) -> Self {
-        Decoder { allowed, buffer: Vec::new() }
+        Decoder {
+            allowed,
+            buffer: Vec::new(),
+        }
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
@@ -135,7 +188,7 @@ impl Decoder {
         }
         let kind = self.buffer[0];
         let length = u16::from_le_bytes([self.buffer[1], self.buffer[2]]) as usize;
-        if !self.allowed.contains(&kind) || length > MAX_PAYLOAD {
+        if !self.allowed.contains(&kind) || length > payload_limit(kind) {
             return Err(Malformed);
         }
         if self.buffer.len() < HEADER + length {
@@ -148,12 +201,36 @@ impl Decoder {
             END if payload.is_empty() => Ok(Some(Frame::End)),
             REPLY => {
                 let (&status, rest) = payload.split_first().ok_or(Malformed)?;
-                Ok(Some(Frame::Reply { status, text: text(rest)? }))
+                Ok(Some(Frame::Reply {
+                    status,
+                    text: text(rest)?,
+                }))
             }
             MACHINE => Ok(Some(Frame::Machine(text(&payload)?))),
             CLOCK => Ok(Some(Frame::Clock(text(&payload)?))),
+            FOREGROUND if !payload.is_empty() => Ok(Some(Frame::Foreground(payload))),
+            FOREGROUND_EVENT if !payload.is_empty() => Ok(Some(Frame::ForegroundEvent(payload))),
+            CONFIG if !payload.is_empty() => Ok(Some(Frame::Configuration(payload))),
             LIST if payload.is_empty() => Ok(Some(Frame::List)),
-            INPUT_MODE if payload.len() == 1 && payload[0] <= 4 => Ok(Some(Frame::InputMode(payload[0]))),
+            NET_RELEASE if payload.len() == 1 && payload[0] <= 1 => Ok(Some(Frame::NetRelease(payload[0]))),
+            SERVICE if payload.len() == SERVICE_PAYLOAD => Ok(Some(Frame::Service(payload))),
+            INPUT_MODE if !payload.is_empty() && payload[0] <= 4 => {
+                let candidates = if payload.len() == 1 {
+                    Vec::new()
+                } else {
+                    if payload[0] != 1 || payload[1] != 0 { return Err(Malformed); }
+                    payload[2..]
+                        .split(|b| *b == b'\n')
+                        .map(|name| {
+                            if name.is_empty() || name.iter().any(|b| *b < 0x20 || *b == 0x7f) {
+                                return Err(Malformed);
+                            }
+                            std::str::from_utf8(name).map(str::to_string).map_err(|_| Malformed)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                Ok(Some(Frame::InputMode(payload[0], candidates)))
+            }
             _ => Err(Malformed),
         }
     }
@@ -162,6 +239,55 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configuration_frame_must_not_publish_a_valid_prefix() {
+        let mut payload = vec![5];
+        payload.extend_from_slice(&2u64.to_le_bytes());
+        for (component, length) in [(0u8, 4096u16), (1, 4081), (2, 1)] {
+            payload.push(component);
+            payload.extend_from_slice(&length.to_le_bytes());
+            payload.extend(std::iter::repeat_n(b'x', usize::from(length)));
+        }
+        assert_eq!(payload.len(), 8196);
+        let frame = encode(CONFIG, &payload).unwrap();
+        let mut decoder = Decoder::new(REQUESTS);
+        for chunk in frame.chunks(256) {
+            decoder.push(chunk);
+        }
+        assert_eq!(
+            decoder.next(),
+            Ok(Some(Frame::Configuration(payload))),
+            "CONFIG was clipped after a complete replacement tuple"
+        );
+    }
+
+    #[test]
+    fn net_release_is_one_bounded_byte_from_the_shell_only() {
+        let mut decoder = Decoder::new(REQUESTS);
+        decoder.push(&encode(NET_RELEASE, &[0]).unwrap());
+        decoder.push(&encode(NET_RELEASE, &[1]).unwrap());
+        assert_eq!(decoder.next(), Ok(Some(Frame::NetRelease(0))));
+        assert_eq!(decoder.next(), Ok(Some(Frame::NetRelease(1))));
+        assert!(encode(NET_RELEASE, &[0, 0]).is_err());
+        for payload in [&[2u8][..], &[][..], &[0, 0][..]] {
+            let mut decoder = Decoder::new(REQUESTS);
+            decoder.push(&[NET_RELEASE, payload.len() as u8, 0]);
+            decoder.push(payload);
+            assert_eq!(decoder.next(), Err(Malformed), "{payload:?}");
+        }
+        // sshd never sends it; the shell refuses it as an event.
+        let mut decoder = Decoder::new(EVENTS);
+        decoder.push(&encode(NET_RELEASE, &[0]).unwrap());
+        assert_eq!(decoder.next(), Err(Malformed));
+        // A frame split across transfers is reassembled, not misread.
+        let frame = encode(MACHINE, b"shutdown").unwrap();
+        let mut decoder = Decoder::new(REQUESTS);
+        decoder.push(&frame[..2]);
+        assert_eq!(decoder.next(), Ok(None));
+        decoder.push(&frame[2..]);
+        assert_eq!(decoder.next(), Ok(Some(Frame::Machine("shutdown".into()))));
+    }
 
     #[test]
     fn frames_round_trip_in_pieces() {
@@ -181,15 +307,21 @@ mod tests {
             seen,
             [
                 Frame::Interrupt,
-                Frame::Reply { status: 0, text: "session 1\n".into() },
+                Frame::Reply {
+                    status: 0,
+                    text: "session 1\n".into()
+                },
                 Frame::Interrupt,
                 Frame::End,
             ]
         );
         let mut decoder = Decoder::new(REQUESTS);
-        decoder.push(&encode(MACHINE, b"shutdown -r now"));
-        decoder.push(&encode(LIST, b""));
-        assert_eq!(decoder.next(), Ok(Some(Frame::Machine("shutdown -r now".into()))));
+        decoder.push(&encode(MACHINE, b"shutdown -r now").unwrap());
+        decoder.push(&encode(LIST, b"").unwrap());
+        assert_eq!(
+            decoder.next(),
+            Ok(Some(Frame::Machine("shutdown -r now".into())))
+        );
         assert_eq!(decoder.next(), Ok(Some(Frame::List)));
         assert_eq!(decoder.next(), Ok(None));
     }
@@ -200,16 +332,16 @@ mod tests {
         decoder.push(&interrupt());
         assert_eq!(decoder.next(), Err(Malformed));
         let mut decoder = Decoder::new(EVENTS);
-        decoder.push(&encode(LIST, b""));
+        decoder.push(&encode(LIST, b"").unwrap());
         assert_eq!(decoder.next(), Err(Malformed));
         let mut decoder = Decoder::new(REQUESTS);
         decoder.push(&end());
         assert_eq!(decoder.next(), Err(Malformed));
         for bad in [
-            encode(INTERRUPT, b"x"),
-            encode(END, b"x"),
-            encode(REPLY, b""),
-            encode(REPLY, b"\x00\xff"),
+            encode(INTERRUPT, b"x").unwrap(),
+            encode(END, b"x").unwrap(),
+            encode(REPLY, b"").unwrap(),
+            encode(REPLY, b"\x00\xff").unwrap(),
             vec![REPLY, 0xff, 0xff],
         ] {
             let mut decoder = Decoder::new(EVENTS);
@@ -217,7 +349,7 @@ mod tests {
             assert_eq!(decoder.next(), Err(Malformed), "{bad:?}");
         }
         let mut decoder = Decoder::new(REQUESTS);
-        decoder.push(&encode(LIST, b"x"));
+        decoder.push(&encode(LIST, b"x").unwrap());
         assert_eq!(decoder.next(), Err(Malformed));
     }
 
@@ -239,25 +371,136 @@ mod input_mode_tests {
     #[test]
     fn read_fence_round_trip_is_distinct_from_application() {
         let mut decoder = Decoder::new(REQUESTS);
-        decoder.push(&encode(INPUT_MODE, &[3]));
-        assert_eq!(decoder.next(), Ok(Some(Frame::InputMode(3))));
+        decoder.push(&encode(INPUT_MODE, &[3]).unwrap());
+        assert_eq!(decoder.next(), Ok(Some(Frame::InputMode(3, Vec::new()))));
     }
     #[test]
     fn prompt_mode_round_trip_and_strict_payload() {
         for prompt in [0, 1, 2, 3, 4] {
             let mut decoder = Decoder::new(REQUESTS);
-            for byte in encode(INPUT_MODE, &[prompt]) { decoder.push(&[byte]); }
-            assert_eq!(decoder.next(), Ok(Some(Frame::InputMode(prompt))));
+            for byte in encode(INPUT_MODE, &[prompt]).unwrap() {
+                decoder.push(&[byte]);
+            }
+            assert_eq!(decoder.next(), Ok(Some(Frame::InputMode(prompt, Vec::new()))));
         }
-        for payload in [b"".as_slice(), &[5], &[1,0]] {
+        for payload in [b"".as_slice(), &[5], &[1, 0]] {
             let mut decoder = Decoder::new(REQUESTS);
-            decoder.push(&encode(INPUT_MODE, payload));
+            decoder.push(&encode(INPUT_MODE, payload).unwrap());
             assert_eq!(decoder.next(), Err(Malformed));
+        }
+    }
+
+    #[test]
+    fn primary_prompt_candidates_are_bounded_utf8_names_only() {
+        let mut decoder = Decoder::new(REQUESTS);
+        decoder.push(&encode(INPUT_MODE, b"\x01\0diff\ndirname\ndmesg\nifconfig").unwrap());
+        assert_eq!(
+            decoder.next(),
+            Ok(Some(Frame::InputMode(1, ["diff", "dirname", "dmesg", "ifconfig"].map(str::to_string).to_vec())))
+        );
+        for payload in [
+            b"\x01\0".as_slice(),
+            b"\x01\0diff\n",
+            b"\x01\0diff\x01name",
+            b"\x01\0\xff",
+            b"\x00\0ifconfig",
+            b"\x02\0ifconfig",
+        ] {
+            let mut decoder = Decoder::new(REQUESTS);
+            decoder.push(&encode(INPUT_MODE, payload).unwrap());
+            assert_eq!(decoder.next(), Err(Malformed), "{payload:?}");
         }
     }
 }
 
-#[cfg(test)]mod clock_tests {
+#[cfg(test)]
+mod clock_tests {
     use super::*;
-    #[test]fn clock_requests_are_directional_and_reassemble(){let bytes=encode(CLOCK,b"set 123");let mut d=Decoder::new(REQUESTS);for &b in &bytes[..bytes.len()-1]{d.push(&[b]);assert_eq!(d.next(),Ok(None));}d.push(&bytes[bytes.len()-1..]);assert_eq!(d.next(),Ok(Some(Frame::Clock("set 123".into()))));let mut events=Decoder::new(EVENTS);events.push(&bytes);assert_eq!(events.next(),Err(Malformed));}
+    #[test]
+    fn clock_requests_are_directional_and_reassemble() {
+        let bytes = encode(CLOCK, b"set 123").unwrap();
+        let mut d = Decoder::new(REQUESTS);
+        for &b in &bytes[..bytes.len() - 1] {
+            d.push(&[b]);
+            assert_eq!(d.next(), Ok(None));
+        }
+        d.push(&bytes[bytes.len() - 1..]);
+        assert_eq!(d.next(), Ok(Some(Frame::Clock("set 123".into()))));
+        let mut events = Decoder::new(EVENTS);
+        events.push(&bytes);
+        assert_eq!(events.next(), Err(Malformed));
+    }
+
+    #[test]
+    fn configuration_limits_and_fragmentation_preserve_whole_frames() {
+        for length in [4108usize, 8207, 12306, 16405] {
+            let bytes = vec![0xa5; length];
+            let frame = encode(CONFIG, &bytes).unwrap();
+            assert_eq!(frame.len(), length + 3);
+            for chunk_size in [1, 256, 1024] {
+                let mut d = Decoder::new(REQUESTS);
+                let mut sent = 0;
+                for chunk in frame.chunks(chunk_size) {
+                    d.push(chunk);
+                    sent += chunk.len();
+                    if sent < frame.len() {
+                        assert_eq!(d.next(), Ok(None));
+                    }
+                }
+                assert_eq!(d.next(), Ok(Some(Frame::Configuration(bytes.clone()))));
+                assert_eq!(d.next(), Ok(None));
+            }
+        }
+        assert_eq!(encode(CONFIG, &vec![1; 16406]), Err(Malformed));
+        assert_eq!(encode(MACHINE, &vec![b'x'; 8193]), Err(Malformed));
+        assert_eq!(encode(MACHINE, &vec![b'x'; 8192]).unwrap().len(), 8195);
+        let mut d = Decoder::new(REQUESTS);
+        d.push(&[CONFIG, 0x16, 0x40]);
+        assert_eq!(
+            d.next(),
+            Err(Malformed),
+            "advertised16406 must fail before payload accumulation"
+        );
+    }
+}
+
+#[cfg(test)]
+mod foreground_tests {
+    use super::*;
+    #[test]
+    fn foreground_is_bounded_and_directional() {
+        let bytes = vec![7; 60];
+        let encoded = encode(21, &bytes).unwrap();
+        let mut requests = Decoder::new(REQUESTS);
+        requests.push(&encoded);
+        assert_eq!(requests.next(), Ok(Some(Frame::Foreground(bytes.clone()))));
+        let mut events = Decoder::new(EVENTS);
+        events.push(&encoded);
+        assert_eq!(events.next(), Err(Malformed));
+        assert_eq!(encode(21, &[0;61]), Err(Malformed));
+        let mut requests = Decoder::new(REQUESTS);
+        requests.push(&[21,61,0]);
+        assert_eq!(requests.next(), Err(Malformed));
+        let mut events = Decoder::new(EVENTS);
+        events.push(&encode(4,&bytes).unwrap());
+        assert_eq!(events.next(), Ok(Some(Frame::ForegroundEvent(bytes))));
+    }
+
+    #[test]
+    fn a_service_request_is_one_whole_frame_from_the_shell_only() {
+        let frame = [7u8; SERVICE_PAYLOAD];
+        let mut decoder = Decoder::new(REQUESTS);
+        decoder.push(&encode(SERVICE, &frame).unwrap());
+        assert_eq!(decoder.next(), Ok(Some(Frame::Service(frame.to_vec()))));
+        assert!(encode(SERVICE, &[0; SERVICE_PAYLOAD + 1]).is_err());
+        for length in [0, 1, SERVICE_PAYLOAD - 1] {
+            let mut decoder = Decoder::new(REQUESTS);
+            decoder.push(&[SERVICE, length as u8, 0]);
+            decoder.push(&vec![0; length]);
+            assert_eq!(decoder.next(), Err(Malformed), "{length}");
+        }
+        let mut events = Decoder::new(EVENTS);
+        events.push(&encode(SERVICE, &frame).unwrap());
+        assert_eq!(events.next(), Err(Malformed));
+    }
 }

@@ -1,5 +1,20 @@
 #!/usr/bin/env python3
 """Independent Linux ICMP-to-UDP controls. This does not execute ABSD source."""
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-icmp-linux: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 import datetime
 import errno
@@ -25,9 +40,9 @@ def control(data, connected):
         client.setblocking(False)
         if connected:
             client.connect(address)
-            assert client.send(data) == len(data)
+            _oracle_require((client.send(data) == len(data)))
         else:
-            assert client.sendto(data, address) == len(data)
+            _oracle_require((client.sendto(data, address) == len(data)))
         deadline = time.monotonic() + 2
         while True:
             try:
@@ -39,22 +54,22 @@ def control(data, connected):
                 if time.monotonic() >= deadline:
                     raise AssertionError("Linux did not report ICMP by the local deadline")
                 time.sleep(0.005)
-        assert received == data
-        assert destination == address
-        assert flags & socket.MSG_ERRQUEUE
+        _oracle_require((received == data))
+        _oracle_require((destination == address))
+        _oracle_require((flags & socket.MSG_ERRQUEUE))
         records = []
         for level, kind, value in ancillary:
             if level == socket.SOL_IP and kind == IP_RECVERR:
                 number, origin, icmp_type, code, padding, info, detail = struct.unpack(
                     "=IBBBBII", value[:16]
                 )
-                assert number == errno.ECONNREFUSED
-                assert origin == SO_EE_ORIGIN_ICMP
-                assert (icmp_type, code) == (3, 3)
+                _oracle_require((number == errno.ECONNREFUSED))
+                _oracle_require((origin == SO_EE_ORIGIN_ICMP))
+                _oracle_require(((icmp_type, code) == (3, 3)))
                 records.append({"errno": number, "origin": origin,
                                 "icmp_type": icmp_type, "code": code,
                                 "info": info, "detail": detail})
-        assert len(records) == 1
+        _oracle_require((len(records) == 1))
         return {"connected": connected, "local": client.getsockname(),
                 "retired_peer": address, "data_hex": data.hex(), "error": records[0]}
 

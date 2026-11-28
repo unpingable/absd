@@ -15,10 +15,12 @@ test -f "$kernel/Makefile"
 if [ "${ABSD_SKIP_BUILD:-0}" != 1 ]; then
     "$root/scripts/prepare-and-build.sh"
 fi
-test "$(readelf -h "$root/pulse-journal-std.elf" | awk '$1 == "Type:" { print $2 }')" = EXEC
-test -z "$(nm -u "$root/pulse-journal-std.elf")"
+elf_header=$(readelf -h "$root/pulse-journal-std.elf") || { printf '%s\n' "$elf_header" >&2; exit 1; }
+test "$(printf '%s\n' "$elf_header" | awk '$1 == "Type:" { print $2 }')" = EXEC
+elf_undefined=$(nm -u "$root/pulse-journal-std.elf") || { printf '%s\n' "$elf_undefined" >&2; exit 1; }
+test -z "$elf_undefined"
 rm -rf "$work"
-python3 "$root/scripts/durable-matrix.py" \
+python3 -I "$root/scripts/durable-matrix.py" \
     --kernel "$kernel" --elf "$root/pulse-journal-std.elf" \
     --work "$work" --qemu "$ABSD_QEMU" ${ABSD_DURABLE_ARGS:-}
 rm -rf "$work"

@@ -51,6 +51,8 @@ import threading
 import time
 
 here = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(here))
+import served_capacity
 DEFAULT_CASES = here.parent / "docs" / "agent-exec-20261012" / "cases.tsv"
 
 DECLARED = ("session", "ro", "nofs")
@@ -71,19 +73,16 @@ RUST_WS = frozenset("\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004
 # accepted_reclaimed are checked apart (same boot, exact session delta).
 CAPACITY_FIELDS = ("slots", "pool", "net_sockets", "net_closing", "processes", "handles", "pipes", "cells",
                    "frames", "heap_pages_peak")
-CAPACITY = re.compile(
-    r"^SERVED CAPACITY boot=(?P<boot>[0-9a-f]{32}) accepted_reclaimed=(?P<accepted_reclaimed>\d+) "
-    r"slots=(?P<slots>\d+) pool=(?P<pool>\d+) net_sockets=(?P<net_sockets>\d+) "
-    r"net_closing=(?P<net_closing>\d+) processes=(?P<processes>\d+) handles=(?P<handles>\d+) "
-    r"pipes=(?P<pipes>\d+) cells=(?P<cells>\d+) frames=(?P<frames>\d+) "
-    r"heap_pages_peak=(?P<heap_pages_peak>\d+)(?: link=(?P<link>up|down|unknown)(?: heap_free_pages=(?P<heap_free_pages>\d+))?)?\r?$", re.MULTILINE)
 CHILD = re.compile(r"^SSH SESSION CHILD pid=(?P<pid>\d+) spawn_right=(?P<spawn_right>\w+) argv0=(?P<argv0>\S+) "
                    r"fs_slot=(?P<fs_slot>\d+) spares=\[(?P<spares>[\d, ]*)\] control=(?P<control>\w+)\r?$", re.MULTILINE)
 EXEC = re.compile(r'^sshd: conn (?P<conn>\d+): exec (?P<text>".*")(?P<refused> refused: .*)?\r?$', re.MULTILINE)
 RELEASE = re.compile(r"^SSH FS RELEASE slot=(?P<slot>\d+) spares=\[(?P<spares>[\d, ]*)\] closed=(?P<closed>-?\d+)\r?$",
                      re.MULTILINE)
-RECLAIMED = re.compile(r"^SSH SESSION RECLAIMED children_started=\d+\r?$", re.MULTILINE)
-REFUSED_CONN = re.compile(r"^SSH (?:GLOBAL|PREAUTH) REFUSED .*?\r?$", re.MULTILINE)
+RECLAIMED = re.compile(r"^SSH SESSION RECLAIMED children_started=\d+(?: reclaim_ms=(?:\d+|unknown))?\r?$", re.MULTILINE)
+# A connection sshd refused: pre-auth (SSH GLOBAL|PREAUTH REFUSED), or #234's post-auth ordinary-capacity
+# refusal (ssh/src/conn.rs "capacity refusal class=..."), one line per refused connection either way.
+REFUSED_CONN = re.compile(r"^(?:SSH (?:GLOBAL|PREAUTH) REFUSED .*?|sshd: conn \d+: capacity refusal class=Ordinary)\r?$",
+                          re.MULTILINE)
 
 
 class Failed(Exception):
@@ -425,12 +424,7 @@ def load_cases(path, text=None):
 # -- the run ---------------------------------------------------------------
 
 def capacity(text):
-    m = None
-    for m in CAPACITY.finditer(text):
-        pass
-    if m is None:
-        return None
-    return {k: v if v is None or k in ("boot", "link") else int(v) for k, v in m.groupdict().items()}
+    return served_capacity.latest(text)
 
 
 def capacity_diff(base, sample):
@@ -546,7 +540,7 @@ class Runner:
         receipt["route"] = route(c.text)
         worker0, serial0 = len(self.t.worker()), len(self.t.serial())
         before = capacity(self.t.worker())
-        count0 = len(CAPACITY.findall(self.t.worker()))
+        count0 = served_capacity.count(self.t.worker())
         started = time.monotonic()
         if c.has("concurrent"):
             members = self.concurrent(c, worker0)
@@ -560,17 +554,18 @@ class Runner:
                            stderr_sha256=sha256(err), stderr_bytes=len(err))
             receipt["_out"], receipt["_err"] = out, err
         # sshd reports capacity only once quiescent: every session of the
-        # call reclaimed and its slot released.
-        settled = wait_for(lambda: len(CAPACITY.findall(self.t.worker())) > count0
+        # call reclaimed and its slot released. This is acquisition of a
+        # capacity observation, not proof of downstream FSD effect settlement.
+        capacity_observed = wait_for(lambda: served_capacity.count(self.t.worker()) > count0
                            and (capacity(self.t.worker()) or {}).get("accepted_reclaimed", -1)
                            >= (before or {}).get("accepted_reclaimed", 0) + accepted, self.settle_timeout)
         receipt["wall_s"] = round(time.monotonic() - started, 3)
         window = self.t.worker()[worker0:]
         receipt["serial_window"] = {"worker_from": worker0, "serial_from": serial0}
         receipt["capacity_before"] = before
-        receipt["capacity_after"] = capacity(self.t.worker()) if settled else None
+        receipt["capacity_after"] = capacity(self.t.worker()) if capacity_observed else None
         receipt["lines"] = self.lines(window, self.t.serial()[serial0:])
-        if not settled:
+        if not capacity_observed:
             receipt["checks_failed"] = [f"no new quiescent SERVED CAPACITY within {self.settle_timeout}s"]
         return receipt
 
@@ -1038,6 +1033,18 @@ def self_test(cases_path, scratch):
        tokenize("a\xa0b\u2003c\x0bd") == [("word", "a"), ("word", "b"), ("word", "c"), ("word", "d")])
     ok("argv split: U+000B is not ASCII whitespace to Rust", ascii_words("a\x0bb c") == ["a\x0bb", "c"])
     ok("a trailing `;` is one command, as absd-sh parses it", commands("mkdir /x;") == [(["mkdir", "/x"], [])])
+    for suffix in ("", " reclaim_ms=123", " reclaim_ms=unknown"):
+        record = "SSH SESSION RECLAIMED children_started=0" + suffix
+        ok(f"reclaimed parser accepts legacy/numeric/unknown form {suffix!r}", RECLAIMED.fullmatch(record) is not None)
+    ok("reclaimed parser rejects a malformed latency",
+       RECLAIMED.fullmatch("SSH SESSION RECLAIMED children_started=0 reclaim_ms=soon") is None)
+    for record in ("SSH GLOBAL REFUSED source=Some(127.0.0.1) limit=4 slots=4 pool=4",
+                   "SSH PREAUTH REFUSED source=127.0.0.1 reason=source-limit limit=2",
+                   "sshd: conn 9: capacity refusal class=Ordinary"):
+        ok(f"refused-connection parser accepts {record[:40]!r}", REFUSED_CONN.fullmatch(record) is not None)
+    for record in ("sshd: conn 9: capacity refusal class=Management", 'sshd: conn 9: exec "echo over"',
+                   "sshd: conn 9: authenticated class=Ordinary"):
+        ok(f"refused-connection parser rejects {record[:40]!r}", REFUSED_CONN.fullmatch(record) is None)
 
     class Client:
         def __init__(self):

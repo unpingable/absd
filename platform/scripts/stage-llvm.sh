@@ -32,11 +32,13 @@ if ! [ -f "$file" ]; then
     curl -fsSL --retry 3 -o "$tmp/$(basename "$url")" "$url" ||
         { rm -rf "$tmp"; die "download of $url failed"; }
     # verify before the file takes its place, so a bad download is not kept
-    got=$(sha256sum "$tmp/$(basename "$url")" | cut -d' ' -f1)
+    got=$(sha256sum "$tmp/$(basename "$url")") || { printf '%s\n' "$got" >&2; exit 1; }
+    got=${got%% *}
     [ "$got" = "$sha" ] || { rm -rf "$tmp"; die "sha256 mismatch: download of $url is $got, cxx/PIN says $sha (not kept)"; }
     mv "$tmp/$(basename "$url")" "$file"; rmdir "$tmp"
 fi
-got=$(sha256sum "$file" | cut -d' ' -f1)
+got=$(sha256sum "$file") || { printf '%s\n' "$got" >&2; exit 1; }
+got=${got%% *}
 [ "$got" = "$sha" ] || die "sha256 mismatch: $file is $got, cxx/PIN says $sha"
 dest=$up/$name/src
 [ -e "$dest" ] && chmod -R u+w "$dest"

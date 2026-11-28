@@ -1,0 +1,54 @@
+//! Host controls for the real probe's observation oracle. Read-only row
+//! acquisition is substituted; no CPU departure is simulated or claimed.
+#![allow(dead_code)]
+use std::sync::Mutex;
+type Checked<T = ()> = Result<T, String>;
+// PRODUCTION_ROWS
+static SNAPSHOT: Mutex<Vec<Row>> = Mutex::new(Vec::new());
+fn rows() -> Checked<Vec<Row>> { Ok(SNAPSHOT.lock().unwrap().clone()) }
+// PRODUCTION_SUBTREE
+fn row(pid: u64, parent: u64, state: u64, cpu: u64) -> Row {
+    Row { pid, parent, state, cpu, epoch: 1 }
+}
+#[test]
+fn a_failed_or_owned_record_cannot_masquerade_as_killed() {
+    for state in [1, 2, 3, 4, 5, 6, 8] {
+        assert!(killed_record(10, &[row(10, 1, state, u64::MAX)]).is_err());
+    }
+    assert!(killed_record(10, &[row(10, 1, 7, 1)]).is_err());
+    assert!(killed_record(10, &[]).is_err());
+    assert!(killed_record(10, &[row(11, 1, 7, u64::MAX)]).is_err());
+    assert!(killed_record(10, &[row(10, 1, 7, u64::MAX)]).is_ok());
+}
+#[test]
+fn subtree_uses_exact_pids_and_preserves_the_unrelated_account() {
+    *SNAPSHOT.lock().unwrap() = vec![row(12,11,3,2), row(21,20,3,3),
+        row(1,0,4,u64::MAX), row(20,1,4,u64::MAX), row(11,10,3,1),
+        row(10,1,4,u64::MAX), row(100,20,2,u64::MAX)];
+    let mut ids: Vec<_> = subtree(10).unwrap().iter().map(|row| row.pid).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [10,11,12]);
+    // A slot's replacement now names B, and is not confused with A's old PID.
+    assert!(!ids.contains(&100));
+    assert!(subtree(13).unwrap().is_empty());
+}
+
+// PRODUCTION_EFFECT_BYTES
+#[test]
+fn acknowledged_data_is_preserved_and_uncertain_writes_stay_bounded() {
+    let acknowledged = vec![b'A'; ACK_BYTES];
+    for mode in ["effect-partial-request", "effect-partial-reply", "effect-lost-write-reply"] {
+        assert_eq!(effect_bytes(mode, &acknowledged).unwrap(), 0);
+        assert!(effect_bytes(mode, &acknowledged[..ACK_BYTES-1]).is_err());
+        assert!(effect_bytes(mode, &vec![b'B'; ACK_BYTES]).is_err());
+    }
+    for n in 1..=UNCERTAIN.len() {
+        let mut old = acknowledged.clone(); old.extend_from_slice(&UNCERTAIN[..n]);
+        assert_eq!(effect_bytes("effect-lost-write-reply", &old).unwrap(), n);
+        assert!(effect_bytes("effect-partial-request", &old).is_err());
+        assert!(effect_bytes("effect-partial-reply", &old).is_err());
+    }
+    let mut bad = acknowledged; bad.push(b'X');
+    assert!(effect_bytes("effect-lost-write-reply", &bad).is_err());
+    assert!(effect_bytes("unknown", &bad).is_err());
+}

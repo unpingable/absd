@@ -9,12 +9,13 @@
 
 use absd_user::cprintln;
 use absd_user::{
-    Child, Console, INFO_STATE_LIVE, INFO_STATE_WAITING, Outcome, Pipe, RIGHT_READ, RIGHT_WRITE,
-    Start, close, duplicate, info, kill, program, spawn_captured, spawn_with, wait,
+    Child, Console, Error, INFO_STATE_LIVE, INFO_STATE_WAITING, Outcome, Pipe, RIGHT_READ,
+    RIGHT_WRITE, Start, close, duplicate, info, kill, program, spawn_captured, spawn_with, wait,
 };
 
 absd_user::entry!(main);
 
+#[cfg(feature = "fault-qualification")]
 #[path = "../usb_console_test.rs"]
 mod usb_console_test;
 
@@ -35,6 +36,7 @@ struct Shell {
 }
 
 fn main(start: Start) -> i32 {
+    #[cfg(feature = "fault-qualification")]
     if start.arg == 1 {
         return usb_console_test::run(start.console);
     }
@@ -117,15 +119,24 @@ impl Shell {
         }
         let child = match spawn_with(index as u64, 0, argument) {
             Ok(child) => child,
-            Err(error) => {
-                let _ = cprintln!(self.console, "shell: spawn failed: {error:?}");
-                return;
-            }
+            Err(error) => return self.spawn_refused(error, index),
         };
         if background {
             self.start_job(child, index);
         } else {
             self.report(child, index, None);
+        }
+    }
+
+    /// An empty or reserved catalog slot is an unknown program to the kernel;
+    /// report it exactly as a name the shell does not know.
+    fn spawn_refused(&mut self, error: Error, index: usize) {
+        if error == Error::NotFound {
+            let _ = self.console.write_str("shell: unknown program ");
+            let _ = self.console.write_str(program::NAMES[index]);
+            let _ = self.console.write_str("\n");
+        } else {
+            let _ = cprintln!(self.console, "shell: spawn failed: {error:?}");
         }
     }
 
@@ -148,8 +159,7 @@ impl Shell {
             Ok(child) => child,
             Err(error) => {
                 let _ = close(reading.raw());
-                let _ = cprintln!(self.console, "shell: spawn failed: {error:?}");
-                return;
+                return self.spawn_refused(error, index);
             }
         };
         let mut captured = [0u8; 512];

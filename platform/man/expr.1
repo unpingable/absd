@@ -1,0 +1,70 @@
+.Dd November 16, 2026
+.Dt EXPR 1
+.Os ABSD
+.Sh NAME
+.Nm expr
+.Nd evaluate an expression
+.Sh SYNOPSIS
+.Nm
+.Ar expression
+.Sh DESCRIPTION
+Evaluate an expression given as separate arguments and print its value.
+Operators, from lowest to highest precedence:
+.Ql | ,
+then
+.Ql & ,
+then the comparisons
+.Ql = ,
+.Ql != ,
+.Ql < ,
+.Ql <= ,
+.Ql > ,
+.Ql >= ,
+then
+.Ql +
+and
+.Ql - ,
+then
+.Ql * ,
+.Ql /
+and
+.Ql % ,
+then the match operator
+.Ql \&: .
+Parentheses group.
+Comparisons are numeric when both sides are integers, otherwise by byte.
+.Pp
+.Ar string
+.Ql \&:
+.Ar regex
+matches a basic regular expression anchored at the start of the string.
+It prints the length of the match, or, when the expression has a
+.Ql \e( \e)
+group, the text the group matched.
+.Pp
+Arithmetic is on 64-bit signed integers.
+A result outside that range is refused with
+.Dq integer overflow ,
+never wrapped.
+Shell operators such as
+.Ql *
+and
+.Ql >
+must be quoted.
+For arithmetic alone the shell's
+.Ql $(( ))
+is simpler.
+.Sh EXIT STATUS
+0 when the result is neither empty nor 0, 1 when it is, 2 for an invalid
+expression, division by zero or overflow, 3 for an invalid regular
+expression or an output error.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+expr main.c : '\e(.*\e)\e.c'
+expr 6 \e* 7
+.Ed
+.Sh SEE ALSO
+.Xr absd-sh 1 ,
+.Xr grep 1 ,
+.Xr test 1 ,
+.Xr sbase 7

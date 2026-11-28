@@ -473,7 +473,7 @@ pub fn chip_init(io: &mut impl Io) -> Result<Init, Error> {
 /// Returns the PHY RAM-code version found. `tuning` = false leaves out the
 /// fixed constants of `rge_phy_config_mac_r25b` (written to a PHY that may
 /// expect the patched RAM code) and changes nothing else: the A/B variant of
-/// coordination record #109 lane 2.
+/// absd-coord #109 lane 2.
 pub fn phy_config(io: &mut impl Io, tuning: bool) -> Result<u16, Error> {
     for (reg, value) in EPHY_8125B {
         write_ephy(io, reg, value)?;
@@ -573,7 +573,7 @@ pub fn link(phystat: u16) -> (Speed, bool) {
         return (Speed::Down, false);
     }
     // rge tests the bits in order and takes the first. A word with more
-    // than one speed bit has no consistent meaning: reference_host's 8125B shows
+    // than one speed bit has no consistent meaning: larry's 8125B shows
     // 0x0493 (1000 and 2500) for seconds while negotiating from link-down
     // (#109 lane 2, wire-1 and p1-cold-wire). Treat it as Unknown.
     let speeds = PHYSTAT_10 | PHYSTAT_100 | PHYSTAT_1000 | PHYSTAT_2500;
@@ -1017,10 +1017,10 @@ pub(crate) mod fake {
     }
 
     impl Fake {
-        /// reference_host's 02:00.0 as the earlier survey and r8169 report it, except
+        /// larry's 02:00.0 as the earlier survey and r8169 report it, except
         /// its station address, replaced by a synthetic locally administered
         /// one (02:12:51:25:00:01; MACs are not published).
-        pub fn reference_host() -> Self {
+        pub fn larry() -> Self {
             let mut registers = BTreeMap::new();
             registers.insert(TXCFG, 0x6410_0700);
             registers.insert(IDR0, 0x2551_1202);
@@ -1204,7 +1204,7 @@ mod tests {
 
     #[test]
     fn ocp_commands_encode_the_halved_address() {
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         write_mac_ocp(&mut fake, 0xe614, 0x0200);
         write_phy_ocp(&mut fake, 0xa5d4, 0x0080).unwrap();
         let writes: std::vec::Vec<_> = fake.writes().collect();
@@ -1221,7 +1221,7 @@ mod tests {
 
     #[test]
     fn phy_ocp_waits_for_the_flag_and_is_bounded() {
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         fake.phy_ready_after = 5;
         assert_eq!(read_mii(&mut fake, MII_PHYIDR1), Ok(0x001c));
         fake.phy_ready_after = OCP_POLLS - 1;
@@ -1235,8 +1235,8 @@ mod tests {
     }
 
     #[test]
-    fn identify_reads_reference_host_and_writes_only_ocp_addresses() {
-        let mut fake = Fake::reference_host();
+    fn identify_reads_larry_and_writes_only_ocp_addresses() {
+        let mut fake = Fake::larry();
         let id = identify(&mut fake).unwrap();
         assert_eq!(id.chip, Chip::Rtl8125b);
         assert_eq!(id.mac, [0x02, 0x12, 0x51, 0x25, 0x00, 0x01]);
@@ -1251,12 +1251,12 @@ mod tests {
     #[test]
     fn identify_refuses_before_any_ocp_access() {
         for txcfg in [u32::MAX, 0x6090_0000] {
-            let mut fake = Fake::reference_host();
+            let mut fake = Fake::larry();
             fake.registers.insert(TXCFG, txcfg);
             assert!(identify(&mut fake).is_err());
             assert_eq!(fake.writes().count(), 0);
         }
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         fake.registers.insert(ADDR0, 0);
         fake.registers.insert(ADDR1, 0);
         assert_eq!(identify(&mut fake), Err(Error::InvalidMac));
@@ -1297,7 +1297,7 @@ mod tests {
 
     #[test]
     fn chip_init_clears_mcu_break_points_and_loads_no_patch() {
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         let init = chip_init(&mut fake).unwrap();
         assert_eq!(init.phy_state, 3);
         assert!(init.hw_reset.fifos_empty && init.hw_reset.idle);
@@ -1318,7 +1318,7 @@ mod tests {
 
     #[test]
     fn a_reset_that_never_completes_is_fatal_and_not_retried() {
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         fake.reset_sticky = true;
         assert_eq!(chip_init(&mut fake), Err(Error::ResetTimeout));
         assert_eq!(
@@ -1342,7 +1342,7 @@ mod tests {
 
     #[test]
     fn undrained_fifos_are_reported_not_fatal() {
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         fake.registers.insert(0xd0, 0);
         fake.registers.insert(0xe0, 0);
         let waits = reset(&mut fake).unwrap();
@@ -1358,7 +1358,7 @@ mod tests {
 
     #[test]
     fn phy_config_reads_the_ram_code_and_applies_no_patch() {
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         fake.phy_ocp.insert(0xa438, 0x0000);
         let rcode = phy_config(&mut fake, true).unwrap();
         assert_eq!(rcode, 0);
@@ -1378,7 +1378,7 @@ mod tests {
         // Cold: 10/100 only. Warm: everything including 2.5G already set.
         let mut writes = std::vec::Vec::new();
         for (anar, gtcr, adv) in [(0x11e1, 0x0000, 0x0000), (0x1de1, 0x0300, 0x0080)] {
-            let mut fake = Fake::reference_host();
+            let mut fake = Fake::larry();
             fake.phy_ocp.insert(mii_ocp(MII_ANAR), anar);
             fake.phy_ocp.insert(mii_ocp(MII_100T2CR), gtcr);
             fake.phy_ocp.insert(PHY_ADV_2500, adv);
@@ -1409,7 +1409,7 @@ mod tests {
         assert_eq!(link(0x0012), (Speed::Mbps1000, true));
         assert_eq!(link(0x0007), (Speed::Mbps10, true));
         assert_eq!(link(0x1002), (Speed::Unknown, false));
-        // Observed on reference_host while negotiating from link-down; rge's order
+        // Observed on larry while negotiating from link-down; rge's order
         // would call it 1000.
         assert_eq!(link(0x0493).0, Speed::Unknown);
         assert_eq!(link(0x04e3), (Speed::Mbps2500, true));
@@ -1428,7 +1428,7 @@ mod tests {
             (0x04e3, 0x7989, false, Speed::Down), // negotiation not complete
             (0x04e3, 0x79a9, false, Speed::Down), // PHY link status low
         ] {
-            let mut fake = Fake::reference_host();
+            let mut fake = Fake::larry();
             fake.registers.insert(PHYSTAT, phystat);
             fake.phy_ocp.insert(bmsr, status);
             let got = cable_link(&mut fake).unwrap();
@@ -1519,7 +1519,7 @@ mod tests {
     #[test]
     fn mac_configuration_installs_rings_but_never_starts_the_chip() {
         for loopback in [true, false] {
-            let mut fake = Fake::reference_host();
+            let mut fake = Fake::larry();
             configure_mac(&mut fake, MAC, 0x0012_3400, 0x0001_0000_5600, loopback).unwrap();
             let writes: std::vec::Vec<_> = fake.writes().collect();
             for w in [(0x20, 0x0012_3400), (0x24, 0), (0xe4, 0x5600), (0xe8, 1)] {
@@ -1536,7 +1536,7 @@ mod tests {
             }
             assert_eq!(fake.registers[&RXCFG] & RXCFG_ACCEPT, 0x0e);
         }
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         assert_eq!(
             configure_mac(&mut fake, MAC, 0x0012_3480, 0x5600, true),
             Err(Error::InvalidRing)
@@ -1546,7 +1546,7 @@ mod tests {
 
     #[test]
     fn quiesce_stops_the_chip_and_forgets_the_rings() {
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         configure_mac(&mut fake, MAC, 0x1000, 0x2000, true).unwrap();
         start(&mut fake);
         assert_eq!(
@@ -1569,7 +1569,7 @@ mod tests {
         assert_eq!(fake.registers[&0x34] >> 24 & 0x0c, 0);
         // A reset that never completes masks and stops, but leaves the ring
         // bases alone: the chip is not shown stopped (Codex 1).
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         fake.reset_sticky = true;
         assert_eq!(quiesce(&mut fake), Err(Error::ResetTimeout));
         assert!(fake.writes().any(|w| w == (IMR, 0)));
@@ -1582,7 +1582,7 @@ mod tests {
     /// not quiescent, for release and for bring-up alike.
     #[test]
     fn undrained_fifos_after_a_retry_are_not_quiescent() {
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         fake.registers.insert(0xd0, 0);
         assert_eq!(quiesce(&mut fake), Err(Error::StopUnconfirmed));
         assert_eq!(
@@ -1595,11 +1595,11 @@ mod tests {
         for reg in [0x20, 0x24, 0xe4, 0xe8] {
             assert!(fake.writes().all(|(offset, _)| offset != reg), "{reg:#x}");
         }
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         fake.registers.insert(0xd0, 0);
         assert_eq!(chip_init(&mut fake), Err(Error::StopUnconfirmed));
         // Drained FIFOs: one reset is enough.
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         assert!(settle(&mut fake).unwrap().fifos_empty);
         assert_eq!(
             fake.writes()
@@ -1613,17 +1613,17 @@ mod tests {
     /// confirmed stop either; release and bring-up refuse alike.
     #[test]
     fn empty_fifos_without_idle_are_not_a_confirmed_stop() {
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         fake.registers.insert(0xe0, 0);
         let first = hw_reset(&mut fake).unwrap();
         assert!(first.fifos_empty && !first.idle);
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         fake.registers.insert(0xe0, 0);
         assert_eq!(quiesce(&mut fake), Err(Error::StopUnconfirmed));
         for reg in [0x20, 0x24, 0xe4, 0xe8] {
             assert!(fake.writes().all(|(offset, _)| offset != reg), "{reg:#x}");
         }
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         fake.registers.insert(0xe0, 0);
         assert_eq!(chip_init(&mut fake), Err(Error::StopUnconfirmed));
     }
@@ -1632,7 +1632,7 @@ mod tests {
     #[test]
     fn pause_is_never_advertised() {
         for anar in [0x0000, 0x0de1, 0xffff] {
-            let mut fake = Fake::reference_host();
+            let mut fake = Fake::larry();
             fake.phy_ocp.insert(mii_ocp(MII_ANAR), anar);
             let got = advertise_all(&mut fake).unwrap();
             assert_eq!(got.anar & ANAR_PAUSE, 0, "{anar:#x}");
@@ -1648,7 +1648,7 @@ mod tests {
     /// layer that decides link, never BMSR 0xffff = link up.
     #[test]
     fn all_ones_reads_are_a_vanished_device_never_link() {
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         fake.gone = true;
         assert_eq!(read_phy_ocp(&mut fake, 0xa402), Err(Error::DeviceGone));
         assert_eq!(write_phy_ocp(&mut fake, 0xa402, 1), Err(Error::DeviceGone));
@@ -1656,10 +1656,10 @@ mod tests {
         // A vanished chip never reads as stopped (its reset bit reads set).
         assert!(quiesce(&mut fake).is_err());
         // BMSR or PHYSTAT alone reading all ones is refused too.
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         fake.phy_ocp.insert(mii_ocp(MII_BMSR), 0xffff);
         assert_eq!(cable_link(&mut fake), Err(Error::DeviceGone));
-        let mut fake = Fake::reference_host();
+        let mut fake = Fake::larry();
         fake.phy_ocp.insert(mii_ocp(MII_BMSR), 0x79ad);
         fake.registers.insert(PHYSTAT, 0xffff);
         assert_eq!(cable_link(&mut fake), Err(Error::DeviceGone));
@@ -1667,8 +1667,8 @@ mod tests {
 
     #[test]
     fn the_untuned_variant_drops_only_the_8125b_constants() {
-        let mut tuned = Fake::reference_host();
-        let mut untuned = Fake::reference_host();
+        let mut tuned = Fake::larry();
+        let mut untuned = Fake::larry();
         assert_eq!(
             phy_config(&mut tuned, true),
             phy_config(&mut untuned, false)

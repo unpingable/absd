@@ -1,4 +1,5 @@
 #!/bin/sh
+boot_iso_tool=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/boot_iso.py
 # Fresh local KVM fixed-work comparison cell; no automatic scaling verdict.
 set -eu
 kernel=${1:?kernel ELF}
@@ -22,33 +23,47 @@ cp "$kernel" "$out/iso/boot/absd-kernel"
 sha256sum "$kernel" > "$out/kernel.sha256"
 printf '%s\n' 'set timeout=0' 'menuentry "ABSD fixed-work measurement" {' \
   " multiboot2 /boot/absd-kernel $options" ' boot' '}' > "$out/iso/boot/grub/grub.cfg"
-grub-mkrescue -o "$out/boot.iso" "$out/iso" > "$out/iso.log" 2>&1
+python3 -I "$boot_iso_tool" -o "$out/boot.iso" "$out/iso" > "$out/iso.log" 2>&1
 qstatus=0
-SMP_BENCH_VCPUS=$vcpus SMP_TOPOLOGY=$topology python3 scripts/smp-user-qemu.py "$out" || qstatus=$?
+SMP_BENCH_VCPUS=$vcpus SMP_TOPOLOGY=$topology python3 -I scripts/smp-user-qemu.py "$out" || qstatus=$?
 test "$qstatus" -eq 3
-python3 - "$out" "$vcpus" <<'PY'
+python3 -I - "$out" "$vcpus" <<'PY'
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 import json,re,sys
 from pathlib import Path
 out=Path(sys.argv[1]);vcpus=int(sys.argv[2]);lines=(out/'serial.log').read_text().splitlines()
-assert lines.count('ABSD BOOT OK')==1
-assert lines.count('SMP BENCH OK phases=3 tasks=6 work=exact reclaimed=1')==1
-assert not any(re.search('PANIC|KERNEL FAULT|FAILED',line) for line in lines)
+_require((lines.count('ABSD BOOT OK')==1), ("scripts/smp-bench-run.sh: lines.count('ABSD BOOT OK') == 1"))
+_require((lines.count('SMP BENCH OK phases=3 tasks=6 work=exact reclaimed=1')==1), ("scripts/smp-bench-run.sh: lines.count('SMP BENCH OK phases=3 tasks=6 work=exact reclaimed=1') == 1"))
+_require((not any(re.search('PANIC|KERNEL FAULT|FAILED',line) for line in lines)), ("scripts/smp-bench-run.sh: not any((re.search('PANIC|KERNEL FAULT|FAILED', line) for line in lines))"))
 starts=[line for line in lines if line.startswith('SMP BENCH START ')]
 ends=[line for line in lines if line.startswith('SMP BENCH DONE ')]
-assert len(starts)==len(ends)==3
+_require((len(starts)==len(ends)==3), ('scripts/smp-bench-run.sh: len(starts) == len(ends) == 3'))
 rows=[]
 for phase,(start,end) in enumerate(zip(starts,ends),1):
-    assert start==f'SMP BENCH START phase={phase} vcpus={vcpus}'
+    _require((start==f'SMP BENCH START phase={phase} vcpus={vcpus}'), ("scripts/smp-bench-run.sh: start == f'SMP BENCH START phase={phase} vcpus={vcpus}'"))
     f={key:int(value) for key,value in re.findall(r'([a-z0-9-]+)=(\d+)',end)}
-    assert f['phase']==phase and f['vcpus']==vcpus and f['tsc']>0
-    assert f['units']==[2*(1<<26),20000,4000][phase-1]
-    if vcpus==1: assert f['calls1']==f['dispatch1']==f['preempt1']==0
+    _require((f['phase']==phase and f['vcpus']==vcpus and f['tsc']>0), ("scripts/smp-bench-run.sh: f['phase'] == phase and f['vcpus'] == vcpus and (f['tsc'] > 0)"))
+    _require((f['units']==[2*(1<<26),20000,4000][phase-1]), ("scripts/smp-bench-run.sh: f['units'] == [2 * (1 << 26), 20000, 4000][phase - 1]"))
+    if vcpus==1: _require((f['calls1']==f['dispatch1']==f['preempt1']==0), ("scripts/smp-bench-run.sh: f['calls1'] == f['dispatch1'] == f['preempt1'] == 0"))
     else:
-        assert f['calls1']>0 and f['dispatch1']>0
-        if phase==1: assert f['preempt1']>0
+        _require((f['calls1']>0 and f['dispatch1']>0), ("scripts/smp-bench-run.sh: f['calls1'] > 0 and f['dispatch1'] > 0"))
+        if phase==1: _require((f['preempt1']>0), ("scripts/smp-bench-run.sh: f['preempt1'] > 0"))
     rows.append(f)
 placement=json.loads((out/'vcpu-placement.json').read_text())
-assert len(placement['vcpus'])==vcpus and placement['kvm']['enabled']
+_require((len(placement['vcpus'])==vcpus and placement['kvm']['enabled']), ("scripts/smp-bench-run.sh: len(placement['vcpus']) == vcpus and placement['kvm']['enabled']"))
 (out/'results.json').write_text(json.dumps(rows,indent=2)+'\n')
 print('SMP BENCH EXACT OK vcpus='+str(vcpus))
 PY

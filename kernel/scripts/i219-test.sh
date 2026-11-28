@@ -1,4 +1,5 @@
 #!/bin/sh
+boot_iso_tool=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/boot_iso.py
 # Deterministic identity refusal: QEMU 82540 must never impersonate I219.
 # Runtime dispatch/refusal only, not I219 hardware behavior.
 # QEMU e1000e (8086:10d3) is a negative control only: a sibling e1000e-family
@@ -39,15 +40,19 @@ if [ "${1:-}" = --list ]; then
  exit 0
 fi
 qemu=${1:-qemu-system-x86_64}
-make build
+make build fault-qualification-build
 mkdir -p build/i219-refusal/iso/boot/grub
-cp target/debug/absd-kernel build/i219-refusal/iso/boot/absd-kernel
 for mode in frames init legacy txhold; do
  mode_of "$mode"
+ # #188 slice 3: the NIC fault words exist only in the fault-qualification build.
+ case $mode in
+  init) cp target/debug/absd-kernel build/i219-refusal/iso/boot/absd-kernel ;;
+  *) cp build/fault-qual/target/debug/absd-kernel build/i219-refusal/iso/boot/absd-kernel ;;
+ esac
  printf '%s\n' 'insmod all_video' 'set timeout=0' \
   'menuentry "I219 identity refusal" {' " multiboot2 /boot/absd-kernel $options" ' boot' '}' \
   > build/i219-refusal/iso/boot/grub/grub.cfg
- grub-mkrescue -o build/i219-refusal/$mode.iso build/i219-refusal/iso >build/i219-refusal/$mode-iso.log 2>&1
+ python3 -I "$boot_iso_tool" -o build/i219-refusal/$mode.iso build/i219-refusal/iso >build/i219-refusal/$mode-iso.log 2>&1
 done
 n=0
 for row in $cases; do

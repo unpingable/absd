@@ -349,9 +349,12 @@ class FsdMatrix(sm.Matrix):
         rc, out, err = self.ssh("/bin/sshtest fault")
         ro, oo, eo = self.finish(other)
         survivor = int(re.search(r"hold: (\d+) lines", oo.decode()).group(1))
+        # The dying session is a real fault: sshd's exact report, not any status 128 (#231).
         self.check("a session dying while another writes: the other completes",
-                   rc == 255 and ro == 0 and self.device().get("/home/operator/survivor")
-                   == "".join(f"line {i}\n" for i in range(1, survivor + 1)).encode(), f"rc={rc} other={ro}")
+                   rc == 128 and out == b"" and ssh_absd.AbsdTarget.fault_report.fullmatch(err) is not None
+                   and ro == 0 and self.device().get("/home/operator/survivor")
+                   == "".join(f"line {i}\n" for i in range(1, survivor + 1)).encode(),
+                   f"rc={rc} out={out!r} err={err!r} other={ro}")
         self.alive("a session fault")
 
         # Reconnect after churn: many sessions, some killed mid-command.

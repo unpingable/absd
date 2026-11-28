@@ -20,7 +20,7 @@ fi
 test -f "$root/fixture-import.elf" && test -f "$root/exec-probe.elf" && test -d "$root/commands"
 rm -rf "${work:?}"
 mkdir -p "$work"
-python3 "$root/scripts/exec-matrix.py" --kernel "$kernel" \
+python3 -I "$root/scripts/exec-matrix.py" --kernel "$kernel" \
     --importer "$root/fixture-import.elf" --probe "$root/exec-probe.elf" \
     --commands "$root/commands" --expected "$root/exec-expected.txt" \
     --work "$work" --qemu "$ABSD_QEMU"

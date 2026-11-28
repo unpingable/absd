@@ -27,7 +27,7 @@ def check(init, work, root, mutants=False):
         prefix += '    output_reader.read_timeout(&mut [0u8;1],1).unwrap();\n    unreachable!()\n}\n'
         fixture = (root/'tests/fixtures/logd_callsite.rs.in').read_text().replace('@ROOT@',str(root)).replace('EXTRACTED_PREFIX',prefix)
         (directory/'proof.rs').write_text(fixture)
-        (directory/'SOURCE.json').write_text(json.dumps({'scope':__doc__,'original_init_sha256':hashlib.sha256(init.encode()).hexdigest(),'publisher_sha256':hashlib.sha256((root/'user/src/worker_console.rs').read_bytes()).hexdigest(),'extracted_function_sha256':hashlib.sha256(source.encode()).hexdigest(),'executed_prefix_sha256':hashlib.sha256(prefix.encode()).hexdigest(),'fixture_sha256':hashlib.sha256(fixture.encode()).hexdigest(),'mutant':name},indent=2)+'\n')
+        (directory/'SOURCE.json').write_text(json.dumps({'scope':__doc__,'original_init_sha256':hashlib.sha256(init.encode()).hexdigest(),'format_deadline_sha256':hashlib.sha256((root/'user/src/format_deadline.rs').read_bytes()).hexdigest(),'publisher_sha256':hashlib.sha256((root/'user/src/worker_console.rs').read_bytes()).hexdigest(),'extracted_function_sha256':hashlib.sha256(source.encode()).hexdigest(),'executed_prefix_sha256':hashlib.sha256(prefix.encode()).hexdigest(),'fixture_sha256':hashlib.sha256(fixture.encode()).hexdigest(),'mutant':name},indent=2)+'\n')
         build=subprocess.run(['rustc','+1.95.0','--edition=2024','-A','warnings',str(directory/'proof.rs'),'-o',str(directory/'proof')],capture_output=True)
         (directory/'compile.log').write_bytes(build.stdout+build.stderr)
         if build.returncode:raise RuntimeError('callsite fixture compile failed: '+str(directory))

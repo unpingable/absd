@@ -1,0 +1,9 @@
+{
+  "archive_url": "https://landley.net/toybox/downloads/toybox-0.8.15.tar.gz",
+  "archive_sha256": "44e2bab43dfe2c171743297631ce558c6d9ed38b87a66fd751cef617574b375e",
+  "member": "toybox-0.8.15/toys/posix/patch.c",
+  "upstream_sha256": "41fdf3678d0b713a33e84e3227cfc1aeee8e8a3599e97f8f60cd7fe31fafe7b8",
+  "license_sha256": "948039f91e7e23916019047a035c69214447323c5fc272aefc0fd21e505bf41d",
+  "patch_sha256": "960ae4aaf39d83d808e5ccb0611d83efb5d776874809b396e209faa7584389cb",
+  "adapted_sha256": "f4f09941a49b2ba2bd5375a2550a186f2f366a9083630cb4dff634ce93a489c4"
+}

@@ -1,5 +1,5 @@
 //! Locating one GPT partition by its unique partition GUID
-//! (docs/hardware/GPT-PARTITION.md; coordination record #123 step 3).
+//! (docs/hardware/GPT-PARTITION.md; absd-coord #123 step 3).
 //!
 //! Pure code over a sector reader, so the host tests drive it with byte
 //! images. It validates, in order and before anything is published:
@@ -38,7 +38,7 @@ const SIGNATURE: &[u8; 8] = b"EFI PART";
 const REVISION: u32 = 0x0001_0000;
 const MIN_HEADER_BYTES: u32 = 92;
 
-/// The ABSD partition type GUID (owner decision, coordination record #123):
+/// The ABSD partition type GUID (owner decision, absd-coord #123):
 /// 7AF614A7-2C5B-4EBA-B8F6-217AEC90357A, in on-disk byte order. A
 /// partition is selected by its unique GUID and must carry this type.
 pub const ABSD_TYPE: Guid = Guid([
@@ -174,6 +174,7 @@ impl Guid {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Partition {
     pub guid: Guid,
+    pub disk_guid: Guid,
     pub first_lba: u64,
     pub sectors: u64,
     /// Zero-based index in the entry array.
@@ -706,6 +707,7 @@ pub fn locate<E: Copy>(
     // which ends below the backup GPT and so on the device.
     Ok(Partition {
         guid: *target,
+        disk_guid: found.disk_guid,
         first_lba: entry.first,
         sectors: entry.last - entry.first + 1,
         index,

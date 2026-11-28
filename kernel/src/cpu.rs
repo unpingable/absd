@@ -81,6 +81,10 @@ pub struct CpuLocal {
     double_fault_stack: Stack<DOUBLE_FAULT_STACK_BYTES>,
     transition_stack: Stack<TRANSITION_STACK_BYTES>,
     return_frame: [u64; SAVED_FRAME_WORDS],
+    /// The user context of this CPU's latest ring-3 exception, in
+    /// `ExecutionContext` order, spilled by the exception stub before it
+    /// clobbers anything (boot.S / ap_user.S). Zeroed when consumed.
+    crash_frame: [u64; absd_kernel::syscall::CRASH_REGS_X86_64_WORDS],
 }
 
 #[unsafe(no_mangle)]
@@ -118,6 +122,7 @@ impl CpuLocal {
             double_fault_stack: Stack([0; DOUBLE_FAULT_STACK_BYTES]),
             transition_stack: Stack([0; TRANSITION_STACK_BYTES]),
             return_frame: [0; SAVED_FRAME_WORDS],
+            crash_frame: [0; absd_kernel::syscall::CRASH_REGS_X86_64_WORDS],
         }
     }
 }
@@ -137,6 +142,7 @@ pub const REPORT_STACK_TOP_OFFSET: usize = offset_of!(CpuLocal, report_stack) + 
 pub const TRANSITION_STACK_TOP_OFFSET: usize =
     offset_of!(CpuLocal, transition_stack) + TRANSITION_STACK_BYTES;
 pub const RETURN_FRAME_OFFSET: usize = offset_of!(CpuLocal, return_frame);
+pub const CRASH_FRAME_OFFSET: usize = offset_of!(CpuLocal, crash_frame);
 
 #[repr(C, packed)]
 struct DescriptorPointer {
@@ -349,6 +355,16 @@ pub fn take_pending_preempt() -> bool {
     }
 }
 
+/// The registers the exception stub spilled for this CPU's ring-3 fault,
+/// zeroing the staging copy so nothing outlives its consumer (#231).
+pub fn take_crash_regs() -> absd_kernel::syscall::CrashRegs {
+    unsafe {
+        let frame = core::ptr::addr_of_mut!((*local()).crash_frame);
+        let words = core::ptr::replace(frame, [0; absd_kernel::syscall::CRASH_REGS_X86_64_WORDS]);
+        absd_kernel::syscall::CrashRegs::new(absd_kernel::syscall::CRASH_ARCH_X86_64, &words)
+            .expect("x86-64 crash frame width")
+    }
+}
 pub fn user_fpu() -> *mut FpuState {
     unsafe { core::ptr::addr_of_mut!((*local()).user_fpu) }
 }

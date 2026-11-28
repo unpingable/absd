@@ -5,6 +5,7 @@ import io
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -13,8 +14,26 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 import operator_image as oi
 
 class Packaging(unittest.TestCase):
+    def test_builder_help_needs_no_kernel_or_build_and_creates_nothing(self):
+        script = Path(__file__).resolve().parent / 'build-operator-image.sh'
+        env = dict(os.environ)
+        env.pop('ABSD_KERNEL_RUN', None)
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(['sh', str(script), '--help'], cwd=directory,
+                                    env=env, text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+        text = result.stdout + result.stderr
+        self.assertIn('usage: build-operator-image.sh', text)
+        self.assertIn('--disk-profile', text)
+        self.assertIn('--reconfigure', text)
+        self.assertIn('ABSD_NATIVE_C_TOOLCHAIN', text)
+        self.assertNotIn('set ABSD_KERNEL_RUN to', text)
+
     def build_fixture(self, root, out, **kwargs):
         iso = root / 'source.iso'; iso.write_bytes(b'kernel ISO')
+        Path(str(iso) + '.kernel.debug').write_bytes(b'full kernel producer fixture')
+        Path(str(iso) + '.kernel.json').write_text('{"fixture": "composition producer"}')
         imports = []
         with mock.patch.object(oi, 'IMAGE_BYTES', 4096), \
              mock.patch.object(oi, 'check_platform_release'), \
@@ -44,32 +63,22 @@ class Packaging(unittest.TestCase):
             self.assertNotIn(raw,(out/'MANIFEST').read_bytes())
             self.assertFalse(any('token' in p.name for p in out.rglob('*')))
 
-    def test_preview_producer_omits_local_enrollment_and_passes_blank_check(self):
-        import absd_try
-        with tempfile.TemporaryDirectory() as directory:
+    def test_format_allowance_is_only_enabled_for_first_import_boot(self):
+        # Execute the command through real make. A leaked environment flag
+        # must not give later imports or the served image a format allowance.
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {'ABSD_FORMAT_IMPORT': '1'}):
             root = Path(directory)
-            files, imports = self.build_fixture(root, root / 'preview', no_local_login=True)
-            tree = dict(item for _, entries in imports for item in entries)
-            self.assertNotIn('/ssh/local-login', tree)
-            self.assertNotIn('/ssh/local-login', dict(files))
-            self.assertFalse((root / 'preview.local-console-token').exists())
-            self.assertFalse((root / 'preview.local-console-token.verifier').exists())
-            # The release producer clears its temporary SSH enrollment before packaging.
-            tree['/ssh/authorized_keys'] = b''
-            absd_try.check_blank(tree, 'test')
-            tree['/ssh/local-login'] = b'ABSD-LOCAL-1 operator ' + b'0' * 64 + b'\n'
-            with self.assertRaisesRegex(absd_try.Refused, 'disk_not_blank.*local-login'):
-                absd_try.check_blank(tree, 'test')
-
-    def test_disabled_local_login_refuses_conflicting_enrollment_before_output(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            for option in ('local_token_file', 'local_login_verifier'):
-                with self.subTest(option=option):
-                    with self.assertRaisesRegex(oi.Failed, 'no-local-login'):
-                        self.build_fixture(root, root / 'preview', no_local_login=True,
-                                           **{option: root / 'unused'})
-                    self.assertFalse((root / 'preview').exists())
+            (root / 'Makefile').write_text(
+                "durable-iso:\n"
+                "\t@printf '%s\\n' '$(ABSD_FORMAT_IMPORT)' > format-flag\n")
+            for inherited in ['', '1']:
+                os.environ['ABSD_FORMAT_IMPORT'] = inherited
+                for step, worker, expected in [(1, 'fixture-import.elf', '1'),
+                                               (2, 'fixture-import.elf', ''),
+                                               (0, 'sshd.elf', ''),
+                                               (1, 'other.elf', '')]:
+                    oi.kernel_iso(directory, step, root / worker, work=directory)
+                    self.assertEqual((root / 'format-flag').read_text(), expected + '\n')
 
     def test_final_served_console_and_importer_console_flags_override_environment(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ,{'ABSD_LOCAL_CONSOLE':'1'}):

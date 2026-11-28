@@ -5,6 +5,12 @@ use absd_kernel::syscall::{ERROR_NOT_IMPLEMENTED, FRAME_RDX};
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+// Positive build declaration for the C1 artifact guard, retained by linker.ld.
+#[cfg(feature = "smp-user-test")]
+#[used]
+#[unsafe(link_section = ".rodata.smp_user_test_profile")]
+static PROTOTYPE_PROFILE: [u8; 32] = *b"ABSD_SMP_USER_TEST_PROTOTYPE_V1\0";
+
 pub const SHARED_ADDRESS: u64 = absd_kernel::layout::USER_REGION_BASE + 0x0c00_0000;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static STANDALONE: AtomicBool = AtomicBool::new(true);
@@ -829,7 +835,7 @@ pub fn timer_entry(frame: *mut u64) {
     let slot = crate::cpu::current();
     assert!(slot < MAX_PROCESSES);
     let p = &unsafe { crate::sched::table() }.entries[slot];
-    assert_eq!(p.state, ProcessState::Running);
+    assert!(p.has_execution_claim());
     assert_eq!(p.cpu_owner.unwrap().cpu, crate::cpu::id());
     assert_eq!(placement(slot, p), crate::cpu::id());
     assert!(p.class.rt().is_none(), "AP timer may not charge RT state");
@@ -1360,6 +1366,7 @@ global_asm!(include_str!("cpu_identity.S"), include_str!("smp_epoch.S"), include
     cpu_report_stack_top = const crate::cpu::REPORT_STACK_TOP_OFFSET,
     cpu_transition_stack_top = const crate::cpu::TRANSITION_STACK_TOP_OFFSET,
     cpu_return_frame = const crate::cpu::RETURN_FRAME_OFFSET,
+    cpu_crash_frame = const crate::cpu::CRASH_FRAME_OFFSET,
     options(att_syntax));
 
 pub fn notify_cpu(target: u8) {

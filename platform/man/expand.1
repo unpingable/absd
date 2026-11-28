@@ -1,0 +1,41 @@
+.Dd November 17, 2026
+.Dt EXPAND 1
+.Os ABSD
+.Sh NAME
+.Nm expand
+.Nd convert tabs to spaces
+.Sh SYNOPSIS
+.Nm
+.Op Fl i
+.Op Fl t Ar tablist
+.Op Ar file ...
+.Sh DESCRIPTION
+Copy each file, or standard input when none is named or a file is a
+dash, replacing every tab with the spaces that reach the next tab stop.
+Tab stops are every 8 columns, every
+.Ar n
+columns with
+.Fl t Ar n ,
+or at the ascending columns of a comma- or space-separated
+.Ar tablist ;
+past the last listed stop a tab becomes one space.
+With
+.Fl i
+only tabs before the first other character of a line are converted.
+A later tab past the last listed stop is then kept, but the columns
+counted after it restart from 1 (upstream behaviour), so following tabs
+on that line may convert differently from
+.Nm
+without
+.Fl i .
+A backspace moves back one column.
+A file that cannot be opened is reported and the others are still read.
+.Sh EXIT STATUS
+Zero on success, nonzero on input, output or usage errors.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+expand -t 4 main.c > main.spaces.c
+.Ed
+.Sh SEE ALSO
+.Xr unexpand 1 ,
+.Xr sbase 7

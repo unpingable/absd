@@ -6,6 +6,21 @@ qualification contract. Requires an isolated disposable kernel checkout.
 No acceptance/U1 resource is acquired by this program: obtain steward slot
 admission before invoking guest cases. Logs and receipts survive failures.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-udp-matrix: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 import hashlib
 import importlib.util
@@ -43,7 +58,7 @@ def receive_exact(stream, length, timeout_s=5, clock=time.monotonic):
 def driver_controls():
     class Stream:
         def __init__(self,chunks):self.chunks=iter(chunks);self.reads=0
-        def settimeout(self,value):assert value>0
+        def settimeout(self,value):_oracle_require((value>0))
         def recv(self,length):self.reads+=1;return next(self.chunks)
     for chunks in [[b''],[b'partial',b'']]:
         try:receive_exact(Stream(chunks),20)
@@ -51,11 +66,11 @@ def driver_controls():
         else:raise AssertionError('EOF control accepted')
     ticks=iter([0,0.4,0.8,1.2]);stream=Stream([b'x']*3)
     try:receive_exact(stream,20,timeout_s=1,clock=lambda:next(ticks))
-    except TimeoutError:assert stream.reads==2
+    except TimeoutError:_oracle_require((stream.reads==2))
     else:raise AssertionError('partial progress renewed deadline')
-    assert receive_exact(Stream([b'a',b'bc']),3)==b'abc'
+    _oracle_require((receive_exact(Stream([b'a',b'bc']),3)==b'abc'))
     with tempfile.TemporaryDirectory(prefix='absd-udp-',dir='/tmp') as short:
-        assert len(os.fsencode(os.path.join(short,'qmp.sock')))<100
+        _oracle_require((len(os.fsencode(os.path.join(short,'qmp.sock')))<100))
     return {'case':'driver-bounds','early_eof':True,'trickle_deadline':True,'short_qmp_path':True}
 
 
@@ -70,12 +85,12 @@ def run_linux_control():
         observed=[]
         for size in lengths:
             data,source=receiver.recvfrom(65535)
-            assert data==pattern(size) and source==sender.getsockname()
+            _oracle_require((data==pattern(size) and source==sender.getsockname()))
             observed.append(len(data))
         sender.sendto(pattern(1472),receiver.getsockname())
         needed,ancillary,flags,source=receiver.recvmsg_into([bytearray(1)],0,socket.MSG_PEEK|socket.MSG_TRUNC)
-        assert needed==1472 and flags&socket.MSG_TRUNC
-        assert receiver.recvfrom(65535)[0]==pattern(1472)
+        _oracle_require((needed==1472 and flags&socket.MSG_TRUNC))
+        _oracle_require((receiver.recvfrom(65535)[0]==pattern(1472)))
         try:
             receiver.recvfrom(65535)
             raise AssertionError('empty Linux queue did not time out')
@@ -117,8 +132,8 @@ def run_peer(kernel,elf,work):
         sizes=sorted(x['length'] for x in seen)
         if sizes!=sorted([0,1,512,1472]*2):raise AssertionError(f'Linux datagram boundaries/count {sizes}')
         for port in [42000,42001]:
-            assert sorted(x['length'] for x in seen if x['peer_port']==port)==[0,1,512,1472]
-        assert len({tuple(x['source']) for x in seen})==2
+            _oracle_require((sorted(x['length'] for x in seen if x['peer_port']==port)==[0,1,512,1472]))
+        _oracle_require((len({tuple(x['source']) for x in seen})==2))
         if errors:raise AssertionError(errors)
         return {'case':'linux-peer','datagrams':seen,'tcp':True,'ungranted_destination':'silent','counters':counters}
     finally:

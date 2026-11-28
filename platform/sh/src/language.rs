@@ -26,7 +26,20 @@ pub(super) fn parse_program(source: &str) -> Result<Program, String> {
 pub(super) enum Continuation {
     Complete,
     Syntax,
+    SingleQuote,
     Heredoc(HeredocDelimiter),
+}
+
+impl Continuation {
+    pub(super) fn may_finish(&self, line: &str) -> bool {
+        match self {
+            // Only an apostrophe ends the parser's open single quote. The
+            // complete input still goes through the parser before execution.
+            Self::SingleQuote => line.contains('\''),
+            Self::Heredoc(delimiter) => delimiter.may_finish(line),
+            Self::Complete | Self::Syntax => true,
+        }
+    }
 }
 
 /// The normalized delimiter comes from the parser, including its tab mode.
@@ -37,7 +50,7 @@ pub(super) struct HeredocDelimiter {
     joined_tail: bool,
 }
 impl HeredocDelimiter {
-    pub(super) fn may_finish(&self, line: &str) -> bool {
+    fn may_finish(&self, line: &str) -> bool {
         // A delimiter may be split across physical lines. Reparse at joins
         // and after a possible joined tail; quoted/even-slash cases may cause
         // an extra parse but cannot decide completion without the parser.
@@ -49,7 +62,11 @@ impl HeredocDelimiter {
         // authority; this scan only decides when it must run again.
         line.split_inclusive('\n').any(|line| {
             let line = line.strip_suffix('\n').unwrap_or(line);
-            let line = if self.strip_tabs { line.trim_start_matches('\t') } else { line };
+            let line = if self.strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
             line == self.word
         })
     }
@@ -70,12 +87,19 @@ pub(super) fn continuation(source: &str) -> Continuation {
                     return Continuation::Complete;
                 }
                 return match error {
-                    conch_parser::parse::ParseError::UnterminatedHeredoc(word, _, strip_tabs) =>
-                        Continuation::Heredoc(HeredocDelimiter { word, strip_tabs,
-                            joined_tail: source.ends_with("\\\n") || source.ends_with('\\') }),
+                    conch_parser::parse::ParseError::UnterminatedHeredoc(word, _, strip_tabs) => {
+                        Continuation::Heredoc(HeredocDelimiter {
+                            word,
+                            strip_tabs,
+                            joined_tail: source.ends_with("\\\n") || source.ends_with('\\'),
+                        })
+                    }
+                    conch_parser::parse::ParseError::Unmatched(conch_parser::token::Token::SingleQuote, _) => {
+                        Continuation::SingleQuote
+                    }
                     conch_parser::parse::ParseError::UnexpectedEOF
-                        | conch_parser::parse::ParseError::Unmatched(..)
-                        | conch_parser::parse::ParseError::IncompleteCmd(..) => Continuation::Syntax,
+                    | conch_parser::parse::ParseError::Unmatched(..)
+                    | conch_parser::parse::ParseError::IncompleteCmd(..) => Continuation::Syntax,
                     _ => Continuation::Complete,
                 };
             }
@@ -97,6 +121,7 @@ struct State {
     functions: BTreeMap<String, a::DefaultCompoundCommand>,
     loop_control: Option<bool>,
     loop_depth: usize,
+    errexit: bool,
 }
 
 impl<H: Host> Shell<H> {
@@ -119,6 +144,7 @@ impl<H: Host> Shell<H> {
             functions: self.functions.clone(),
             loop_control: self.loop_control,
             loop_depth: self.loop_depth,
+            errexit: self.errexit,
         }
     }
     fn restore(&mut self, state: State) {
@@ -129,6 +155,7 @@ impl<H: Host> Shell<H> {
         self.functions = state.functions;
         self.loop_control = state.loop_control;
         self.loop_depth = state.loop_depth;
+        self.errexit = state.errexit;
     }
     fn with_fresh_loop_context<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
         let control = self.loop_control.take();
@@ -201,11 +228,16 @@ impl<H: Host> Shell<H> {
         }
         Ok(Flow::Continue)
     }
+    // All callers identify a tested-status context: reporting and errexit use
+    // separate state, since a fresh nested shell resets only errexit suppression.
     fn with_status_reporting<T>(&mut self, enabled: bool, body: impl FnOnce(&mut Self) -> T) -> T {
         let previous = self.report_native_status;
         self.report_native_status = previous && enabled;
+        let suppression = self.errexit_suppressed;
+        if !enabled { self.errexit_suppressed += 1; }
         let result = body(self);
         self.report_native_status = previous;
+        self.errexit_suppressed = suppression;
         result
     }
     fn eval_listable(
@@ -215,7 +247,18 @@ impl<H: Host> Shell<H> {
         err: &mut dyn Write,
     ) -> Result<Flow, String> {
         let report = !matches!(command, a::ListableCommand::Pipe(true, _));
-        self.with_status_reporting(report, |shell| shell.eval_listable_inner(command, out, err))
+        self.with_status_reporting(report, |shell| {
+            let flow = shell.eval_listable_inner(command, out, err)?;
+            if shell.status != 0 && shell.errexit_suppressed != 0 {
+                shell.status_ignored = true;
+            }
+            if flow == Flow::Continue && shell.errexit && shell.errexit_suppressed == 0
+                && shell.status != 0 && !shell.status_ignored && !shell.halted
+            {
+                return Ok(Flow::Exit(shell.status));
+            }
+            Ok(flow)
+        })
     }
     fn eval_listable_inner(
         &mut self,
@@ -261,6 +304,7 @@ impl<H: Host> Shell<H> {
                         Ok(self.execute(expanded, out, err))
                     })();
                     self.restore(saved);
+                    self.status_ignored = false;
                     result?
                 };
                 if *negate {
@@ -308,8 +352,11 @@ impl<H: Host> Shell<H> {
             Brace(body) => self.eval_program(body, out, err),
             Subshell(body) => {
                 let state = self.save();
-                let result = self.with_fresh_loop_context(|shell| shell.eval_program(body, out, err));
+                let result =
+                    self.with_fresh_loop_context(|shell| shell.eval_program(body, out, err));
                 self.restore(state);
+                // A subshell failure is a new eligible pipeline result.
+                self.status_ignored = false;
                 result.map(|_| Flow::Continue)
             }
             If {
@@ -364,6 +411,7 @@ impl<H: Host> Shell<H> {
                 self.loop_depth += 1;
                 let result = (|| {
                     let mut status = 0;
+                    let mut ignored = false;
                     loop {
                         let flow = self.with_status_reporting(false, |shell| {
                             shell.eval_program(&pair.guard, out, err)
@@ -374,6 +422,7 @@ impl<H: Host> Shell<H> {
                         }
                         if (self.status == 0) == until {
                             self.status = status;
+                            self.status_ignored = ignored;
                             return Ok(Flow::Continue);
                         }
                         match control {
@@ -383,6 +432,7 @@ impl<H: Host> Shell<H> {
                         }
                         let flow = self.eval_program(&pair.body, out, err)?;
                         status = self.status;
+                        ignored = self.status_ignored;
                         let control = self.loop_control.take();
                         if self.stopped(flow) || control == Some(true) {
                             return Ok(flow);
@@ -479,10 +529,18 @@ impl<H: Host> Shell<H> {
         }
         if let DupWrite(fd, word) = redirect {
             let fd = fd.unwrap_or(1);
-            let from = static_word(word).and_then(|s| match s.as_str() { "1" => Some(1), "2" => Some(2), _ => None })
+            let from = static_word(word)
+                .and_then(|s| match s.as_str() {
+                    "1" => Some(1),
+                    "2" => Some(2),
+                    _ => None,
+                })
                 .ok_or("output duplication requires literal descriptor 1 or 2")?;
-            if !matches!(fd, 1 | 2) { return Err("only output descriptors 1 and 2 are supported".into()); }
-            cmd.redirects.push(super::Redirect::Dup { fd: fd as u8, from });
+            if !matches!(fd, 1 | 2) {
+                return Err("only output descriptors 1 and 2 are supported".into());
+            }
+            cmd.redirects
+                .push(super::Redirect::Dup { fd: fd as u8, from });
             return Ok(());
         }
         let (fd, word, append) = match redirect {
@@ -492,12 +550,18 @@ impl<H: Host> Shell<H> {
             _ => return Err("unsupported redirection".into()),
         };
         let words = self.expand_word(word, true, err)?;
-        if words.len() != 1 { return Err("ambiguous redirection".into()); }
+        if words.len() != 1 {
+            return Err("ambiguous redirection".into());
+        }
         let path = words[0].clone();
         match (redirect, fd) {
             (Read(..), 0) if cmd.stdin.is_none() => cmd.stdin = Some(CommandInput::File(path)),
             (_, 1 | 2) if !matches!(redirect, Read(..)) => {
-                cmd.redirects.push(super::Redirect::File { fd: fd as u8, path, append });
+                cmd.redirects.push(super::Redirect::File {
+                    fd: fd as u8,
+                    path,
+                    append,
+                });
             }
             _ => return Err("unsupported descriptor or duplicate input redirection".into()),
         }
@@ -524,10 +588,12 @@ impl<H: Host> Shell<H> {
             match part {
                 a::Word::SingleQuoted(text) => append(text)?,
                 a::Word::Simple(a::SimpleWord::Escaped(text)) if text == "\"" => append("\\\"")?,
-                a::Word::Simple(a::SimpleWord::Escaped(text)) if text == "\n" => {},
+                a::Word::Simple(a::SimpleWord::Escaped(text)) if text == "\n" => {}
                 a::Word::Simple(part) => append(&self.simple_word(part, false, err)?)?,
                 a::Word::DoubleQuoted(parts) => {
-                    for part in parts { append(&self.simple_word(part, false, err)?)?; }
+                    for part in parts {
+                        append(&self.simple_word(part, false, err)?)?;
+                    }
                 }
             }
         }
@@ -540,6 +606,7 @@ impl<H: Host> Shell<H> {
         out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> Result<Flow, String> {
+        self.status_ignored = false;
         let (cmd, assignments) = self.expand_command(simple, err)?;
         if self.halted || self.host.ended() {
             self.status = STATUS_INTERRUPTED;
@@ -596,7 +663,8 @@ impl<H: Host> Shell<H> {
         let name = cmd.words[0].as_str();
         let args = &cmd.words[1..];
         if matches!(cmd.stdin, Some(CommandInput::Bytes(_)))
-            && (language_builtin(name) || self.functions.contains_key(name)
+            && (language_builtin(name)
+                || self.functions.contains_key(name)
                 || (is_builtin(name) && (name != "ps" || args.is_empty())))
         {
             return Err("heredocs require a native consuming command".into());
@@ -626,6 +694,8 @@ impl<H: Host> Shell<H> {
             let positional = std::mem::replace(&mut self.positional, args);
             let result = self.with_fresh_loop_context(|shell| shell.eval_compound(&body, out, err));
             self.positional = positional;
+            // Function invocation has its own pipeline status, unlike a brace group.
+            self.status_ignored = false;
             return result;
         }
         if matches!(name, "ro" | "nofs")
@@ -671,11 +741,23 @@ impl<H: Host> Shell<H> {
                     }
                 }
                 "set" => {
-                    if args.first().map(String::as_str) != Some("--") {
-                        return Err("set: supported form is set -- [ARG...]".into());
+                    let mut rest = args;
+                    let mut option = self.errexit;
+                    while let Some(flag) = rest.first() {
+                        match flag.as_str() {
+                            "-e" => option = true,
+                            "+e" => option = false,
+                            _ => break,
+                        }
+                        rest = &rest[1..];
                     }
-                    self.positional.truncate(1);
-                    self.positional.extend_from_slice(&args[1..]);
+                    if rest.first().map(String::as_str) == Some("--") {
+                        self.positional.truncate(1);
+                        self.positional.extend_from_slice(&rest[1..]);
+                    } else if !rest.is_empty() || args.is_empty() {
+                        return Err("set: supported forms are -e, +e and -- [ARG...]".into());
+                    }
+                    self.errexit = option;
                 }
                 "shift" => {
                     let count = match args {
@@ -704,7 +786,12 @@ impl<H: Host> Shell<H> {
                 "sh" | "/bin/sh" | "absd-sh" | "/bin/absd-sh" => {
                     return self.invoke_script(args, false, out, err);
                 }
-                "." => return self.invoke_script(args, true, out, err),
+                "." => {
+                    let result = self.invoke_script(args, true, out, err);
+                    // Dot is a command invocation, not the brace-group exception.
+                    self.status_ignored = false;
+                    return result;
+                }
                 _ => unreachable!(),
             }
             return Ok(Flow::Continue);
@@ -714,15 +801,21 @@ impl<H: Host> Shell<H> {
         {
             return Ok(self.execute(vec![cmd], out, err));
         }
-        // Direct executable scripts are interpreted by this authority-holding shell.
-        // Probe only an explicit path; ELF commands remain native processes.
-        if name.contains('/') {
-            let path = resolve(&self.cwd, name);
+        // Scripts use the same fixed-/bin or explicit-path lookup as native
+        // commands. Builtins and authority wrappers retain their precedence.
+        if (!is_builtin(name) && !matches!(name, "ro" | "nofs"))
+            || (name == "ps" && !args.is_empty())
+        {
+            let path = program_path(&self.cwd, name);
             if let Ok(mut file) = self.host.open_read(&path) {
                 let mut prefix = [0; 2];
                 if file.read_exact(&mut prefix).is_ok() && prefix == *b"#!" {
+                    let mut script_args = cmd.words.clone();
+                    if !name.contains('/') {
+                        script_args[0] = path;
+                    }
                     return self.with_redirects(&cmd, out, err, |shell, out, err| {
-                        shell.invoke_script(&cmd.words, false, out, err)
+                        shell.invoke_script(&script_args, false, out, err)
                     });
                 }
             }
@@ -736,7 +829,13 @@ impl<H: Host> Shell<H> {
         out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> Result<Flow, String> {
-        match self.invoke_script_inner(args, source, out, err) {
+        self.invoke_script_options(args, source, false, out, err)
+    }
+    pub(super) fn invoke_entry_script(&mut self, args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<Flow, String> {
+        self.invoke_script_options(args, false, true, out, err)
+    }
+    fn invoke_script_options(&mut self, args: &[String], source: bool, entry: bool, out: &mut dyn Write, err: &mut dyn Write) -> Result<Flow, String> {
+        match self.invoke_script_inner(args, source, entry, out, err) {
             Ok(flow) => Ok(flow),
             Err(error) => {
                 let _ = writeln!(err, "absd-sh: {error}");
@@ -753,9 +852,23 @@ impl<H: Host> Shell<H> {
         &mut self,
         args: &[String],
         source: bool,
+        entry: bool,
         out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> Result<Flow, String> {
+        let mut invocation_errexit = entry && self.errexit;
+        let normalized;
+        let args = if source { args } else {
+            let mut mode = parse_args(args)?;
+            if let Mode::Errexit(inner) = mode { invocation_errexit = true; mode = *inner; }
+            normalized = match mode {
+                Mode::Command(text) => vec!["-c".into(), text],
+                Mode::CommandArgs(text, rest) => { let mut a = vec!["-c".into(), text]; a.extend(rest); a },
+                Mode::Script(args) => args,
+                _ => return Err("sh: nested interactive/stdin shell is unsupported".into()),
+            };
+            &normalized
+        };
         let (text, positional) = if args.first().map(String::as_str) == Some("-c") && !source {
             let text = args.get(1).ok_or("sh -c: command required")?.clone();
             let positional = if args.len() > 2 {
@@ -788,6 +901,12 @@ impl<H: Host> Shell<H> {
         };
         let program = parse_program(&text)?;
         let saved = self.save();
+        let suppression = self.errexit_suppressed;
+        let reporting = self.report_native_status;
+        if !source {
+            self.errexit = invocation_errexit;
+            self.errexit_suppressed = 0;
+        }
         self.status = 0;
         if !source || args.len() > 1 {
             self.positional = positional;
@@ -797,6 +916,9 @@ impl<H: Host> Shell<H> {
         let result = self.eval_program(&program, out, err);
         if !source {
             self.restore(saved);
+            self.errexit_suppressed = suppression;
+            self.report_native_status = reporting;
+            self.status_ignored = false;
             result.map(|_| Flow::Continue)
         } else {
             self.positional = saved.positional;
@@ -822,17 +944,20 @@ impl<H: Host> Shell<H> {
             Err(error) => {
                 let _ = writeln!(err, "{error}");
                 self.status = STATUS_REDIRECT;
+                self.status_ignored = false;
                 return Ok(Flow::Continue);
             }
         };
         let previous = std::mem::replace(&mut self.output_context, destinations.clone());
-        let result = super::streams::with_writers(&destinations, &previous, out, err, |out, err| {
-            body(self, out, err)
-        });
+        let result =
+            super::streams::with_writers(&destinations, &previous, out, err, |out, err| {
+                body(self, out, err)
+            });
         self.output_context = previous;
         if let Err(error) = super::streams::flush(&destinations) {
             let _ = writeln!(err, "absd-sh: {error}");
             self.status = STATUS_REDIRECT;
+            self.status_ignored = false;
             return match result {
                 Ok(Flow::Exit(_)) => Ok(Flow::Exit(STATUS_REDIRECT)),
                 Ok(flow) => Ok(flow),
@@ -883,16 +1008,20 @@ impl<H: Host> Shell<H> {
             Command(program) => {
                 let saved = self.save();
                 let saved_status = self.status;
+                let saved_ignored = self.status_ignored;
                 let capture = Capture::new();
                 self.loop_depth = 0;
                 self.loop_control = None;
-                let output_context = std::mem::replace(&mut self.output_context[0],
-                    Rc::new(Destination::Capture(capture.clone())));
+                let output_context = std::mem::replace(
+                    &mut self.output_context[0],
+                    Rc::new(Destination::Capture(capture.clone())),
+                );
                 let result = self.eval_program(program, &mut capture.clone(), err);
                 self.output_context[0] = output_context;
                 let status = self.status;
                 self.restore(saved);
                 self.status = saved_status;
+                self.status_ignored = saved_ignored;
                 result?;
                 if capture.1.get() {
                     return Err("command substitution exceeds 1 MiB".into());
@@ -915,7 +1044,9 @@ impl<H: Host> Shell<H> {
                     return Ok(self.parameter(param));
                 }
                 let value = match word {
-                    Some(word) => self.expand_word_internal(word, false, false, tilde, err)?.join(""),
+                    Some(word) => self
+                        .expand_word_internal(word, false, false, tilde, err)?
+                        .join(""),
                     None => String::new(),
                 };
                 if matches!(sub, Error(..)) {
@@ -1023,7 +1154,8 @@ impl<H: Host> Shell<H> {
                     }
                 }
                 a::Word::Simple(part) => {
-                    let value = if tilde && index == 0
+                    let value = if tilde
+                        && index == 0
                         && matches!(part, a::SimpleWord::Tilde)
                         && (parts.len() == 1
                             || matches!(parts.get(1), Some(a::Word::Simple(a::SimpleWord::Literal(text))) if text.starts_with('/')))
@@ -1267,13 +1399,24 @@ fn validate_program(
                             })
                             .collect();
                         let name = words.first().and_then(|w| static_word(w));
-                        let heredoc = simple.redirects_or_env_vars.iter().any(|item| matches!(item,
-                            a::RedirectOrEnvVar::Redirect(a::Redirect::Heredoc(..))))
-                            || simple.redirects_or_cmd_words.iter().any(|item| matches!(item,
-                            a::RedirectOrCmdWord::Redirect(a::Redirect::Heredoc(..))));
-                        if heredoc && (words.is_empty() || name.as_ref().is_some_and(|name|
-                            language_builtin(name) || functions.contains(name)
-                            || (is_builtin(name) && !(name == "ps" && words.len() > 1))))
+                        let heredoc = simple.redirects_or_env_vars.iter().any(|item| {
+                            matches!(
+                                item,
+                                a::RedirectOrEnvVar::Redirect(a::Redirect::Heredoc(..))
+                            )
+                        }) || simple.redirects_or_cmd_words.iter().any(|item| {
+                            matches!(
+                                item,
+                                a::RedirectOrCmdWord::Redirect(a::Redirect::Heredoc(..))
+                            )
+                        });
+                        if heredoc
+                            && (words.is_empty()
+                                || name.as_ref().is_some_and(|name| {
+                                    language_builtin(name)
+                                        || functions.contains(name)
+                                        || (is_builtin(name) && !(name == "ps" && words.len() > 1))
+                                }))
                         {
                             return Err("heredocs require a native consuming command".into());
                         }

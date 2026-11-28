@@ -1,11 +1,11 @@
-/target/
+/target
 /.staged-sysroot/
 /.staged-sysroot
 /probe.elf
 /pulse-std.elf
 /exit-std.elf
 /text-stats.elf
-/.host-target/
+/.host-target
 /.pulse-host-report.json
 /ag-authority.elf
 /panic-std.elf
@@ -37,7 +37,10 @@
 /.ag-native-work/
 /nightshift-ag-resolver-short-ttl.elf
 /ssh/target/
+/ssh/terminal/target/
 /sshd.elf
+/sshd-netstack.elf
+/sshd-netstack.elf.provenance
 /absd-sftp.elf
 /sshd-regenerate.elf
 /.ssh-work/
@@ -51,6 +54,10 @@
 /sh/target/
 /.sh-work/
 /netd-probe.elf
+/net-fetch.elf
+/appnet-probe.elf
+/.appnet-wire-work/
+/.appnet-wire-work.log
 /udp-client.elf
 /udp-service-probe.elf
 /.net-work/
@@ -59,6 +66,7 @@
 /absd-fsd-regenerate.elf
 /absd-enroll.elf
 /fsd-probe.elf
+/maintenance-inspector.elf
 /.fsd-work/
 /.core-fsd-recovery-work/
 /.served-work/
@@ -71,7 +79,7 @@
 /.cmds-work/
 /.operator-work/
 /.operator-work.log
-/.host-target-ssh/
+/.host-target-ssh
 /.perf-work/
 /.perf-work.log
 /pulse-frame-pressure-cycle.elf
@@ -94,6 +102,8 @@
 /.dns-host/
 /dns-client.elf
 /dns-service-probe.elf
+/netstack-dns-service-probe.elf
+/netstack-tcp-service-probe.elf
 
 /.tcp-host/
 /tcp-client.elf
@@ -106,6 +116,7 @@
 /tls/target/
 /fixtures/native-tls/pki/*.der
 /https-client.elf
+/https-fetch.elf
 /https-service-probe.elf
 
 /quic/tree/
@@ -115,8 +126,11 @@
 /quic-service-probe.elf
 
 /.staged-ssh/
+/.staged-smoltcp/
 /target-terminal-host/
 /target-terminal-native/
 
 /.logging-target-host/
 /.logging-target-native/
+/.config-target-host/
+/.config-target-native/

@@ -1,5 +1,5 @@
 //! AHCI census: what SATA controllers and devices a machine has, learnt
-//! with IDENTIFY DEVICE alone (coordination record #45, slice 1).
+//! with IDENTIFY DEVICE alone (absd-coord #45, slice 1).
 //!
 //! A separate boot entry (`ahci-census`), before storage or userspace. For
 //! every PCI mass-storage function: an AHCI controller (class 01.06.01) that

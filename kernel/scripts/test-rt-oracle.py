@@ -18,6 +18,32 @@ controls = {
     'no displacement': lambda s: re.sub(r'(RT DISPATCH[^\n]*from=)\d+', r'\g<1>1', s, count=1),
     'missing exhaustion': lambda s: re.sub(r'^RT EXHAUST.*\n', '', s, count=1, flags=re.M),
 }
+# The check each negative control must fail (scripts/check-rt.py message text).
+EXPECTED = {
+    'late dispatch': "dispatch['latency'] == dispatch['actual'] - dispatch['requested'] <= 1",
+    'missed release': "f.get('skipped', f['missed']) == 0",
+    'no normal service': "period['normal'] >= 14",
+    'budget exceeded': "1 <= period['consumed'] <= 4",
+    'no displacement': "dispatch['from'] == normal_pid",
+    'missing exhaustion': "exhausts[index - 1]['tick'] == period['dispatch'] + 5",
+}
+assert set(EXPECTED) == set(controls)
+
+
+def rejected(name, expected, call):
+    """A negative control counts only when the oracle rejects it by its own check: an AssertionError naming
+    EXPECTED. Any other exception is the oracle crashing on the input, not rejecting it."""
+    try:
+        call()
+    except AssertionError as error:
+        if expected not in str(error):
+            raise AssertionError(f'negative control {name!r} rejected for another reason: {error}') from None
+        return
+    except Exception as error:
+        raise AssertionError(f'oracle crashed on negative control {name!r}: {type(error).__name__}: {error}') from None
+    raise AssertionError(f'oracle accepted negative control {name!r}')
+
+
 with tempfile.TemporaryDirectory(prefix='absd-rt-oracle-') as directory:
     path = Path(directory) / 'serial.log'
     with contextlib.redirect_stdout(io.StringIO()):
@@ -27,10 +53,5 @@ with tempfile.TemporaryDirectory(prefix='absd-rt-oracle-') as directory:
             mutated = mutate(source)
             assert mutated != source, name
             path.write_text(mutated)
-            try:
-                checker(path, normal_pid)
-            except (AssertionError, IndexError):
-                pass
-            else:
-                raise AssertionError(f'oracle accepted: {name}')
+            rejected(name, EXPECTED[name], lambda: checker(path, normal_pid))
 print(f'RT oracle: accepted original; rejected {len(controls)} negative controls')

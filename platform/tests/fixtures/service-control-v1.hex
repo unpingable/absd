@@ -1,0 +1,6 @@
+# Operator service control v1 (absd-coord #134): a stop request, a dispatched
+# reply header and a refused (stale_incarnation) reply header. Shared golden:
+# kernel user/src/service_control.rs, platform ssh/src/service_request.rs.
+4142534453433031070000000303020003000000000000000c00000000000000
+41425344535230310700000001007800
+41425344535230310800000002040000

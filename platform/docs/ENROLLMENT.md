@@ -3,8 +3,53 @@
 The developer preview ships its operator disk with an empty
 `/ssh/authorized_keys`, so every copy belongs to nobody until its user adds a
 key. An unenrolled disk does not serve. sshd refuses an empty key file
-("no keys", `ssh/src/keys.rs`) before it listens, and `absd-try boot` refuses
+("no keys", `ssh/keys/src/lib.rs`) before it listens, and `absd-try boot` refuses
 such a disk before booting it. There is no shipped key and no fallback.
+
+After enrollment, use `shutdown` in the running operator session to stop
+the guest. The foreground `absd-try boot` reports
+`POWERED OFF cleanly (ACPI S5)` when the current boot logs the S5 transition
+and QEMU exits successfully. Older images that use the debug-exit halt report
+`HALTED cleanly`. QEMU exit status zero without current-boot S5 evidence
+is a boot failure.
+
+If the helper reports `qemu_unavailable`, install `qemu-system-x86` on
+Ubuntu or point `ABSD_TRY_QEMU` at an executable QEMU binary. This check
+runs before `create` writes a machine or `boot` replaces its previous logs.
+The `verify` command can check downloaded assets without QEMU installed.
+
+When creating a machine, the helper checks the size and SHA-256 of the
+expanded disk. It leaves zero-filled regions sparse where the host
+filesystem supports holes. The guest still sees the image's declared disk
+size.
+
+Quote host paths in the shell when they contain spaces. The preview helper
+supports commas in the machine directory and in the enrollment socket's
+temporary directory. If the enrollment socket's encoded pathname would
+exceed Linux's 107-byte limit, the helper uses a private temporary
+directory under `/tmp` for that socket. The machine and its logs stay
+in the chosen machine directory.
+
+When the guest's SSH server is listening, `absd-try boot` prints `READY`
+followed by the login command of the [quickstart](preview/QUICKSTART.md):
+no user SSH configuration or agent, no system known-hosts file, one
+identity, and strict checking against the machine's `known_hosts`. Both
+paths in the command are absolute, with their directories resolved
+through any symbolic links, so they name the files `boot` itself uses.
+Enrollment records the path of `KEY.pub` without its suffix, resolved
+the same way, in the machine's `login-key` file, and the command names
+that path when a regular file is there. The helper never opens the key.
+It does not follow a symbolic link at the final name of the record or
+of the key: a linked record is replaced or ignored, and a linked key is
+not offered. Links in the directories above them are resolved, not
+refused. Otherwise the command shows `KEY` for you to replace. OpenSSH
+expands `%` tokens and `${VAR}` in these paths, so a resolved path
+containing `%`, `${`, a quote, a backslash or a control character is
+unsupported. `create`, `enroll` and `boot` refuse a machine whose
+resolved path is unsupported (`ssh_path_unsupported`). `create` and
+`enroll` also refuse when the identity path derived from a single-key
+`KEY.pub` is unsupported. `boot` does not refuse for an unsupported
+stored identity: its command shows `KEY`.
 
 **Trust boundary.** Enrollment takes the user's public key over the
 virtual machine's serial line. That line is trusted only inside the user's
@@ -15,7 +60,7 @@ key.
 
 ## The enrollment image
 
-Owner ruling 2026-10-16 (coordination record #31, slice A) makes the enrollment image
+Owner ruling 2026-10-16 (absd-coord #31, slice A) makes the enrollment image
 a separate image, chosen when it is built. No boot option enables
 enrollment, and no ABI provides it.
 
@@ -25,7 +70,7 @@ enrollment, and no ABI provides it.
   `docs/USERSPACE.md`). The image refuses to start if it also carries
   embedded input, a broker, a reader or a file server, or if it was granted
   a NIC.
-- The worker is `absd-enroll.elf` (`ssh/src/enroll_main.rs`, built by
+- The worker is `absd-enroll.elf` (`ssh/enroll/src/main.rs`, built by
   `scripts/build-ssh.sh`). It reads the whole stream and judges it before it
   mounts anything:
   - The stream must hold exactly one importer record (`ABSDFIX1`) for
@@ -75,34 +120,22 @@ reports is a refusal of its own, with the disk as the error left it):
 `scripts/enroll-matrix.py` boots the enrollment image under QEMU through
 every case.
 
-## Booting and stopping a preview machine
+## Managed configuration generations
 
-Start the machine with `absd-try boot DIR --login-key KEY`, where `KEY` is
-the private key corresponding to the public key you enrolled. The helper
-passes this path to SSH and never copies or stores the private key. Omit
-`--login-key` to use SSH's default identities or your existing agent.
-Shutdown authentication is noninteractive; unlock an encrypted key in your
-agent before booting if needed.
+After authenticated configuration administration creates a selector, legacy
+enrollment refuses before writable admission. Its physical authorized_keys
+replacement would not change the selected profile. Use authenticated explicit
+`config apply` for selected authorized keys, or the generation-aware halted
+`release.py reconfigure` path; see [config(8)](../man/config.8). Timed key trials
+are unsupported and Apply has no automatic rollback. Keep a working
+authenticated session and local recovery available until a new session verifies
+the selected keys. Malformed and bootstrap
+selectors also refuse enrollment; they do not grant a fallback write path.
 
-Ctrl-C in the boot helper requests `shutdown` over SSH, using the host key
-recorded from the VM console. It waits for QEMU to confirm a clean halt and
-then exits successfully. The request and wait share the host shutdown
-allowance used by `media_operator.operator_boot` (180 seconds). This is the
-same authorized shutdown as typing `shutdown` in an operator session; it
-allows the machine to finish its writes.
-
-If SSH authentication fails or shutdown times out, the helper exits with a
-nonzero status and leaves QEMU running. It prints the process ID, machine
-directory and exact SSH shutdown command; diagnostics are in
-`DIR/shutdown.log`. Retry that command with your own identity, and wait for
-the machine to stop before booting it again. Do not replace the directory
-if it contains files you need. Before SSH is ready, the helper also leaves
-QEMU running, including an interrupt while QEMU is being started. If the
-console has not yet supplied a host key, keep the
-machine and seek help instead of disabling host-key verification.
-
-A second Ctrl-C **while the shutdown request is pending** explicitly forces
-a stop and prints a recovery warning. An unclean stop after writable startup
-can prevent the next boot. Preserve the machine directory; do not erase it
-to make an error disappear. The helper never turns a timeout into a forced
-stop. Ctrl-C inside an SSH session still interrupts that session's command.
+Managed state durably requires the protocol-3 configuration reader through the
+versioned selection marker described in [RELEASE.md](RELEASE.md#managed-configuration-reader-requirement).
+Older selection readers refuse before authentication. Current release
+select/rollback preserve the fence and refuse incompatible targets; managed
+migration and replacement restore refuse rather than restoring old authority.
+Configuration timeout, reboot recovery, and UNKNOWN confirmation handling do
+not select an older software release.

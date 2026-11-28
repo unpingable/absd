@@ -27,7 +27,7 @@
 //!   page), INVALIDATE_IOMMU_ALL.
 //! - Events (Figure 54, Table 42; IO_PAGE_FAULT Figure 56,
 //!   ILLEGAL_DEV_TABLE_ENTRY Figure 55): decoded for the report.
-//! - Admission (owner decisions on coordination record#111, 2026-10-30): the table
+//! - Admission (owner decisions on absd-coord#111, 2026-10-30): the table
 //!   must be structurally valid with no deviation, or every deviation must
 //!   be covered by a registered quirk whose conditions hold against the live
 //!   registers; the live capability header and EFR must agree with the
@@ -574,7 +574,7 @@ pub fn invalidate_all() -> [u32; 4] {
 }
 
 /// The invalidations that establish deny-by-default once the unit is
-/// enabled, before anything is granted (owner, coordination record#111 2026-10-30):
+/// enabled, before anything is granted (owner, absd-coord#111 2026-10-30):
 /// INVALIDATE_IOMMU_ALL when the live EFR has IASup, then one
 /// INVALIDATE_DEVTAB_ENTRY for every DeviceID 0..=FFFFh whose entry was
 /// written (all of them), whatever PCI enumeration found and whether or
@@ -689,7 +689,7 @@ pub fn second_target(
     }
 }
 
-/// Everything after IommuEn, in order (owner, coordination record#111 2026-10-30:
+/// Everything after IommuEn, in order (owner, absd-coord#111 2026-10-30:
 /// deny-by-default for every requester before anything is granted): the
 /// whole [`deny_by_default_invalidations`] sweep with a completion every
 /// [`SWEEP_BATCH`] commands and at its end; only then the grants. Each
@@ -862,7 +862,7 @@ impl Live {
 }
 
 /// A named, versioned compatibility rule for one exact deviation (owner
-/// decision on coordination record#111, 2026-10-30, conditions 1–5).
+/// decision on absd-coord#111, 2026-10-30, conditions 1–5).
 #[derive(Debug)]
 pub struct Quirk {
     pub name: &'static str,
@@ -959,7 +959,7 @@ pub const WIDE_ATTRIBUTES_COUNTERS_MISPLACED: Quirk = Quirk {
     },
 };
 
-/// The alias range over a range's tail (owner decision, coordination record#111,
+/// The alias range over a range's tail (owner decision, absd-coord#111,
 /// 2026-10-30): accepted at table level as a scoped exclusion; the
 /// condition is enforced per device by [`admit_device`] (no admitted
 /// device's requester-ID closure may touch the aliased bus or its target).

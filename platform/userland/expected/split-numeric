@@ -1,0 +1,12 @@
+status 0
+--- stdout
+--- stderr
+--- files
+file n00 8
+b
+a
+a
+c
+file n01 4
+c
+c

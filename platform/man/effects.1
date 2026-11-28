@@ -1,0 +1,119 @@
+.Dd November 19, 2026
+.Dt EFFECTS 1
+.Os ABSD
+.Sh NAME
+.Nm effects
+.Nd list the file server's outstanding and settled effect obligations
+.Sh SYNOPSIS
+.Nm
+.Sh DESCRIPTION
+Print the file server's effect ledger.
+The first line is
+.Ql effects v1 boot= Ns Ar boot Ql " fsd=" Ns Ar generation Ql " since_seq=" Ns Ar start Ql " recovered=false sequence=" Ns Ar commit Ql " evicted_settled=" Ns Ar n :
+the kernel boot identity, this file server's recovery generation, the
+commit sequence when it began recording, the commit sequence when the
+listing was made, and how many settled rows the bounded ledger has
+dropped, oldest first.
+The ledger is held in memory: operations an earlier file server
+generation accepted are not recovered, as
+.Ql recovered=false
+states.
+Each further line is
+.Ql op= Ns Ar generation . Ns Ar n Ql " authority=" Ns Ar pid Ql " lease=" Ns Ar slot . Ns Ar issue Ql " state=" Ns Ar state Ql " reachable=" Ns Ar r ,
+one per operation the file server accepted under a lease's authority,
+oldest first.
+.Ar pid
+is the kernel process id of the requesting incarnation and
+.Ar slot . Ns Ar issue
+the kernel's lease reference, whose issue never recurs within a boot.
+The last field,
+.Ql reachable= Ns Cm yes , Cm no
+or
+.Cm - ,
+is separate from the state: for an operation that wrote a file,
+.Cm no
+once that file has been unlinked and no reader can reach the content
+through the namespace;
+.Cm -
+for an operation with no file content, including an
+.Cm aborted
+one, which wrote nothing.
+.Cm no
+is final: the filesystem has no way to give an unlinked file a name again.
+The unlink is also reported once on the console as
+.Ql event=unreachable cause=unlink ,
+before any settlement observed with it.
+An operation is accepted when it reaches the filesystem; a request the
+file server's own checks reject is not listed.
+.Ar state
+is one of:
+.Bl -tag -width committed
+.It Cm pending
+accepted, possibly visible, not yet durable
+.It Cm committed
+a filesystem commit after its acceptance made it durable.
+This claims durability at that commit only, not that the content stays
+reachable: see
+.Ql reachable
+below
+.It Cm aborted
+the filesystem refused it whole after acceptance, without a device
+failure; it had no effect
+.It Cm unknown
+the filesystem failed before a commit was seen; durability is not known
+.El
+.Pp
+A requester's death changes no state: an operation it left pending stays
+pending until a commit settles it.
+The file server never replays an operation.
+A request refused because its authority was no longer live is not an
+obligation and is not listed.
+Refusal records for a dead requester's queued requests are best-effort up to
+the file server's read bound: past it, or with a partial request left, one
+.Ql event=refused-unrecorded count>= Ns Ar n
+record says at least
+.Ar n
+further requests got no record of their own; they are closed with the
+requester's channel and have no effect.
+Each refusal that is recorded appears on the console as an
+.Ql effect op= Ns Ar generation . Ns Ar n Ql " authority=" Ns Ar pid Ql " event=refused"
+record, which also names the boot and lease.
+An unsettled row is never dropped; when the ledger holds only unsettled
+rows, a new operation is refused instead.
+.Pp
+A lease's effects are reported settled to the kernel only when every
+operation accepted under that lease is
+.Cm committed ,
+or settled
+.Cm unknown
+or
+.Cm aborted
+and listed as such; never while any of them is
+.Cm pending .
+Ending a lease asks for the commit that settles its pending operations;
+until they settle the lease stays unsettled, and a failed commit lists them
+.Cm unknown .
+If they are still pending after eight attempts, each is listed
+.Cm unknown ,
+reported, and the lease settles on that basis.
+.Pp
+The file server records effects only when started with
+.Fl Fl effect-records=v1 .
+There are no operands or options.
+The request changes no filesystem data and no authority.
+Answering it first observes the filesystem's commit state, so it may
+record a settlement that a commit outside any request already made.
+.Sh EXIT STATUS
+0 for a listing; 1 if the file server refused or does not record effects;
+2 if any argument is supplied.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+$ effects
+effects v1 boot=4f1c0e3a9b2d77e05a6c1f8d3b9e0a12 fsd=3 since_seq=38 recovered=false sequence=41 evicted_settled=0
+op=3.1 authority=12 lease=0.100 state=committed reachable=-
+op=3.2 authority=12 lease=0.100 state=pending reachable=yes
+.Ed
+.Sh SEE ALSO
+.Xr df 1 ,
+.Xr dmesg 1 ,
+.Xr filesystem 7

@@ -71,7 +71,19 @@ pub(super) unsafe fn syscall_nic_send(current: usize, handle: u64, frame: u64, l
 /// Moves the next accepted frame into `address` of `space`: its length,
 /// `None` when nothing is waiting, or `ERROR_IO` once the NIC is disabled.
 unsafe fn deliver(space: &AddressSpace, address: u64) -> Option<i64> {
-    match e1000::take_frame(|frame| unsafe { copy_to_user(space, address, frame) }.is_ok()) {
+    let copy = |frame: &[u8]| unsafe { copy_to_user(space, address, frame) }.is_ok();
+    delivered(e1000::take_frame(copy))
+}
+
+/// `deliver` for the scheduler pass: the driver may defer its own device
+/// state reads to once per tick while no frame is waiting.
+unsafe fn deliver_on_pass(space: &AddressSpace, address: u64) -> Option<i64> {
+    let copy = |frame: &[u8]| unsafe { copy_to_user(space, address, frame) }.is_ok();
+    delivered(e1000::poll_frame(copy))
+}
+
+fn delivered<E>(taken: Result<Option<usize>, E>) -> Option<i64> {
+    match taken {
         Ok(Some(bytes)) => Some(bytes as i64),
         Ok(None) => None,
         Err(_) => Some(ERROR_IO),
@@ -122,8 +134,9 @@ pub(super) unsafe fn syscall_nic_receive(
 }
 
 /// Completes receives blocked on the NIC while frames are waiting. Called
-/// from the scheduler and the idle loop on every tick; with no receiver
-/// waiting it does not touch the device.
+/// on every scheduler pass (several per tick); with no receiver waiting it
+/// does not touch the device. This is the only place a `WaitKind::Nic`
+/// waiter is completed by the device; its timeout is `wake_sleepers`'.
 pub(crate) unsafe fn wake_nic_receivers() {
     let table = unsafe { table() };
     for index in 0..MAX_PROCESSES {
@@ -135,7 +148,7 @@ pub(crate) unsafe fn wake_nic_receivers() {
             continue;
         };
         let space = entry.address_space;
-        let Some(result) = (unsafe { deliver(&space, wait.address) }) else {
+        let Some(result) = (unsafe { deliver_on_pass(&space, wait.address) }) else {
             return;
         };
         let entry = &mut table.entries[index];

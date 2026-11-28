@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Drive both native shell drivers over a fresh real PTY, without a VM."""
+import ast
+import inspect
+import textwrap
 import importlib.util
 import os
 from pathlib import Path
@@ -7,6 +10,7 @@ import sys
 import time
 import tty
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -23,7 +27,7 @@ def producer(mode):
     for keys, echo in ((b'ech\x03', b'ech^C\r\n'), (b'\x03', b'^C\r\n')):
         if os.read(0, 1024) != keys:
             return 9
-        os.write(1, echo)
+        os.write(1, echo + (b'' if mode in ('reference', 'missing-drain') else b'\x1b[?2004l'))
         time.sleep(.05)
         if mode == 'extra':
             os.write(1, b'unexpected')
@@ -39,6 +43,22 @@ def producer(mode):
 
 
 class PromptSteps(unittest.TestCase):
+    def test_native_and_served_matrices_apply_home_policy_without_changing_reference(self):
+        spec = importlib.util.spec_from_file_location('served_matrix', ROOT / 'scripts/served-matrix.py')
+        served = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(served)
+        cases = [
+            (matrix, matrix.Matrix, AbsdTarget, '/home/operator'),
+            (served.sm, served.ServedMatrix, served.ServedTarget, '/home/operator'),
+            (matrix, matrix.Matrix, matrix.LinuxTarget, None),
+        ]
+        for owner, constructor, backend, expected in cases:
+            with self.subTest(backend=backend.__name__):
+                # Exercise the actual constructors, without keys or a guest.
+                with mock.patch.object(owner, 'keygen', lambda path: path):
+                    subject = constructor(backend.__new__(backend), Path('.'))
+                self.assertEqual(subject.operator_home, expected)
+
     def exercise(self, driver, mode):
         subject = matrix.Matrix.__new__(matrix.Matrix)
         target = AbsdTarget.__new__(AbsdTarget)
@@ -46,7 +66,19 @@ class PromptSteps(unittest.TestCase):
         subject.t = target
         subject.check = lambda name, good, detail='': self.assertTrue(good, f'{name}: {detail}')
         term = matrix.Terminal([sys.executable, str(Path(__file__).resolve()), '--producer', mode])
+        if driver == 'session-control':
+            calls = ast.walk(ast.parse(textwrap.dedent(inspect.getsource(AbsdTarget.check_session_control))))
+            prompt_echoes = {ast.literal_eval(call.args[2]): ast.literal_eval(call.args[3])
+                            for call in calls if isinstance(call, ast.Call)
+                            and isinstance(call.func, ast.Attribute) and call.func.attr == 'step'
+                            and len(call.args) >= 4 and isinstance(call.args[2], ast.Constant)
+                            and call.args[2].value in (b'ech\x03', b'\x03')}
+        else:
+            prompt_echoes = dict(AbsdTarget.pty_shell_steps)
+            prompt_echoes[b"\x03"] = b"^C\r\n\x1b[?2004l"
         def step(keys, want):
+            if mode != 'reference' and keys in (b'ech\x03', b'\x03'):
+                want = prompt_echoes[keys]
             if driver == 'session-control':
                 target.step(subject, term, keys, want, 'offline shell step', timeout=.3)
             else:
@@ -81,6 +113,11 @@ class PromptSteps(unittest.TestCase):
         for driver in ('interactive', 'session-control'):
             with self.subTest(driver=driver):
                 self.exercise(driver, 'extra')
+
+    def test_both_drivers_refuse_missing_mode_zero_drain(self):
+        for driver in ('interactive', 'session-control'):
+            with self.subTest(driver=driver):
+                self.exercise(driver, 'missing-drain')
 
     def test_reference_shell_does_not_require_native_prompt(self):
         self.exercise('interactive', 'reference')

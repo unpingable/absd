@@ -1,0 +1,10 @@
+{
+  "kernel_revision": "408a4a1bc0c1438650f01546b0179a98400172ed",
+  "serial_sha256": "788e621124092e2a34d49aab2c3de093ff2a6353aac7d69e0787394a35d332bb",
+  "capacities": {
+    "MAX_PROCESS_SLOTS": 32,
+    "MAX_PROCESS_HANDLES": 128,
+    "MAX_SPAWN_HANDLES": 64,
+    "MAX_PIPES": 128
+  }
+}

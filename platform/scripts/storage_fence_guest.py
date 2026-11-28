@@ -52,6 +52,8 @@ def require_refusal(raw, status, previous="failed", reason="not_declared", allow
 
 WRITABLE_REFUSED = "RECOVERY WRITABLE REFUSED reason=storage_fence previous=failed fence=none"
 NO_SERVER = "FSD PROTOCOL REFUSED reason=no_server status=-5"
+# sshd's VERSION write races the refused server's exit: -5 (end of file after the write) or -32 (no reader).
+NO_SERVER_LINE = re.compile(r"(?m)^FSD PROTOCOL REFUSED reason=no_server status=(-5|-32)$")
 # init.rs prints this whole line before the served worker would start.
 INIT_REFUSED = "SERVED RECOVERY REFUSED generation_not_ready"
 
@@ -68,7 +70,7 @@ def require_served_successor_refusal(raw, status, reason="not_declared", forbid=
     serial, worker = raw.decode(errors="replace"), captured_complete(raw)
     if not re.search(rf"(?m)^{re.escape(INIT_REFUSED)}$", serial):
         raise RuntimeError("init did not refuse the not-ready generation by name: " + serial[-800:])
-    if not re.search(rf"(?m)^{re.escape(NO_SERVER)}$", worker):
+    if not NO_SERVER_LINE.search(worker):
         raise RuntimeError("sshd did not refuse for want of a server: " + worker[-800:])
     for absent in ("SSH HOST KEY", "SSH RECOVERY ", "SSH NET "):
         if absent in worker:

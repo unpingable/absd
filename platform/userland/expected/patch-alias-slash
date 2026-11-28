@@ -1,0 +1,4 @@
+status 2
+--- stdout
+--- stderr
+/bin/patch: "tree/sub/leaf.txt" is patched twice; split the patch

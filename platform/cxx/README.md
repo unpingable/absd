@@ -389,7 +389,7 @@ preserved and upstreamability in its header):
 
 **Images** (`gate` and `alternatives` steps; all `C ELF OK ... loads=2
 map=checked`, the only undefined symbol Picolibc's weak `stdin`; sizes in
-bytes; the spawn cap is 33,554,432):
+bytes; this historical measurement used a 33,554,432-byte spawn cap):
 
 | image | stripped | text | rodata | data+bss | over the cap |
 |---|---|---|---|---|---|
@@ -401,10 +401,11 @@ bytes; the spawn cap is 33,554,432):
 | `cc1-fe-o0` (front end, -O0 only) | 32,862,592 | 24,977,464 | 7,594,368 | 547,256 | no, 691,840 under |
 | `llc` (back end of the split) | 18,146,552 | 12,763,800 | 5,366,864 | 394,544 | no |
 
-So one image set fits the cap today: `cc1-fe-o0` (C to bitcode at -O0) +
-`llc` (bitcode to object) + `lld`. Whether the margin is enough is T3's: the
-spawner holds the whole image in its own 32 MiB heap
-(`runtime/src/process.rs`), and each image's span also spends page tables
+Under that historical cap, one image set fit: `cc1-fe-o0` (C to bitcode at
+-O0) + `llc` (bitcode to object) + `lld`. The current cap is 60 MiB, and the
+runtime streams the executable with a buffer of at most 64 KiB
+(`runtime/src/staged_image.rs`). Every image above is below the current file
+cap; that alone does not establish boot acceptance. Each image's span also spends page tables
 (32 per process, 2 MiB each, shared with stack and heap: `clang-18` needs
 23, leaving 7 for the heap, 14 MiB of mappings).
 

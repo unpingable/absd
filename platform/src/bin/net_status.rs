@@ -1,6 +1,6 @@
 #![feature(restricted_std)]
 //! Static SSH owner's retained network sample. No NIC or peer operation.
-use absd_fsd::net_status::{Carrier, Listener, Origin};
+use absd_fsd::net_status::{Carrier, Ipv4Source, Listener, Origin};
 
 #[path = "../net_status_read.rs"]
 mod read;
@@ -42,16 +42,39 @@ fn run() -> Result<i32, &'static str> {
         absd_fsd::net_status::PERIOD_TICKS,
         absd_fsd::net_status::MAX_AGE_TICKS
     );
+    let gateway = record.gateway.map_or_else(|| "none".to_string(), dotted);
+    match record.ipv4_source {
+        Ipv4Source::Requested => println!(
+            "requested: {}/{} gateway={} (installed state unknown)",
+            dotted(record.address),
+            record.prefix,
+            gateway,
+        ),
+        Ipv4Source::Engine => {
+            println!(
+                "effective at sample: {}/{} gateway={}",
+                dotted(record.address),
+                record.prefix,
+                gateway,
+            );
+            if let Some(network) = record.connected_network() {
+                println!(
+                    "IPv4 routes at sample: connected={}/{} default={}",
+                    dotted(network),
+                    record.prefix,
+                    gateway
+                );
+            }
+        }
+        Ipv4Source::Unknown => println!("effective at sample: address=unknown routes=unknown"),
+    }
     println!(
-        "configured: {}/{} gateway={} port={} origin={}",
-        dotted(record.address),
-        record.prefix,
-        record.gateway.map_or_else(|| "none".to_string(), dotted),
-        record.port,
+        "configuration input: {} port={}",
         match record.origin {
             Origin::Defaults => "built-in defaults",
             Origin::File => "/etc/network.conf",
-        }
+        },
+        record.port,
     );
     println!(
         "device: carrier={} disabled={}",
@@ -74,11 +97,15 @@ fn run() -> Result<i32, &'static str> {
             Listener::Draining => "draining",
         }
     );
-    Ok(if record.carrier == Carrier::Unknown {
-        1
-    } else {
-        0
-    })
+    // Preserve the status of an admitted v1 requested-only observation.
+    // Only v2 can explicitly report an unknown engine sample.
+    Ok(
+        if record.carrier == Carrier::Unknown || record.ipv4_source == Ipv4Source::Unknown {
+            1
+        } else {
+            0
+        },
+    )
 }
 
 fn main() {

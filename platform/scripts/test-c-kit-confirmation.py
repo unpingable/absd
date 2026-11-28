@@ -19,7 +19,7 @@ spec.loader.exec_module(ck)
 
 def reading(handles=66, frames=743):
     return {"images": 0,
-            "memory": f"memory: {frames * 4} KiB allocated (63181 + {frames} frames of 4096 bytes)",
+            "memory": f"memory: 252724 KiB free, {frames * 4} KiB allocated (63181 + {frames} frames of 4096 bytes)",
             "kernel": f"kernel: 4 process slots, {handles} handles, 27 pipes, 1 cells",
             "objects": [("/etc/input", False, False, 1, "digest")],
             "quiescent": {"handles": 57, "accepted_reclaimed": 146}}
@@ -91,7 +91,15 @@ class Tests(unittest.TestCase):
         def ssh(command):
             self.assertEqual(command, "/bin/sysinfo")
             matrix.connections += 1
-            return 0, (reading(frames=759)["memory"] + "\n").encode(), b""
+            # Match the complete net-fsd reply, including its documented
+            # capacity refusal, so confirmation tests reach their own guards.
+            reply = ("release: fixture (kernel_abi 2, fsd_protocol 3, fs_format 2, app_abi 1)\n"
+                     "boot: 00000000000000000000000000000000, up 0 days 00:00:30 (30000 ticks)\n"
+                     "memory: 252724 KiB free, 3036 KiB allocated (63181 + 759 frames of 4096 bytes)\n"
+                     "kernel: 4 process slots, 66 handles, 27 pipes, 1 cells\n"
+                     "limits: unknown (kernel capacity query refused: -1)\n"
+                     "filesystem: absd:0000000000000000, 100 KiB, 50 KiB used (50%), 50 KiB free, commit 1\n")
+            return 1, reply.encode(), b""
 
         matrix.ssh = ssh
         matrix.held_started_after_samples = []

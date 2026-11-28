@@ -15,6 +15,10 @@
 # standard library's own dependencies are fetched too) in every workspace
 # the core profile builds: this tree, ssh/, sh/, c/absd-c/, and each staged
 # compat crate. It changes no pinned input: every fetch is --locked.
+# It also fetches for the HTTPS fetch client (tls/, docs/NATIVE-HTTPS-FETCH.md):
+# ring's archive by the checksum tls/PIN.json pins, staged with its patches in
+# $ABSD_TLS_STAGE (default: PLATFORM.staged-tls, beside this tree), and that
+# workspace's locked crates.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
@@ -53,11 +57,20 @@ fetch() {
 sunset_sha=$(sed -n 's/^expected=\([0-9a-f]\{64\}\)$/\1/p' "$root/scripts/stage-ssh.sh")
 [ -n "$sunset_sha" ] || die "scripts/stage-ssh.sh pins no sunset sha256"
 archive sunset 0.6.0 "$sunset_sha"
+smoltcp_sha=$(sed -n 's/^expected=\([0-9a-f]\{64\}\)$/\1/p' "$root/scripts/stage-smoltcp.sh")
+[ -n "$smoltcp_sha" ] || die "scripts/stage-smoltcp.sh pins no smoltcp sha256"
+archive smoltcp 0.14.0 "$smoltcp_sha"
 grep -v '^#' "$root/compat/programs.tsv" | while IFS="$(printf '\t')" read -r crate version sum _rest; do
     archive "$crate" "$version" "$sum"
 done
 
+ring_pin=$(python3 -I -c 'import json, sys
+print(*next((p["version"], p["checksum"]) for p in json.load(open(sys.argv[1]))["packages"] if p["name"] == "ring"))' \
+    "$root/tls/PIN.json") || die "tls/PIN.json pins no ring version and sha256"
+archive ring "${ring_pin% *}" "${ring_pin#* }"
+
 "$root/scripts/stage-library.sh"
+"$root/scripts/stage-utils.sh"
 "$root/scripts/stage-ssh.sh"
 "$root/scripts/stage-compat.sh"
 
@@ -67,10 +80,11 @@ fetch "$root" $std
 # shellcheck disable=SC2086
 fetch "$root/ssh" $std
 fetch "$root/sh"
-mkdir -p "$root/c/absd-c/tree"
+mkdir -p "$root/c/absd-c/tree/target"
 for crate in runtime broker fs fsd release; do
     ln -sfn "../../../$crate" "$root/c/absd-c/tree/$crate"
 done
+ln -sfn ../../../../target/absd-utils-source "$root/c/absd-c/tree/target/absd-utils-source"
 fetch "$root/c/absd-c" -Z build-std=core,alloc,panic_abort
 for dir in "$compat"/absd/* "$compat"/linux/*; do
     case $dir in
@@ -80,4 +94,10 @@ for dir in "$compat"/absd/* "$compat"/linux/*; do
     *) [ -f "$dir/Cargo.lock" ] && fetch "$dir" ;;
     esac
 done
+# The HTTPS fetch client: the same stage and Cargo home its build is given.
+[ -e "$root/tls/tree/smoltcp" ] || "$root/scripts/stage-smoltcp.sh"
+python3 -I "$root/scripts/stage-native-tls-fixture.py" --stage "${ABSD_TLS_STAGE:-${root}.staged-tls}" \
+    --cargo-home "${CARGO_HOME:-$HOME/.cargo}" >/dev/null || die "ring staging failed"
+# shellcheck disable=SC2086
+fetch "$root/tls" $std
 printf '%s\n' 'ABSD CRATES FETCHED'

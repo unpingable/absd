@@ -159,14 +159,22 @@ pub struct State {
     since_ack: AtomicU64,
     acknowledged: AtomicU64,
     storm: AtomicBool,
+    credit_claimed: AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Snapshot {
     pub generation: u64,
-    pub count: u64,
+    count: u64,
     pub late: u64,
     pub storm: bool,
+}
+
+impl Snapshot {
+    /// For reports only; see `Delivered`.
+    pub fn delivered(&self) -> Delivered {
+        Delivered(self.count)
+    }
 }
 
 impl Default for State {
@@ -184,6 +192,18 @@ impl State {
             since_ack: AtomicU64::new(0),
             acknowledged: AtomicU64::new(0),
             storm: AtomicBool::new(false),
+            credit_claimed: AtomicBool::new(false),
+        }
+    }
+    /// The one `Credit` for this delivery state. Only the first call gets
+    /// it; the event-ring module claims it, and no other code can construct,
+    /// copy or default one, so acknowledgement happens only through that
+    /// module's consumption.
+    pub fn claim_credit(&self) -> Option<Credit> {
+        if self.credit_claimed.swap(true, Ordering::AcqRel) {
+            None
+        } else {
+            Some(Credit::new())
         }
     }
     /// Requires transport masked, previous IRQ drain established, and IF clear.
@@ -202,7 +222,7 @@ impl State {
     }
     /// Credit starts at the last event-ring acknowledgement, not at the
     /// next wait: an IRQ may arrive during a port-reset or observation wait.
-    pub fn credit_baseline(&self) -> u64 {
+    fn credit_baseline(&self) -> u64 {
         self.acknowledged.load(Ordering::Acquire)
     }
     /// True means the runtime ISR must mask the physical MSI-X entry.
@@ -237,10 +257,181 @@ impl State {
     /// IF is clear. Record delivery before writing ERDP/EHB, which permits
     /// the controller to raise the next interrupt. Reset the delivery
     /// budget at the same boundary, including IRQs outside event waits.
-    pub fn acknowledge(&self) {
+    fn acknowledge(&self) {
         self.acknowledged
             .store(self.count.load(Ordering::Acquire), Ordering::Release);
         self.since_ack.store(0, Ordering::Relaxed);
+    }
+}
+
+/// What the consumer may do with the event-ring dequeue position now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Gate {
+    /// No valid TRB at the dequeue position.
+    Empty,
+    /// Consume the valid TRB there, then re-arm through `Credit::rearm`.
+    Consume,
+    /// A valid TRB awaits interrupt credit, within the bound.
+    Wait,
+}
+
+/// Interrupt credit for every event-ring consumer of one controller: the
+/// initialization wait, the runtime report pump and the recovery poll.
+/// The delivery count and acknowledgement baseline are private to this
+/// module: a consumer can neither read the count nor acknowledge except
+/// through `gate` and `rearm`, which fix the order below in code.
+///
+/// An interrupt edge announces that the ring changed; it is not a per-TRB
+/// token. The interrupter may assert once for several events, and an event
+/// written between the IMAN acknowledgement and the EHB-clearing ERDP write
+/// need not raise another edge. So:
+///
+/// * `rearm` snapshots the delivery count into the baseline and only then
+///   runs the caller's ERDP/EHB write: a delivery the write provokes is
+///   credit for the next event; an earlier one cannot be;
+/// * `gate` samples count and baseline before it calls `available`, so a
+///   delivery between the two reads only adds credit;
+/// * the first `gate` after an admitted consumption (the rescan right after
+///   its ERDP re-arm) consumes a valid TRB without a new edge;
+/// * any other valid TRB waits at most `limit` ticks for credit;
+/// * route proof: only an event consumed with credit proves that this
+///   generation's route delivers. Until then a timed-out uncredited event is
+///   `CompletedWithoutInterrupt`, and since no gated consumption can happen
+///   before the first admission, an unproven (masked, dead) route admits no
+///   event at all, queued or not. (The uncredited port-change drain is the
+///   one deliberate exception; it can consume nothing else.) `proven` is set
+///   at credited admission, immediately before the consumer takes the TRB;
+///   a failed take fails the controller. A new generation must prove its
+///   route again;
+/// * on a proven route the gate call after the bound is a final rescan that
+///   consumes the event. There is no demonstrated bound on interrupt latency
+///   or coalescing (KVM scheduling, moderation, real controllers), so late
+///   or lost edges on a route that has delivered degrade latency to the
+///   bound and are reported (`streak`), never refused.
+///
+/// Neither `Clone`, `Copy` nor `Default`, and `new` is private: the only
+/// instance is `State::claim_credit`'s.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Credit {
+    generation: u64,
+    rearmed: bool,
+    since: Option<u64>,
+    streak: u32,
+    proven: bool,
+    #[cfg(absd_mutant_xhci_credit_stale_baseline)]
+    fixed: Option<u64>,
+}
+
+impl Credit {
+    const fn new() -> Self {
+        Self {
+            generation: 0,
+            rearmed: false,
+            since: None,
+            streak: 0,
+            proven: false,
+            #[cfg(absd_mutant_xhci_credit_stale_baseline)]
+            fixed: None,
+        }
+    }
+
+    /// `available` reads the TRB at the dequeue position; it runs after the
+    /// count and baseline are sampled.
+    pub fn gate(
+        &mut self,
+        state: &State,
+        available: impl FnOnce() -> bool,
+        now: u64,
+        limit: u64,
+    ) -> Result<Gate, Error> {
+        let seen = state.snapshot();
+        let acknowledged = state.credit_baseline();
+        let available = available();
+        if seen.generation != self.generation {
+            if cfg!(absd_mutant_xhci_credit_keep_generation) && self.generation != 0 {
+                self.generation = seen.generation;
+            } else {
+                *self = Self::new();
+                self.generation = seen.generation;
+            }
+        }
+        if !available {
+            self.rearmed = false;
+            self.since = None;
+            return Ok(Gate::Empty);
+        }
+        #[cfg(absd_mutant_xhci_credit_stale_baseline)]
+        let acknowledged = *self.fixed.get_or_insert(acknowledged);
+        if seen.count != acknowledged {
+            self.streak = 0;
+            self.proven = true;
+            self.since = None;
+            return Ok(Gate::Consume);
+        }
+        if self.rearmed && !cfg!(absd_mutant_xhci_credit_no_rearm_bypass) {
+            self.since = None;
+            return Ok(Gate::Consume);
+        }
+        let start = *self.since.get_or_insert(now);
+        if now.wrapping_sub(start) <= limit {
+            return Ok(Gate::Wait);
+        }
+        if cfg!(absd_mutant_xhci_credit_no_final_rescan)
+            || (!self.proven && !cfg!(absd_mutant_xhci_credit_excuse_unproven))
+            || (cfg!(absd_mutant_xhci_credit_streak_refusal) && self.streak >= 2)
+        {
+            return Err(Error::CompletedWithoutInterrupt);
+        }
+        self.streak = self.streak.saturating_add(1);
+        self.since = None;
+        Ok(Gate::Consume)
+    }
+
+    /// The consumer has advanced its dequeue past a TRB. Snapshot the
+    /// delivery count (and reset the storm budget) before `erdp` writes
+    /// ERDP with EHB clear-by-write. `admitted` is true when `gate` admitted
+    /// that TRB; only then does the next rescan get the re-arm bypass.
+    /// Uncredited port-event drains pass false.
+    pub fn rearm<R>(&mut self, state: &State, admitted: bool, erdp: impl FnOnce() -> R) -> R {
+        if cfg!(absd_mutant_xhci_credit_ack_after_erdp) {
+            let result = erdp();
+            state.acknowledge();
+            self.rearmed |= admitted;
+            return result;
+        }
+        state.acknowledge();
+        let result = erdp();
+        self.rearmed |= admitted;
+        result
+    }
+
+    /// Uncredited events consumed by the final rescan since the last
+    /// credited one, on a proven route.
+    pub fn streak(&self) -> u32 {
+        self.streak
+    }
+
+    /// Proof that this generation's route delivers: at least one event was
+    /// consumed with interrupt credit. Required before a device is declared
+    /// ready, whether at initialization or after recovery.
+    pub fn require_proven(&self, state: &State) -> Result<(), Error> {
+        if (self.proven && self.generation == state.snapshot().generation)
+            || cfg!(absd_mutant_xhci_credit_ready_unproven)
+        {
+            Ok(())
+        } else {
+            Err(Error::CompletedWithoutInterrupt)
+        }
+    }
+}
+
+/// A delivery count for diagnostic output only: it can be printed but not
+/// compared, so no consumer can build its own interrupt-credit check.
+pub struct Delivered(u64);
+
+impl core::fmt::Display for Delivered {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.0)
     }
 }
 
@@ -372,6 +563,254 @@ mod tests {
         m.pending.bar = 2;
         assert_eq!(validate(m, l, 16, (0, 0)), Err(Error::OtherBar));
     }
+    const LIMIT: u64 = 20;
+
+    /// A single-segment event ring as the controller writes it: `queue`
+    /// writes the next event with the producer cycle, and `consume` is the
+    /// driver's shared consumer (Credit gate, Consumer advance, rearm).
+    struct Ring {
+        control: [u32; 4],
+        producer: crate::xhci_ring::Consumer,
+        consumer: crate::xhci_ring::Consumer,
+        credit: Credit,
+        consumed: usize,
+    }
+    impl Ring {
+        fn new() -> Self {
+            Self {
+                control: [0; 4],
+                producer: crate::xhci_ring::Consumer::new(4),
+                consumer: crate::xhci_ring::Consumer::new(4),
+                credit: Credit::new(),
+                consumed: 0,
+            }
+        }
+        fn queue(&mut self) {
+            let cycle = self.producer.cycle() as u32;
+            self.control[self.producer.dequeue()] = cycle;
+            self.producer.advance();
+        }
+        /// One gate call; on Consume, take the TRB and re-arm. `edge` runs
+        /// inside the ERDP write (a delivery the re-arm provokes).
+        fn step(&mut self, s: &State, now: u64, edge: bool) -> Result<Gate, Error> {
+            let (control, consumer) = (self.control, self.consumer);
+            let at = consumer.dequeue();
+            let gate = self
+                .credit
+                .gate(s, || consumer.owned(control[at]), now, LIMIT)?;
+            if gate == Gate::Consume {
+                self.consumer.advance();
+                self.consumed += 1;
+                self.credit.rearm(s, true, || {
+                    if edge {
+                        assert!(!s.interrupt());
+                    }
+                });
+            }
+            Ok(gate)
+        }
+        /// Polls once per tick from `from` until the ring is empty or the
+        /// gate refuses; returns the tick it stopped.
+        fn pump(&mut self, s: &State, from: u64) -> Result<u64, Error> {
+            for now in from..from + 1000 {
+                loop {
+                    match self.step(s, now, false)? {
+                        Gate::Consume => continue,
+                        Gate::Empty => return Ok(now),
+                        Gate::Wait => break,
+                    }
+                }
+            }
+            panic!("pump did not settle");
+        }
+    }
+
+    fn armed() -> State {
+        let s = State::new();
+        s.arm(1);
+        s
+    }
+
+    /// One credited event proves the route.
+    fn proven_ring(s: &State) -> Ring {
+        let mut r = Ring::new();
+        r.queue();
+        assert!(!s.interrupt());
+        r.pump(s, 0).unwrap();
+        assert_eq!(r.credit.require_proven(s), Ok(()));
+        r
+    }
+
+    #[test]
+    fn credit_is_claimed_once() {
+        let s = State::new();
+        assert!(s.claim_credit().is_some());
+        assert!(s.claim_credit().is_none());
+    }
+
+    #[test]
+    fn credit_after_rearm_consumes_without_a_new_edge() {
+        let s = armed();
+        let mut r = proven_ring(&s);
+        // Two events, one edge: the second is valid at the rescan after the
+        // first one's ERDP write and needs no edge of its own.
+        r.queue();
+        r.queue();
+        assert!(!s.interrupt());
+        assert_eq!(r.step(&s, 1, false), Ok(Gate::Consume));
+        assert_eq!(r.step(&s, 1, false), Ok(Gate::Consume));
+        assert_eq!(r.step(&s, 1, false), Ok(Gate::Empty));
+        // Later, outside the rescan, a new event needs credit again.
+        r.queue();
+        assert_eq!(r.step(&s, 2, false), Ok(Gate::Wait));
+        assert!(!s.interrupt());
+        assert_eq!(r.step(&s, 3, false), Ok(Gate::Consume));
+        assert_eq!(r.consumed, 4);
+    }
+
+    #[test]
+    fn a_delivery_provoked_by_the_erdp_write_credits_the_next_event() {
+        let s = armed();
+        let mut r = proven_ring(&s);
+        r.queue();
+        assert!(!s.interrupt());
+        // The ERDP write itself raises the edge for the next event.
+        assert_eq!(r.step(&s, 1, true), Ok(Gate::Consume));
+        assert_eq!(r.step(&s, 1, false), Ok(Gate::Empty));
+        r.queue();
+        assert_eq!(r.step(&s, 2, false), Ok(Gate::Consume));
+    }
+
+    #[test]
+    fn a_delivery_before_the_last_rearm_cannot_credit_a_later_event() {
+        let s = armed();
+        let mut r = proven_ring(&s);
+        assert!(!s.interrupt()); // stale: before the next consumption's re-arm
+        r.queue();
+        assert_eq!(r.step(&s, 1, false), Ok(Gate::Consume));
+        assert_eq!(r.step(&s, 1, false), Ok(Gate::Empty));
+        r.queue();
+        assert_eq!(r.step(&s, 2, false), Ok(Gate::Wait));
+    }
+
+    #[test]
+    fn a_masked_route_consumes_nothing_spaced_queued_or_continuous() {
+        // Spaced: one event, no edge.
+        let s = armed();
+        let mut r = Ring::new();
+        r.queue();
+        assert_eq!(r.pump(&s, 0), Err(Error::CompletedWithoutInterrupt));
+        assert_eq!(r.consumed, 0);
+        // Queued (Kimi #4): three events already on the ring, no Empty
+        // between them, no edge.
+        let s = armed();
+        let mut r = Ring::new();
+        for _ in 0..3 {
+            r.queue();
+        }
+        assert_eq!(r.pump(&s, 0), Err(Error::CompletedWithoutInterrupt));
+        assert_eq!(r.consumed, 0);
+        assert_eq!(
+            r.credit.require_proven(&s),
+            Err(Error::CompletedWithoutInterrupt)
+        );
+        // Continuously nonempty: the controller refills before every pass.
+        let s = armed();
+        let mut r = Ring::new();
+        r.queue();
+        let mut refused = None;
+        for now in 0..200 {
+            match r.step(&s, now, false) {
+                Ok(_) => {}
+                Err(e) => {
+                    refused = Some((e, now));
+                    break;
+                }
+            }
+            if r.consumed > 0 {
+                r.queue();
+            }
+        }
+        assert_eq!(refused, Some((Error::CompletedWithoutInterrupt, LIMIT + 1)));
+        assert_eq!(r.consumed, 0);
+    }
+
+    #[test]
+    fn a_proven_route_excuses_repeated_late_and_lost_edges() {
+        let s = armed();
+        let mut r = proven_ring(&s);
+        let mut now = 10;
+        // Ten spaced events whose edges are all delayed past every one of
+        // them (moderation or host latency): each is consumed at the bound.
+        for n in 1..=10 {
+            r.queue();
+            now = r.pump(&s, now).unwrap() + 1;
+            assert_eq!(r.credit.streak(), n);
+        }
+        // The delayed edges arrive; the next event is credited.
+        for _ in 0..10 {
+            assert!(!s.interrupt());
+        }
+        r.queue();
+        assert_eq!(r.step(&s, now, false), Ok(Gate::Consume));
+        assert_eq!(r.credit.streak(), 0);
+        assert_eq!(r.step(&s, now, false), Ok(Gate::Empty));
+        // Lost edges forever: progress at the bound, never refusal.
+        for _ in 0..10 {
+            r.queue();
+            now = r.pump(&s, now + 1).unwrap() + 1;
+        }
+        assert_eq!(r.credit.streak(), 10);
+        assert_eq!(r.consumed, 22);
+    }
+
+    #[test]
+    fn segment_wraps_with_coalesced_and_late_events() {
+        let s = armed();
+        let mut r = proven_ring(&s);
+        let mut now = 1;
+        // Batches of three straddle the four-entry segment end repeatedly:
+        // one edge per batch, the rest admitted by the re-arm rescan.
+        for _ in 0..8 {
+            for _ in 0..3 {
+                r.queue();
+            }
+            assert!(!s.interrupt());
+            now = r.pump(&s, now).unwrap() + 1;
+        }
+        // Late edges across the wrap.
+        for _ in 0..6 {
+            r.queue();
+            now = r.pump(&s, now).unwrap() + 1;
+        }
+        assert_eq!(r.consumed, 1 + 24 + 6);
+        assert!(r.consumer.wraps() >= 7);
+        assert_eq!(r.consumer.dequeue(), r.producer.dequeue());
+    }
+
+    #[test]
+    fn a_new_generation_must_prove_its_route_again() {
+        let s = armed();
+        let mut r = proven_ring(&s);
+        r.queue();
+        r.pump(&s, 1).unwrap();
+        assert_eq!(r.credit.streak(), 1);
+        // Recovery re-arms the route; its first event has no edge.
+        s.retire();
+        s.arm(2);
+        assert_eq!(
+            r.credit.require_proven(&s),
+            Err(Error::CompletedWithoutInterrupt)
+        );
+        r.queue();
+        assert_eq!(r.pump(&s, 100), Err(Error::CompletedWithoutInterrupt));
+        // With an edge, the new generation is proven.
+        assert!(!s.interrupt());
+        assert_eq!(r.pump(&s, 200), Ok(200));
+        assert_eq!(r.credit.require_proven(&s), Ok(()));
+        assert_eq!(r.credit.streak(), 0);
+    }
+
     #[test]
     fn retirement_and_rearm_do_not_credit_late_delivery() {
         let s = State::new();

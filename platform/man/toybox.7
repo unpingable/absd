@@ -1,16 +1,18 @@
-.Dd October 13, 2026
+.Dd November 16, 2026
 .Dt TOYBOX 7
 .Os ABSD
 .Sh NAME
 .Nm toybox
-.Nd source and license of the bounded diff and hexdump ports
+.Nd source and license of the bounded diff, hexdump and patch ports
 .Sh DESCRIPTION
-ABSD adapts the pending diff and hexdump implementations from Toybox 0.8.15.
+ABSD adapts the pending diff and hexdump implementations and the posix
+patch implementation from Toybox 0.8.15.
 This does not install the Toybox multicall program or imply full upstream
 option compatibility. Individual manual pages describe each admitted contract.
 Diff retains its upstream 2014 author notices; hexdump is Copyright 2021
-Moritz Roehrich. Exact archive, member and patch identities live in the source
-repository userland/diff and userland/hexdump SOURCE.json records.
+Moritz Roehrich; patch is Copyright 2007 Rob Landley.
+Exact archive, member and patch identities live in the source repository
+userland/diff, userland/hexdump and userland/patch SOURCE.json records.
 .Sh LICENSE
 .Bd -literal
 Copyright (C) 2006, 2019 by Rob Landley <rob@landley.net>
@@ -28,4 +30,5 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 .Ed
 .Sh SEE ALSO
 .Xr diff 1 ,
-.Xr hexdump 1
+.Xr hexdump 1 ,
+.Xr patch 1

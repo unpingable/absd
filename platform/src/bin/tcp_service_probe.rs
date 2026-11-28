@@ -57,8 +57,8 @@ enum Service {
     Stream(s::Session),
     Dns(dns::tcp::Session),
 }
-impl s::channel::Handler for Service {
-    fn request<L: absd_net::Link>(
+impl<L: absd_net::Link> s::channel::Handler<Stack<L>> for Service {
+    fn request(
         &mut self,
         stack: &mut Stack<L>,
         request: &[u8],
@@ -69,7 +69,7 @@ impl s::channel::Handler for Service {
             Self::Dns(s) => s::channel::Handler::request(s, stack, request, reply),
         }
     }
-    fn revoke<L: absd_net::Link>(&mut self, stack: &mut Stack<L>) {
+    fn revoke(&mut self, stack: &mut Stack<L>) {
         match self {
             Self::Stream(s) => s.revoke(stack),
             Self::Dns(s) => s::channel::Handler::revoke(s, stack),

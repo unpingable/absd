@@ -1115,3 +1115,30 @@ Clock plus optional Playback/Display independently. Its global software state
 has no device backing and is serialized by the existing BKL. No supported ABI,
 trusted UTC, hardware timekeeping or live-transfer graduation is claimed.
 See CIVIL-TIME.md for the exact state, failure and consumer boundaries.
+
+### W1 keyboard authority disposition — 2026-11-06
+
+Phase 1 adds KeyboardControl and KeyboardRead, bringing the default live
+Object kinds to eleven. Control has admin WRITE and claim-only READ roles;
+Read carries the full event lease identity. Both are process-local and
+BSP-owned, including zero-right aliases. Every spawn transfer validator and
+the final installation boundary refuse them. The exhaustive kind witness
+includes both plus optional Playback/Display. Handle census still counts
+actual table entries; authority retirement makes old aliases stale without
+silently removing them from that census. See [KEYBOARD.md](KEYBOARD.md) for
+lifecycle, source-check scope and the remaining native integration limits.
+
+### W1 FSD escrow issuer disposition — 2026-11-14
+
+Slice1 adds FsdEscrowIssuer, bringing the default live Object kinds to twelve.
+It carries the exact boot-local issuer process and generation. Trusted init
+may install it only in its own live FILE_SERVER child with spawning disabled;
+the planned init consumer will pass that child-local value in private startup arguments. Holding the
+number is insufficient: every operation resolves the actual current-process
+object and validates its current issuer generation. Its only right is WRITE.
+It is BSP-owned, nontransferable and nonduplicable, including zero-right
+copies. Closing it fences the generation before releasing pending endpoint
+custody; it is not an endpoint keeper or a process credit. The exhaustive kind
+witness includes it. Kernel replacement requires drain/refusal until explicit
+versioned authority transfer exists. This source change alone does not prove
+native retirement, scheduling, service effects or full slice1 readiness.

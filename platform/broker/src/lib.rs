@@ -30,6 +30,8 @@ pub const MAX_SLOTS: usize = 8;
 /// `docs/PROCESS-STARTUP.md`, "File server"): a server's control channel
 /// and its client slots, or a client's own channel and its spares.
 pub const MAX_CHANNELS: usize = 24;
+/// Application network request channels a startup record may name.
+pub const MAX_NETS: usize = 2;
 /// Largest argv a request or startup record may carry.
 pub const MAX_ARGC: usize = 32;
 /// Largest request, in bytes.
@@ -97,8 +99,37 @@ pub mod role {
     pub const DIAGNOSTICS: u8 = 20;
     /// Exact served NIC/time owner only; ordinary commands never inherit it.
     pub const CLOCK_OWNER: u8 = 22;
+    /// Fresh restricted foreground endpoint; complete distinct pair only.
+    /// Child reads events and writes requests. Never automatically inherited.
+    pub const FOREGROUND_EVENTS: u8 = 23;
+    pub const FOREGROUND_REQUESTS: u8 = 24;
     /// Dedicated write-only local terminal stream. Never delegated to session children.
     pub const LOCAL_TERMINAL: u8 = 19;
+    /// Init's one read-only maintenance target (kernel
+    /// `docs/hardware/IGNER-CONTAINMENT.md`), given to its private inspector
+    /// alone. Never role 4: the target is not this process's block device,
+    /// so `std::fs` keeps going through the file server channel.
+    pub const MAINTENANCE_TARGET: u8 = 25;
+    /// An application network request channel (#225): the holder writes
+    /// requests and reads replies; the network issuer holds the opposite
+    /// ends. Pairs in record order, at most [`super::MAX_NETS`]. A session
+    /// shell receives its pool from the server; it hands one on only by an
+    /// explicit one-spawn delegation (`absd_runtime::netchan`).
+    pub const NET_REQUESTS: u8 = 26;
+    pub const NET_REPLIES: u8 = 27;
+    /// Operator service control (absd-coord #134; kernel
+    /// `docs/PROCESS-STARTUP.md`, "Operator service control"): init gives
+    /// the served sshd alone the write end of its request pipe and the read
+    /// end of its reply pipe. They come together or not at all, and no
+    /// process passes them on.
+    pub const SERVICE_REQUESTS: u8 = 28;
+    pub const SERVICE_REPLIES: u8 = 29;
+    /// The standby control pair (lane fsd-release-20261120): init gives sshd
+    /// a second control-class channel, never a spare, which replaces its own
+    /// channel's transport in place (`absd_fsd::control`). Both or neither,
+    /// only beside a file-server channel, and no process passes it on.
+    pub const FS_STANDBY_REQUEST: u8 = 30;
+    pub const FS_STANDBY_REPLY: u8 = 31;
 }
 
 pub mod reply {
@@ -116,8 +147,47 @@ pub mod refusal {
 }
 
 /// EXITED values below zero: killed is -1, a fault is -1000 - vector.
+/// The value carries the vector alone; a parent that waits on its child
+/// directly also gets the fault address and error code (`outcome`).
 pub const OUTCOME_KILLED: i64 = -1;
 pub const OUTCOME_FAULT_BASE: i64 = -1000;
+
+/// The kernel's 32-byte `wait` record (`[kind, status or vector, fault
+/// address, error code]`) and the one-word outcome value std and the
+/// broker's EXITED carry. The value is lossy: a fault keeps its vector
+/// only, so the runtime hands the record on beside it.
+pub mod outcome {
+    use super::{OUTCOME_FAULT_BASE, OUTCOME_KILLED};
+
+    /// The kernel's record kinds (kernel `abi/src/syscall.rs`).
+    pub const EXITED: u64 = 1;
+    pub const FAULTED: u64 = 2;
+    pub const KILLED: u64 = 3;
+
+    /// The outcome value of a record: the exit status; a fault is
+    /// `-1000 - vector`; killed (or a kind this side does not know) is -1.
+    pub fn value(record: &[u64; 4]) -> i64 {
+        match record[0] {
+            EXITED => record[1] as i32 as i64,
+            FAULTED => OUTCOME_FAULT_BASE - record[1] as i64,
+            _ => OUTCOME_KILLED,
+        }
+    }
+
+    /// The record an outcome value stands for, as far as the value tells:
+    /// a fault's address and error code are not in it and read as zero.
+    /// An exit status of -1 or at most -1000 cannot be told from killed
+    /// or a fault (the encoding's existing ambiguity).
+    pub fn record(value: i64) -> [u64; 4] {
+        match value {
+            OUTCOME_KILLED => [KILLED, 0, 0, 0],
+            value if value <= OUTCOME_FAULT_BASE => {
+                [FAULTED, (OUTCOME_FAULT_BASE - value) as u64, 0, 0]
+            }
+            value => [EXITED, value as u64, 0, 0],
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Malformed;
@@ -137,6 +207,13 @@ pub struct ChannelIndexes {
     pub reply: usize,
 }
 
+/// Positions in the startup vector of one network request channel's ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetIndexes {
+    pub requests: usize,
+    pub replies: usize,
+}
+
 /// A validated startup record. Indexes are positions in the startup vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Startup<'a> {
@@ -154,15 +231,24 @@ pub struct Startup<'a> {
     pub machine: Option<usize>,
     pub session_events: Option<usize>,
     pub session_requests: Option<usize>,
+    pub foreground_events: Option<usize>,
+    pub foreground_requests: Option<usize>,
     pub liveness: Option<usize>,
     pub terminal: Option<usize>,
     pub diagnostics: Option<usize>,
     pub clock_owner: Option<usize>,
     pub local_terminal: Option<usize>,
+    pub maintenance: Option<usize>,
+    pub service_requests: Option<usize>,
+    pub service_replies: Option<usize>,
+    pub standby_request: Option<usize>,
+    pub standby_reply: Option<usize>,
     pub slots: [SlotIndexes; MAX_SLOTS],
     pub slot_count: usize,
     pub channels: [ChannelIndexes; MAX_CHANNELS],
     pub channel_count: usize,
+    pub nets: [NetIndexes; MAX_NETS],
+    pub net_count: usize,
     pub argc: usize,
     args: &'a [u8],
     pub envc: usize,
@@ -261,7 +347,7 @@ impl<'a> Reader<'a> {
 /// roles form complete triples, at most [`MAX_SLOTS`] of them; a slot needs
 /// the request and reply channel, and request and reply come together.
 pub fn parse_startup(record: &[u8], handle_count: usize) -> Result<Startup<'_>, Malformed> {
-    if handle_count < MIN_RECORD_HANDLES || handle_count > 64 || record.len() > MAX_STARTUP {
+    if !(MIN_RECORD_HANDLES..=64).contains(&handle_count) || record.len() > MAX_STARTUP {
         return Err(Malformed);
     }
     let mut reader = Reader(record);
@@ -283,15 +369,24 @@ pub fn parse_startup(record: &[u8], handle_count: usize) -> Result<Startup<'_>, 
         machine: None,
         session_events: None,
         session_requests: None,
+        foreground_events: None,
+        foreground_requests: None,
         liveness: None,
         terminal: None,
         diagnostics: None,
         clock_owner: None,
         local_terminal: None,
+        maintenance: None,
+        service_requests: None,
+        service_replies: None,
+        standby_request: None,
+        standby_reply: None,
         slots: [SlotIndexes::default(); MAX_SLOTS],
         slot_count: 0,
         channels: [ChannelIndexes::default(); MAX_CHANNELS],
         channel_count: 0,
+        nets: [NetIndexes::default(); MAX_NETS],
+        net_count: 0,
         argc: 0,
         args: &[],
         envc: 0,
@@ -302,6 +397,7 @@ pub fn parse_startup(record: &[u8], handle_count: usize) -> Result<Startup<'_>, 
     let mut assigned = 0u64;
     let mut slot_ends = [0usize; 3];
     let mut channel_ends = [0usize; 2];
+    let mut net_ends = [0usize; 2];
     let role_count = reader.u16()? as usize;
     for _ in 0..role_count {
         let role = reader.u8()?;
@@ -328,8 +424,15 @@ pub fn parse_startup(record: &[u8], handle_count: usize) -> Result<Startup<'_>, 
             role::DIAGNOSTICS => &mut startup.diagnostics,
             role::CLOCK_OWNER => &mut startup.clock_owner,
             role::LOCAL_TERMINAL => &mut startup.local_terminal,
+            role::MAINTENANCE_TARGET => &mut startup.maintenance,
+            role::SERVICE_REQUESTS => &mut startup.service_requests,
+            role::SERVICE_REPLIES => &mut startup.service_replies,
+            role::FS_STANDBY_REQUEST => &mut startup.standby_request,
+            role::FS_STANDBY_REPLY => &mut startup.standby_reply,
             role::SESSION_EVENTS => &mut startup.session_events,
             role::SESSION_REQUESTS => &mut startup.session_requests,
+            role::FOREGROUND_EVENTS => &mut startup.foreground_events,
+            role::FOREGROUND_REQUESTS => &mut startup.foreground_requests,
             role::SLOT_STDIN | role::SLOT_STDOUT | role::SLOT_STDERR => {
                 let end = (role - role::SLOT_STDIN) as usize;
                 let slot = slot_ends[end];
@@ -360,6 +463,21 @@ pub fn parse_startup(record: &[u8], handle_count: usize) -> Result<Startup<'_>, 
                 channel_ends[end] += 1;
                 continue;
             }
+            role::NET_REQUESTS | role::NET_REPLIES => {
+                let end = (role - role::NET_REQUESTS) as usize;
+                let net = net_ends[end];
+                if net >= MAX_NETS {
+                    return Err(Malformed);
+                }
+                let place = &mut startup.nets[net];
+                if end == 0 {
+                    place.requests = index;
+                } else {
+                    place.replies = index;
+                }
+                net_ends[end] += 1;
+                continue;
+            }
             _ => return Err(Malformed),
         };
         if single.replace(index).is_some() {
@@ -379,7 +497,22 @@ pub fn parse_startup(record: &[u8], handle_count: usize) -> Result<Startup<'_>, 
         return Err(Malformed);
     }
     startup.channel_count = channel_ends[0];
+    if net_ends[0] != net_ends[1] {
+        return Err(Malformed);
+    }
+    startup.net_count = net_ends[0];
+    if startup.foreground_events.is_some() != startup.foreground_requests.is_some() {
+        return Err(Malformed);
+    }
     if startup.session_events.is_some() != startup.session_requests.is_some() {
+        return Err(Malformed);
+    }
+    if startup.service_requests.is_some() != startup.service_replies.is_some() {
+        return Err(Malformed);
+    }
+    if startup.standby_request.is_some() != startup.standby_reply.is_some()
+        || (startup.standby_request.is_some() && (startup.channel_count == 0 || startup.block.is_some()))
+    {
         return Err(Malformed);
     }
     if startup.request.is_some() != startup.reply.is_some()

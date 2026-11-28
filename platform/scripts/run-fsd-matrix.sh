@@ -21,7 +21,7 @@ for file in sshd.elf absd-fsd.elf absd-fsd-regenerate.elf sshtest.elf fsd-probe.
 done
 rm -rf "${work:?}"
 mkdir -p "$work"
-python3 "$root/scripts/fsd-matrix.py" --work "$work" --kernel "$kernel" --shell "$root/commands/absd-sh" \
+python3 -I "$root/scripts/fsd-matrix.py" --work "$work" --kernel "$kernel" --shell "$root/commands/absd-sh" \
     --qemu "$qemu -cpu max,vendor=GenuineIntel,+rdrand"
 rm -rf "${work:?}"
 printf '%s\n' 'ABSD RUST FSD OK'

@@ -6,6 +6,21 @@ become visible before prior words; Acquire prevents consuming speculative reads
 from before publication. SC store/load operations share one total order. All
 assumptions and counterexample event histories are exported.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 import argparse
 import collections
 import hashlib
@@ -135,13 +150,13 @@ def main():
     rows=[]
     for name,words in CASES.items():
         good=publication(words,True,True);no_release=publication(words,False,True);no_acquire=publication(words,True,False)
-        assert not good['forbidden'] and no_release['forbidden'] and no_acquire['forbidden'],name
+        _require((not good['forbidden'] and no_release['forbidden'] and no_acquire['forbidden']), (name))
         rows.append(dict(case=name,words=words,positive=good,negative_no_release=no_release,negative_no_acquire=no_acquire))
-    good=store_load(True);bad=store_load(False);assert not good['forbidden'] and bad['forbidden']
+    good=store_load(True);bad=store_load(False);_require((not good['forbidden'] and bad['forbidden']), ("scripts/models/arm64-weak-memory.py: not good['forbidden'] and bad['forbidden']"))
     rows.append(dict(case='store-load-publication',positive=good,negative_buffered_store_load=bad))
-    good=stop_fence(True);bad=stop_fence(False);assert not good['forbidden'] and bad['forbidden']
+    good=stop_fence(True);bad=stop_fence(False);_require((not good['forbidden'] and bad['forbidden']), ("scripts/models/arm64-weak-memory.py: not good['forbidden'] and bad['forbidden']"))
     rows.append(dict(case='departure-before-reclaim',positive=good,negative_early_ack=bad))
-    good=peer_routing(True);bad=peer_routing(False);assert not good['forbidden'] and bad['forbidden']
+    good=peer_routing(True);bad=peer_routing(False);_require((not good['forbidden'] and bad['forbidden']), ("scripts/models/arm64-weak-memory.py: not good['forbidden'] and bad['forbidden']"))
     rows.append(dict(case='peer-ticket-generation-routing',positive=good,negative_shared_ticket_next_target=bad))
     base=Path(__file__).resolve().parents[2]
     sources=['src/owner_lock.rs','src/arch/aarch64/litmus.rs','src/arch/aarch64/smp.rs','src/process.rs']

@@ -1,0 +1,5 @@
+about to divide by zero
+--
+absd-sh: /bin/fault: fault: divide error at pc {address}, vector 0
+--
+status=128

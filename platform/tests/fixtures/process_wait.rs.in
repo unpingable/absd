@@ -1,0 +1,236 @@
+//! Actual runtime wait code; only the kernel boundary and notification sink
+//! are substituted. This does not establish native process fencing.
+#![allow(dead_code)]
+use std::sync::{Mutex, atomic::{AtomicI64, AtomicU64, AtomicBool, Ordering}};
+const SYS_WAIT: u64 = 6;
+const SYS_SPAWN_CONSTRUCT: u64 = 52;
+const ERROR_TIMEOUT: i64 = -110;
+const IMAGE_CHILD: u64 = 1 << 63;
+static RESULT: AtomicI64 = AtomicI64::new(0);
+static INTENT: AtomicBool = AtomicBool::new(false);
+mod construction {
+    pub fn account_mode() -> Result<bool, i64> { Ok(false) }
+    pub fn intent_mode() -> bool { super::INTENT.load(super::Ordering::Relaxed) }
+}
+
+static REAPED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+mod fsd {
+    pub fn child_reaped(handle: u64) { super::REAPED.lock().unwrap().push(handle); }
+}
+// #231: whether the stub kernel has wait_outcome_pc (0x7faa); without it,
+// the call answers -38 and writes nothing, as an older kernel does.
+static PC_KERNEL: AtomicBool = AtomicBool::new(false);
+static CALLS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+// #231: the stub kernel's answer to the crash-record probe, and the record
+// its wait_crash_record (0x7fab) writes.
+static CRASH_PROBE: AtomicI64 = AtomicI64::new(-22);
+static CRASH_RECORD: Mutex<[u64; 40]> = Mutex::new([0; 40]);
+// The stub kernel's answer to the INHERIT probe.
+static INHERIT_PROBE: AtomicI64 = AtomicI64::new(-22);
+static INHERIT_CALLS: AtomicU64 = AtomicU64::new(0);
+unsafe fn syscall3(number: u64, handle: u64, address: u64, third: u64) -> i64 {
+    if number == SYS_SPAWN_CONSTRUCT && third == crash_record::INHERIT_PROBE {
+        assert_eq!((handle, address), (0, 0));
+        INHERIT_CALLS.fetch_add(1, Ordering::Relaxed);
+        return INHERIT_PROBE.load(Ordering::Relaxed);
+    }
+    if number == SYS_SPAWN_CONSTRUCT {
+        assert_eq!((handle, address, third), (0, 0, crash_record::PROBE));
+        CALLS.lock().unwrap().push(number);
+        return CRASH_PROBE.load(Ordering::Relaxed);
+    }
+    assert_eq!(handle & IMAGE_CHILD, 0);
+    CALLS.lock().unwrap().push(number);
+    let result = RESULT.load(Ordering::Relaxed);
+    if number == crash_record::SYS_WAIT_CRASH_RECORD {
+        if result >= 0 { unsafe { *(address as *mut [u64; 40]) = *CRASH_RECORD.lock().unwrap() }; }
+        return result;
+    }
+    if number == outcome_pc::SYS_WAIT_OUTCOME_PC {
+        if !PC_KERNEL.load(Ordering::Relaxed) { return -38; }
+        if result >= 0 { unsafe { *(address as *mut [u64; 5]) = [2, 14, 0x10, 6, 0x40_1000] }; }
+        return result;
+    }
+    assert_eq!(number, SYS_WAIT);
+    if result >= 0 { unsafe { *(address as *mut [u64; 4]) = [1, 7, 0, 0] }; }
+    result
+}
+mod outcome_pc {
+// PRODUCTION_OUTCOME_PC
+}
+mod crash_record {
+// PRODUCTION_CRASH_RECORD
+}
+// PRODUCTION_WAIT
+#[test]
+fn only_successful_owned_wait_notifies_the_exact_child() {
+    let mut value = [99; 4];
+    INTENT.store(true, Ordering::Relaxed);
+    assert_eq!(wait(IMAGE_CHILD | 41, false, &mut value), -22);
+    assert_eq!(value, [0; 4]);
+    assert!(REAPED.lock().unwrap().is_empty());
+    INTENT.store(false, Ordering::Relaxed);
+    for (code, nonblocking, result) in [(-110, true, 0), (-110, false, -110), (-14, false, -14), (-9, false, -9)] {
+        RESULT.store(code, Ordering::Relaxed);
+        assert_eq!(wait(IMAGE_CHILD | 41, nonblocking, &mut value), result);
+        assert_eq!(value, [0; 4]);
+        assert!(REAPED.lock().unwrap().is_empty());
+    }
+    RESULT.store(0, Ordering::Relaxed);
+    assert_eq!(wait(IMAGE_CHILD | 41, false, &mut value), 1);
+    assert_eq!(value, [1, 7, 0, 0]);
+    assert_eq!(*REAPED.lock().unwrap(), [41]);
+    assert_eq!(wait(IMAGE_CHILD | 42, true, &mut value), 1);
+    assert_eq!(*REAPED.lock().unwrap(), [41, 42]);
+}
+
+#[test]
+fn the_pc_wait_notifies_like_wait_and_falls_back_only_on_minus_38() {
+    // One test: the fallback latch is process-wide, so the order is the case.
+    let mut record = [99; 5];
+    INTENT.store(true, Ordering::Relaxed);
+    assert_eq!(wait_pc(IMAGE_CHILD | 51, false, &mut record), -22);
+    assert_eq!(record, [0; 5]);
+    INTENT.store(false, Ordering::Relaxed);
+    PC_KERNEL.store(true, Ordering::Relaxed);
+    for (code, nonblocking, result) in [(-110, true, 0), (-110, false, -110), (-14, false, -14), (-9, false, -9)] {
+        RESULT.store(code, Ordering::Relaxed);
+        CALLS.lock().unwrap().clear();
+        assert_eq!(wait_pc(IMAGE_CHILD | 51, nonblocking, &mut record), result);
+        // Final: never retried as wait.
+        assert_eq!(*CALLS.lock().unwrap(), [outcome_pc::SYS_WAIT_OUTCOME_PC]);
+        assert!(!REAPED.lock().unwrap().contains(&51));
+    }
+    RESULT.store(0, Ordering::Relaxed);
+    assert_eq!(wait_pc(IMAGE_CHILD | 51, false, &mut record), 1);
+    assert_eq!(record, [2, 14, 0x10, 6, 0x40_1000]);
+    assert!(REAPED.lock().unwrap().contains(&51));
+    // An older kernel: -38 reaps nothing; the same wait is made as wait,
+    // and every later one goes straight there.
+    PC_KERNEL.store(false, Ordering::Relaxed);
+    CALLS.lock().unwrap().clear();
+    assert_eq!(wait_pc(IMAGE_CHILD | 52, false, &mut record), 3);
+    assert_eq!(record, [1, 7, 0, 0, 0]);
+    assert!(REAPED.lock().unwrap().contains(&52));
+    assert_eq!(wait_pc(IMAGE_CHILD | 53, false, &mut record), 3);
+    assert_eq!(*CALLS.lock().unwrap(), [outcome_pc::SYS_WAIT_OUTCOME_PC, SYS_WAIT, SYS_WAIT]);
+    assert!(REAPED.lock().unwrap().contains(&53));
+}
+
+// PRODUCTION_CHILD_FLAGS
+#[test]
+fn root_option_is_one_shot_and_preserves_deny_spawn() {
+    deny_spawn_to_children(true);
+    parent_bind_next_child();
+    assert_eq!(take_child_flags(), (1u64 << 34) | (1u64 << 33));
+    assert_eq!(take_child_flags(), 1u64 << 33);
+    deny_spawn_to_children(false);
+    assert_eq!(take_child_flags(), 0);
+    parent_bind_next_child();
+    // Entry consumes the option even if the following image validation fails.
+    assert_eq!(take_child_flags(), 1u64 << 34);
+    assert_eq!(take_child_flags(), 0);
+}
+
+/// A faulted x86 record with registers (child pid 61's sentinel words).
+fn crash_words(kind: u64, header: u64) -> [u64; 40] {
+    let mut words = [0u64; 40];
+    words[..5].copy_from_slice(&[kind, 6, 0x40_2000, 0, 0x40_2000]);
+    words[5] = header;
+    if header != 0 {
+        for (index, word) in words[6..26].iter_mut().enumerate() { *word = 0x5e00 + index as u64; }
+    }
+    words
+}
+
+#[test]
+fn crash_records_are_asked_for_once_sent_only_when_taken_and_kept_on_reap() {
+    // One test: the support latch, the policy and the last record are
+    // process-wide, so the order is the case.
+    // An older kernel (probe refused): enabling has no effect, the flag is
+    // never sent, and waits stay on wait_outcome_pc.
+    CRASH_PROBE.store(-22, Ordering::Relaxed);
+    assert!(!crash_record_children(true));
+    assert_eq!(take_child_flags() & crash_record::SPAWN_CRASH_RECORD, 0);
+    assert!(!crash_record_children(true), "asked once");
+    assert_eq!(CALLS.lock().unwrap().iter().filter(|&&n| n == SYS_SPAWN_CONSTRUCT).count(), 1);
+    PC_KERNEL.store(true, Ordering::Relaxed);
+    RESULT.store(61, Ordering::Relaxed);
+    CALLS.lock().unwrap().clear();
+    let mut record = [99; 5];
+    assert_eq!(wait_pc(IMAGE_CHILD | 61, false, &mut record), 1);
+    assert_eq!(*CALLS.lock().unwrap(), [outcome_pc::SYS_WAIT_OUTCOME_PC]);
+    assert_eq!(last_crash_record(), None);
+    // A kernel that takes the flag: sent while the policy is on, never after.
+    crash_record::SUPPORT.reset();
+    CRASH_PROBE.store(crash_record::V1, Ordering::Relaxed);
+    assert!(crash_record_children(true));
+    assert_ne!(take_child_flags() & crash_record::SPAWN_CRASH_RECORD, 0);
+    assert!(!crash_record_children(false));
+    assert_eq!(take_child_flags() & crash_record::SPAWN_CRASH_RECORD, 0);
+    // Waits now go through wait_crash_record: the same five words, and an
+    // opted-in fault's registers kept for explicit retrieval.
+    let header = 1 | 1 << 8 | 20 << 16;
+    *CRASH_RECORD.lock().unwrap() = crash_words(2, header);
+    CALLS.lock().unwrap().clear();
+    REAPED.lock().unwrap().clear();
+    assert_eq!(wait_pc(IMAGE_CHILD | 61, false, &mut record), 1);
+    assert_eq!(*CALLS.lock().unwrap(), [crash_record::SYS_WAIT_CRASH_RECORD]);
+    assert_eq!(*REAPED.lock().unwrap(), [61]);
+    assert_eq!(record, [2, 6, 0x40_2000, 0, 0x40_2000]);
+    let kept = last_crash_record().expect("opted-in fault kept");
+    assert_eq!((kept.pid, kept.pc), (61, 0x40_2000));
+    assert_eq!(kept.registers()[15], 0x5e00 + 15);
+    // A record without registers (no opt-in, or an exit) keeps the last one.
+    *CRASH_RECORD.lock().unwrap() = crash_words(2, 0);
+    RESULT.store(62, Ordering::Relaxed);
+    assert_eq!(wait_pc(IMAGE_CHILD | 62, false, &mut record), 1);
+    assert_eq!(last_crash_record().unwrap().pid, 61);
+    // Errors are final and timeouts are 0, as for wait; nothing is reaped.
+    for (code, nonblocking, result) in [(-110, true, 0), (-110, false, -110), (-14, false, -14)] {
+        RESULT.store(code, Ordering::Relaxed);
+        REAPED.lock().unwrap().clear();
+        assert_eq!(wait_pc(IMAGE_CHILD | 63, nonblocking, &mut record), result);
+        assert_eq!(record, [0; 5]);
+        assert!(REAPED.lock().unwrap().is_empty());
+    }
+    crash_record::LAST.clear();
+    crash_record::SUPPORT.reset();
+}
+
+#[test]
+fn inherit_is_one_child_only_never_with_the_explicit_bit_and_no_on_old_kernels() {
+    // One test: the latches are process-wide, so the order is the case.
+    let explicit = crash_record::SPAWN_CRASH_RECORD;
+    let inherit = crash_record::SPAWN_CRASH_RECORD_INHERIT;
+    let both = explicit | inherit;
+    crash_record::INHERIT_SUPPORT.reset();
+    crash_record::CHILDREN.store(false, Ordering::Relaxed);
+    // An older kernel: INHERIT requests nothing, the child is spawned with
+    // neither bit (no refusal), and the probe is asked once.
+    INHERIT_PROBE.store(-22, Ordering::Relaxed);
+    INHERIT_CALLS.store(0, Ordering::Relaxed);
+    assert!(!crash_record_inherit_next_child());
+    assert_eq!(take_child_flags() & both, 0);
+    assert!(!crash_record_inherit_next_child());
+    assert_eq!(take_child_flags() & both, 0);
+    assert_eq!(INHERIT_CALLS.load(Ordering::Relaxed), 1, "capability asked once");
+    // A kernel that takes it: the next child alone carries INHERIT, and the
+    // runtime never sends the explicit bit for it. The kernel decides.
+    crash_record::INHERIT_SUPPORT.reset();
+    INHERIT_PROBE.store(crash_record::INHERIT_V1, Ordering::Relaxed);
+    assert!(crash_record_inherit_next_child());
+    assert_eq!(take_child_flags() & both, inherit);
+    assert_eq!(take_child_flags() & both, 0, "one-shot");
+    // With the developer policy on, the explicit bit wins and INHERIT is
+    // consumed: never both bits, which the kernel refuses.
+    crash_record::CHILDREN.store(true, Ordering::Relaxed);
+    assert!(crash_record_inherit_next_child());
+    assert_eq!(take_child_flags() & both, explicit);
+    crash_record::CHILDREN.store(false, Ordering::Relaxed);
+    assert_eq!(take_child_flags() & both, 0, "consumed under the policy");
+    // The C view agrees.
+    assert_eq!(__absd_std_process_crash_record_inherit_next_child(), 1);
+    assert_eq!(take_child_flags() & both, inherit);
+    crash_record::INHERIT_SUPPORT.reset();
+}

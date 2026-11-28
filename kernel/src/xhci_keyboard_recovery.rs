@@ -50,8 +50,6 @@ struct Pending {
     short: Option<u32>,
     tick: u64,
     tsc: u64,
-    irq: u64,
-    uncredited: Option<u64>,
 }
 
 pub(super) struct Recovery {
@@ -96,9 +94,7 @@ pub(super) fn successor(mut old: Runtime) -> Runtime {
         last_tick: old.last_tick,
         phase_tick: ticks(),
         phase_tsc: unsafe { core::arch::x86_64::_rdtsc() },
-        irq_baseline: 0,
         generation: previous.checked_add(1).expect("bounded generations"),
-        uncredited: None,
         quiet: None,
         cleanable: true,
         observe: old.observe,
@@ -224,8 +220,6 @@ impl Recovery {
             short: None,
             tick: ticks(),
             tsc: unsafe { core::arch::x86_64::_rdtsc() },
-            irq: xhci_interrupt::STATE.credit_baseline(),
-            uncredited: None,
         });
         c.ownership_holds()?;
         c.doorbell(0, 0);
@@ -294,8 +288,6 @@ impl Recovery {
             short: None,
             tick: ticks(),
             tsc: unsafe { core::arch::x86_64::_rdtsc() },
-            irq: xhci_interrupt::STATE.credit_baseline(),
-            uncredited: None,
         });
         c.ownership_holds()?;
         fence(Ordering::SeqCst);
@@ -325,19 +317,11 @@ impl Recovery {
         {
             return Err(XhciError::Timeout("keyboard recovery transaction"));
         }
-        if c.event_available() && xhci_interrupt::STATE.snapshot().count == p.irq {
-            let start = *p.uncredited.get_or_insert_with(ticks);
-            if ticks().wrapping_sub(start) > IRQ_WAIT_TICKS {
-                return Err(XhciError::Interrupt(
-                    xhci_irq::Error::CompletedWithoutInterrupt,
-                ));
-            }
-            return Ok(None);
-        }
+        // Credit is Controller::next_event's, shared with every consumer.
         let ep0 = page(core::ptr::addr_of_mut!(EP0_RING));
         for _ in 0..PUMP_EVENTS {
             c.ownership_holds()?;
-            let Some(event) = c.take_event()? else {
+            let Next::Event(event) = c.next_event()? else {
                 return Ok(None);
             };
             match rules::judge(
@@ -466,7 +450,7 @@ impl Recovery {
 
     pub(super) fn progress(&mut self, r: &mut Runtime) -> Result<(), XhciError> {
         r.controller.ownership_holds()?;
-        if r.recovery_test == KeyboardRecoveryTest::EnumerationHold
+        if r.recovery_test.active() == KeyboardRecoveryTest::EnumerationHold
             && matches!(self.step, Step::Disabled)
         {
             if !self.fixture_reported {
@@ -526,10 +510,12 @@ impl Recovery {
         }
         match self.step {
             Step::Reset => {
-                if r.successors == 1 && r.recovery_test == KeyboardRecoveryTest::LateEntry {
+                if r.successors == 1 && r.recovery_test.active() == KeyboardRecoveryTest::LateEntry
+                {
                     serial::write(
                         "USB KEYBOARD RECOVERY FIXTURE late-entry source=software-entry\n",
                     );
+                    #[cfg(feature = "fault-qualification")]
                     xhci_interrupt::inject_late_entry();
                 }
                 let c = &mut r.controller;
@@ -544,8 +530,8 @@ impl Recovery {
                 self.advance(r, Step::ResetWait);
             }
             Step::ResetWait => {
-                let substitute =
-                    r.successors == 1 && r.recovery_test == KeyboardRecoveryTest::ResetTimeout;
+                let substitute = r.successors == 1
+                    && r.recovery_test.active() == KeyboardRecoveryTest::ResetTimeout;
                 if substitute && !self.fixture_reported {
                     serial::write(
                         "USB KEYBOARD RECOVERY FIXTURE reset-pending source=observation-substitution\n",
@@ -599,7 +585,7 @@ impl Recovery {
                 self.advance(r, Step::Clear(0));
             }
             Step::Clear(index) => {
-                zero(pages()[index]);
+                pages()[index].clear();
                 if index + 1 < pages().len() {
                     self.advance(r, Step::Clear(index + 1));
                 } else {
@@ -644,7 +630,7 @@ impl Recovery {
                 c.bus_master_on()?;
                 c.armed_this_round = true;
                 c.command = Producer::new(COMMAND_RING_TRBS);
-                c.events = Consumer::new(EVENT_RING_TRBS);
+                c.events.reset();
                 c.ep0 = Producer::new(TRANSFER_RING_TRBS);
                 let ring = core::ptr::addr_of_mut!(COMMAND_RING);
                 write_trb(ring, c.command.link_index(), link_trb(ring, false));
@@ -658,22 +644,13 @@ impl Recovery {
                     };
                     c.pool.install().map_err(|_| XhciError::Failed)?;
                 }
-                let events = page(core::ptr::addr_of_mut!(EVENT_RING));
-                let erst = core::ptr::addr_of_mut!(ERST);
-                unsafe {
-                    core::ptr::write_volatile(word(erst, 0), events as u32);
-                    core::ptr::write_volatile(word(erst, 4), (events >> 32) as u32);
-                    core::ptr::write_volatile(word(erst, 8), EVENT_RING_TRBS as u32);
-                }
-                fence(Ordering::SeqCst);
+                events::write_segment_table();
                 c.write32(c.operational(OP_CONFIG), u32::from(SLOTS_ENABLED));
                 c.write64(c.operational(OP_DCBAAP), dcbaa);
                 c.write64(c.operational(OP_CRCR), page(ring) | 1);
                 c.write32(c.interrupter0(IR_IMAN), 1);
                 c.write32(c.interrupter0(IR_IMOD), 0);
-                c.write32(c.interrupter0(IR_ERSTSZ), 1);
-                c.write64(c.interrupter0(IR_ERDP), events);
-                c.write64(c.interrupter0(IR_ERSTBA), page(erst));
+                events::program_registers(c);
                 self.advance(r, Step::Power(1));
             }
             Step::Power(port) => {
@@ -990,6 +967,7 @@ impl Recovery {
                 )?;
             }
             Step::SetIdle => {
+                r.controller.route_proven()?;
                 r.set_phase(Phase::Running);
                 r.post()?;
                 if r.phase == Phase::Running {
@@ -1070,10 +1048,12 @@ impl Recovery {
                 }
                 // Acknowledge at most eight accumulated port changes per pass.
                 for _ in 0..PUMP_EVENTS {
-                    let Some(event) = c.take_event()? else { break };
-                    if let Event::PortStatusChange { port } = event {
+                    let Some(port) = events::drain_port_change(c)? else {
+                        break;
+                    };
+                    {
                         if port == 0 || port > c.layout.max_ports {
-                            return Err(XhciError::Unexpected(event));
+                            return Err(XhciError::Unexpected(Event::PortStatusChange { port }));
                         }
                         let value = c.read32(c.portsc(port));
                         if !rules::port_power_ready(value, c.layout.port_power_control) {
@@ -1102,8 +1082,6 @@ impl Recovery {
                             c.portsc(port),
                             rules::portsc_neutral(value) | (value & rules::PORTSC_CHANGES),
                         );
-                    } else {
-                        return Err(XhciError::Unexpected(event));
                     }
                 }
                 self.step = Step::Watch(if port < c.layout.max_ports {

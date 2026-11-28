@@ -5,6 +5,21 @@ The peer supplies only the nine disclosed negative frames. Linux supplies ARP
 and the subsequent positive Echo reply. This helper never creates a namespace
 or changes an interface outside the namespace selected by its caller.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-echo-wire-peer: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 import hashlib
 import json
@@ -37,16 +52,16 @@ def checksum(data):
 
 
 def checked_request(frame):
-    assert len(frame) == 74, "exact negative request length"
-    assert frame[:14] == PEER_MAC + GUEST_MAC + b"\x08\x00", "request Ethernet tuple"
+    _oracle_require((len(frame) == 74), lambda: ("exact negative request length"))
+    _oracle_require((frame[:14] == PEER_MAC + GUEST_MAC + b"\x08\x00"), lambda: ("request Ethernet tuple"))
     ip, icmp = frame[14:34], frame[34:]
-    assert ip[0] == 0x45 and ip[2:4] == b"\x00\x3c", "request IPv4 layout"
-    assert int.from_bytes(ip[6:8], "big") & 0x3fff == 0, "request nonfragment"
-    assert ip[9] == 1 and ip[12:20] == GUEST_IP + PEER_IP, "request IPv4 tuple"
-    assert checksum(ip) == 0 and checksum(icmp) == 0, "request checksums"
-    assert icmp[:2] == b"\x08\0" and icmp[8:16] == b"ABSDPING", "fixed Echo request"
-    assert all(int.from_bytes(icmp[a:b], "big") for a, b in
-               ((4, 6), (6, 8), (16, 24), (24, 32), (32, 40))), "nonzero request correlation"
+    _oracle_require((ip[0] == 0x45 and ip[2:4] == b"\x00\x3c"), lambda: ("request IPv4 layout"))
+    _oracle_require((int.from_bytes(ip[6:8], "big") & 0x3fff == 0), lambda: ("request nonfragment"))
+    _oracle_require((ip[9] == 1 and ip[12:20] == GUEST_IP + PEER_IP), lambda: ("request IPv4 tuple"))
+    _oracle_require((checksum(ip) == 0 and checksum(icmp) == 0), lambda: ("request checksums"))
+    _oracle_require((icmp[:2] == b"\x08\0" and icmp[8:16] == b"ABSDPING"), lambda: ("fixed Echo request"))
+    _oracle_require((all(int.from_bytes(icmp[a:b], "big") for a, b in
+               ((4, 6), (6, 8), (16, 24), (24, 32), (32, 40)))), lambda: ("nonzero request correlation"))
     return icmp
 
 
@@ -56,7 +71,7 @@ def negative_reply(request, case):
     The type3 case retains the Echo body; it is a deliberately malformed type3
     packet, not an ICMP error quotation conformance case.
     """
-    assert case in CASES, "unknown negative case"
+    _oracle_require((case in CASES), lambda: ("unknown negative case"))
     icmp = bytearray(checked_request(request))
     icmp[0] = 0
     source = PEER_IP
@@ -89,15 +104,15 @@ def serial_output(path):
     if not path.exists():
         return b""
     raw = path.read_bytes()
-    assert len(raw) <= MAX_SERIAL, "serial byte bound"
+    _oracle_require((len(raw) <= MAX_SERIAL), lambda: ("serial byte bound"))
     output = bytearray()
     for line in raw.splitlines(keepends=True):
         if not line.endswith(b"\n"):
             break
         match = re.fullmatch(rb"EXTERNAL OUTPUT CHUNK offset=([0-9a-f]{16}) data=([0-9a-f]+)\r?\n", line)
         if match:
-            assert int(match[1], 16) == len(output), "live serial offset"
-            assert len(match[2]) % 2 == 0, "live serial hex"
+            _oracle_require((int(match[1], 16) == len(output)), lambda: ("live serial offset"))
+            _oracle_require((len(match[2]) % 2 == 0), lambda: ("live serial hex"))
             output.extend(bytes.fromhex(match[2].decode()))
     return bytes(output)
 
@@ -136,31 +151,31 @@ def acknowledged(output, index, frame):
              and fields(line).get("index") == str(index)]
     if not cases:
         return None
-    assert len(cases) == 1, "one native acknowledgement per case"
+    _oracle_require((len(cases) == 1), lambda: ("one native acknowledgement per case"))
     row = cases[0]
     expected = dict(v="1", case=CASES[index], code="5", observations="0", sockets="1", requests="1")
-    assert all(row.get(key) == value for key, value in expected.items()), "native negative result"
+    _oracle_require((all(row.get(key) == value for key, value in expected.items())), lambda: ("native negative result"))
     receives = [fields(line) for line in lines if line.startswith("ECHO WIRE FRAME ")
                 and fields(line).get("direction") == "rx"
                 and fields(line).get("ordinal") == row["receive_ordinal"]]
-    assert len(receives) == 1, "actual native receive record"
+    _oracle_require((len(receives) == 1), lambda: ("actual native receive record"))
     received = receives[0]
-    assert received.get("phase") == "negative" and received.get("v") == "1", "negative ingress phase"
-    assert received.get("bytes") == str(len(frame)) and received.get("hex") == frame.hex(), "native delivered bytes equal sent case"
-    assert int(received["at_ms"]) <= int(row["at_ms"]), "ingress precedes no-observation result"
+    _oracle_require((received.get("phase") == "negative" and received.get("v") == "1"), lambda: ("negative ingress phase"))
+    _oracle_require((received.get("bytes") == str(len(frame)) and received.get("hex") == frame.hex()), lambda: ("native delivered bytes equal sent case"))
+    _oracle_require((int(received["at_ms"]) <= int(row["at_ms"])), lambda: ("ingress precedes no-observation result"))
     return row
 
 
 def run(args, report):
     deadline = time.monotonic() + args.timeout
     setting = Path("/proc/sys/net/ipv4/icmp_echo_ignore_all")
-    assert setting.read_text().strip() == "1", "Linux Echo must initially be suppressed in owned namespace"
+    _oracle_require((setting.read_text().strip() == "1"), lambda: ("Linux Echo must initially be suppressed in owned namespace"))
     report["network_namespace_inode"] = os.stat("/proc/self/ns/net").st_ino
     report["initial_echo_ignore_all"] = "1"
 
     def remaining():
         left = deadline - time.monotonic()
-        assert left > 0, "negative peer wall deadline"
+        _oracle_require((left > 0), lambda: ("negative peer wall deadline"))
         return min(0.01, left)
 
     with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3)) as link:
@@ -177,7 +192,7 @@ def run(args, report):
             except socket.timeout:
                 continue
             seen += 1
-            assert seen <= 256, "pre-request packet bound"
+            _oracle_require((seen <= 256), lambda: ("pre-request packet bound"))
             if address[2] == 4:  # PACKET_OUTGOING is Linux/this actor, not guest ingress.
                 continue
             if len(request) >= 34 and request[6:12] == GUEST_MAC and request[12:14] == b"\x08\x00" and request[23] == 1:
@@ -189,7 +204,7 @@ def run(args, report):
             begin = [fields(line) for line in complete_lines(serial_output(args.serial))
                      if line.startswith("ECHO WIRE BEGIN ")]
             if begin:
-                assert len(begin) == 1 and begin[0].get("cases") == "9", "native wire profile BEGIN"
+                _oracle_require((len(begin) == 1 and begin[0].get("cases") == "9"), lambda: ("native wire profile BEGIN"))
                 break
             time.sleep(0.005)
         # One selected frame at a time: an acknowledged actual Link receive
@@ -201,12 +216,12 @@ def run(args, report):
                 # processed negative replies. Enabling before the final frame
                 # avoids racing the new grant's first/only request with serial
                 # polling. We never replay either request or supply a good reply.
-                assert setting.read_text().strip() == "1", "Echo suppression held during first eight cases"
+                _oracle_require((setting.read_text().strip() == "1"), lambda: ("Echo suppression held during first eight cases"))
                 setting.write_text("0\n")
-                assert setting.read_text().strip() == "0", "Linux Echo enabled before final negative"
+                _oracle_require((setting.read_text().strip() == "0"), lambda: ("Linux Echo enabled before final negative"))
                 report["enable_before_case"] = index
             sent_at = time.monotonic_ns()
-            assert link.send(frame) == len(frame), "complete selected Ethernet send"
+            _oracle_require((link.send(frame) == len(frame)), lambda: ("complete selected Ethernet send"))
             row = {"index": index, "case": case, "send_monotonic_ns": sent_at,
                    "frame": identity(frame)}
             report["cases"].append(row)
@@ -220,7 +235,7 @@ def run(args, report):
                     break
                 time.sleep(0.005)
         report["final_echo_ignore_all"] = setting.read_text().strip()
-        assert report["final_echo_ignore_all"] == "0", "Linux remains sole positive responder"
+        _oracle_require((report["final_echo_ignore_all"] == "0"), lambda: ("Linux remains sole positive responder"))
         report["positive_reply_source"] = "Linux kernel; this actor sent exactly the nine disclosed negative frames"
 
 
@@ -231,7 +246,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=90)
     args = parser.parse_args()
-    assert os.geteuid() == 0 and 1 <= args.timeout <= 120, "owned VM root and bounded timeout required"
+    _oracle_require((os.geteuid() == 0 and 1 <= args.timeout <= 120), lambda: ("owned VM root and bounded timeout required"))
     report = {"schema": "absd-echo-wire-peer/1", "tap": args.tap, "pid": os.getpid(),
               "cases": [], "limits": "Finite malformed inputs, actual ingress acknowledgements and local sequencing only. No wire authentication or physical timing claim."}
     try:

@@ -1,39 +1,31 @@
-# Current catalog: composed operability source f01a9ef9 (diagnostics, Time, logging,
-# SSH priority, local console, SFTP and the provenance follow-up; #148).
-# The C kit links the accepted Rust runtime: all 18 raw and stripped digests change.
-# Fresh host discovery: USERLAND BUILD OK ports=18 reproducible=2 gate=18
-# unresolved=0 host_cases=183. The pin commit is rebuilt and sealed separately.
-# Fresh native qualification is separate.
-# The base userland's ports installed under /bin (userland/README.md,
-# "Installed"). scripts/install-userland-ports.sh, run by
-# scripts/build-ports.sh, copies each into ports/NAME; scripts/operator_image.py
-# PORTS names the same utilities, so the operator image and a release carry
-# exactly these bytes. Tab-separated:
-#   NAME          the /bin name (no platform command, builtin or other port has it)
-#   UPSTREAM      the userland/PIN row the sources come from (NAME-VERSION)
-#   SOURCE        the upstream file; the patches in userland/patches/ name theirs
-#   BUILD         the ELF scripts/build-userland.sh builds and gates, relative to
-#                 its build directory ($ABSD_USERLAND_BUILD)
-#   GATED_SHA256  that ELF's digest (check-c-elf.py --map passed; two rounds equal)
-#   SHA256 BYTES  ports/NAME: BUILD stripped with llvm-strip-18, as the Rust ports are
-# A digest that changes (the kit, the adapter, a patch or the pin changed) is
-# refused by the install; record the new rows (install-userland-ports.sh
-# --print) only with that change, once it is reviewed.
-printf	sbase-0.1	printf.c	absd/printf	d491b188ce07af39a7daed3d65e9f52691f64917201f3798a6f644263560db25	3f0383e357ef7c23f6e0700e26934ed59ddf07e5ff7c937600391ea0943f787b	176648
-test	sbase-0.1	test.c	absd/test	076d3033782c54eef4eb4e0f4c35f322fb2fcbe1a018f53804f4bfafb70d8238	6c88f42083dbcbb1a05b723a527fae62a5ca669a86587b14649c10945339cc89	201224
-grep	sbase-0.1	grep.c	absd/grep	d1a6cd9999d565fd83a51f0743db8905289f92b220a02c7ea8d831c6b96dfd1e	b078ed55249cc03591fb4ace129de45f7a71288d950afbeb7bb23692229c4dbc	225944
-sort	sbase-0.1	sort.c	absd/sort	f2462d7b2eb91dc520a89073616069476bc3a897b67599b23980fe7221e9f321	3914d0d43b50b397d363946395bdf33f01538db1d8dd081de7fe4a0ff7dd961e	217768
-sed	sbase-0.1	sed.c	absd/sed	378f34bcfd1ef3cfb41396ed03fc2bdd8c225a8d2b64ef48977262f7574b1b7c	b661ae2330645ee82121918594828b7571c019b22e3b97b5a72937a3b22224fc	254616
-od	sbase-0.1	od.c	absd/od	1135a9fcfb9e9ff9363a051948fd60ff0ab4fda61b0751830d5f01033363c5f7	ae9fd4051ea5c8cbf2895f2f36387c11ed9140e92cc95c58f8bb737dc001416f	197160
-cmp	sbase-0.1	cmp.c	absd/cmp	24bf29d76a5d544f7982531e44990adaf910769b982f88fc5b6472b6e6e72f06	46aff72858f964db41c52ca55ba4d0b51d96fd23c50f5fc2921ddadc7a10e0ce	193176
-ed	sbase-0.1	ed.c	absd/ed	8a0687907e891f0c8a85287f122ce684e7a93296bfa4a46df6e2cde32559a7c3	a00ab822fbe1a548151f9daf097bcddf3456ea3e8c36a6886f25372b622fbd1c	258712
-find	sbase-0.1	find.c	absd/find	e3159ba953e5bcd1ae9582bdfe646776d7cb86c791e72f2d86a05a9653217347	9384f349310964b672078e8cecee0f346fdbd17c9e585284082a0b4871c518ca	222768
-diff	toybox-0.8.15	toys/pending/diff.c	absd/diff	37e309b0c6bb139df2d48ceb034bc801e52005879aedb638747b9988488f984c	d6b01675c85947e6c42e9e68c3f4b2d1a1a178aa723f0c3b7cb3285bddab1b21	201168
-hexdump	toybox-0.8.15	toys/pending/hexdump.c	absd/hexdump	67a3d66876a5c87c859ef0778c87025e64df567661274da471e1dbfa09cce2b1	0cf62d726b68776137b15a7e65f99f3116bb225a66723efbba3c967c9a9d2ed1	188880
-tar	sbase-0.1	tar.c	absd/tar	76364d240550bc86fb336e413a1cefba16631dc5ad368dab184d69c45dd8b61a	5c64f026400b5b96026e3783710033c6415520474f5f7c737e1275df1a357379	217608
-tr	sbase-0.1	tr.c	absd/tr	5ed8b7d742a84a0f485c5778dba5a233430aa32e0990895564918e234d716487	52864ff84ecebd1b2c33b36d5f3a78a804bb5224c7199aab7133064c1d684509	189072
-dirname	sbase-0.1	dirname.c	absd/dirname	faa17a80eb4226daf043f4c38db7a95828ba3436710e74a75b2ba610ba5960e8	6f25cc099e868d01a86a7a5c2bbb0e6bc9d5c0cae2b67105592310e2d1094891	168456
-tee	sbase-0.1	tee.c	absd/tee	457b1361adaeadaee113e304ecd55d16276ca859a80ffac814f9aa6f6f15d59e	b393e529f6b56e2e4536b83dad829f4310edc24c90b7411dd0a5046d4e4b6215	192888
-sleep	sbase-0.1	sleep.c	absd/sleep	1b770e3b69a13c80435bc3af27a0e1ed2857414083c9233fd78003f06f079f4d	8bb414e2b31b3e4bf8d3d607c48d48fd10e74f9ac2bba882e5fa4853135388db	168312
-rmdir	sbase-0.1	rmdir.c	absd/rmdir	0b57548f54bdb465b7107866e3f1fcc55fbb9f59fee233a2c9c4f75cf20f6b78	d0a68aa1739b70b95fb036cbb0214e1fa70986ba8feb087c9374740bf5deae50	188792
-paste	sbase-0.1	paste.c	absd/paste	6def714c889857dfbf8eeda68411d24cbf84aa0ba05bb3a03f908e3265186ad8	8e2f3d662d1b0990b6f46565ac64e463738c6a31b3e311507d5fd9fdd73c2435	197272
+printf	sbase-0.1	printf.c	absd/printf	10b6a32c4694def6cbca079015091622a742967597015c29935ec5e8ece93773	e250331216aaa1e4ab6719ab0545fd5aa6ad2d7795b2ccb5c90800bda3ed592a	189528
+test	sbase-0.1	test.c	absd/test	4ac002665e5f88fb9e8b11c21fbfc6620bcc8259b185c68dc017abb3dbf4760e	d02457bfc2c833137cfef1720aba36b01618893c4e0a490da56a46baf097a344	218200
+grep	sbase-0.1	grep.c	absd/grep	2e847b30539e8a49874d909df822f7f848df907c86d8f6b5627814fc9def009d	c7cff1bf33235501c66dc08ca9f12cbf16a7aea2a7b2216266fba47daa2a741f	242920
+sort	sbase-0.1	sort.c	absd/sort	cb96ed19f5fa0e23c2a17a62aaed37eb9cdb8aadd90605b882c2227df420cc6b	2ce7e960c2aad55ba9ca3254ef9e4da8726cb79aa105450178b8f2d1a97dbbe9	234744
+sed	sbase-0.1	sed.c	absd/sed	fca62fa277cafa5d0b34e978bb11e40e0fd51e941a9f7e2d2a1bd7234eaa06d1	cf73da13457cb1862cd1317d12b4bb571b83b160df28b75fa44bf28a8a0d8ad7	267496
+od	sbase-0.1	od.c	absd/od	a23fba9a744cad9e20df0d95e8dad928525ea0fa78673dfa144effce31bd9ab8	d63ec1fc901be8ce428fdec35df3aff2364ef5a98ee559fac49e710581099de1	214152
+cmp	sbase-0.1	cmp.c	absd/cmp	e55c743cbeeb32088ce912f6c4e18817331e462d58fee0d741c502a8c413bf23	60429b0f22f815f2a8e0623ecc74c5359d785bcb382fafec2e2fb7b9e9a71cd7	210152
+ed	sbase-0.1	ed.c	absd/ed	9f1dbe17a43b861f8074c628d991c17f43385468234a63781722f6565a492f5e	029a40ffaee7804c4fcb4f28dbc6707516ee1e7f6963188823d273e97cccb6eb	283896
+find	sbase-0.1	find.c	absd/find	d8fea6aa6254dc2c459c354e0bcb6ca131a4cc302cc5593e6ee00d7be3ecb11f	59f0a8ee1284d26106b86c1919f7d422d4918a8fbb1d314613900837d5c8c032	239760
+diff	toybox-0.8.15	toys/pending/diff.c	absd/diff	c943e80826643fe50bc35667a37fb9be03769bd1e3c7c4a24b1846cf9861f00e	7efef2c5c9e6fae209621e3e128ebd37c55aa40b51606659a58a6f1642ee8542	218144
+hexdump	toybox-0.8.15	toys/pending/hexdump.c	absd/hexdump	39d0e8d29b1c882c5be0a0729073805b07f56bfccf740d1a3dc60b7f3029fab3	15e4810fef0bf4235e94eaa9b47b3991ab7161eb34f2e78189b1d1571ba47236	205872
+tar	sbase-0.1	tar.c	absd/tar	a2a0464161bbf9a9d5178ab1fc6641c631b3cf27b27b6aa9e07d49181f269666	66873cc21b703d5edd66b20870b45cc837b79d0f1e4bc594662a5959b1c0b89b	238680
+tr	sbase-0.1	tr.c	absd/tr	706c7b6f1dda88e2e0c797cb220f771a19d48c62d56789af627e6f9795bc9abf	0357cd2f6faed3bd2963777c863cf8db8aa227933fda0dddd7b580a26dd6bbaa	197856
+dirname	sbase-0.1	dirname.c	absd/dirname	65eb69b6f2b226c00f167eb386be24555eec4600f0ff398df23ddc2eb56f76b4	13cf1adb12e7c2817049c1b88cd5e2c888db155807cfaa19bd6e086d5f91941d	177240
+tee	sbase-0.1	tee.c	absd/tee	4fecc65835c6429d7fb5afd40b36e9b8e4a805ef582c46869d66edb306660c7d	c2effeefbf6ebb6939785fa1cd3e43da3ce7b03058ce63fd6055b900bb53e85e	205768
+sleep	sbase-0.1	sleep.c	absd/sleep	a368a94b27a178382152a03de271bd4f7936f20435c8b40ee398c9985fbab363	02affe66da81584ba9d4efcfce82e07d010a0616ec0fc165a7ccf8a425fa41be	177096
+rmdir	sbase-0.1	rmdir.c	absd/rmdir	c12cfdf8f625d413c1cc51dad35aac5fe41c7dbd159076eafc54cdbcd14bcad6	3ff84ee93a987a638a182be6d4df2329d39258bc5e8db4ab4200d5f05a77ed5c	201672
+paste	sbase-0.1	paste.c	absd/paste	f6f6cd252ca34af00cdef305547d2564f07450478e1d21dae586abb4e4f89364	6b51ad8207d69740bbb15b1a5df7739479b0cebe8553f7fd15816ee5246b465a	214248
+make	pdpmake-snapshot.02f03e29	cports/pdpmake	absd/make	142192935bd700b7a55b29073bd20572bdae8f8c293755b219a4b53d726b6da6	f050b294d07b76281f5d82d263b205d2e8dee209c683d72f4c85bde4aa2c6c11	301200
+comm	sbase-0.1	comm.c	absd/comm	61617973c23930baee9bdfef363c8ac1a6f8d92669dfd96fa99b7a649fe0577f	0fe74d68f85acc0db979357b96b99760371fc2dea71f2dfad9de01125b8e2e5c	210168
+cksum	sbase-0.1	cksum.c	absd/cksum	5d422572f7bc831f8737e8ccb1ec1323f2e5314682bfce53224a702439543ecc	4793ce3d437d2d90bd5981f74a60c12b8e4fc963e8e7ed4ab08ec83d38e35908	210008
+expr	sbase-0.1	expr.c	absd/expr	6fa6ee81015ff13935ed486246f73097f3d7338e57277c0a81c772ea57ea7ac5	9f72538888d3714caedd83f5e9b2fc90797a544e4d054d497ea27fb7406f86e0	214104
+split	sbase-0.1	split.c	absd/split	103df068a6552a00256259693e41b1e5b96ae69ed2fefa6a704d9959b23a2bd3	4b9fae722c9ee80bdec0f063be43a77935904f5c1ecdad4d2707778b52fbed02	214248
+strings	sbase-0.1	strings.c	absd/strings	89e46c0fcd5f077bb76b515027c1b75e111b745a04a436fbfee0ad416935e12e	e23bf8712b269bf91978e45c621b15a8d258a7a36ad5691ebac081b4e84d8ee3	214264
+patch	toybox-0.8.15	toys/posix/patch.c	absd/patch	a6c596de0592f2abee30639712451ec8d582b985ba91644f78248bdaa9224fd0	7d7ab73d877154db6f9cf15d40392ec0b52c0e6e930fad5316d311e4572f8152	242800
+expand	sbase-0.1	expand.c	absd/expand	20279126db6f1f22e08be845f7a11c23ccf04ccf46879da420fc6214703d92a3	430f3ece549d0ac2097780de2cfd50fe2e0ce8f64ad908e9a7bda2d778636bf4	214248
+unexpand	sbase-0.1	unexpand.c	absd/unexpand	1a7108527314cc6a9b4b849ea8714cbd3965647e5c89f84b7a3701ec66df5b05	d1105f8833a375196f5c41a41498276f46455d90c72e9ee2db8df5fca142e6ed	214264
+join	sbase-0.1	join.c	absd/join	57bef090fa13d27a863354d4d7567ec53ae8042fb064922ff426c7f3e2ca65b3	725c99fd09f792ad281f604b83f066fb35ccd3178531969f90ae21bb36806ead	218344
+xargs	sbase-0.1	xargs.c	absd/xargs	6bfa7aa3690d64aa3d75a44299f298e18d381a8377317f96b6941a0fa5d71f08	329199d983adef6cdaa732eed32ef17e98f7afce46aad80c7d3e4547968993e5	268416
+env	sbase-0.1	env.c	absd/env	9606854af310e26d7b6260b65d140f7170cef5c5c6495726f84607567b9df9e0	e241bcd498c9b58fe7390d6a7e51e230a737273a498d848bb58163371b0b171d	260072
+sponge	sbase-0.1	sponge.c	absd/sponge	76ef7d425d4a0afff778002cc43e9245478e80a2fe62c02b2deae6043ad575ef	726895738c189a09981a24bebc44d72f04c8acc42fb12175f9c0e09eff0abe0d	218064

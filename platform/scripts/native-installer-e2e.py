@@ -3,7 +3,7 @@
 
 Default is offline preparation, with exact QEMU argv saved to COMMANDS.json.
 --execute requires the steward's independent apparatus review and host admission.
-Execution requires explicit ABSD_PROTECTED_HOST and refuses that host. A fresh --work is required for each attempt.
+This tool never runs QEMU on crow. A fresh --work is required for each attempt.
 """
 import argparse
 import ctypes
@@ -236,12 +236,8 @@ def prepare(args):
     if ',' in str(work) or ',' in str(artifact): raise layout.Refused('QEMU path contains comma')
     code, vars_source = pathlib.Path(args.ovmf_code).resolve(), pathlib.Path(args.ovmf_vars).resolve()
     if not code.is_file() or not vars_source.is_file(): raise layout.Refused('OVMF files missing')
-    protected_host = os.environ.get('ABSD_PROTECTED_HOST')
-    if args.execute:
-        if protected_host is None:
-            raise layout.Refused('set ABSD_PROTECTED_HOST explicitly before execution')
-        if protected_host and socket.gethostname().split('.')[0].lower() == protected_host.split('.')[0].lower():
-            raise layout.Refused('QEMU is prohibited on the configured protected host')
+    if args.execute and socket.gethostname().split('.')[0] == 'crow':
+        raise layout.Refused('no ABSD QEMU on crow; steward must use an admitted guest host')
     version = qemu_version(args.qemu) if args.execute else None
     if args.execute:
         for path in ('/', str(work)):
@@ -323,7 +319,7 @@ def prepare(args):
     receipt['status'] = 'PASS'
     save_receipt()
     (work/'PASS.json').write_text(json.dumps({'status':'PASS','cases':[c['case'] for c in commands],
-        'plan_sha256':media.sha(artifact/'PLAN.json'),'limits':'QEMU only; physical hardware_fixture/SSH enrollment unproven'},indent=2)+'\n')
+        'plan_sha256':media.sha(artifact/'PLAN.json'),'limits':'QEMU only; physical Igner/SSH enrollment unproven'},indent=2)+'\n')
     print('INSTALLER E2E PASS '+str(work))
 
 
@@ -344,6 +340,6 @@ def main():
     p.add_argument('--ovmf-vars', default='/usr/share/OVMF/OVMF_VARS_4M.fd')
     args = p.parse_args()
     try: prepare(args)
-    except (layout.Refused, subprocess.TimeoutExpired, ValueError) as error: p.exit(2, f'E2E STOP: {error}\n')
+    except (layout.Refused, subprocess.TimeoutExpired) as error: p.exit(2, f'E2E STOP: {error}\n')
 
 if __name__ == '__main__': main()

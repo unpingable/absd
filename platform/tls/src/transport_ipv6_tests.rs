@@ -267,6 +267,11 @@ impl Link for QuietLink {
     fn receive(&mut self, _: &mut [u8; FRAME_MAX], _: u64) -> Result<Option<usize>, i64> {
         Ok(None)
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        // PREDICTABLE: this host test link has no entropy source.
+        bytes.fill(0x5a);
+        Ok(())
+    }
 }
 
 #[test]

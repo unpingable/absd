@@ -1,0 +1,62 @@
+.\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
+.Dd November 22, 2026
+.Dt CHMOD 1
+.Os ABSD
+.Sh NAME
+.Nm chmod
+.Nd explain absent Unix permission commands and native filesystem access
+.Sh STATUS
+Not provided as an ABSD executable.
+This is an informational manual page, not a command or an alias in
+.Pa /bin .
+Invoking
+.Nm
+still fails as an unknown command.
+.Sh WHY
+Native ABSD filesystem objects have no Unix user or group owners, UID/GID
+identity, mode bits, or access-control lists.
+There is therefore no per-inode Unix permission model for
+.Nm
+to change, and ABSD does not emulate one.
+.Pp
+Filesystem access belongs to an FSD channel's view: a normalized-path mount
+list can make a subtree visible or hidden and read-only or read-write for the
+process using that channel.
+A child view can be narrower than its parent's, never broader.
+This session or channel authority is distinct from an object's own read-only
+flag, which applies across channels.
+In particular,
+.Ql chmod 444
+is not equivalent to making one channel's mount read-only.
+.Sh CURRENTLY AVAILABLE
+The following shipped commands inspect the two different kinds of state:
+.Bl -tag -width "ls -l path"
+.It Xr df 1
+Print this session's mount paths and their read-only or read-write access.
+.It Xr ls 1 Fl l Ar path
+Print native object metadata, including the object read-only flag, without
+Unix owner, group, or mode columns.
+.It Xr stat 1 Ar path
+Print the object read-only flag and identity as well as the covering mount
+and this session's access when an active FSD channel is available.
+.El
+.Pp
+These commands inspect state; they do not change the object flag or an FSD
+mount view.
+No shipped command currently sets the object read-only flag.
+.Sh PLANNED
+Under absd-coord issue #261,
+.Ql access show
+is planned to inspect the caller's effective FSD view and
+.Ql access run
+is planned to launch a program with a deliberately narrowed view.
+They are planned, not currently available.
+They will choose filesystem authority for a program, not emulate Unix
+owner, group, or mode semantics.
+.Sh SEE ALSO
+.Xr chown 1 ,
+.Xr df 1 ,
+.Xr ls 1 ,
+.Xr stat 1 ,
+.Xr filesystem 7 ,
+.Xr handles 7

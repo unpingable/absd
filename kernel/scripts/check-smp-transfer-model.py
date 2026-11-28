@@ -5,6 +5,21 @@ This is a test-only protocol sketch.  It models the current global-BKL
 serialization boundary; it does not model interrupts, memory ordering, APICs,
 address translation, or a general scheduler.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 from dataclasses import dataclass, replace
 
 
@@ -53,49 +68,49 @@ class Task:
         return self.last_cpu
 
     def check(self):
-        assert 2 <= self.online <= 6
-        assert self.hardware is None or 0 <= self.hardware < self.online
-        assert self.owner is None or 0 <= self.owner < self.online
-        assert len(self.queue) <= 1, "duplicate stolen queue owner"
-        assert all(0 <= cpu < self.online for cpu in self.queue)
-        assert not (self.hardware is not None and self.queue), "running task also queued"
-        assert (self.hardware is None) == (self.owner is None), "software/hardware owner mismatch"
+        _require((2 <= self.online <= 6), ('scripts/check-smp-transfer-model.py: 2 <= self.online <= 6'))
+        _require((self.hardware is None or 0 <= self.hardware < self.online), ('scripts/check-smp-transfer-model.py: self.hardware is None or 0 <= self.hardware < self.online'))
+        _require((self.owner is None or 0 <= self.owner < self.online), ('scripts/check-smp-transfer-model.py: self.owner is None or 0 <= self.owner < self.online'))
+        _require((len(self.queue) <= 1), ("duplicate stolen queue owner"))
+        _require((all(0 <= cpu < self.online for cpu in self.queue)), ('scripts/check-smp-transfer-model.py: all((0 <= cpu < self.online for cpu in self.queue))'))
+        _require((not (self.hardware is not None and self.queue)), ("running task also queued"))
+        _require(((self.hardware is None) == (self.owner is None)), ("software/hardware owner mismatch"))
         if self.hardware is not None:
-            assert self.owner == self.hardware
-            assert self.stop not in ("departed", "acked", "reclaimed")
+            _require((self.owner == self.hardware), ('scripts/check-smp-transfer-model.py: self.owner == self.hardware'))
+            _require((self.stop not in ("departed", "acked", "reclaimed")), ("scripts/check-smp-transfer-model.py: self.stop not in ('departed', 'acked', 'reclaimed')"))
         if self.queue:
-            assert self.saved, "context was not saved before queue publication"
-            assert self.departed_epoch == self.epoch, "queue published before departure"
-            assert self.stop == "active", "stopped task was queued"
+            _require((self.saved), ("context was not saved before queue publication"))
+            _require((self.departed_epoch == self.epoch), ("queue published before departure"))
+            _require((self.stop == "active"), ("stopped task was queued"))
         if self.stop in ("departed", "acked", "reclaimed"):
-            assert self.hardware is None and self.owner is None
+            _require((self.hardware is None and self.owner is None), ('scripts/check-smp-transfer-model.py: self.hardware is None and self.owner is None'))
         if self.stop in ("acked", "reclaimed"):
-            assert self.ack == (self.slot, self.pid, self.generation,
-                                self.owner_or_last_cpu, self.epoch)
+            _require((self.ack == (self.slot, self.pid, self.generation,
+                                self.owner_or_last_cpu, self.epoch)), ('scripts/check-smp-transfer-model.py: self.ack == (self.slot, self.pid, self.generation, self.owner_or_last_cpu, self.epoch)'))
         if self.stop == "reclaimed":
-            assert not self.queue and not self.resources and not self.handlers
+            _require((not self.queue and not self.resources and not self.handlers), ('scripts/check-smp-transfer-model.py: not self.queue and (not self.resources) and (not self.handlers)'))
 
     def save(self):
-        assert self.hardware is not None and self.stop in ("active", "requested", "observed")
+        _require((self.hardware is not None and self.stop in ("active", "requested", "observed")), ("scripts/check-smp-transfer-model.py: self.hardware is not None and self.stop in ('active', 'requested', 'observed')"))
         nxt = replace(self, saved=True)
         nxt.check()
         return nxt
 
     def request_stop(self):
-        assert self.stop == "active"
+        _require((self.stop == "active"), ("scripts/check-smp-transfer-model.py: self.stop == 'active'"))
         nxt = replace(self, stop="requested")
         nxt.check()
         return nxt
 
     def observe_stop(self):
-        assert self.stop == "requested" and self.hardware is not None
+        _require((self.stop == "requested" and self.hardware is not None), ("scripts/check-smp-transfer-model.py: self.stop == 'requested' and self.hardware is not None"))
         nxt = replace(self, stop="observed")
         nxt.check()
         return nxt
 
     def depart(self):
-        assert self.hardware is not None and self.saved
-        assert self.stop in ("active", "requested", "observed")
+        _require((self.hardware is not None and self.saved), ('scripts/check-smp-transfer-model.py: self.hardware is not None and self.saved'))
+        _require((self.stop in ("active", "requested", "observed")), ("scripts/check-smp-transfer-model.py: self.stop in ('active', 'requested', 'observed')"))
         cpu = self.hardware
         stop = "departed" if self.stop in ("requested", "observed") else "active"
         nxt = replace(self, owner=None, hardware=None, last_cpu=cpu,
@@ -105,27 +120,27 @@ class Task:
         return nxt
 
     def publish(self):
-        assert self.hardware is None and self.owner is None
-        assert self.stop == "active" and self.saved
-        assert self.epoch == self.departed_epoch
-        assert not self.queue
+        _require((self.hardware is None and self.owner is None), ('scripts/check-smp-transfer-model.py: self.hardware is None and self.owner is None'))
+        _require((self.stop == "active" and self.saved), ("scripts/check-smp-transfer-model.py: self.stop == 'active' and self.saved"))
+        _require((self.epoch == self.departed_epoch), ('scripts/check-smp-transfer-model.py: self.epoch == self.departed_epoch'))
+        _require((not self.queue), ('scripts/check-smp-transfer-model.py: not self.queue'))
         nxt = replace(self, queue=frozenset({self.owner_or_last_cpu}))
         nxt.check()
         return nxt
 
     def transfer(self, to):
-        assert self.stop == "active"
-        assert self.hardware is None and self.owner is None
-        assert self.saved and self.epoch == self.departed_epoch
-        assert self.queue == frozenset({self.owner_or_last_cpu})
-        assert to < self.online and to != self.owner_or_last_cpu
+        _require((self.stop == "active"), ("scripts/check-smp-transfer-model.py: self.stop == 'active'"))
+        _require((self.hardware is None and self.owner is None), ('scripts/check-smp-transfer-model.py: self.hardware is None and self.owner is None'))
+        _require((self.saved and self.epoch == self.departed_epoch), ('scripts/check-smp-transfer-model.py: self.saved and self.epoch == self.departed_epoch'))
+        _require((self.queue == frozenset({self.owner_or_last_cpu})), ('scripts/check-smp-transfer-model.py: self.queue == frozenset({self.owner_or_last_cpu})'))
+        _require((to < self.online and to != self.owner_or_last_cpu), ('scripts/check-smp-transfer-model.py: to < self.online and to != self.owner_or_last_cpu'))
         nxt = replace(self, last_cpu=to, queue=frozenset({to}))
         nxt.check()
         return nxt
 
     def claim(self, cpu):
-        assert self.stop == "active" and self.queue == frozenset({cpu})
-        assert self.owner is None and self.hardware is None
+        _require((self.stop == "active" and self.queue == frozenset({cpu})), ("scripts/check-smp-transfer-model.py: self.stop == 'active' and self.queue == frozenset({cpu})"))
+        _require((self.owner is None and self.hardware is None), ('scripts/check-smp-transfer-model.py: self.owner is None and self.hardware is None'))
         nxt = replace(self, owner=cpu, hardware=cpu, last_cpu=cpu,
                       epoch=self.epoch + 1,
                       queue=frozenset(), saved=False)
@@ -133,16 +148,16 @@ class Task:
         return nxt
 
     def acknowledge(self):
-        assert self.stop == "departed", "ACK before stop departure"
-        assert self.owner is None and self.hardware is None
+        _require((self.stop == "departed"), ("ACK before stop departure"))
+        _require((self.owner is None and self.hardware is None), ('scripts/check-smp-transfer-model.py: self.owner is None and self.hardware is None'))
         token = (self.slot, self.pid, self.generation, self.owner_or_last_cpu, self.epoch)
         nxt = replace(self, stop="acked", ack=token)
         nxt.check()
         return nxt
 
     def reclaim(self, token):
-        assert self.stop == "acked" and self.ack == token
-        assert self.owner is None and self.hardware is None and not self.queue
+        _require((self.stop == "acked" and self.ack == token), ("scripts/check-smp-transfer-model.py: self.stop == 'acked' and self.ack == token"))
+        _require((self.owner is None and self.hardware is None and not self.queue), ('scripts/check-smp-transfer-model.py: self.owner is None and self.hardware is None and (not self.queue)'))
         nxt = replace(self, stop="reclaimed", resources=False, handlers=False)
         nxt.check()
         return nxt
@@ -166,7 +181,7 @@ def safe_migration_and_remote_stop(online):
     destination = online - 1
     task = task.transfer(destination)    # BKL transaction moves exactly one queue key
     task = task.claim(destination)       # immediate claim consumes that membership
-    assert task.state == f"Running{chr(ord('A') + destination)}"
+    _require((task.state == f"Running{chr(ord('A') + destination)}"), ("scripts/check-smp-transfer-model.py: task.state == f'Running{chr(ord('A') + destination)}'"))
     task = task.request_stop()
     task = task.observe_stop()
     task = task.save()
@@ -174,7 +189,7 @@ def safe_migration_and_remote_stop(online):
     token = (task.slot, task.pid, task.generation, destination, task.epoch)
     task = task.acknowledge()
     task = task.reclaim(token)
-    assert task.state == "Reclaimed"
+    _require((task.state == "Reclaimed"), ("scripts/check-smp-transfer-model.py: task.state == 'Reclaimed'"))
 
 
 def broken_protocols(online):

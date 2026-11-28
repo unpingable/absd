@@ -1,5 +1,28 @@
 # Base userland: sbase and bounded Toybox ports on the C kit
 
+The native developer tranche (2026-11-16, lane dev-userland-20261116) builds
+pinned sbase 0.1 `comm`, `cksum`, `expr`, `split` and `strings` for the
+tools a developer reaches for around native make and cc. Only `expr` and
+`split` are patched (below, "Patches"). They are built, gated and host-cased
+here; installation under /bin (`PORTS.tsv`, the operator image's PORTS) is
+a separate change, and guest behaviour is unverified until it runs.
+`expand` and `unexpand` (2026-11-17) follow the same route for tab
+normalisation of sources and Makefiles; `unexpand` carries one patch.
+`join` (2026-11-17) pairs sorted listings on a key, such as two build
+manifests of path and digest; it carries one patch.
+`xargs` and `env` (2026-11-17) run commands: each carries one patch that
+replaces fork and exec with the shared spawn unit (`cports/spawn`, the unit
+`make` uses), its PATH search and its per-spawn bound check. One child at a
+time, with the caller's environ, cwd and stdio; after any spawn or runtime
+error nothing more is spawned (the unit's stop rule). The child's `argv[0]`
+is the path the search found (the runtime names the child; only the
+arguments after it travel in the startup record). An `xargs` batch holds at
+most 32 arguments after `argv[0]`, within an 8 KiB startup record (the
+runtime's bounds, `absd_spawn_fits`), so `find ... | xargs grep` runs one
+`grep` per 32 names; an environment past the bounds (33 entries, or one over
+1 KiB) is refused before anything runs. The Linux REFERENCE links the unit's `posix_spawn`
+variant, so the host cases run real host children.
+
 The third #53 slice packages pinned unmodified sbase rmdir and paste.
 They use existing filesystem and stream adapters;
 no kernel ABI or authority change is required. Host cases and manual pages
@@ -110,7 +133,16 @@ with the kit, the adapter, a patch or the pin; record the new rows
 (`install-userland-ports.sh --print`) with that change, once reviewed.
 The image's command list is `scripts/operator_image.py` PORTS, which the
 operator image, a release (`scripts/release.py`) and the operator matrix
-read; it must name the nine for the image to carry them.
+read; it must name every C port in `PORTS.tsv` for the image to carry them.
+
+`make` (2026-11-16) is the one row not from sbase or Toybox: pdpmake, built
+from the adapted copy in `cports/pdpmake` rather than a staged archive (its
+README). Its `PIN` row records the origin snapshot: the URL is a moving branch
+archive, so `stage-userland.sh` verifies the archive only when it is cached and
+never downloads it. pdpmake(7) carries its dedication verbatim, and the host
+check compares the rendered page with `cports/pdpmake/upstream/LICENSE`.
+Its eight host cases pin planning (`-n`) and refusals only: the restricted
+reference runs no recipe, so no recipe behaviour is covered on the host.
 
 At seal, `c_kit_source.py` reads each C port once, verifies that buffer against
 the canonical stripped digest and length, and publishes that same buffer
@@ -124,19 +156,22 @@ matrix also checks those buffers against its own checkout's table when the
 built platform is another tree. A self-consistent receipt cannot substitute
 for canonical pins. Missing or partial receipts refuse consumption.
 
-Names. None of the nine is a native command (`cat ls cp mv rm mkdir head
+Names. None of the C ports is a native command (`cat ls cp mv rm mkdir head
 tail wc echo pwd printenv uname sha256sum stat df sync man date uptime
 release sysinfo absd-sh`), a Rust port (`basename seq cut fold nl uniq
 base64 rg`), an `absd-sh` builtin (`cd exit shutdown reboot pwd echo
 status ps help`), or a name `scripts/cmds-matrix.py` asserts absent (`kill
 chmod chown touch ln top mount`, and `ps`); `grep` is a name of its own
 beside `rg`. `scripts/cmds-matrix.py --host-check` checks all of this
-without a boot: `PORTS.tsv` names exactly the nine, the image's list
-names them, every `ports/NAME` is at its recorded digest, each has a page
-`man/NAME.1` referring to sbase(7), and the rendered sbase(7) carries
-every line of `sbase.LICENSE` (in ASCII). It prints `COMMAND SBASE
-EXPECTED OK names=...`; the install runs it with `--without-image-list`.
-The guest command matrix installs the nine and checks that `/bin` holds
+without a boot: `PORTS.tsv` names exactly the `SBASE` list in
+`cmds-matrix.py`, in order, and `operator_image.PORTS` equals the Rust ports
+plus that `SBASE` list; every `ports/NAME` is at its recorded digest, each
+has a page `man/NAME.1`
+referring to its upstream manual (sbase(7), toybox(7), or pdpmake(7)), and
+the rendered upstream manuals carry every line of the corresponding licence
+text (in ASCII). It prints `COMMAND SBASE EXPECTED OK names=...`; the
+install runs it with `--without-image-list`.
+The guest command matrix installs the C ports and checks that `/bin` holds
 them; their behaviour is T5's.
 
 The manual: `man/printf.1`, `test.1`, `grep.1`, `sort.1`, `sed.1`,
@@ -231,7 +266,31 @@ tree whose `ports/` holds the nine at their `PORTS.tsv` digests, with
 `commands/absd-sh`, the boot ELFs and the rendered manual). It is the
 cports harness on a new table: `CportsMatrix` and `KitMatrix` over
 `ssh_absd.py` supply the sessions, the census and its rules; nothing of
-them is copied.
+them is copied. `ABSD_USERLAND_PROFILE` is required. `accounted` runs the
+ordinary host-pin table on the experimental accounted, single-vCPU served
+profile; `default` runs only the separate `default-spawn-refusal` case on the
+ordinary single-vCPU profile. Both build importer ISOs in the default profile
+and only the SSH-serving ISO in the selected profile. The accounted SSH ISO
+reads init's accepted startup set and selects `net fsd served`; the default
+keeps `net fsd`. Accounted storage accepts zero pre-minted session slots,
+while every legacy/default caller still requires 18. Accounted session reclaim
+waits use `CASE_TIMEOUT` (300 seconds) because the native single-vCPU run showed
+reclaim records arriving after 60 seconds; default waits remain 60. The actual
+`SSH SESSION RECLAIMED` record is still mandatory. Its `reclaim_ms` is the
+elapsed milliseconds from the first close/end to that reclaim, or `unknown` when
+no close timestamp exists. The matrix reads the record that satisfied its
+reclaim counter; a missing or unknown current measurement fails rather than
+borrowing an earlier session's value. Accounted sessions print each latency, the
+maximum and the full distribution, so a session still absent at 300 seconds is a
+product failure rather than an invisible slow case. Every SSH boot is named in the serial manifest before startup,
+so a failed boot is scanned rather than reported as an unexpected log. The
+default case invokes `env sh -c 'echo child-ran; exit 7'` twice and requires status 126, empty
+stdout, the exact process-accounting refusal, unchanged fixtures and equal
+censuses. Any `child-ran` output is a defect, not a refusal. Its summary is
+`cases=1 agree=1 diverge=0 defects=0 demo=not_run`, with the ordinary host-pin
+cases, interrupts, demo and exhaustion explicitly not run. The matrix installs
+`/bin/sh` as a byte-identical alias of its selected `/bin/absd-sh` through
+`operator_image.ALIASES`; no second shell is built.
 
 Inputs: `cases.tsv`, `expected/` and `divergences.tsv`, and the fixtures,
 imported from `check-userland.py` (`FIXTURES`, `MTIMES`). The 99 pins in
@@ -245,19 +304,34 @@ the same way, as the Stage 2 and 3 harnesses (`cports-matrix.py`,
 `compat-matrix.py`) run their Linux twins, and ABSD's output is never
 normalized. 23 of the 99 pins carry the prefix. The `ABSD_STDERR` texts of
 `divergences.tsv` still start with the bare `NAME:` and are the lane's to
-restate. The fixtures go onto the image once, by the fixture
-importer, and are read back byte for byte by the host's reader (`bin.dat`
-included). Each case then gets a fresh directory (`cp -r` of them, checked
-byte for byte again), runs by bare name in one SSH exec session with its
-STDIN fixture on the session's input, and is formatted by
+restate. The shared `FIXTURES` and separate `MAKE_FIXTURES` go onto the image
+once, by the fixture importer, and are read back byte for byte by the host's
+reader (`bin.dat` included). Each case then gets a fresh directory (`cp -r` of
+the shared fixtures, checked byte for byte again); only make cases copy the
+three make fixture files into it, so other utilities' directory pins do not
+change. Each runs by bare name in one SSH exec session with its STDIN fixture
+on the session's input. The shell's `unset` builtin first clears the documented
+session variables, establishing the same empty environment as the host pins
+without adding a process; a startup `printenv` probe checks it through the same
+`cd` sequence as the cases. The `env-run`, `env-ignore`, and `env-unset` cases
+seed `X=leak` in a nested `env`'s inherited environment and query named
+variables through `printenv`: the positive control must see `X`, the removal
+cases must not, and `env` printing its own environment cannot match the child's
+output. `env-status` requires child output and status 7 rather than accepting
+any silent failure. Only a native run establishes the shell's actual `unset`
+and `cd` semantics; the fake guest cannot. The result is formatted by
 `check-userland.py`'s `format_result`, the function that wrote the pins:
 status, stdout, stderr and the `--- files` section. No time is set: ABSD
 has none, and the three cases that use times are `divergences.tsv` rows
 refused before any time is read.
 
 Judging is byte-exact. A case agrees when its result equals its pin. A
-`divergences.tsv` row must give its `ABSD_STATUS`, empty stdout, its
-`ABSD_STDERR` line and no changed file. Anything else, and any repeat that
+`divergences.tsv` row must give its `ABSD_STATUS`, empty stdout, its complete
+`ABSD_STDERR` text and no other file change (make's three baseline files are
+included for make cases). The TSV uses `\\` for a literal backslash, `\n` for a
+newline and `\t` for a tab, rejecting unknown or trailing escapes; the glibc
+pins in `expected/` stay unchanged when the native difference comes from
+Picolibc. Anything else, and any repeat that
 differs from the first run, is a DEFECT: the result goes to `<pins>/<ID>`,
 `<pins>/DEFECTS` says what differed, and the matrix exits 1. `<pins>` is the
 run's work directory, `$ABSD_USERLAND_WORK/matrix/pins` (default
@@ -290,17 +364,28 @@ extra cases of the T2/T3 reports. They are owed to `scripts/cmds-matrix.py`
 in the same chain, and the summary lists them in `notrun=`
 (`bin-exact`, `command-sbase-present`, `t2-t3-report-cases`).
 
+Before re-raising a session timeout, the matrix opens bounded 30-second
+diagnostic sessions for `/bin/ps -A -json`, `/bin/sysinfo`, and
+`/bin/logs --volatile --export`. Their process, census and journal outputs are
+kept as `<case>.timeout-{ps,sysinfo,logs}.{status,out,err}`; an unavailable
+observation is recorded as `.error` without masking the original timeout.
+
 A failed check (a census that does not settle, a session that hangs past
 its timeout or is not as expected, a ^C screen that differs) aborts the run
 with `USERLAND MATRIX FAILED` and no summary line; only judging differences
 are counted as DEFECTs.
 
-The last line is `ABSD USERLAND GUEST OK cases=<n> agree=<a> diverge=<d>
+The matrix's last line is `ABSD USERLAND GUEST OK cases=<n> agree=<a> diverge=<d>
 defects=0 demo=ok|not_run notrun=<list|none>`; with defects it reads
-`ABSD USERLAND GUEST DEFECTS ...` and the status is 1.
+`ABSD USERLAND GUEST DEFECTS ...` and the status is 1. The wrapper then runs
+`scripts/userland-log-scan.py` over `matrix.log`, `run-userland-matrix.log`,
+and every per-boot `*.serial.log`. The matrix records every expected import and
+SSH boot in `expected-serial-logs.txt`; a missing or unlisted log, `ABSD PANIC`,
+`KERNEL FAULT vector=`, or missing serial evidence fails the run even after an
+orderly matrix summary.
 `scripts/userland-matrix-selftest.py --work <dir>` checks the judging on
 a fake guest without a boot and prints `USERLAND SELFTEST OK checks=<n>`;
-the wrapper runs it first.
+`check-all.sh` runs it in a fresh host directory, and the native wrapper runs it first.
 
 ## Demand (T1)
 
@@ -350,8 +435,9 @@ Not changes to sbase sources; applied to every compile on both sides.
   -D_XOPEN_SOURCE=700 -D_FILE_OFFSET_BITS=64`), `-O2`, and a file-prefix map
   (the sources to `/sbase`, the tree to `/absd`).
 - ABSD side only: `-DABSD_NO_MTIME`, read by `test-access-mtime.patch`,
-  while `C-INTERFACE.md` 11 says no modification time reaches a program.
-  Remove it when R3 lands.
+  because time-comparison behavior has not been admitted for these ports.
+  C V2 exposes whole-second modification times with zero meaning unknown;
+  that metadata alone does not define safe comparison behavior.
 - ABSD side only: `-DABSD_NO_SIGNALS`, read by `ed-absd.patch`: no signal
   is delivered on ABSD (CPA-004) and `sigaction` is refused at link time.
 - ABSD side only: `-DABSD_NO_UMASK`, read by `find-absd.patch`: a
@@ -365,10 +451,16 @@ and the ABSD behaviour it preserves. Applied in name order.
 
 | patch | failure | change | preserved |
 |---|---|---|---|
-| `test-access-mtime.patch` | `faccessat` undefined (link); `-nt`/`-ot` would answer false (mtime 0) | `access()` for `-e -r -w -x`; ENOSYS/EINVAL from `access` and, under `ABSD_NO_MTIME`, `-nt`/`-ot` end with status 2 and a message | fixed identity, so `access` == `faccessat(AT_EACCESS)`; on Linux the program behaves as upstream |
+| `test-access-mtime.patch` | `faccessat` undefined (link); `-nt`/`-ot` comparison behavior remains unadmitted | `access()` for `-e -r -w -x`; ENOSYS/EINVAL from `access` and, under `ABSD_NO_MTIME`, `-nt`/`-ot` end with status 2 and a message | fixed identity, so `access` == `faccessat(AT_EACCESS)`; on Linux the program behaves as upstream |
 | `test-stdout-gate.patch` | gate: `undefined symbol stdout (weak)` | `fflush(stdout)` once in `main` (both builds) | `test` writes nothing to stdout; status and stderr unchanged |
-| `find-absd.patch` | `fork`/`execvp`/`waitpid` (`-exec`, `-ok`) refused at link time; `clock_gettime`, `umask` undefined; file times all 0 | port-local ENOSYS stub for `spawn()` (D4) and `-exec`/`-ok` refused at parse time (both builds); under `ABSD_NO_MTIME` `-atime -ctime -mtime -newer` refused at parse time and no `clock_gettime`; under `ABSD_NO_UMASK` a link-only `umask` | traversal (stat/lstat, opendir, readdir, path concatenation; no `*at`), loop detection, every other primary and operator |
+| `find-absd.patch` | `fork`/`execvp`/`waitpid` (`-exec`, `-ok`) refused at link time; `clock_gettime`, `umask` undefined; atime/ctime unavailable and mtime comparisons unadmitted | port-local ENOSYS stub for `spawn()` (D4) and `-exec`/`-ok` refused at parse time (both builds); under `ABSD_NO_MTIME` `-atime -ctime -mtime -newer` refused at parse time and no `clock_gettime`; under `ABSD_NO_UMASK` a link-only `umask` | traversal (stat/lstat, opendir, readdir, path concatenation; no `*at`), loop detection, every other primary and operator |
 | `ed-absd.patch` | `sigaction` refused (link); scratch file in `$TMPDIR` or `/tmp` (not writable, empty environment); `!cmd`/`w !cmd` reach the adapter's refused `system`/`popen` | no handlers under `ABSD_NO_SIGNALS`; scratch file in `$TMPDIR` if set, else the working directory, fatal and named at start-up when it cannot be created; `!cmd` and `w !cmd` refused before anything runs (both builds) | every editing command, undo, reads and writes, the `?` convention and exit status; scratch file removed on `q`, `Q` and end of input |
+| `expr-overflow.patch` | `+ - *` and `/` on `long long` unchecked: overflow wraps and exits 0 with a wrong value; `LLONG_MIN / -1` and `% -1` trap | checked-arithmetic builtins; an out-of-range result is refused with `integer overflow`, status 2; `% -1` is 0 (both builds) | every in-range result, comparisons, `:` matching and every other diagnostic |
+| `unexpand-last-stop.patch` | with a tab list, a tab past the last stop reads `tablist[tablistlen]`, allocated but never written (undefined behaviour); observed: the column went backwards and in conversion mode the pending blanks and the tab were dropped (`a<TAB>b<TAB>c<TAB>d` with `-a -t 4,8` gave `...cd`) | past the last stop that element is not read: the pending blanks are flushed, the tab is kept and advances one column (both builds) | single-width mode, conversion within the list, `-a`, leading-blank conversion, diagnostics |
+| `join-merge.patch` | `memcmp` over the longer key: reads past the shorter field (heap overflow at the end of a line) and orders `ab` after `ab0` with `-t:`, so sorted input loses pairs; the remaining lines of the other file are dropped when one file ends inside a matched group (`-a`, `-v`); `-o` ignored on unpaired lines, so `-e` never fills them; a separator after the last output field; every line leaked | common prefix then length; the open file's remaining lines are printed when `-a`/`-v` asks; `-o` and `-e` apply to unpaired lines; a separator only between fields; lines freed when replaced (both builds) | options, the `-o` grammar, `-e` for missing fields only (not present-but-empty ones, as GNU also does), field splitting, cross product of equal keys, diagnostics and status |
+| `xargs-spawn.patch` | `fork`, `execvp` and `wait` refused at link time; batches bounded by `sysconf(_SC_ARG_MAX)`, not the runtime's per-spawn bounds; an argument that fits no command line without `-x` spawns the same batch forever; an inherited child stdin could consume items xargs had not parsed | the spawn unit runs each batch (search once, child stdin from the null device so it cannot consume unparsed items, `absd_spawn_run` with `argv[0]` the path found, crash record INHERIT: capture iff xargs has it, refused on a kernel without INHERIT); a batch ends before an argument `absd_spawn_fits` refuses; an argument no command line can take is `insufficient argument space`, status 1, nothing run for it; a command that does not fit alone (the environment) stops with the unit's reason; after any spawn error nothing more runs, on the unit's translated errno and with its reason: not found 127, not an image or not a regular file 126, other spawn or runtime errors and no accounted spawn (`cannot run commands here: process accounting is not enabled ...`) 125; a child's own 126 or 127 counts toward 123 (both builds) | input parsing (blanks, quotes, backslash, `-E`), `-I`, `-n`, `-r`, `-s`, `-t`, `-x`, the default `/bin/echo`, nothing run when input has no arguments, 123 and 124 |
+| `env-spawn.patch` | `execvp` refused at link time | one spawn through the unit with the environ `-i`, `-u` and `NAME=value` built, `argv[0]` the path found and crash record INHERIT (capture iff env has it; refused on a kernel without INHERIT); env waits and exits with the child's status; not found 127, any spawn or runtime error 126 (the unit's reason; no accounted spawn: `cannot run commands here: process accounting is not enabled ...`), a faulted or killed child 125; no retry (both builds) | options, assignment through `putenv`, printing the environment with no command |
+| `split-suffix.patch` | suffix space exhausted: reports `fopen: NAME:` with a stale errno (`Success` on glibc) | that diagnostic names the exhausted suffix length, without errno text (both builds) | status 1; pieces already written remain; fopen failures keep their errno diagnostic |
 
 In T2 no port needed a temporary file (sbase 0.1 `sed` has no `-i`) or a
 spawn. In T3 `ed` needs a scratch file (owner D2: a per-port patch puts it
@@ -380,7 +472,7 @@ the controller's D4 ruling).
 
 `ed` is the editor of the base userland because the SSH terminal is a line
 discipline in sshd with no raw mode, `TERM` or window size
-(`ssh/src/tty.rs`), so no screen editor can work (owner D3, deferred).
+(`ssh/terminal/src/tty.rs`), so no screen editor can work (owner D3, deferred).
 What a person must know, all predicted from the contract and the patch
 until the guest run:
 
@@ -391,7 +483,7 @@ until the guest run:
   `ed: cannot create scratch file ./ed.XXXXXX (start ed in a writable
   directory): <reason>`. The file is removed on `q`, `Q` or end of input.
 - **Leave with `w` then `q`.** ^D on an empty line closes the session's
-  input for the whole session (`ssh/src/tty.rs`), and `ed` treats end of
+  input for the whole session (`ssh/terminal/src/tty.rs`), and `ed` treats end of
   input as `q` without the modified-buffer warning: unsaved text is lost
   (case `ed-eof`).
 - **^C loses the buffer.** No signal is delivered on ABSD; ^C ends the
@@ -427,7 +519,7 @@ printed first:
   Both builds carry it, so the reference pins the refusal.
 - `-atime`, `-ctime`, `-mtime`, `-newer`: status 1, `find:
   -atime/-ctime/-mtime/-newer: file times are not available on this
-  system`, under `ABSD_NO_MTIME` (the ABSD build only; temporary until R3).
+  system`, under `ABSD_NO_MTIME` (the ABSD build only; comparison behavior remains unadmitted).
   `clock_gettime`, which only these primaries need, is not called. The
   reference build keeps them (cases `find-mtime`, `find-newer` are
   `divergences.tsv` rows; a host build of the patched source with the ABSD
@@ -477,8 +569,10 @@ chown touch ln`; they are not ported, and must not be. sbase has no `top`
 or `mount`. A `do-not-port` disposition in `DEMAND-SUMMARY.tsv` overrides
 `portable`: `kill` links and passes the gate, and is still not ported.
 Tools whose purpose
-is to spawn (`xargs env nohup time setsid chroot flock nice renice`) are
-structurally impossible (no spawn right) and are not candidates. Tools the
+is to change how a child runs (`nohup time setsid chroot flock nice renice`)
+are not candidates: there is no signal, session, root, lock or priority
+control to give them. `xargs` and `env` only start a command, which the
+spawn unit provides (above). Tools the
 platform already has natively or as uutils ports (`cat ls cp mv rm mkdir
 head tail wc echo pwd printenv date sync sha256sum uname`, `basename cut
 fold nl seq uniq`) are not duplicated.
@@ -501,6 +595,38 @@ glue, cases, pins and records here are first-party, Apache-2.0.
 source-specific staging/build path and host controls. Target kit/link/demand,
 two-build pins and steward guest qualification remain open. This does not add
 a qualified port to PORTS.tsv or change installed userland.
+
+## Sponge
+
+`sponge` copies a complete stdin stream to a path and can be used at the end
+of a pipeline that reads the same path. It uses the sbase version and
+archive SHA-256 in [PIN](PIN), verified by the regular userland stager.
+The source member is `sbase-0.1/sponge.c` and its notice is in
+[sbase.LICENSE](sbase.LICENSE) and sbase(7). The
+[scratch adaptation](patches/sponge-absd.patch) uses the current directory
+because the top-level `/tmp` cannot hold ordinary session files. Its
+compiled and stripped digests are in [PORTS.tsv](PORTS.tsv).
+
+The existing base-userland build, install and image steps above include
+`/bin/sponge` in the operator image without the optional compiler. The
+host checks cover new binary output, same-file input and rejection of a
+missing output directory. On ABSD an authenticated operator can use
+`cd /home/operator` before `sort notes.txt | sponge notes.txt`. An input
+error leaves an existing destination alone. Once output starts, a write
+or close error can leave a partial file. See sponge(1) for status and
+workspace requirements.
+
+## Toybox patch (2026-11-16)
+
+`patch` is a bounded standalone adaptation of Toybox 0.8.15
+`toys/posix/patch.c`, staged by `scripts/stage-patch.py` and built beside
+`diff` and `hexdump` (TOYBOX_UTILS). `patch/README.md` is its contract:
+whole-patch parsing and name, type and identity checks before any write (content
+checks run per file, so a later file can fail after earlier ones changed),
+refused absolute and `..` names, aliases and non-regular targets, per-file all-or-nothing replacement through a fsynced
+same-directory temporary, content-checked removal, default fuzz 0.
+`patch/test.py` holds the host controls the fixture cases cannot express.
+Guest behaviour is unverified until it runs.
 
 ## Toybox diff and hexdump pipeline additions (2026-10-13)
 
@@ -636,3 +762,14 @@ Candidate runtime or kit changes still require steward recomposition, a full
 pipeline gate and deliberate `install-userland-ports.sh --print` re-pinning.
 Guest cases (including the existing D-21 command convention), integration
 acceptance and main promotion are not established by this host build.
+
+The #198 editor save adaptation uses a fresh same-directory `.ed-save-XXXXXX`,
+checks every write, flushes and fsyncs, closes, then renames over the output.
+Errors keep the modified buffer and only retire its own save temporary. A crash
+or forced exit may leave that sibling. The old destination must have been synced
+for complete old/new recovery under the existing filesystem device law. The
+host reference uses the same protocol; `scripts/test-ed-replacement.py` checks
+an actual failed fsync, open-reader identity and an empty save. Read-only and
+non-regular targets are refused, existing permission bits are retained, and
+new files are 0644. This needs parent-directory mutation authority and space
+for both versions. See `man/ed.1` and `docs/FILESYSTEM.md` for the bounded claim.

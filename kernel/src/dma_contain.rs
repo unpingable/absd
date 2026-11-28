@@ -27,6 +27,9 @@ pub enum WordRefusal {
     NeedsNetBackend,
     NeedsNetProbe,
     CheckNeedsDisk,
+    /// `block-module` beside an AHCI target or disk option: the RAM image
+    /// and a SATA disk cannot both be the one block device.
+    ModuleWithDisk,
 }
 
 impl Word {
@@ -49,6 +52,7 @@ impl WordRefusal {
             WordRefusal::NeedsNetBackend => "needs-net-rtl8125",
             WordRefusal::NeedsNetProbe => "needs-net",
             WordRefusal::CheckNeedsDisk => "check-needs-ahci",
+            WordRefusal::ModuleWithDisk => "block-module-with-ahci",
         }
     }
 }
@@ -61,6 +65,9 @@ pub const COMPATIBLE_WORDS: &[&[u8]] = &[
     b"acpi-reset-qemu",
     b"ahci-disk=",
     b"ahci-write=",
+    // Experimental served-from-RAM profile (src/ram_block.rs): the device
+    // is a boot module, CPU-written RAM; no controller, no DMA domain.
+    b"block-module",
     b"block-partition=",
     b"block-probe",
     b"dma-contain-census-seconds=",
@@ -73,6 +80,8 @@ pub const COMPATIBLE_WORDS: &[&[u8]] = &[
     b"external-live",
     b"fsd",
     b"halt-on-exit",
+    b"maintenance-target=",
+    b"maintenance-partition=",
     b"net",
     b"net-probe",
     b"net-rtl8125",
@@ -108,6 +117,7 @@ pub const REFUSED_WORDS: &[&[u8]] = &[
     b"i219-init",
     b"install-consent=",
     b"kernel-fault-test",
+    b"kernel-stack-overflow-test",
     b"late-entry",
     b"machine-recover-test",
     b"masked-vector",
@@ -211,6 +221,9 @@ pub const REFUSED_WORDS: &[&[u8]] = &[
     b"usb-keyboard-recover",
     b"usb-keyboard-recovery-test=",
     b"usb-keyboard-test",
+    // #232: a virtio-blk device is never a contained target.
+    b"virtio-blk-write=",
+    b"virtio-blk=",
     b"whole-ram-test",
     b"xhci-controller",
     b"xhci-fault=",
@@ -224,7 +237,12 @@ pub const REFUSED_WORDS: &[&[u8]] = &[
 ];
 
 /// Words that start a named driver, so a census cannot carry them.
-const DRIVER_WORDS: &[&[u8]] = &[b"ahci-disk=", b"ahci-write=", b"net-rtl8125"];
+const DRIVER_WORDS: &[&[u8]] = &[
+    b"ahci-disk=",
+    b"ahci-write=",
+    b"maintenance-target=",
+    b"net-rtl8125",
+];
 
 fn hex(digit: u8) -> Option<u8> {
     match digit {
@@ -304,7 +322,18 @@ pub fn check_options(
     if word.ahci.is_none() && has(b"dma-contain-check") {
         return Err(WordRefusal::CheckNeedsDisk);
     }
-    if word.ahci.is_some() && !selected(b"ahci-disk=") && !selected(b"ahci-write=") {
+    // The RAM profile selects no disk: `ahci-disk=` or `ahci-write=` beside
+    // `block-module` would make a controller's disk a second device. A
+    // read-only maintenance target is not a disk selection: it is an
+    // additional identity beside the module, so `ahci@` is admitted for it.
+    if has(b"block-module") && (has(b"ahci-disk=") || has(b"ahci-write=")) {
+        return Err(WordRefusal::ModuleWithDisk);
+    }
+    if word.ahci.is_some()
+        && !selected(b"ahci-disk=")
+        && !selected(b"ahci-write=")
+        && !selected(b"maintenance-target=")
+    {
         return Err(WordRefusal::NeedsDisk);
     }
     if word.rtl8125.is_some() {

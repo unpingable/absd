@@ -1,0 +1,3 @@
+KLOG early retention active (Rust console start; boot scoped)
+MULTIBOOT INFO at=0x00000000010e2850 bytes=2656 map=first-gib tags=read-validated klog=last-128-records
+XHCI FIRMWARE MODEL UNKNOWN

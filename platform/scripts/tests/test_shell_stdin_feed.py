@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compile actual Feed/Source/copy_round with deterministic primitive I/O.
 
-The writer deliberately does not clamp its input: the production Feed must
-offer at most 256 bytes itself. This exercises userspace copying, not kernel
+The mock clamps at the production runtime's 1,024-byte bound; the production
+Feed must offer at most 1,024 bytes itself. This exercises userspace copying, not kernel
 wakeups, FSD transport, real synchronous stalls or native throughput.
 """
 from pathlib import Path
@@ -42,14 +42,14 @@ mod absd_runtime {
         super::STATE.with(|s| {
             let mut s=s.borrow_mut();s.events.push(format!("write:{handle}"));
             let out=&mut s.outputs[handle as usize];out.offers.push(bytes.len());out.waits.push(ticks);
-            let n=out.outcomes.pop_front().unwrap_or(Ok(bytes.len()))?.min(bytes.len());
+            let n=out.outcomes.pop_front().unwrap_or(Ok(bytes.len().min(1024)))?.min(bytes.len());
             out.bytes.extend_from_slice(&bytes[..n]);Ok(n)
         })
     }
     pub fn read_within(_:u64,bytes:&mut[u8],_:u64)->Result<usize,i64> {
         super::STATE.with(|s| {
             let mut s=s.borrow_mut();s.events.push("drain".into());
-            let n=bytes.len().min(s.drain.len());
+            let n=bytes.len().min(s.drain.len()).min(1024);
             for byte in &mut bytes[..n] {*byte=s.drain.pop_front().unwrap();}
             Ok(n)
         })
@@ -104,7 +104,7 @@ fn finish(mut f:Feed) {
     panic!("feed did not terminate");
 }
 fn assert_output(handle:usize,want:&[u8]) {
-    STATE.with(|s| {let s=s.borrow();let o=&s.outputs[handle];assert_eq!(o.bytes,want);assert!(o.closed);assert!(o.offers.iter().all(|&n|n<=256));});
+    STATE.with(|s| {let s=s.borrow();let o=&s.outputs[handle];assert_eq!(o.bytes,want);assert!(o.closed);assert!(o.offers.iter().all(|&n|n<=1024));});
 }
 #[test] fn aligned_file_uses_four_refills_and_one_eof_read() {
     reset();let (f,s,want)=file_feed(16*1024);finish(f);assert_output(0,&want);
@@ -116,10 +116,10 @@ fn assert_output(handle:usize,want:&[u8]) {
         reset();finish(feed(0,Source::Bytes(want.clone(),0)));assert_output(0,&want);
     }
 }
-#[test] fn one_step_offers_at_most_256_without_transport_clamping() {
+#[test] fn one_step_offers_at_most_1024_without_transport_clamping() {
     reset();let (mut f,s,_)=file_feed(8192);assert!(matches!(f.step(7),Step::Moved));
     assert_eq!(s.borrow().limits,vec![4096]);
-    STATE.with(|s| {let s=s.borrow();assert_eq!(s.outputs[0].offers,vec![256]);assert_eq!(s.outputs[0].waits,vec![7]);});
+    STATE.with(|s| {let s=s.borrow();assert_eq!(s.outputs[0].offers,vec![1024]);assert_eq!(s.outputs[0].waits,vec![7]);});
 }
 #[test] fn one_byte_writes_preserve_pending_tail_until_next_refill() {
     reset();let (mut f,s,want)=file_feed(4097);outcomes(0,std::iter::repeat_n(Ok(1),4096));
@@ -171,16 +171,16 @@ fn assert_output(handle:usize,want:&[u8]) {
     let mut feeds=vec![a,b];let mut ran=vec![Ran{redirect:None},Ran{redirect:None}];
     assert!(copy_round(&mut feeds,&mut drains,&mut ran,1));
     assert_eq!(STATE.with(|s|s.borrow().events.clone()),vec!["write:0","write:1","drain"]);
-    assert_eq!(&*sink.borrow(),b"stdout");assert_eq!(feeds[0].start,0);assert_eq!(feeds[1].start,256);
+    assert_eq!(&*sink.borrow(),b"stdout");assert_eq!(feeds[0].start,0);assert_eq!(feeds[1].start,1024);
     copy_all(feeds,drains,&mut ran);assert_output(0,&want);assert_output(1,&payload(5000));
     assert!(ran.iter().all(|r|r.redirect.is_none()));
 }
 #[test] fn each_round_attempts_one_write_per_feed_during_partial_drain() {
     reset();let a=feed(0,Source::Bytes(payload(8192),0));let b=feed(1,Source::Bytes(payload(8192),0));
     let mut feeds=vec![a,b];let mut drains=vec![];let mut ran=vec![Ran{redirect:None},Ran{redirect:None}];
-    for round in 1..=16 {
+    for round in 1..=8 {
         assert!(copy_round(&mut feeds,&mut drains,&mut ran,1));
-        STATE.with(|s|for o in &s.borrow().outputs {assert_eq!(o.offers.len(),round);assert_eq!(o.bytes.len(),round*256);});
+        STATE.with(|s|for o in &s.borrow().outputs {assert_eq!(o.offers.len(),round);assert_eq!(o.bytes.len(),round*1024);});
     }
 }
 '''.replace("DRAIN_PATH", str(ROOT / "src/sh_drain.rs")).replace(

@@ -5,6 +5,7 @@ a record or selection is malformed, and the release layout. Plain python3:
 
 import hashlib
 import pathlib
+import re
 import sys
 import unittest
 
@@ -19,7 +20,7 @@ def reseal(lines):
     return body + b"check=" + hashlib.sha256(body).hexdigest().encode() + b"\n"
 
 
-GOOD_BODY = [b"absd-release 1", b"release=dev", b"kernel_abi=1", b"fsd_protocol=2", b"fs_format=2", b"app_abi=1"]
+GOOD_BODY = [b"absd-release 1", b"release=dev", b"kernel_abi=2", b"fsd_protocol=3", b"fs_format=2", b"app_abi=1"]
 
 
 class Record(unittest.TestCase):
@@ -35,6 +36,10 @@ class Record(unittest.TestCase):
             self.assertEqual(fields, dict({"release": release_id}, **rr.IDENTITY))
 
     def test_matches_the_crate_layout(self):
+        source = (here.parent / "release/src/lib.rs").read_text()
+        abi = re.findall(r"^pub const KERNEL_ABI: u32 = (\d+);$", source, re.M)
+        self.assertEqual(len(abi), 1)
+        self.assertEqual(rr.IDENTITY["kernel_abi"], int(abi[0]))
         self.assertEqual(rr.record_text("dev").encode(), reseal(GOOD_BODY))
 
     def test_bad_ids_are_refused_when_writing(self):
@@ -62,7 +67,7 @@ class Record(unittest.TestCase):
             reseal([GOOD_BODY[0], b"releases=dev"] + GOOD_BODY[2:]),  # key
             reseal([GOOD_BODY[0], b"release="] + GOOD_BODY[2:]),       # empty id
             reseal([GOOD_BODY[0], b"release=Dev"] + GOOD_BODY[2:]),    # id grammar
-            reseal(GOOD_BODY[:2] + [b"fsd_protocol=2", b"kernel_abi=1"] + GOOD_BODY[4:]),  # order
+            reseal(GOOD_BODY[:2] + [b"fsd_protocol=3", b"kernel_abi=2"] + GOOD_BODY[4:]),  # order
             reseal(GOOD_BODY[:2] + [b"kernel_abi=01"] + GOOD_BODY[3:]),  # leading zero
             reseal(GOOD_BODY[:2] + [b"kernel_abi=-1"] + GOOD_BODY[3:]),  # sign
             reseal(GOOD_BODY[:2] + [b"kernel_abi=4294967296"] + GOOD_BODY[3:]),  # beyond u32

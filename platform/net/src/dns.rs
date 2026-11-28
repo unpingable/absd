@@ -372,6 +372,8 @@ fn record(packet: &[u8], at: usize) -> Result<(Record, usize), Error> {
 }
 
 // Ignore unrelated transactions/questions; malformed matching messages fail.
+// The address variant stays inline: boxing it would add an allocation per reply.
+#[allow(clippy::large_enum_variant)]
 enum Reply<const N: usize = 4> {
     Ignore,
     Addresses(AddressAnswer<N>),
@@ -648,6 +650,109 @@ impl<T: Transport> Resolver<T> {
                     }
                 }
                 self.transport.pause(5);
+            }
+        }
+    }
+}
+
+/// One nonblocking IPv4 lookup for a NIC holder whose service loop must
+/// not block (#225 application network admission). It shares `Resolver`'s
+/// parser, name rules, address bound and CNAME history, but owns no
+/// transport: the caller sends `query()` on an exact resolver datagram
+/// grant, offers each received packet to `answer`, and enforces its own
+/// deadline. No retry, no TCP fallback (`Truncated` is a typed refusal) and
+/// no cache. Nothing here authorizes a connection to an answered address.
+pub struct Lookup {
+    question: Name,
+    history: alloc::vec::Vec<Name>,
+    id: u16,
+    query: [u8; 271],
+    length: usize,
+    ttl: u32,
+}
+
+/// The smallest TTL of a validated response's answer records.
+fn min_ttl(packet: &[u8]) -> Result<u32, Error> {
+    let answers = word(packet, 6)? as usize;
+    let (_, mut at) = name(packet, 12)?;
+    at += 4;
+    let mut ttl = u32::MAX;
+    for _ in 0..answers {
+        let (r, end) = record(packet, at)?;
+        let bytes = packet.get(r.data - 6..r.data - 2).ok_or(Error::Malformed)?;
+        let value = u32::from_be_bytes(bytes.try_into().unwrap());
+        // RFC 2181 section 8: a TTL with the top bit set is treated as zero.
+        ttl = ttl.min(if value & 0x8000_0000 != 0 { 0 } else { value });
+        at = end;
+    }
+    Ok(ttl)
+}
+
+/// What one matching response did to a [`Lookup`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Addresses(Answer),
+    /// The answer ended at an alias: send `query()` again (it now names
+    /// the alias under the fresh id given to `answer`'s caller).
+    Requery,
+}
+
+impl Lookup {
+    pub fn new(hostname: &str, id: u16) -> Result<Self, Error> {
+        let question = Name::parse(hostname)?;
+        let mut lookup = Self {
+            question,
+            history: alloc::vec![question],
+            id,
+            query: [0; 271],
+            length: 0,
+            ttl: u32::MAX,
+        };
+        lookup.build();
+        Ok(lookup)
+    }
+    fn build(&mut self) {
+        self.query = [0; 271];
+        self.query[..2].copy_from_slice(&self.id.to_be_bytes());
+        self.query[2] = 1;
+        self.query[5] = 1;
+        let len = self.question.len;
+        self.query[12..12 + len].copy_from_slice(self.question.wire());
+        self.length = 12 + len + 4;
+        self.query[self.length - 4..self.length - 2].copy_from_slice(&1u16.to_be_bytes());
+        self.query[self.length - 1] = 1;
+    }
+    pub fn query(&self) -> &[u8] {
+        &self.query[..self.length]
+    }
+    /// The transaction id the current query carries.
+    pub fn id(&self) -> u16 {
+        self.id
+    }
+    /// The smallest TTL (seconds) of the answer records seen across every
+    /// response this lookup used, alias hops included.
+    pub fn ttl(&self) -> u32 {
+        self.ttl
+    }
+    /// `Ok(None)`: not this transaction (ignore it). On `Requery` the
+    /// query is rebuilt for the alias with `next_id`.
+    pub fn answer(&mut self, packet: &[u8], next_id: u16) -> Result<Option<Progress>, Error> {
+        let reply = response::<4>(packet, self.id, self.question, &mut self.history)?;
+        if !matches!(reply, Reply::Ignore) {
+            self.ttl = self.ttl.min(min_ttl(packet)?);
+        }
+        match reply {
+            Reply::Ignore => Ok(None),
+            Reply::Addresses(answer) => Ok(Some(Progress::Addresses(Answer {
+                addresses: answer.addresses,
+                count: answer.count,
+                cname_transitions: answer.cname_transitions,
+            }))),
+            Reply::Alias(alias) => {
+                self.question = alias;
+                self.id = next_id;
+                self.build();
+                Ok(Some(Progress::Requery))
             }
         }
     }

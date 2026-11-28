@@ -1,0 +1,45 @@
+ABSD per-port patch for sbase 0.1 unexpand (userland/README.md, "Patches").
+
+Failure: with an explicit tab list (`-t 4,8`), a tab past the last stop
+sets the column from tablist[tablistlen]. unexpand's parselist()
+allocates that element but never writes it (unlike expand's, which
+stores a sentinel 1), so the read is of an indeterminate value:
+undefined behaviour. With the value this build happened to hold, the
+column went backwards; in conversion mode (-a, or leading blanks) the
+pending blanks were never written and the tab was consumed: `printf
+'a\tb\tc\td\n' | unexpand -a -t 4,8` printed "a<TAB>b<TAB>cd", deleting
+the whitespace between c and d. Expanding the output no longer matched
+expanding the input with default expand (4,746 of 20,000 random checks
+against the same tab stops, lane dev-userland-20261116).
+
+Change: past the last stop, never read tablist[tablistlen]: flush the
+pending blanks, keep the tab as a tab, and advance one column, which is
+how default expand counts such a tab.
+Applied to both builds (ABSD and the reference), so both run the same source.
+
+Preserved: single tab-width mode, conversion within the list, -a, leading-
+blank conversion and every diagnostic are upstream's. With the patch,
+expand(unexpand(x)) equals expand(x) (default expand, no -i) for every
+checked input and tab list.
+
+--- a/unexpand.c
++++ b/unexpand.c
+@@ -90,6 +90,18 @@
+ 				for (i = 0; i < tablistlen; i++)
+ 					if (col < tablist[i])
+ 						break;
++				/* ABSD (userland/patches/unexpand-last-stop.patch):
++				   past the last stop a tab stays a tab and advances one
++				   column, as expand counts it; tablist[tablistlen] is
++				   allocated by parselist() but never written. */
++				if (i == tablistlen) {
++					if (bol || aflag) {
++						unexpandspan(last, col);
++						efputrune(&r, stdout, "<stdout>");
++					}
++					last = col = col + 1;
++					break;
++				}
+ 				if (!bol && !aflag)
+ 					last = tablist[i];
+ 				col = tablist[i];

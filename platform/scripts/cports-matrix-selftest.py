@@ -514,8 +514,8 @@ def diag_repeat_section(work, linux, cases):
     # Extra observations come from the last capacity record and do not
     # affect the default census or its judged fields.
     m = matrix(work, linux)
-    m.t.serial = lambda: ("FSD CAPACITY settled_releases=1 heap_free_pages=3\n"
-                          "FSD CAPACITY settled_releases=742 heap_free_pages=7\n")
+    m.t.serial = lambda: ("FSD CAPACITY boot=" + "a"*32 + " settled_releases=1 fs_objects=1 rotated_logs=0 bound=0 opens=3 draining=0 heap_pages_peak=31 heap_free_pages=3\n"
+                          "FSD CAPACITY boot=" + "a"*32 + " settled_releases=742 fs_objects=1 rotated_logs=0 bound=0 opens=3 draining=0 heap_pages_peak=31 heap_free_pages=7\n")
     m.fsd_capacity = lambda: (3, 0, 31)
     m.fsd_peak = lambda: 31
     with patch.object(cm.ck.KitMatrix, "census", side_effect=lambda: census(724, "aaaa")):
@@ -868,7 +868,7 @@ def at_rest_section(work, linux, cases):
         m.rest = None
         result, _ = captured(m.take_rest, "boot 1 after its first sessions")
         fails(result, "UNSETTLED draining never settled")
-        # The cut under the storage fence (coordination record #63 (b)): the same
+        # The cut under the storage fence (absd-coord #63 (b)): the same
         # image's next boot must be the strict cold refusal (plain fsd, zero
         # I/O, image and host tree unchanged); cut() never reopens it
         # writable (FencedTarget.start raises) and takes no REBASE.
@@ -1049,7 +1049,10 @@ def at_rest_section(work, linux, cases):
             m = sampled(readings)
             m.t = RestartTarget(image)
             m.hold = lambda text: Held()
-            m.ssh = lambda cmd: (0, b"", b"")
+            # The real consumer validates the complete labeled response since
+            # 109eeaa7; an empty status-0 fixture is not sysinfo success.
+            from test_sysinfo_text import reply
+            m.ssh = lambda cmd: (0, reply(), b"")
             m.steps = 0
             result, _ = captured(m.frames_warmup)
             fails(result, want)
@@ -1080,7 +1083,7 @@ def at_rest_section(work, linux, cases):
                 m = klass.__new__(klass)
                 m.checks, m.passed = 0, []
                 t = FakeTarget()
-                t.serial = lambda d=draining: (f"FSD CAPACITY boot=0 settled_releases=0 fs_objects=1 rotated_logs=0 "
+                t.serial = lambda d=draining: (f"FSD CAPACITY boot={'a'*32} settled_releases=0 fs_objects=1 rotated_logs=0 "
                                                f"bound=1 opens=3 draining={d} heap_pages_peak=26\n")
                 t.system_objects = lambda: []
                 t.output = lambda: ('SERVED CAPACITY boot=' + 'a' * 32 +

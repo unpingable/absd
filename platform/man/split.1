@@ -1,0 +1,57 @@
+.Dd November 16, 2026
+.Dt SPLIT 1
+.Os ABSD
+.Sh NAME
+.Nm split
+.Nd split a file into pieces
+.Sh SYNOPSIS
+.Nm
+.Op Fl a Ar length
+.Op Fl b Ar bytes Ns Op Cm k | m | g | Fl l Ar lines
+.Op Fl d
+.Op Ar file Op Ar prefix
+.Sh DESCRIPTION
+Copy
+.Ar file ,
+or standard input when it is absent or a dash, into pieces of 1000 lines
+each in the current directory.
+Pieces are named
+.Ar prefix ,
+default
+.Ql x ,
+followed by a suffix of
+.Ar length
+letters, default 2:
+.Ql xaa ,
+.Ql xab
+and so on.
+.Fl l
+sets the lines per piece,
+.Fl b
+the bytes per piece, with
+.Cm k ,
+.Cm m
+or
+.Cm g
+multiplying by powers of 1024.
+.Fl d
+uses decimal digits for the suffix.
+.Pp
+Existing files with a piece's name are replaced.
+When the input needs more pieces than the suffix length can name,
+.Nm
+stops with
+.Dq too many output files ;
+the pieces already written remain.
+.Sh EXIT STATUS
+Zero on success, nonzero on input, output or usage errors, or when the
+suffixes run out.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+split -l 500 big.log part.
+cat part.* > rejoined.log
+.Ed
+.Sh SEE ALSO
+.Xr cat 1 ,
+.Xr head 1 ,
+.Xr sbase 7

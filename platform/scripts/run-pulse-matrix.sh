@@ -38,7 +38,7 @@ test "$(grep -c 'test result: ok' "$work/host-tests.txt")" -ge 2
 if grep -q 'FAILED' "$work/host-tests.txt"; then echo 'run-pulse-matrix: host tests failed' >&2; exit 1; fi
 (cd "$root/tools/pulse-support-reference" && env -u RUSTFLAGS cargo build --release --locked --offline \
     --target x86_64-unknown-linux-gnu --target-dir "$work/reference-target")
-python3 "$root/scripts/pulse-matrix.py" --kernel "$kernel" \
+python3 -I "$root/scripts/pulse-matrix.py" --kernel "$kernel" \
     --importer "$root/fixture-import.elf" --resolver "$root/pulse-support-resolver-test.elf" \
     --deployment-resolver "$root/pulse-support-resolver.elf" \
     --linux "$linux/target/release/pulse-nq-load-support" \

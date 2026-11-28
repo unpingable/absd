@@ -5,10 +5,14 @@
 )]
 #[path = "mwm_successor.rs"]
 mod transport;
+use absd_user::mwm_input::{
+    Flush, FocusRouter, InputFocus, PhysicalTrace, Trace, TraceBudget, wait_ticks,
+};
+use absd_user::mwm_pipe::Output;
 use absd_user::{
-    Child, Console, Error, LineBuffer, Outcome, Pipe, RIGHT_READ, RIGHT_WRITE, SPAWN_NO_SPAWN,
-    SpawnHandleCopy, close, duplicate, kill, program, spawn_many_copy, syscall3, time,
-    wait_timeout, yield_now,
+    Child, Console, Error, KeyboardSession, LineBuffer, Outcome, Pipe, RIGHT_READ, RIGHT_WRITE,
+    SPAWN_NO_SPAWN, SpawnHandleCopy, close, duplicate, getpid, kill, program, spawn_many_copy,
+    syscall3, time, wait_readable, wait_timeout, yield_now,
 };
 use core::fmt::Write;
 use transport::*;
@@ -25,6 +29,7 @@ fn line(console: Console, args: core::fmt::Arguments<'_>) -> Result<(), &'static
 }
 struct Peer {
     reader: Pipe,
+    input: Option<Pipe>,
     child: Child,
     bytes: [u8; 256],
     used: usize,
@@ -69,25 +74,39 @@ impl Peer {
                 return Err(error);
             }
         };
+        let (input, input_writer) = match channel() {
+            Ok(pair) => pair,
+            Err(error) => {
+                for handle in [reader, writer, config, control] {
+                    let _ = close(handle.raw());
+                }
+                return Err(error);
+            }
+        };
         let spawned = spawn_many_copy(
             program::EXTERNAL_WORKLOAD | SPAWN_NO_SPAWN,
             &[
                 SpawnHandleCopy::new(writer.raw(), RIGHT_WRITE),
                 SpawnHandleCopy::new(config.raw(), RIGHT_READ),
+                SpawnHandleCopy::new(input.raw(), RIGHT_READ),
                 SpawnHandleCopy::console(console.raw(), RIGHT_WRITE),
             ],
         );
-        let closed = close(writer.raw()).and(close(config.raw()));
+        let closed = close(writer.raw())
+            .and(close(config.raw()))
+            .and(close(input.raw()));
         let child = match spawned {
             Ok(child) => child,
             Err(_) => {
                 let _ = close(reader.raw());
                 let _ = close(control.raw());
+                let _ = close(input_writer.raw());
                 return Err("producer spawn");
             }
         };
         let peer = Self {
             reader,
+            input: Some(input_writer),
             child,
             bytes: [0; 256],
             used: 0,
@@ -107,6 +126,7 @@ impl Peer {
     }
     fn retire(self, console: Console, session: u64) -> Result<Outcome, &'static str> {
         let closed = close(self.reader.raw());
+        let input_closed = self.input.map(|p| close(p.raw())).unwrap_or(Ok(()));
         let mut killed = false;
         let outcome = match wait_timeout(Some(self.child), WAIT) {
             Ok(outcome) => Ok(outcome),
@@ -127,7 +147,7 @@ impl Peer {
                 outcome
             ),
         )?;
-        if closed.is_ok() && !killed {
+        if closed.is_ok() && input_closed.is_ok() && !killed {
             outcome.map_err(|_| "producer wait")
         } else {
             Err("producer retirement")
@@ -264,6 +284,39 @@ pub fn run(console: Console) -> Result<(), &'static str> {
         return Err("display open");
     }
     let handle = handle as u64;
+    // Only the original init enrolls. An unsupported/unavailable source is an
+    // explicit input refusal; frame service and serial diagnostics continue.
+    let mut keyboard = match KeyboardSession::start() {
+        Ok(session) => {
+            line(
+                console,
+                format_args!(
+                    "MWM INPUT ENROLL pid={} outcome={} code={}\n",
+                    getpid(),
+                    if session.claim_pending() {
+                        "pending"
+                    } else {
+                        "claimed"
+                    },
+                    if session.claim_pending() { -11 } else { 0 }
+                ),
+            )?;
+            Some(session)
+        }
+        Err(error) => {
+            line(
+                console,
+                format_args!(
+                    "MWM INPUT ENROLL pid={} outcome=refused code={}\n",
+                    getpid(),
+                    error.code()
+                ),
+            )?;
+            None
+        }
+    };
+    let mut trace = TraceBudget::new(64);
+    let mut last_focus = None;
     let result = (|| {
         let mut info = [0; 48];
         if unsafe { syscall3(0x7fd1, handle, info.as_mut_ptr() as u64, 0) } != 0 {
@@ -280,6 +333,7 @@ pub fn run(console: Console) -> Result<(), &'static str> {
             operation: 0,
             x: 16,
         };
+        let mut input = FocusRouter::new([17, 29]).map_err(|_| "input sessions")?;
         for (phase, clients) in pairs.iter_mut().enumerate() {
             let sessions = if phase == 0 { [17, 29] } else { [41, 53] };
             for i in 0..2 {
@@ -295,20 +349,56 @@ pub fn run(console: Console) -> Result<(), &'static str> {
             };
             let mut peers = [Source(Some(a)), Source(Some(b))];
             let mut pump = Pump::new();
+            if phase != 0 {
+                input
+                    .replace_peers(sessions)
+                    .map_err(|_| "fresh input peers")?;
+            }
             let scenario = (|| {
                 // These are observation boundaries only; neither producer receives
                 // frame requests or acknowledgements. Pipe backpressure bounds them.
                 let mut live = false;
                 let mut masked = false;
-                let deadline = time() + WAIT;
+                let deadline = time()
+                    .checked_add(WAIT)
+                    .ok_or("scenario deadline overflow")?;
                 loop {
                     if time() >= deadline {
                         return Err("scenario deadline");
                     }
+                    service_keyboard(
+                        console,
+                        &mut keyboard,
+                        &mut input,
+                        &mut trace,
+                        &mut last_focus,
+                    )?;
                     // A retired source is never polled; a small adapter allows its
                     // actual child to be reaped immediately while B keeps running.
                     pump.turn(clients, &mut peers, &mut display)
                         .map_err(|_| "pump display")?;
+                    for (index, source) in peers.iter_mut().enumerate() {
+                        if pump.retired[index] {
+                            input.retire(index);
+                            if let Some(peer) = source.0.as_mut()
+                                && let Some(pipe) = peer.input.take()
+                            {
+                                let _ = close(pipe.raw());
+                            }
+                            continue;
+                        }
+                        if let Some(peer) = source.0.as_mut()
+                            && let Some(pipe) = peer.input
+                            && input.flush(index, &mut Output(pipe)) == Flush::Retired
+                        {
+                            peer.input = None;
+                            line(
+                                console,
+                                format_args!("MWM INPUT RETIRED session={}\n", sessions[index]),
+                            )?;
+                        }
+                    }
+                    trace_focus(console, &input, &mut trace, &mut last_focus)?;
                     if !live && clients.iter().all(|c| c.last_presented().is_some()) {
                         live = true;
                         checkpoint(
@@ -364,6 +454,7 @@ pub fn run(console: Console) -> Result<(), &'static str> {
                         if !masked || clients[1].ledger.presented != 8 {
                             return Err("B continuation");
                         }
+                        input.retire(1);
                         let outcome = peers[1]
                             .0
                             .take()
@@ -386,7 +477,7 @@ pub fn run(console: Console) -> Result<(), &'static str> {
                         )?;
                         break;
                     }
-                    yield_now();
+                    wait_turn(console, &keyboard, &peers, clients, deadline)?;
                 }
                 Ok(())
             })();
@@ -417,7 +508,138 @@ pub fn run(console: Console) -> Result<(), &'static str> {
             .write_str("MWM SLICE3 OK\n")
             .map_err(|_| "success marker")
     })();
+    if let Some(session) = keyboard.as_mut() {
+        session.retire();
+    }
     let closed = close(handle);
     result?;
     closed.map_err(|_| "display close")
+}
+
+fn service_keyboard(
+    console: Console,
+    keyboard: &mut Option<KeyboardSession>,
+    input: &mut FocusRouter,
+    trace: &mut TraceBudget,
+    last_focus: &mut Option<InputFocus>,
+) -> Result<(), &'static str> {
+    let Some(session) = keyboard.as_mut() else {
+        return Ok(());
+    };
+    let result = (|| {
+        let pending = session.claim_pending();
+        session.try_initial_claim()?;
+        if pending && !session.claim_pending() {
+            line(
+                console,
+                format_args!("MWM INPUT ENROLL pid={} outcome=claimed code=0\n", getpid()),
+            )
+            .map_err(|_| Error::Io)?;
+        }
+        let Some(reader) = session.reader() else {
+            return Ok(());
+        };
+        let mut records = [[0; 64]; 4];
+        match reader.read_records(&mut records) {
+            Ok(count) => {
+                for record in &records[..count] {
+                    input.accept(*record).map_err(|_| Error::Invalid)?;
+                    let record = absd_abi::keyboard::Record::from_bytes(*record)
+                        .map_err(|_| Error::Invalid)?;
+                    trace_line(console, trace, format_args!("{}\n", PhysicalTrace(record)))
+                        .map_err(|_| Error::Io)?;
+                    trace_focus(console, input, trace, last_focus).map_err(|_| Error::Io)?;
+                }
+                Ok(())
+            }
+            Err(Error::Again) => Ok(()),
+            Err(error) => Err(error),
+        }
+    })();
+    if let Err(error) = result {
+        session.retire();
+        *keyboard = None;
+        input.refuse();
+        line(
+            console,
+            format_args!("MWM INPUT REFUSED pid={} code={}\n", getpid(), error.code()),
+        )?;
+    }
+    Ok(())
+}
+fn wait_turn(
+    console: Console,
+    keyboard: &Option<KeyboardSession>,
+    peers: &[Source; 2],
+    clients: &[Consumer; 2],
+    deadline: u64,
+) -> Result<(), &'static str> {
+    let buffered = clients.iter().any(|c| c.queued() != 0)
+        || peers
+            .iter()
+            .any(|s| s.0.as_ref().is_some_and(|p| p.used != p.length));
+    let ticks = wait_ticks(time(), Some(deadline), buffered).map_err(|_| "input deadline")?;
+    if ticks == u64::MAX {
+        yield_now();
+        return Ok(());
+    }
+    let mut handles = [0; 3];
+    let mut count = 0;
+    if let Some(session) = keyboard {
+        if let Some(reader) = session.reader() {
+            handles[count] = reader.raw();
+            count += 1;
+        } else if session.claim_pending() {
+            handles[count] = console.raw();
+            count += 1;
+        }
+    }
+    for (index, source) in peers.iter().enumerate() {
+        if clients[index].end_reason().is_none()
+            && let Some(peer) = &source.0
+        {
+            handles[count] = peer.reader.raw();
+            count += 1;
+        }
+    }
+    if count == 0 {
+        yield_now();
+        return Ok(());
+    }
+    // A stale lease is handled by the next service turn, never silently renewed.
+    match wait_readable(&handles[..count], ticks) {
+        Ok(_) | Err(Error::Timeout) | Err(Error::BadHandle) => Ok(()),
+        Err(_) => Err("input/frame readiness"),
+    }
+}
+
+fn trace_line(
+    console: Console,
+    budget: &mut TraceBudget,
+    args: core::fmt::Arguments<'_>,
+) -> Result<(), &'static str> {
+    match budget.take() {
+        Trace::Emit => line(console, args),
+        Trace::Limit => line(console, format_args!("MWM INPUT TRACE LIMIT role=init\n")),
+        Trace::Quiet => Ok(()),
+    }
+}
+fn trace_focus(
+    console: Console,
+    input: &FocusRouter,
+    budget: &mut TraceBudget,
+    last: &mut Option<InputFocus>,
+) -> Result<(), &'static str> {
+    let focus = input.focus();
+    if focus != *last {
+        if let Some(f) = focus {
+            trace_line(
+                console,
+                budget,
+                format_args!("MWM INPUT FOCUS session={} epoch={}\n", f.session, f.epoch),
+            )?;
+        }
+        *last = focus;
+    }
+    Ok(())
 }

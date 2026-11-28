@@ -6,8 +6,9 @@
 //! Without arguments it reads interactive commands with continuation prompts.
 //! Children are filesystem executables started by `std::process::Command`
 //! with the shell's working directory; a stream that is not piped or
-//! redirected is the shell's own. Children get no spawn right: a command
-//! cannot start programs.
+//! redirected is the shell's own. Accounted children retain the existing
+//! spawn ceiling for nested make/compiler commands; legacy children have no
+//! spawn right by default.
 
 #[path = "../../sh/src/lib.rs"]
 mod shell;
@@ -26,16 +27,19 @@ use std::io;
 
 /// A qualification-only build (scripts/run-contain-matrix.sh, its negative
 /// control) sets this at compile time to leave the spawn right with the
-/// commands it starts. The installed shell never does.
+/// commands it starts in the legacy path. Accounted shells retain their
+/// inherited ceiling independently of this qualification control.
 const KEEP_SPAWN_RIGHT: bool = option_env!("ABSD_SH_QUALIFICATION_KEEP_SPAWN_RIGHT").is_some();
 
 fn main() {
     absd_runtime::link_anchor();
-    // Commands the shell starts get no spawn right, so they cannot start
-    // programs of their own (the kernel refuses, and nothing restores the
-    // right): the shell's children are every process of its session, and
-    // it holds a kill right on each of them.
-    absd_runtime::process::deny_spawn_to_children(!KEEP_SPAWN_RIGHT);
+    if let Err(code)=absd_runtime::process::select_descendant_spawn_policy(KEEP_SPAWN_RIGHT){
+        eprintln!("absd-sh: descendant spawn policy refused code={code}");std::process::exit(125);
+    }
+    // A developer shell (#231): commands it starts keep their registers if
+    // they fault, for `lastcrash` to show on request. Nothing prints them
+    // otherwise, and a kernel without crash records is never sent the flag.
+    absd_runtime::process::crash_record_children(true);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = match shell::parse_args(&args) {
         Ok(mode) => mode,
@@ -51,7 +55,7 @@ fn main() {
         .unwrap_or_else(|| "/".to_string());
     let mut shell = Shell::new(sh_host::Absd::new(), cwd);
     shell.set_environment(std::env::vars());
-    let status = if mode == shell::Mode::Interactive {
+    let status = if mode.is_interactive() {
         shell::session(
             &mut shell,
             mode,

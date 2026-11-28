@@ -71,7 +71,17 @@ reaches a process (QEMU hands the driver 1515..1518-byte frames, which it
 accepts without long-packet mode: `NIC RX REFUSED length=1518`). A receive
 or transmit head register outside its ring disables the NIC: receive and
 transmit are turned off, `NIC DISABLED reason=...` is printed once, and
-every later send and receive returns `ERROR_IO`.
+every later send and receive returns `ERROR_IO`. The heads are read on
+every `nic_send` and `nic_receive` call and before any receive descriptor
+is consumed. The scheduler pass that watches an empty ring for a blocked
+receiver looks at the next descriptor on every pass but, while the ring
+is empty, reads the heads on the first pass of each tick (with the
+`poll_gate` fallbacks while the tick does not advance). A head that goes
+bad while nothing arrives is found within a tick only while a blocked
+receiver is being scanned and the tick advances; with no blocked receiver
+the scheduler does not enter the driver, and it is found by the next
+caller. `scripts/test-e1000-handoff.py` counts these reads against the
+driver.
 
 A send's bound that expires with the link up (`STATUS.LU` set) is a
 device outcome and disables the NIC the same way (`NIC DISABLED
@@ -176,7 +186,7 @@ counted and cannot be created by a process.
 | 33 | `nic_send` | `RDI=nic handle`, `RSI=frame`, `RDX=length` | Write right. One frame of 14..=1514 bytes (destination MAC first, no FCS), zero-padded to 60 on the wire. Returns 0 once the device reports it done. `-22` for a length out of range (counted in `tx_refused`; nothing reaches the device), `-14` for a bad address, `-5` once disabled; `-100` when the link has no carrier and the frame was not reported done (the NIC stays enabled; while a descriptor is held, later sends are refused with `-100` at once until it completes or carrier returns). Order: `-5`, `-22`, `-100`, `-14`. |
 | 34 | `nic_receive` | `RDI=nic handle`, `RSI=1514-byte buffer`, `RDX=timeout ticks` | Read right. The next accepted frame; returns its length. The whole 1514-byte buffer must be writable user memory, checked before a frame is taken, so a frame is never consumed and lost. Timeout 0 polls (`-11` when none is waiting); a positive timeout blocks (`WaitKind::Nic`) at most that many ticks (`-110`). There is no unbounded receive. `-5` once disabled. |
 
-Frames larger than `read`/`write`'s 256-byte transfer are why these are
+Frames larger than `read`/`write`'s 1,024-byte transfer are why these are
 frame calls rather than a pipe.
 
 ## How a process gets the NIC
@@ -315,7 +325,7 @@ laptop's I219 (e1000e) or I225 (igc) is a different driver.
 
 This source change is based on kernel candidate 5
 `2bfe825a980379583467e80572561f23834435c8`, for the static IPv6 UDP/DNS
-consumer in coordination issue 41.
+consumer in coordination issue 41 (absd-coord #41).
 Its result identity is the commit containing this section and the changed
 `src/e1000.rs` / `src/e1000_ring.rs` blobs. The three receive-destination unit
 tests cover station/broadcast preservation, arbitrary solicited-node suffixes

@@ -120,7 +120,9 @@ fn main() {
         "fsd-boundary" | "fsd-eof" | "fsd-error" | "fsd-close" => {
             unsafe { FSD_LOG_READERS = [1, 2]; }
             let tail = b"RECOVERY WRITABLE RESUMED id=partial";
+            let before_tail = serial();
             queue(1, tail); assert!(!drain_fsd_logs(Console));
+            assert_eq!(serial(), before_tail, "partial source must remain held");
             assert!(!console_lines::source_boundary(console_lines::FSD_STDOUT));
             if mode == "fsd-eof" { EOF_PIPE.with(|v| v.set(1)); }
             if mode == "fsd-error" { ERROR_PIPE.with(|v| v.set(1)); }
@@ -129,13 +131,43 @@ fn main() {
             external_worker_chunk(Console, None, &mut output, 0, b"worker\n").unwrap();
             assert!(!console_lines::source_boundary(console_lines::FSD_STDOUT), "presentation supplied a source newline");
             assert!(!drain_fsd_logs(Console));
-            assert!(serial().windows(b"id=partial [console partial]\n".len()).any(|w| w == b"id=partial [console partial]\n"));
             assert!(RETAINED.with(|v| v.borrow().as_slice() == tail));
             if mode == "fsd-boundary" {
+                assert!(!serial().windows(tail.len()).any(|w| w == tail), "frame displayed a held source tail");
+                assert!(!serial().windows(b"[console partial]".len()).any(|w| w == b"[console partial]"));
                 queue(1, b" suffix\n"); assert!(!drain_fsd_logs(Console));
+                assert!(serial().windows(b"id=partial suffix\n".len()).any(|w| w == b"id=partial suffix\n"));
+                assert!(console_lines::source_boundary(console_lines::FSD_STDOUT));
                 assert!(drain_fsd_logs(Console));
+            } else {
+                assert!(serial().windows(b"id=partial [console partial]\n".len()).any(|w| w == b"id=partial [console partial]\n"));
             }
             expected.extend_from_slice(b"worker\n");
+        }
+        "init-failure-boundary" => {
+            for (stream, text) in [(console_lines::LOGD, b"log-tail".as_slice()),
+                (console_lines::FSD_STDOUT, b"out-tail".as_slice()),
+                (console_lines::FSD_STDERR, b"err-tail".as_slice())] {
+                console_lines::forward(Console, stream, text).unwrap();
+            }
+            assert_eq!(actual_terminal_init_failure(Console, "fixture"), 99);
+            let shown = String::from_utf8(serial()).unwrap();
+            let failed = shown.find("init: FAILED at fixture\n").unwrap();
+            for text in ["log-tail [console partial]\n", "out-tail [console partial]\n", "err-tail [console partial]\n"] {
+                assert!(shown.find(text).expect("failure exit lost its pending source tail") < failed);
+            }
+            complete = false;
+        }
+        "init-failure-poisoned" => {
+            FAIL_SERIAL.with(|v| v.set(true));
+            assert!(console_lines::forward(Console, console_lines::LOGD, &[b'x'; 225]).is_err());
+            FAIL_SERIAL.with(|v| v.set(false));
+            assert_eq!(actual_terminal_init_failure(Console, "fixture"), 99);
+            assert!(String::from_utf8(serial()).unwrap().contains("init: FAILED at fixture\n"));
+            let before = serial();
+            assert!(console_lines::forward(Console, console_lines::LOGD, b"still retired\n").is_err());
+            assert_eq!(serial(), before, "failure diagnostics revived captured publication");
+            complete = false;
         }
         "maintenance-boundary" => {
             let mut terminal = local_console::Terminal::new().unwrap();
@@ -151,7 +183,7 @@ fn main() {
         "maintenance-poisoned" => {
             let mut terminal = local_console::Terminal::new().unwrap();
             FAIL_SERIAL.with(|v| v.set(true));
-            assert!(console_lines::forward(Console, console_lines::LOGD, &[b'x'; 224]).is_err());
+            assert!(console_lines::forward(Console, console_lines::LOGD, &[b'x'; 225]).is_err());
             FAIL_SERIAL.with(|v| v.set(false));
             SNAPSHOT_ENABLED.with(|v| v.set(true));
             INPUT.with(|q| q.borrow_mut().extend(b"\x1dk"));

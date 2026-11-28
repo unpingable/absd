@@ -9,6 +9,21 @@ leftmost, 13 rows per glyph aligned to the font's ascent.
     python3 scripts/font-8x13.py [PCF_GZ] > fbcon/src/font8x13.rs
 """
 
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
+
 import gzip
 import struct
 import sys
@@ -18,7 +33,7 @@ WIDTH, HEIGHT = 8, 13
 
 
 def tables(data):
-    assert data[:4] == b"\x01fcp", "not a PCF file"
+    _require((data[:4] == b"\x01fcp"), ("not a PCF file"))
     (count,) = struct.unpack_from("<I", data, 4)
     found = {}
     for index in range(count):
@@ -54,7 +69,7 @@ def bitmaps(data, offset):
     pad = 1 << (fmt & 3)
     start = offset + 8 + 4 * count + 16
     blob = data[start:start + sizes[fmt & 3]]
-    assert fmt & 8, "expected most-significant-bit-first bitmaps"
+    _require((fmt & 8), ("expected most-significant-bit-first bitmaps"))
     return offsets, blob, pad
 
 
@@ -88,13 +103,13 @@ def glyphs(path="/usr/share/fonts/X11/misc/8x13-ISO8859-1.pcf.gz"):
     offsets, blob, pad = bitmaps(data, found[PCF_BITMAPS][1])
     lookup = encodings(data, found[PCF_BDF_ENCODINGS][1])
     ascent, descent = accelerators(data, found[PCF_ACCELERATORS][1])
-    assert ascent + descent == HEIGHT, (ascent, descent)
+    _require((ascent + descent == HEIGHT), ((ascent, descent)))
     out = {}
     for code in range(0x20, 0x7F):
         index = lookup(code)
-        assert index is not None, f"missing glyph {code:#x}"
+        _require((index is not None), (f"missing glyph {code:#x}"))
         lb, rb, width, g_ascent, g_descent = glyph_metrics[index]
-        assert width == WIDTH and lb >= 0 and rb <= WIDTH, (code, glyph_metrics[index])
+        _require((width == WIDTH and lb >= 0 and rb <= WIDTH), ((code, glyph_metrics[index])))
         stride = ((rb - lb + 7) // 8 + pad - 1) // pad * pad
         rows = [0] * HEIGHT
         for row in range(g_ascent + g_descent):

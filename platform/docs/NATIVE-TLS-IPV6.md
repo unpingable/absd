@@ -53,8 +53,9 @@ actual authentication, HTTP, refusal and wire outcomes.
 The host library suite now includes a `run_ipv6` handshake-failure case that
 feeds an invalid TLS record through the actual framed client, observes the
 fatal alert, checks the pre-auth byte/attempt budgets and fencing, and requires
-zero HTTP. `scripts/check-native-tls-ipv6-host.py` also type-checks all four TLS
-binaries with dummy DER and ELF include buffers. It uses the existing staged
+zero HTTP. `scripts/check-native-tls-ipv6-host.py` also type-checks all five TLS
+binaries (including `https_document`, which needs neither) with dummy DER and ELF
+include buffers. It uses the existing staged
 ABSD target because Linux-target compilation omits their native APIs. It does
 not link or boot a guest, and its dummy inputs make no PKI or executable claim.
 

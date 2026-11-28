@@ -75,4 +75,5 @@ with tempfile.TemporaryDirectory(prefix='absd-local-startup-') as temporary:
         (out / 'worker.input').write_bytes(b'no readiness marker\n' if mode == 'no-marker' else network)
         subprocess.run([str(out / 'fixture'), str(out), mode, '256', '256'], check=True)
         assert b'LOCAL LOGIN FIXTURE' not in (out / 'serial').read_bytes()
-    print(f'actual producer/relay and unchanged recovery/readiness readers: {len(cases)} positive + 3 refusal cases PASS')
+    subprocess.run([str(out / 'fixture'), str(out), 'prefix-expiry', '256', '256'], check=True)
+    print(f'actual producer/relay and unchanged recovery/readiness readers: {len(cases)} positive + 3 refusal cases + prefix recovery PASS')

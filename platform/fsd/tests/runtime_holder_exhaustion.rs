@@ -1,6 +1,6 @@
 //! Exercises the production runtime FSD bookkeeping with bounded syscall
 //! substitution. No guest/device effect is simulated: reaching SYS_WRITE is
-//! the parent-admission observation, and that write returns IO immediately.
+//! the parent-admission observation, and its complete framed reply returns IO.
 
 extern crate alloc;
 
@@ -13,8 +13,12 @@ mod wire_kind;
 #[allow(dead_code)]
 #[path = "../../runtime/src/fsd.rs"]
 mod runtime_fsd;
+#[allow(dead_code)]
+#[path = "../../runtime/src/fsd_escrow.rs"]
+mod fsd_escrow;
 
-use std::sync::Mutex;
+
+use std::sync::{Mutex, atomic::Ordering};
 
 use absd_fsd::proto::status;
 
@@ -23,6 +27,7 @@ const OWN_REPLY: u64 = 18;
 const SPARE_REQUEST: u64 = 19;
 const SPARE_REPLY: u64 = 20;
 const CHILD: u64 = 41;
+const SPARE_CHILD: u64 = 43;
 const WAIT_COPY: u64 = 42;
 const RIGHT_WAIT: u64 = 1 << 1;
 const TOO_MANY_HANDLES: i64 = -24;
@@ -31,6 +36,7 @@ struct Substitution {
     duplicate_result: i64,
     child_live: bool,
     info_result: i64,
+    pipe_info_result: i64,
     duplicates: usize,
     live_info: usize,
     closes: usize,
@@ -41,6 +47,7 @@ static SUBSTITUTION: Mutex<Substitution> = Mutex::new(Substitution {
     duplicate_result: WAIT_COPY as i64,
     child_live: true,
     info_result: 0,
+    pipe_info_result: 0,
     duplicates: 0,
     live_info: 0,
     closes: 0,
@@ -52,7 +59,8 @@ unsafe fn syscall3(number: u64, a0: u64, a1: u64, _a2: u64) -> i64 {
     match number {
         4 => 7, // Parent PID used solely for framing.
         13 => {
-            assert_eq!((a0, a1), (CHILD, RIGHT_WAIT));
+            assert!([CHILD, SPARE_CHILD].contains(&a0));
+            assert_eq!(a1, RIGHT_WAIT);
             sample.duplicates += 1;
             sample.duplicate_result
         }
@@ -75,12 +83,24 @@ unsafe fn syscall3(number: u64, a0: u64, a1: u64, _a2: u64) -> i64 {
             assert_eq!(a0, SPARE_REPLY);
             let info = unsafe { &mut *(a1 as *mut [u64; 4]) };
             *info = [0, 4096, 2, 2];
-            0
+            sample.pipe_info_result
         }
         1 => {
             assert_eq!(a0, OWN_REQUEST);
             sample.writes += 1;
             status::IO
+        }
+        21 => {
+            drop(sample);
+            let [address, length, budget] = unsafe { core::ptr::read(a1 as *const [u64; 3]) };
+            let result = if _a2 == 1 {
+                let bytes = unsafe { core::slice::from_raw_parts(address as *const u8, length as usize) };
+                write_within(a0, bytes, budget)
+            } else {
+                let bytes = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, length as usize) };
+                read_within(a0, bytes, budget)
+            };
+            match result { Ok(count) => count as i64, Err(error) => error }
         }
         other => panic!("unexpected syscall in bounded holder witness: {other}"),
     }
@@ -88,20 +108,24 @@ unsafe fn syscall3(number: u64, a0: u64, a1: u64, _a2: u64) -> i64 {
 
 // The real CRT negotiates before ordinary clients enter main. Exercise
 // that real VERSION path once, without affecting the holder fault counters.
+static LAST_VERSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static VERSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn ticks() -> u64 { 0 }
 fn write_within(handle: u64, bytes: &[u8], budget: u64) -> Result<usize, i64> {
     assert_eq!(handle, OWN_REQUEST);
     assert!(budget > 0 && budget <= 60000);
-    assert_eq!(bytes[absd_fsd::proto::HEADER], absd_fsd::proto::op::VERSION);
+    let version = bytes[absd_fsd::proto::HEADER] == absd_fsd::proto::op::VERSION;
+    LAST_VERSION.store(version, Ordering::Relaxed);
+    if !version { SUBSTITUTION.lock().unwrap().writes += 1; }
     VERSION_SEQ.store(u64::from_le_bytes(bytes[8..16].try_into().unwrap()), std::sync::atomic::Ordering::Relaxed);
     Ok(bytes.len())
 }
 fn read_within(handle: u64, bytes: &mut [u8], budget: u64) -> Result<usize, i64> {
     assert_eq!(handle, OWN_REPLY);
     assert!(budget > 0 && budget <= 10);
-    let mut reply=absd_fsd::proto::Frame::reply(0);
-    reply.0.extend(absd_fsd::version::encode(&absd_fsd::version::compiled()));
+    let version = LAST_VERSION.load(Ordering::Relaxed);
+    let mut reply=absd_fsd::proto::Frame::reply(if version { 0 } else { status::IO });
+    if version { reply.0.extend(absd_fsd::version::encode(&absd_fsd::version::compiled())); }
     let reply=reply.finish_seq(VERSION_SEQ.load(std::sync::atomic::Ordering::Relaxed));
     bytes[..reply.len()].copy_from_slice(&reply);
     Ok(reply.len())
@@ -124,12 +148,21 @@ fn parent_request_stays_refused_after_lent_holder_duplicate_exhaustion() {
 
     // Bookkeeping for an already-derived spare: live tracking prevents
     // reuse, while terminal tracking closes its handle and permits the
-    // parent to attempt DERIVE again. The transport deliberately returns
+    // parent to attempt DERIVE again. The complete server reply deliberately returns
     // IO; this witness does not pretend to bind an actual file server.
     let spare = runtime_fsd::Plan::Spare(0);
     runtime_fsd::child_started(&spare, CHILD);
     assert!(matches!(runtime_fsd::plan_child(), Err(status::AGAIN)));
     assert_eq!(SUBSTITUTION.lock().unwrap().writes, 0);
+    // An INFO error is unknown, even if the record bytes look terminal.
+    // The channel must remain occupied until a positive terminal/reap proof.
+    {
+        let mut sample = SUBSTITUTION.lock().unwrap();
+        sample.info_result = -9;
+    }
+    assert!(matches!(runtime_fsd::plan_child(), Err(status::AGAIN)));
+    assert_eq!(SUBSTITUTION.lock().unwrap().writes, 0);
+    SUBSTITUTION.lock().unwrap().info_result = 0;
     SUBSTITUTION.lock().unwrap().child_live = false;
     assert!(matches!(runtime_fsd::plan_child(), Err(status::IO)));
     {
@@ -150,7 +183,7 @@ fn parent_request_stays_refused_after_lent_holder_duplicate_exhaustion() {
         sample.closes = 0;
         sample.writes = 0;
     }
-    runtime_fsd::child_started(&spare, CHILD);
+    runtime_fsd::child_started(&spare, SPARE_CHILD);
     assert!(matches!(runtime_fsd::plan_child(), Err(status::AGAIN)));
     {
         let mut sample = SUBSTITUTION.lock().unwrap();
@@ -170,7 +203,7 @@ fn parent_request_stays_refused_after_lent_holder_duplicate_exhaustion() {
         assert_eq!(sample.writes, 0);
     }
     // Only the spare is quarantined: ordinary own-channel filesystem
-    // work still reaches transport. IO is the intentional stub result,
+    // work still reaches transport. IO is the intentional framed server result,
     // not a real file effect or successful server operation.
     assert_eq!(runtime_fsd::open(b"/home/operator/notes", 1), status::IO);
     assert_eq!(SUBSTITUTION.lock().unwrap().writes, 1);
@@ -260,4 +293,24 @@ fn parent_request_stays_refused_after_lent_holder_duplicate_exhaustion() {
     assert_eq!(sample.live_info, 0);
     assert_eq!(sample.closes, 0);
     assert_eq!(sample.writes, 0);
+    drop(sample);
+    // Only the exact successful wait may retire an untracked borrower.
+    // A different child's reap cannot clear either held channel.
+    runtime_fsd::child_reaped(CHILD + 100);
+    assert_eq!(runtime_fsd::open(b"/home/operator/notes", 1), status::AGAIN);
+    runtime_fsd::child_reaped(CHILD);
+    assert_eq!(runtime_fsd::open(b"/home/operator/notes", 1), status::IO);
+    assert_eq!(SUBSTITUTION.lock().unwrap().writes, 1);
+    // The distinct untracked spare remains unavailable.
+    runtime_fsd::set_default_child(runtime_fsd::ChildFs::SpareOnly);
+    assert!(matches!(runtime_fsd::plan_child(), Err(status::AGAIN)));
+    runtime_fsd::child_reaped(SPARE_CHILD);
+    {
+        let mut sample = SUBSTITUTION.lock().unwrap();
+        sample.writes = 0;
+        sample.pipe_info_result = status::IO;
+    }
+    // Unknown reply-drain state must stop before DERIVE is issued.
+    assert!(matches!(runtime_fsd::plan_child(), Err(status::IO)));
+    assert_eq!(SUBSTITUTION.lock().unwrap().writes, 0);
 }

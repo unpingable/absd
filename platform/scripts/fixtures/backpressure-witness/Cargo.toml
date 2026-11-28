@@ -1,0 +1,13 @@
+[package]
+name = "absd-backpressure-witness"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[target.'cfg(target_os = "absd")'.dependencies]
+absd-runtime = { path = "../../../runtime" }
+
+[profile.release]
+panic = "abort"

@@ -9,7 +9,7 @@ guest reset and a further served boot, and the last boot halts on
 `shutdown`. With `--expect stop` the last fault must instead end the
 machine with the budget's named stop (code 20, QEMU status 83) and no
 further boot. Under the owner's storage fence and decision (2026-10-19,
-coordination record #63) the budget is retained but inert: only the first fault and
+absd-coord #63) the budget is retained but inert: only the first fault and
 its reset run as before, the next boot must be the strict pre-ready
 refusal, and the countdown prints `WRITABLE RECOVERY UNSUPPORTED (owner
 2026-10-19; #63)`, never a pass. `--then-clear` after a clean halt boots
@@ -49,6 +49,21 @@ by stopping QEMU (the guest is hung) and prints
 `SERVED LIVENESS SILENT OUTAGE CONFIRMED`.
 """
 
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("survival-recovery: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
+
 import argparse
 import importlib.util
 import os
@@ -57,16 +72,19 @@ import re
 import subprocess
 import sys
 import time
+import types
 
 
 here = pathlib.Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("served_matrix", here / "served-matrix.py")
 served = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(served)
+import fsd_capacity
 from e1000_rx import wait_rx_setup
 import storage_fence_guest as fence_guest
+import console_join
 
-# The countdown's disclosure line (coordination record #63): automatic writable
+# The countdown's disclosure line (absd-coord #63): automatic writable
 # recovery stays unsupported; the operator act (release.py recover) is the
 # only writable recovery, and it is never exercised here.
 UNSUPPORTED = "AUTOMATIC WRITABLE RECOVERY UNSUPPORTED (owner 2026-10-19; #63: operator act only)"
@@ -77,7 +95,7 @@ UNREAPED_STOP_STATUS = "71"
 # ledger (set from --no-recovery-lines for the baseline negative control).
 NAMED = True
 LIVENESS_BOUND = 60000
-# Owner decision 2026-10-19 (coordination record #63): the three-reset recovery
+# Owner decision 2026-10-19 (absd-coord #63): the three-reset recovery
 # budget is retained and disclosed but inert. A served recovery reset is an
 # unclean end, so the strict storage fence refuses the next generation
 # before readiness; writable recovery after an unclean stop is unsupported
@@ -229,9 +247,12 @@ def ssh(client, key, command, timeout=90):
 
 def boot_parts(target):
     raw = target.log.read_bytes()
-    serial = raw.decode(errors="replace").split("ABSD KERNEL BOOT\n")[1:]
+    # File-server records are read rejoined where init's console arbiter
+    # split them around a worker frame (console_join).
+    serial = [console_join.rejoin(boot)
+              for boot in raw.decode(errors="replace").split("ABSD KERNEL BOOT\n")[1:]]
     captured = served.captured_all(raw)
-    assert len(serial) == len(captured), (len(serial), len(captured))
+    _oracle_require((len(serial) == len(captured)), lambda: ((len(serial), len(captured))))
     return list(zip(serial, captured))
 
 
@@ -247,18 +268,21 @@ def ready(target, index, runner_pid, timeout=300):
             raise RuntimeError("an unexpected additional guest reset occurred")
         if len(parts) > index:
             serial, worker = parts[index]
-            fsd_id = re.search(r"(?m)^FSD CAPACITY boot=([0-9a-f]{32}) ", serial)
+            try:
+                fsd_id = fsd_capacity.boot_identity(serial)
+            except ValueError:
+                fsd_id = None
             ssh_id = re.search(r"(?m)^SERVED CAPACITY boot=([0-9a-f]{32}) ", worker)
             if ("FSD READY " in serial and
                     re.search(r"(?m)^SSH LISTENING port=\d+ authorized_keys=\d+ preauth_per_source=2$", worker)
                     and fsd_id and ssh_id):
-                if fsd_id.group(1) != ssh_id.group(1):
+                if fsd_id != ssh_id.group(1):
                     raise RuntimeError("FSD/SSH boot identities differ")
                 wait_rx_setup(target.serial, lambda: target.proc.poll() is None, deadline)
                 current = boot_parts(target)
                 if len(current) != index + 1:
                     raise RuntimeError("guest changed generation during receive setup")
-                return fsd_id.group(1), serial, worker
+                return fsd_id, serial, worker
         time.sleep(0.2)
     raise RuntimeError(f"served boot {index + 1} did not reach a complete ready record")
 
@@ -355,29 +379,57 @@ def active_session(client, key, target, index, runner_pid):
     env = os.environ.copy()
     env.pop("SSH_AUTH_SOCK", None)
     env.pop("SSH_AGENT_PID", None)
-    before = len(re.findall(r"SSH SESSION CHILD pid=(\d+)", current_boot(target, index, runner_pid)[1]))
+    # This disposable fixture has one active sleep request. Other completed
+    # SSH requests can still have delayed projected child records: counting
+    # any new child can mistake the preceding ledger cat for this request.
+    def sleep_children(worker):
+        return set(map(int, re.findall(
+            r"(?m)^SSH SESSION CHILD pid=(\d+) spawn_right=false argv0=/bin/sshtest "
+            r"fs_slot=\d+ spares=\[[0-9, ]*\] control=false$", worker)))
+
+    before = sleep_children(current_boot(target, index, runner_pid)[1])
     active = subprocess.Popen(active_argv + ["/bin/sshtest sleep 600000"],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     deadline = time.monotonic() + 60
-    session_pid = None
-    while time.monotonic() < deadline:
-        children = re.findall(r"SSH SESSION CHILD pid=(\d+)", current_boot(target, index, runner_pid)[1])
-        if len(children) > before:
-            session_pid = int(children[-1])
-            break
-        time.sleep(0.2)
-    if session_pid is None:
-        active.kill()
+    try:
+        while time.monotonic() < deadline:
+            if active.poll() is not None:
+                raise RuntimeError("active session ended before the service fault")
+            children = sleep_children(current_boot(target, index, runner_pid)[1]) - before
+            if len(children) > 1:
+                raise RuntimeError("active session child binding is ambiguous")
+            if children:
+                if active.poll() is not None:
+                    raise RuntimeError("active session ended before the service fault")
+                return active, children.pop()
+            time.sleep(0.2)
         raise RuntimeError("active session child did not start")
-    if active.poll() is not None:
-        raise RuntimeError("active session ended before the service fault")
-    return active, session_pid
+    except BaseException:
+        end_session(active)
+        raise
 
 
 def end_session(active):
     if active.poll() is None:
         active.kill()
     active.communicate(timeout=30)
+
+
+def await_recovery_projection(target, client, key, index, runner_pid, boot, streak, timeout=120):
+    from sshd_projection import await_sshd_targets
+    deadline = time.monotonic() + timeout
+    current_boot(target, index, runner_pid)
+    producer = target.proc
+
+    def request(command, **kwargs):
+        reply = ssh(client, key, command, **kwargs)
+        return reply.returncode, reply.stdout, reply.stderr
+
+    matrix = types.SimpleNamespace(t=target, work=target.work, ssh=request)
+    outcome = await_sshd_targets(matrix, boot, [lambda line: line == f"SSH RECOVERY streak={streak}"], deadline)
+    current_boot(target, index, runner_pid)
+    if outcome != "covered" or target.proc is not producer or time.monotonic() >= deadline:
+        raise RuntimeError(f"INDETERMINATE: recovery projection not covered: {outcome}")
 
 
 def serve_and_check(target, client, key, index, runner_pid, marker, args, streak, previous):
@@ -404,6 +456,8 @@ def serve_and_check(target, client, key, index, runner_pid, marker, args, streak
     written = ssh(client, key, f"/bin/fsd-probe write /home/operator/{name} 32")
     if written.returncode != 0 or b"write: 32 bytes" not in written.stdout:
         raise RuntimeError(f"boot {index + 1} sync marker write failed: {written.stderr!r}")
+    if args.recovery_lines:
+        await_recovery_projection(target, client, key, index, runner_pid, boot_id, streak)
     tree = committed_tree(target)
     if tree.get(f"/home/operator/{name}") != marker:
         raise RuntimeError(f"boot {index + 1} completed-sync marker not visible in committed image")
@@ -613,7 +667,7 @@ def one_case(args, component, key, outcome):
 
 def fault_loop(args, component, target, key, work, marker, outcome):
     """The first served fault under the owner's storage fence (decision
-    2026-10-19, coordination record #63). The first boot serves, the fault is sent
+    2026-10-19, absd-coord #63). The first boot serves, the fault is sent
     with a session running, and init names it and spends one recovery reset
     exactly as before (recover_record: BEGIN, census, RESET, MACHINE RECOVER
     RESET, no escalation, the session's residue or reap). The reset is not

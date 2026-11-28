@@ -1,0 +1,5 @@
+status 0
+--- stdout
+leak
+2
+--- stderr

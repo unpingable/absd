@@ -13,7 +13,10 @@
 //! Everything the device writes is checked (`absd_kernel::e1000_ring`): a
 //! receive descriptor that is not one whole, error-free frame of 14..=1514
 //! bytes is counted and recycled, never delivered, and a head register
-//! outside its ring disables the NIC for the rest of the boot.
+//! outside its ring disables the NIC for the rest of the boot. The heads
+//! are read on every send and receive call and before any descriptor is
+//! consumed; the scheduler pass that watches an empty ring for a blocked
+//! receiver reads them once per tick (`e1000_ring::HeadGuard`).
 //! A disabled NIC has receive and transmit turned off and fails every later
 //! call. A transmit bound that expires without carrier is not a device
 //! failure (`e1000_ring::TxSlots`, the service-lifecycle record's §10): the
@@ -26,9 +29,9 @@
 use core::sync::atomic::{Ordering, fence};
 
 use absd_kernel::e1000_ring::{
-    BUFFER_BYTES, RX_DESCRIPTORS, RxRefusal, RxVerdict, TX_COMMAND, TX_DESCRIPTORS, TX_STATUS_DD,
-    TxCounters, TxOutcome, TxPort, TxSlots, accept_rx_destination, classify_rx, head_in_ring, next,
-    send_length,
+    BUFFER_BYTES, HeadFault, HeadGuard, HeadPort, Heads, RX_DESCRIPTORS, RxRefusal, RxVerdict,
+    TX_COMMAND, TX_DESCRIPTORS, TX_STATUS_DD, TxCounters, TxOutcome, TxPort, TxSlots,
+    accept_rx_destination, classify_rx, next, send_length,
 };
 use absd_kernel::nic::{NIC_FLAG_DISABLED, NIC_FLAG_LINK_UP, NicInfo};
 
@@ -100,6 +103,8 @@ pub enum NicError {
     NoMacAddress,
     /// The DMA seam refused bus mastering.
     Dma(crate::dma::Refused),
+    /// Inherited state could not be fenced or stopped; no DMA was armed.
+    Handoff(&'static str),
 }
 
 /// Why a probed NIC was turned off.
@@ -157,7 +162,22 @@ struct Nic {
     /// (TCTL.EN clear) or, for the software kind, done bits are withheld.
     tx_paused: bool,
     disabled: Option<Disabled>,
+    /// When RDH and TDH are read (`e1000_ring::HeadGuard`).
+    heads: HeadGuard,
     info: NicInfo,
+}
+
+/// RDH and TDH as the guard reads them.
+struct HeadRegisters(u64);
+
+impl HeadPort for HeadRegisters {
+    fn rx_head(&mut self) -> u32 {
+        read32(self.0, RDH)
+    }
+
+    fn tx_head(&mut self) -> u32 {
+        read32(self.0, TDH)
+    }
 }
 
 static mut NIC: Option<Nic> = None;
@@ -171,10 +191,14 @@ fn ticks() -> u64 {
     crate::timer_ticks.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Sleeps until the next interrupt; spinning on a device register instead
-/// starves QEMU's main loop (see `block::wait_for_interrupt`).
-fn pause(site: crate::kernel_lock::WaitSite) {
-    crate::kernel_lock::wait_for_irq(site);
+/// The tick-independent clock for `poll_gate`'s stalled-tick fallback.
+fn cycles() -> u64 {
+    crate::kernel_lock::cycles()
+}
+
+/// Poll for tick progress without trusting a future IRQ to wake HLT.
+fn pause(site: crate::kernel_lock::WaitSite) -> bool {
+    crate::kernel_lock::poll_for_tick(site)
 }
 
 fn read32(registers: u64, offset: u64) -> u32 {
@@ -212,9 +236,64 @@ fn wait_until(
         if ticks().wrapping_sub(start) > SETUP_TICKS {
             return Err(NicError::Timeout(what));
         }
-        pause(crate::kernel_lock::WaitSite::NicProbe);
+        if !pause(crate::kernel_lock::WaitSite::NicProbe) {
+            return Err(NicError::Timeout("clock stalled"));
+        }
     }
     Ok(())
+}
+
+/// Stop firmware-owned queues before any bus-master enable. This fences new
+/// requests; it does not establish that earlier bus transactions have drained.
+fn stop_inherited(function: pci::Function, registers: u64) -> Result<(), NicError> {
+    let command = pci::command(function);
+    pci::disable_dma(function);
+    let mut observed = None;
+    let stopped = (|| -> Result<(), &'static str> {
+        if pci::bus_master(function) {
+            return Err("bus-master");
+        }
+        pci::enable_memory(function);
+        observed = Some((read32(registers, RCTL), read32(registers, TCTL)));
+        write32(registers, IMC, u32::MAX);
+        write32(registers, RCTL, 0);
+        write32(registers, TCTL, 0);
+        // Flush the stop writes before reset. CTRL.RST completion alone is
+        // not permission to arm queues: check both enable bits afterward.
+        let _ = read32(registers, STATUS);
+        write32(registers, CTRL, read32(registers, CTRL) | CTRL_RST);
+        wait_until(registers, "reset", |registers| {
+            read32(registers, CTRL) & CTRL_RST == 0
+        })
+        .map_err(|_| "reset-timeout")?;
+        if read32(registers, RCTL) & (1 << 1) != 0 || read32(registers, TCTL) & TCTL_EN != 0 {
+            return Err("rings-active");
+        }
+        write32(registers, IMC, u32::MAX);
+        let _ = read32(registers, ICR);
+        Ok(())
+    })();
+    // serial::write retains this complete line in the kernel log ring too.
+    serial::write("E1000 HANDOFF command=");
+    serial::hex_digits(u64::from(command), 4);
+    if let Some((rctl, tctl)) = observed {
+        serial::write(" rctl=");
+        serial::hex_digits(u64::from(rctl), 8);
+        serial::write(" tctl=");
+        serial::hex_digits(u64::from(tctl), 8);
+    } else {
+        serial::write(" controls=unread");
+    }
+    serial::write(" decision=reset outcome=");
+    match stopped {
+        Ok(()) => serial::write("stopped\n"),
+        Err(reason) => {
+            serial::write("refused reason=");
+            serial::write(reason);
+            serial::write("\n");
+        }
+    }
+    stopped.map_err(NicError::Handoff)
 }
 
 /// Finds, claims, resets, and starts the first 82540EM.
@@ -235,19 +314,7 @@ pub fn probe() -> Result<Identity, NicError> {
     let bar = pci::memory_bar(function, 0).map_err(NicError::Bar)?;
     let registers = mmio::map(bar, REGISTER_BYTES, mmio::Cache::Uncached)
         .map_err(|error| NicError::Map { error, bar })?;
-    crate::dma::arm(function, &dma_policy::E1000).map_err(NicError::Dma)?;
-
-    // Reset: firmware (or an earlier boot stage) may have left rings of its
-    // own. Everything below is rebuilt from scratch.
-    write32(registers, IMC, u32::MAX);
-    write32(registers, RCTL, 0);
-    write32(registers, TCTL, 0);
-    write32(registers, CTRL, read32(registers, CTRL) | CTRL_RST);
-    wait_until(registers, "reset", |registers| {
-        read32(registers, CTRL) & CTRL_RST == 0
-    })?;
-    write32(registers, IMC, u32::MAX);
-    let _ = read32(registers, ICR);
+    stop_inherited(function, registers)?;
 
     let low = read32(registers, RAL0);
     let high = read32(registers, RAH0);
@@ -293,6 +360,10 @@ pub fn probe() -> Result<Identity, NicError> {
     write32(registers, TDH, 0);
     write32(registers, TDT, 0);
     write32(registers, TIPG, TIPG_VALUE);
+    // Every inherited base, length, head and tail has now been replaced,
+    // and the buffers/descriptors are initialized. Flush before enabling DMA.
+    let _ = read32(registers, STATUS);
+    crate::dma::arm(function, &dma_policy::E1000).map_err(NicError::Dma)?;
     write32(registers, TCTL, TCTL_VALUE);
     write32(registers, RCTL, RCTL_VALUE);
     write32(
@@ -320,6 +391,7 @@ pub fn probe() -> Result<Identity, NicError> {
             tx: TxSlots::new(),
             tx_paused: false,
             disabled: None,
+            heads: HeadGuard::new(),
             info: NicInfo {
                 mac,
                 ..NicInfo::default()
@@ -375,21 +447,46 @@ impl Nic {
         self.disabled = Some(reason);
     }
 
+    /// A head outside its ring disables the NIC, whichever read found it.
+    fn settle<T>(&mut self, result: Result<T, HeadFault>) -> Result<T, Disabled> {
+        result.map_err(|fault| {
+            let reason = match fault {
+                HeadFault::Rx(head) => Disabled::RxHead(head),
+                HeadFault::Tx(head) => Disabled::TxHead(head),
+            };
+            self.disable(reason);
+            reason
+        })
+    }
+
+    /// Reads both heads now. Every caller-driven path uses this.
     fn check_heads(&mut self) -> Result<(), Disabled> {
         if let Some(reason) = self.disabled {
             return Err(reason);
         }
-        let head = read32(self.registers, RDH);
-        if !head_in_ring(head, RX_DESCRIPTORS) {
-            self.disable(Disabled::RxHead(head));
-            return Err(Disabled::RxHead(head));
+        let result = self
+            .heads
+            .check(&mut HeadRegisters(self.registers), ticks(), cycles());
+        self.settle(result)
+    }
+
+    /// The scheduler pass: reads the heads once per tick, else defers.
+    fn pass_heads(&mut self) -> Result<Heads, Disabled> {
+        if let Some(reason) = self.disabled {
+            return Err(reason);
         }
-        let head = read32(self.registers, TDH);
-        if !head_in_ring(head, TX_DESCRIPTORS) {
-            self.disable(Disabled::TxHead(head));
-            return Err(Disabled::TxHead(head));
-        }
-        Ok(())
+        let result = self
+            .heads
+            .pass(&mut HeadRegisters(self.registers), ticks(), cycles());
+        self.settle(result)
+    }
+
+    /// Before a receive descriptor is consumed by a scan that deferred.
+    fn consume_heads(&mut self, heads: &mut Heads) -> Result<(), Disabled> {
+        let result =
+            self.heads
+                .before_consume(&mut HeadRegisters(self.registers), ticks(), cycles(), heads);
+        self.settle(result)
     }
 
     /// Counts a held transmit descriptor whose done bit has appeared (once,
@@ -425,19 +522,46 @@ impl Nic {
 
 /// Hands the next accepted frame to `deliver`, which copies it out and
 /// returns whether it could. Refused descriptors on the way are counted and
-/// recycled. `Ok(None)` when no whole frame is waiting.
+/// recycled. `Ok(None)` when no whole frame is waiting. For a caller's own
+/// receive: the heads are read first, every time.
 pub fn take_frame(deliver: impl FnOnce(&[u8]) -> bool) -> Result<Option<usize>, Disabled> {
     let Some(nic) = nic() else {
         return Ok(None);
     };
     nic.check_heads()?;
+    scan(nic, Heads::Checked, deliver)
+}
+
+/// `take_frame` for the scheduler pass, on behalf of a blocked receiver.
+/// The descriptor at `rx_next` is looked at on every pass (memory, no
+/// register), so a frame is delivered on the pass that finds it, as before.
+/// The heads are read once per tick while the ring is empty, and always
+/// before a descriptor is consumed (`e1000_ring::HeadGuard`).
+pub fn poll_frame(deliver: impl FnOnce(&[u8]) -> bool) -> Result<Option<usize>, Disabled> {
+    let Some(nic) = nic() else {
+        return Ok(None);
+    };
+    let heads = nic.pass_heads()?;
+    scan(nic, heads, deliver)
+}
+
+fn scan(
+    nic: &mut Nic,
+    mut heads: Heads,
+    deliver: impl FnOnce(&[u8]) -> bool,
+) -> Result<Option<usize>, Disabled> {
     for _ in 0..RX_DESCRIPTORS {
         let index = nic.rx_next;
         let word = unsafe { core::ptr::read_volatile(rx_ring().add(2 * index + 1)) };
         let length = word as u16;
         let status = (word >> 32) as u8;
         let errors = (word >> 40) as u8;
-        match classify_rx(status, errors, length) {
+        let verdict = classify_rx(status, errors, length);
+        if verdict == RxVerdict::Empty {
+            return Ok(None);
+        }
+        nic.consume_heads(&mut heads)?;
+        match verdict {
             RxVerdict::Empty => return Ok(None),
             RxVerdict::Refused(refusal) => {
                 nic.info.rx_refused += 1;
@@ -512,13 +636,20 @@ pub enum TxHold {
 static mut TX_HOLD: Option<TxHold> = None;
 
 /// Arms the fixture; called once from the probe, before init starts.
+#[cfg(feature = "fault-qualification")]
 pub fn arm_tx_hold(mode: TxHold) {
     crate::kernel_lock::assert_bsp_device_access();
     unsafe { *core::ptr::addr_of_mut!(TX_HOLD) = Some(mode) };
 }
 
 fn tx_hold() -> Option<TxHold> {
-    unsafe { *core::ptr::addr_of!(TX_HOLD) }
+    // #188 slice 3: constant None outside the qualification build, so every
+    // fixture branch below compiles out.
+    if cfg!(feature = "fault-qualification") {
+        unsafe { *core::ptr::addr_of!(TX_HOLD) }
+    } else {
+        None
+    }
 }
 
 /// The transmit ring as `TxSlots` reaches it.
@@ -586,7 +717,9 @@ impl TxPort for MmioTx<'_> {
             if ticks().wrapping_sub(start) > TX_TICKS {
                 return false;
             }
-            pause(crate::kernel_lock::WaitSite::NicSend);
+            if !pause(crate::kernel_lock::WaitSite::NicSend) {
+                return false;
+            }
         }
     }
 }
@@ -673,6 +806,7 @@ pub fn info() -> Option<NicInfo> {
 /// value into the device's receive head register, as a faulty device
 /// would report it. The driver must find it on its next poll and disable
 /// the NIC before anything is received. Returns the value written.
+#[cfg(feature = "fault-qualification")]
 pub fn inject_rx_head_fault() -> Option<u32> {
     let nic = nic()?;
     let head = (RX_DESCRIPTORS + 3) as u32;

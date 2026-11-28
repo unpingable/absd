@@ -1,0 +1,29 @@
+# The worker of the dedicated enrollment image (absd-coord #31 slice A,
+# ABSD only): writes /ssh/authorized_keys once and nothing else. Its own
+# package (absd-coord #187): it shares sshd's authorized_keys rules through
+# absd-ssh-keys, not sshd's sources.
+[package]
+name = "absd-enroll"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[[bin]]
+name = "absd-enroll"
+path = "src/main.rs"
+
+[dependencies]
+absd-ssh-keys = { path = "../keys" }
+sha2 = "0.11"
+
+# The tree's crates through ssh/tree/ links, as for sshd (ssh/Cargo.toml).
+[target.'cfg(target_os = "absd")'.dependencies]
+absd-runtime = { path = "../tree/runtime" }
+absd-fs = { path = "../tree/fs" }
+absd-fsd = { path = "../tree/fsd" }
+
+[dev-dependencies]
+base64 = "0.22"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("absd"))'] }

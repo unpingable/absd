@@ -5,6 +5,21 @@ This fixture constructs ARP/ICMP/UDP frames over QEMU's existing dgram wire.
 It is not a Linux-kernel router/PMTU test. Use an admitted private kernel
 checkout; no guest admission is acquired here. --controls executes no ABSD.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-icmp-matrix: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 import hashlib
 import importlib.util
@@ -18,8 +33,6 @@ import subprocess
 import tempfile
 import time
 
-if not __debug__ or os.environ.get('PYTHONOPTIMIZE'):
-    raise SystemExit('native-icmp-matrix: optimized Python is refused; oracle assertions are required')
 
 spec = importlib.util.spec_from_file_location('net_matrix', Path(__file__).with_name('net-matrix.py'))
 n = importlib.util.module_from_spec(spec)
@@ -59,7 +72,7 @@ class Fixture:
         self.lengths = []
 
     def handle(self, frame):
-        assert len(self.records) < 32, 'bounded frame census exceeded'
+        _oracle_require((len(self.records) < 32), lambda: ('bounded frame census exceeded'))
         self.records.append({'direction': 'guest-to-fixture', 'frame_hex': frame.hex()})
         if frame[12:14] == b'\x08\x06':
             if len(frame) >= 42 and frame[20:22] == b'\0\1' and frame[38:42] == n.HOST_IP:
@@ -67,24 +80,24 @@ class Fixture:
                                    n.HOST_MAC, n.HOST_IP, frame[22:28], frame[28:32])
                 return [n.ethernet(frame[6:12], body, 0x0806)]
             return []
-        assert len(frame) >= 42 and frame[12:14] == b'\x08\0', 'unexpected native frame'
+        _oracle_require((len(frame) >= 42 and frame[12:14] == b'\x08\0'), lambda: ('unexpected native frame'))
         ip = frame[14:]
         length = struct.unpack('!H', ip[2:4])[0]
         ip = ip[:length]
-        assert len(ip) == length and ip[0] == 0x45 and ip[9] == 17
-        assert ip[6:8] == b'\x40\0' and n.checksum(ip[:20]) == 0
-        assert ip[12:20] == n.GUEST_IP + n.HOST_IP
+        _oracle_require((len(ip) == length and ip[0] == 0x45 and ip[9] == 17))
+        _oracle_require((ip[6:8] == b'\x40\0' and n.checksum(ip[:20]) == 0))
+        _oracle_require((ip[12:20] == n.GUEST_IP + n.HOST_IP))
         body = ip[20:]
         source, target, udp_length, checksum = struct.unpack('!HHHH', body[:8])
-        assert udp_length == len(body) and checksum != 0
-        assert n.checksum(n.GUEST_IP + n.HOST_IP + struct.pack('!BBH', 0, 17, len(body)) + body) == 0
+        _oracle_require((udp_length == len(body) and checksum != 0))
+        _oracle_require((n.checksum(n.GUEST_IP + n.HOST_IP + struct.pack('!BBH', 0, 17, len(body)) + body) == 0))
         data = body[8:]
         responses = []
         if (source, target) == (7200, 42150):
             expected = b'\x01\x00\x00\x01' + b'\0' * 6 + b'\x04icmp\x07example\0\0\x01\0\x01'
-            assert data[2:] == expected and len(self.dns) < 2
+            _oracle_require((data[2:] == expected and len(self.dns) < 2))
             if self.dns:
-                assert data == self.dns[0], 'DNS retransmit changed query bytes'
+                _oracle_require((data == self.dns[0]), lambda: ('DNS retransmit changed query bytes'))
             self.dns.append(data)
             cases = [('dns-bad-checksum', 1, False, True),
                      ('dns-unrelated', 2, True, False),
@@ -95,7 +108,7 @@ class Fixture:
                 responses.append(answer)
         elif (source, target) == (7201, 42151):
             self.lengths.append(len(data))
-            assert data == pattern(len(data))
+            _oracle_require((data == pattern(len(data))))
             if self.lengths == [1000]:
                 for label, mtu, unrelated, bad in [
                     ('udp-bad-checksum', 900, False, True),
@@ -107,7 +120,7 @@ class Fixture:
                     self.advice.append({'case': label, 'frame_hex': answer.hex(), 'original_hex': frame.hex()})
                     responses.append(answer)
             else:
-                assert self.lengths == [1000, 548], 'refused 549B or unexpected UDP data reached fixture'
+                _oracle_require((self.lengths == [1000, 548]), lambda: ('refused 549B or unexpected UDP data reached fixture'))
                 body = udp(data, target, source, n.HOST_IP, n.GUEST_IP)
                 responses.append(n.ethernet(frame[6:12], n.ipv4(body, protocol=17)))
         else:
@@ -115,9 +128,9 @@ class Fixture:
         return responses
 
     def finish(self):
-        assert 1 <= len(self.dns) <= 2
-        assert self.lengths == [1000, 548]
-        assert len(self.advice) == 4 + 3 * len(self.dns)
+        _oracle_require((1 <= len(self.dns) <= 2))
+        _oracle_require((self.lengths == [1000, 548]))
+        _oracle_require((len(self.advice) == 4 + 3 * len(self.dns)))
         return {'dns_query_submissions': len(self.dns), 'udp_lengths': self.lengths,
                 'forbidden_549_seen': False, 'wrong_peer_seen': False,
                 'minimum_quote_bytes': 28, 'injected_advice': len(self.advice)}
@@ -135,19 +148,19 @@ def controls():
                                  (7201, 42151, pattern(548))]:
         answers = fixture.handle(native(source, target, data))
         for answer in answers:
-            assert n.checksum(answer[14:34]) == 0
+            _oracle_require((n.checksum(answer[14:34]) == 0))
     for event in fixture.advice:
         frame = bytes.fromhex(event['frame_hex'])
         original = bytes.fromhex(event['original_hex'])
-        assert len(frame) == 70 and len(frame[42:]) == 28
-        assert n.checksum(frame[42:62]) == 0
-        assert frame[50] + 1 == original[22], 'quoted TTL was not decremented'
-        assert frame[44:50] == original[16:22] and frame[54:62] == original[26:34]
+        _oracle_require((len(frame) == 70 and len(frame[42:]) == 28))
+        _oracle_require((n.checksum(frame[42:62]) == 0))
+        _oracle_require((frame[50] + 1 == original[22]), lambda: ('quoted TTL was not decremented'))
+        _oracle_require((frame[44:50] == original[16:22] and frame[54:62] == original[26:34]))
         expected = bytearray(original[34:42])
         if 'unrelated' in event['case']:
             expected[0] ^= 1
-        assert frame[62:70] == expected
-        assert (n.checksum(frame[34:]) != 0) == ('bad-checksum' in event['case'])
+        _oracle_require((frame[62:70] == expected))
+        _oracle_require(((n.checksum(frame[34:]) != 0) == ('bad-checksum' in event['case'])))
     negative_controls = []
     for label, source, target, data in [('forbidden-549', 7201, 42151, pattern(549)),
                                        ('wrong-peer', 7201, 42152, pattern(548))]:
@@ -204,20 +217,20 @@ def guest(kernel, elf, work):
                 except socket.timeout:
                     continue
                 for response in fixture.handle(frame):
-                    assert sock.sendto(response, guest_path) == len(response)
+                    _oracle_require((sock.sendto(response, guest_path) == len(response)))
                     submitted_frames += 1
-                    assert len(fixture.records) < 32, 'bounded bidirectional frame census exceeded'
+                    _oracle_require((len(fixture.records) < 32), lambda: ('bounded bidirectional frame census exceeded'))
                     fixture.records.append({'direction': 'fixture-to-guest', 'frame_hex': response.hex()})
             done, counters = n.finish_boot(qemu, log, rb'ICMP SERVICE DONE dns=1 udp=1 sockets=0')
             fields = dict(field.split('=', 1) for field in counters.split() if '=' in field)
-            assert int(fields['rx_frames']) == submitted_frames, (counters, submitted_frames)
-            assert int(fields['rx_refused']) == 0 and int(fields['rx_missed']) == 0, counters
+            _oracle_require((int(fields['rx_frames']) == submitted_frames), lambda: ((counters, submitted_frames)))
+            _oracle_require((int(fields['rx_refused']) == 0 and int(fields['rx_missed']) == 0), lambda: (counters))
             output = n.stdout_of(log).decode('utf-8')
             for expected in ['ICMP CONSUMER index=0 kind=1 status=0', 'ICMP CONSUMER index=1 kind=1 status=0',
                              'ICMP DNS LOOKUP name=icmp.example result=Err(Transport(Icmp(DestinationUnreachable { code: 3 })))',
                              'ICMP UDP REFUSED bytes=549 maximum=548 local_not_queued=1 wrong_peer=Denied',
                              'ICMP UDP COMPLETE mtu=576 maximum=548 refused=549 echoed=548 denied=1']:
-                assert expected in output, (expected, output)
+                _oracle_require((expected in output), lambda: ((expected, output)))
             return {'case': 'native-icmp-frame-fixture', 'oracle': fixture.finish(),
                     'counters': counters, 'fixture_submitted_frames': submitted_frames, 'output': output}
         finally:

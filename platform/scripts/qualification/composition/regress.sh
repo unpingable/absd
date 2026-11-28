@@ -30,16 +30,16 @@ for s in "$@"; do
 case $s in
 matrix) step matrix env ABSD_FENCE_WORK=$R/matrix scripts/run-storage-fence-matrix.sh --key $KEY ;;
 corefsd) step corefsd env ABSD_CORE_FSD_WORK=$R/core-fsd scripts/run-core-fsd-recovery.sh ;;
-updates) step updates python3 -B scripts/storage-fence-updates.py --platform $W --kernel $K --key $KEY --work $R/updates --qemu "qemu-system-x86_64 -cpu max,vendor=GenuineIntel,+rdrand" ;;
-upgrade) [ -n "$LEG" ] || { echo "legacy directory required" >&2; exit 1; }; step upgrade env ABSD_QEMU=qemu-system-x86_64 python3 -B scripts/storage-fence-upgrade.py --platform $W --kernel $K --key $KEY --work $R/upgrade --legacy-fsd $LEG/absd-fsd.elf --legacy-sshd $LEG/sshd.elf ;;
+updates) step updates python3 -B -I scripts/storage-fence-updates.py --platform $W --kernel $K --key $KEY --work $R/updates --qemu "qemu-system-x86_64 -cpu max,vendor=GenuineIntel,+rdrand" ;;
+upgrade) [ -n "$LEG" ] || { echo "legacy directory required" >&2; exit 1; }; step upgrade env ABSD_QEMU=qemu-system-x86_64 python3 -B -I scripts/storage-fence-upgrade.py --platform $W --kernel $K --key $KEY --work $R/upgrade --legacy-fsd $LEG/absd-fsd.elf --legacy-sshd $LEG/sshd.elf ;;
 ghost-ata|ghost-nvme) b=${s#ghost-}
   [ ! -e "$R/f3-$b" ] || { echo "ghost work exists; not run" >&2; exit 1; }
   mkdir "$R/f3-$b" || exit 1
   git archive "${ABSD_COMPOSITION_F3_REF:?F3 source revision required}" qual/blkstall > "$R/f3-$b/source.tar" || exit 1
   tar -xf "$R/f3-$b/source.tar" -C "$R/f3-$b" || exit 1
-  step $s env ABSD_HARNESS_STORAGE_FENCE=none python3 -B scripts/storage-fence-ghost.py --platform $W --kernel $K --f3 $R/f3-$b/qual/blkstall --backend $b --receipt $R/$s --seed 2839 ;;
+  step $s env ABSD_HARNESS_STORAGE_FENCE=none python3 -B -I scripts/storage-fence-ghost.py --platform $W --kernel $K --f3 $R/f3-$b/qual/blkstall --backend $b --receipt $R/$s --seed 2839 ;;
 served) step served scripts/run-served-matrix.sh ;;
-survival) step survival python3 -B scripts/survival-recovery.py --kernel $K --platform $W --sshd-controls $W/.fence-build/sshd-controls.elf --key $KEY --work $R/survival --qemu "qemu-system-x86_64 -cpu max,vendor=GenuineIntel,+rdrand" ;;
+survival) step survival python3 -B -I scripts/survival-recovery.py --kernel $K --platform $W --sshd-controls $W/.fence-build/sshd-controls.elf --key $KEY --work $R/survival --qemu "qemu-system-x86_64 -cpu max,vendor=GenuineIntel,+rdrand" ;;
 link) step link scripts/run-link-matrix.sh --only disabled-nic-budget ;;
 *) echo "unknown suite: $s" >&2; batch_rc=1 ;;
 esac

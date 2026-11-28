@@ -7,9 +7,23 @@ supported kernel: two (pointer, length) pairs, name then image. Fail closed if
 that layout changes. The caller separately binds clean source, builds and launch.
 """
 import hashlib
+import re
 import struct
 
-NAMES = ('init', 'hello-a', 'hello-b', 'exit7', 'fault', 'fpu', 'trap', 'privileged', 'heap', 'unmapped', 'overflow', 'cell', 'shared', 'readonly', 'watcher', 'piper', 'sleeper', 'shell', 'fuzz', 'multi-handle', 'stack-grow', 'stack-jump', 'orphaner', 'supervised-worker', 'recovery-worker', 'service-client', 'client-service-worker', 'alloc-probe', 'isolation', 'input-stream', 'external-workload', 'block-probe', 'external-reader', 'owner-1', 'owner-2', 'owner-3', 'owner-4', 'nic-probe', 'file-server', 'machine-probe', 'hostile-probe', 'rt-probe', 'fpu-mxcsr', 'smp-user', 'logd')
+NAMES = ('init', 'hello-a', 'hello-b', 'exit7', 'fault', 'fpu', 'trap', 'privileged', 'heap', 'unmapped', 'overflow', 'cell', 'shared', 'readonly', 'watcher', 'piper', 'sleeper', 'shell', 'fuzz', 'multi-handle', 'stack-grow', 'stack-jump', 'orphaner', 'supervised-worker', 'recovery-worker', 'service-client', 'client-service-worker', 'alloc-probe', 'isolation', 'input-stream', 'external-workload', 'block-probe', 'external-reader', 'owner-1', 'owner-2', 'owner-3', 'owner-4', 'nic-probe', 'file-server', 'machine-probe', 'hostile-probe', 'rt-probe', 'fpu-mxcsr', 'smp-user', 'logd', 'maintenance-inspector')
+
+RESERVED_NAME = b'reserved'
+# The slots an ordinary production kernel always embeds (kernel #188 slice 4:
+# the production consumers and the four demonstrations). Only the other slots
+# may be reserved, so a reserved empty row can never hide a missing required
+# program, bound by the caller or not.
+REQUIRED_AVAILABLE = ('init', 'hello-b', 'exit7', 'trap', 'sleeper', 'shell', 'external-workload',
+                      'block-probe', 'external-reader', 'owner-1', 'owner-2', 'owner-3', 'owner-4',
+                      'nic-probe', 'file-server', 'machine-probe', 'smp-user', 'logd',
+                      # #63 slice 1, slot 45: init's private inspector of the maintenance
+                      # target. Like logd, a production kernel always embeds an image there:
+                      # the supplied inspector, or the default workload image without one.
+                      'maintenance-inspector')
 
 
 class BindingError(ValueError):
@@ -50,11 +64,49 @@ def mapped_slice(data, loads, address, length):
     return data[off:off + length], off, flags
 
 
+ROW_BYTES = 32
+
+
+def catalog_extent(kernel):
+    """(address, rows) of the kernel's own `PROGRAMS` static, from its ELF symbol table.
+
+    The compiler emits the static's exact size, so the row count is the
+    kernel's declaration of its catalog length, not an inference from the
+    bytes that follow the table. A kernel without the symbol is refused:
+    the table's extent cannot be established.
+    """
+    shoff = struct.unpack_from('<Q', kernel, 40)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from('<HHH', kernel, 58)
+    require(shoff and shentsize == 64 and 0 < shnum <= 4096 and shoff + shentsize * shnum <= len(kernel),
+            'catalog symbol absent: no section headers')
+    sections = [struct.unpack_from('<IIQQQQIIQQ', kernel, shoff + i * shentsize) for i in range(shnum)]
+    symtabs = [sh for sh in sections if sh[1] == 2]
+    require(len(symtabs) == 1, 'catalog symbol absent: one symbol table required')
+    _, _, _, _, sym_off, sym_size, link, _, _, entsize = symtabs[0]
+    require(entsize == 24 and sym_off + sym_size <= len(kernel) and link < shnum, 'symbol table shape')
+    str_off, str_size = sections[link][4], sections[link][5]
+    require(str_off + str_size <= len(kernel), 'string table shape')
+    found = []
+    for at in range(sym_off, sym_off + sym_size, 24):
+        name_off, info, _, _, value, size = struct.unpack_from('<IBBHQQ', kernel, at)
+        if info & 0xf != 1:  # STT_OBJECT
+            continue
+        end = kernel.find(b'\0', str_off + name_off, str_off + str_size)
+        name = kernel[str_off + name_off:end]
+        if name.endswith(b'12user_program8PROGRAMS') or b'12user_program8PROGRAMS17h' in name:
+            found.append((value, size))
+    require(len(found) == 1, 'catalog symbol absent: exactly one user_program::PROGRAMS required')
+    value, size = found[0]
+    require(size % ROW_BYTES == 0 and size > 0, 'catalog symbol size is not whole rows')
+    return value, size // ROW_BYTES
+
+
 def verify_kernel_catalog(kernel, expected):
     """Bind named catalog slots to exact ELF bytes; require the full unique catalog.
 
     expected maps catalog names (init, external-workload, file-server) to bytes.
-    Every catalog row is checked, including rows not selected by this boot.
+    Every catalog row is checked, including rows not selected by this boot; the
+    table's extent is the kernel's own PROGRAMS symbol (`catalog_extent`).
     """
     require(expected and set(expected) <= set(NAMES), 'unknown or empty expected catalog slots')
     loads = load_segments(kernel)
@@ -77,6 +129,12 @@ def verify_kernel_catalog(kernel, expected):
             for index, name in enumerate(NAMES):
                 np, nl, ip, il = struct.unpack_from('<QQQQ', kernel, pos + index * 32)
                 actual_name, _, _ = mapped_slice(kernel, loads, np, nl)
+                if actual_name == RESERVED_NAME and il == 0 and name not in REQUIRED_AVAILABLE:
+                    # A slot the kernel build keeps unavailable: its ABI
+                    # number is fixed, its name is "reserved" and it has no
+                    # image at all. Nothing may be bound to it.
+                    rows.append((name, None, {'index': index, 'name': name, 'reserved': True}))
+                    continue
                 require(actual_name == name.encode(), 'catalog name/order')
                 image, image_off, _ = mapped_slice(kernel, loads, ip, il)
                 load_segments(image)
@@ -87,13 +145,22 @@ def verify_kernel_catalog(kernel, expected):
             continue
     require(len(found) == 1, 'unique complete loadable program catalog required')
     pos, address, rows = found[0]
+    # The kernel's own declaration of the table: the PROGRAMS symbol must
+    # be this table and have exactly the known number of rows, so a longer
+    # catalog is refused by its declared length, never truncated to the
+    # names this binder knows.
+    symbol_address, symbol_rows = catalog_extent(kernel)
+    require(symbol_address == address, 'catalog table is not the PROGRAMS symbol')
+    require(symbol_rows == len(NAMES), f'catalog declares {symbol_rows} rows, this binder knows {len(NAMES)}')
     selected = []
     for name, image, receipt in rows:
         if name in expected:
+            require(image is not None, 'catalog slot is reserved: ' + name)
             require(image == expected[name], 'catalog image differs: ' + name)
             selected.append(receipt)
     return {'kernel': digest(kernel), 'catalog_file_offset': pos, 'catalog_address': address,
             'catalog_entries': len(NAMES), 'selected': selected,
+            'reserved': [r['index'] for _, image, r in rows if image is None],
             'limit': 'Exact loadable catalog slices; assumes trusted source/compiler/loader and separately bound launch.'}
 
 
@@ -181,9 +248,38 @@ def validate_operator_grub(config, cpus=1):
                   if line.strip() and not line.lstrip().startswith('#')]
     require(type(cpus) is int and cpus in (1, 2, 4, 6), 'unsupported operator CPU count')
     option = f' smp-operator={cpus}' if cpus > 1 else ''
-    expected = ['insmod all_video', 'set timeout=0',
-                'menuentry "ABSD durable step" {',
-                'multiboot2 /boot/absd-kernel durable=0 net fsd served' + option + ' nvme-write=absd',
-                'boot', '}']
-    require(meaningful == expected, 'GRUB config differs from canonical operator boot commands')
-    return {'config': digest(config), 'commands': meaningful}
+    # Two canonical served lines: the operator recipe's default arms ACPI S5
+    # power-off (`acpi-poweroff`, OPERATOR_OPTIONS); the halt-only line is
+    # the `--no-acpi-poweroff` build and every ISO built before that default.
+    for poweroff in ('', ' ' + POWEROFF_WORD):
+        expected = ['insmod all_video', 'set timeout=0',
+                    'menuentry "ABSD durable step" {',
+                    'multiboot2 /boot/absd-kernel durable=0 net fsd served' + poweroff + option + ' nvme-write=absd',
+                    'boot', '}']
+        if meaningful == expected:
+            return {'config': digest(config), 'commands': meaningful, 'acpi_poweroff': bool(poweroff)}
+    raise BindingError('GRUB config differs from canonical operator boot commands')
+
+
+POWEROFF_WORD = 'acpi-poweroff'
+# Kernel src/acpi_boot.rs poweroff_if_armed: printed immediately before the
+# PM1 SLP_EN writes, only on an orderly (code 0) end with S5 armed.
+S5_LINE = re.compile(rb'(?m)^ACPI S5 POWEROFF pm1a=0x[0-9a-f]+ slp-typa=[0-7] pm1b=0x[0-9a-f]+ slp-typb=[0-7]\r?$')
+# Any of these in the ending boot means the end was not an orderly power-off.
+NOT_ORDERLY = (b'ACPI S5 POWEROFF FAILED', b'ABSD PANIC', b'KERNEL FAULT vector=')
+BOOT_LINE = b'ABSD KERNEL BOOT'
+
+
+def orderly_end(status, console):
+    """How a served operator boot ended: 'halt' (debug-exit status 3),
+    'poweroff' (status 0 and the latest boot segment of `console` holds the
+    kernel's S5 line and no failure or distress marker), else None. QEMU
+    also exits 0 on SIGTERM/SIGINT, so status 0 alone is never a power-off."""
+    if status == 3:
+        return 'halt'
+    if status != 0 or BOOT_LINE not in console:
+        return None
+    segment = console.rsplit(BOOT_LINE, 1)[1]
+    if S5_LINE.search(segment) and not any(marker in segment for marker in NOT_ORDERLY):
+        return 'poweroff'
+    return None

@@ -238,3 +238,281 @@ fn issuer_ephemeral_cursor_advances_and_wraps_within_range() {
     assert_eq!(next_port(&mut cursor), 65535);
     assert_eq!(next_port(&mut cursor), 49152);
 }
+
+// The former separate time-restore runner's actual issuer/endpoint controls.
+mod configuration_leases {
+use crate::{config_owner, config_request, document, keys};
+use std::{cell::Cell,sync::Mutex};
+thread_local! { static NOW:Cell<u64>=const{Cell::new(0)}; }
+static SERIAL:Mutex<()>=Mutex::new(());
+fn ticks()->u64{NOW.with(Cell::get)}
+fn boot_millis()->u64{ticks()}
+struct Wire;
+impl absd_net::Link for Wire {
+    fn mac(&self) -> [u8; 6] {
+        [2, 0, 0, 0, 0, 15]
+    }
+    fn send(&mut self, _: &[u8]) -> Result<(), i64> {
+        Ok(())
+    }
+    fn receive(&mut self, _: &mut [u8; absd_net::FRAME_MAX], _: u64) -> Result<Option<usize>, i64> {
+        Ok(None)
+    }
+    fn now_ms(&self) -> u64 {
+        boot_millis()
+    }
+    fn pause(&self, _: u64) {}
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        // PREDICTABLE: this host test link has no entropy source.
+        bytes.fill(0x5a);
+        Ok(())
+    }
+}
+fn stack() -> absd_net::Stack<Wire> {
+    absd_net::Stack::open(Wire, absd_net::Config::qemu_user()).unwrap()
+}
+struct Store {
+    state: absd_fsd::config::State,
+    good: absd_fsd::config::Snapshot,
+    candidate: absd_fsd::config::Snapshot,
+    deadline: Option<u64>,
+}
+impl Store {
+    fn new() -> Self {
+        use base64::Engine;
+        let key = base64::engine::general_purpose::STANDARD.encode(keys::public_blob(&[7; 32]));
+        let good = absd_fsd::config::Snapshot([
+            b"address 10.0.2.15\nnetmask 255.255.255.0\n".to_vec(),
+            b"port 22\n".to_vec(),
+            format!("ssh-ed25519 {key}\n").into_bytes(),
+            b"absd\n".to_vec(),
+        ]);
+        Self {
+            state: absd_fsd::config::State {
+                revision: 2,
+                good: 1,
+                previous: 0,
+                pending: 0,
+                next: 2,
+            },
+            candidate: good.clone(),
+            good,
+            deadline: None,
+        }
+    }
+}
+impl config_owner::Store for Store {
+    fn call(&mut self, bytes: &[u8]) -> Result<config_owner::Info, String> {
+        use absd_fsd::{config, proto::Reader};
+        let mut r = Reader(bytes);
+        let op = r.u8().unwrap();
+        if op != config::GET {
+            assert_eq!(r.u64(), Some(self.state.revision));
+            match op {
+                config::TRY => {
+                    let seconds = r.u16().unwrap();
+                    self.candidate = config::Snapshot::decode(&mut r).unwrap();
+                    self.state.pending = self.state.next;
+                    self.state.next += 1;
+                    self.state.revision += 2;
+                    self.deadline = Some(ticks() + u64::from(seconds) * 1000);
+                }
+                config::ROLLBACK => {
+                    assert_eq!(r.u64(), Some(self.state.pending));
+                    self.state.pending = 0;
+                    self.state.revision += 1;
+                    self.deadline = None;
+                }
+                _ => panic!("unexpected FSD control op"),
+            }
+            assert!(r.0.is_empty());
+        }
+        Ok(config_owner::Info {
+            state: Some(self.state),
+            deadline: self.deadline,
+            snapshot: Some(if self.state.pending != 0 {
+                self.candidate.clone()
+            } else {
+                self.good.clone()
+            }),
+        })
+    }
+}
+fn store_good()->absd_fsd::config::Snapshot{Store::new().good}
+fn document_admission_case(phase: config_owner::Phase, transport: bool, allowed: bool) {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut store = Store::new();
+    let mut owner = config_owner::Owner::open(&mut store, store_good());
+    owner.phase = phase;
+    if transport {
+        owner.active.0[0] = b"address 10.0.2.17\nnetmask 255.255.255.0\n".to_vec();
+    }
+    let mut stack = stack();
+    let issuer = document::Issuer::<()>::default();
+    let endpoint = issuer.prepare_with(owner.new_network_admission(), || {
+        document_grant(&mut stack, 51000)
+    });
+    assert_eq!(endpoint.is_ok(), allowed);
+    assert_eq!(stack.configuration_busy(), allowed);
+}
+#[test]
+fn production_document_transport_trial_cannot_grant_an_endpoint() {
+    document_admission_case(config_owner::Phase::Trial, true, false)
+}
+#[test]
+fn production_document_nontransport_trial_and_stable_allow_network() {
+    document_admission_case(config_owner::Phase::Trial, false, true);
+    document_admission_case(config_owner::Phase::Stable, false, true)
+}
+#[test]
+fn production_document_restore_and_unknown_cannot_start_new_leases() {
+    for phase in [
+        config_owner::Phase::Drain,
+        config_owner::Phase::Restore,
+        config_owner::Phase::UnknownConfirm,
+        config_owner::Phase::Apply,
+        config_owner::Phase::UnknownApply,
+    ] {
+        document_admission_case(phase, false, false);
+    }
+}
+fn existing_lease_survives_fenced_admission(phase:config_owner::Phase) {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut stack = stack();
+    let mut store = Store::new();
+    let mut owner = config_owner::Owner::open(&mut store, store_good());
+    let mut issuer = document::Issuer::default();
+    let mut channel = issuer
+        .prepare_with(owner.new_network_admission(), || {
+            document_grant(&mut stack, 51001)
+        })
+        .unwrap();
+    let lease = std::rc::Rc::new(std::cell::RefCell::new(document::Lease::new(0, 15000)));
+    issuer.attach_active(lease.clone());
+    owner.phase = phase;
+    assert_eq!(
+        issuer
+            .prepare_with(owner.new_network_admission(), || Ok(()))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(!issuer.idle());
+    assert!(lease.borrow_mut().observe(1000, true));
+    assert!(stack.configuration_busy());
+    NOW.with(|n| n.set(1000));
+    assert!(channel.poll(&mut stack, &mut IdlePipe));
+    assert!(!lease.borrow_mut().observe(15000, true));
+    channel.revoke(&mut stack);
+    assert!(!stack.configuration_busy());
+}
+
+#[test]
+fn production_document_unknown_and_apply_preserve_existing_lease_and_endpoint() {
+    for phase in [config_owner::Phase::UnknownConfirm,config_owner::Phase::Apply,config_owner::Phase::UnknownApply] {
+        existing_lease_survives_fenced_admission(phase);
+    }
+}
+
+fn document_grant(
+    stack: &mut absd_net::Stack<Wire>,
+    port: u16,
+) -> std::io::Result<absd_net::stream::channel::Channel> {
+    absd_net::stream::channel::Channel::grant(
+        stack,
+        absd_net::stream::Grant {
+            local_port: port,
+            peer: absd_net::datagram::Address {
+                ip: [10, 0, 2, 2],
+                port: 443,
+            },
+            connect_timeout_ms: 5000,
+            lifetime_ms: 15000,
+        },
+    )
+    .map_err(|e| std::io::Error::other(format!("{e:?}")))
+}
+struct IdlePipe;
+impl absd_net::datagram::channel::Pipe for IdlePipe {
+    fn read(&mut self, _: &mut [u8]) -> Result<Option<usize>, i64> {
+        Ok(None)
+    }
+    fn write(&mut self, bytes: &[u8]) -> Result<Option<usize>, i64> {
+        Ok(Some(bytes.len()))
+    }
+    fn now_ms(&self) -> u64 {
+        boot_millis()
+    }
+}
+
+#[test]
+fn production_document_same_pass_admission_cannot_cross_transport_try() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut store = Store::new();
+    let mut owner = config_owner::Owner::open(&mut store, store_good());
+    let mut stack = stack();
+    let mut issuer = document::Issuer::<()>::default();
+    issuer
+        .prepare_with(owner.new_network_admission(), || Ok(()))
+        .unwrap();
+    issuer.attach_active(());
+    assert!(!stack.configuration_busy());
+    let request = || config_request::Request::Try {
+        revision: 2,
+        component: 0,
+        seconds: 5,
+        bytes: b"address 10.0.2.17\nnetmask 255.255.255.0\n".to_vec(),
+    };
+    let origin = config_owner::Origin {
+        session: 1,
+        generation: 0,
+        local: true,
+    };
+    assert!(
+        owner
+            .request(
+                &mut store,
+                origin,
+                request(),
+                0,
+                stack.configuration_busy() || !issuer.idle()
+            )
+            .unwrap_err()
+            .contains("busy")
+    );
+    assert_eq!(store.state.pending, 0);
+    let issuer = document::Issuer::<()>::default();
+    owner
+        .request(&mut store, origin, request(), 0, false)
+        .unwrap();
+    for _ in 0..8 {
+        assert_eq!(
+            issuer
+                .prepare_with(owner.new_network_admission(), || document_grant(
+                    &mut stack, 51002
+                ))
+                .err()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+    assert!(!stack.configuration_busy());
+}
+#[test]
+fn production_document_port_trial_and_immediate_policy_transitions_refuse_new_leases() {
+    let mut store=Store::new();let mut owner=config_owner::Owner::open(&mut store,store_good());
+    owner.phase=config_owner::Phase::Trial;owner.active.0[1]=b"port 2201\n".to_vec();
+    assert!(!owner.new_network_admission());
+    for phase in [config_owner::Phase::Apply,config_owner::Phase::UnknownApply] {
+        document_admission_case(phase,false,false);
+    }
+}
+
+}

@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 4, 2026
+.Dd November 26, 2026
 .Dt ABSD-SH 1
 .Os ABSD
 .Sh NAME
@@ -7,11 +7,14 @@
 .Nd native ABSD command shell and script interpreter
 .Sh SYNOPSIS
 .Nm
+.Op Fl e
 .Op Fl c Ar command Op Ar name Op Ar argument ...
 .Nm
+.Op Fl e
 .Fl s
 .Op Ar argument ...
 .Nm
+.Op Fl e
 .Ar file
 .Op Ar argument ...
 .Sh DESCRIPTION
@@ -69,9 +72,14 @@ Filename patterns *, ? and bracket expressions expand in sorted order;
 a leading dot must be explicit and unmatched patterns remain literal.
 Quoted or escaped pattern characters remain literal.
 A leading unquoted tilde expands HOME; named-user tildes are not implemented.
-An SSH login shell starts in writable /home/operator.
-SSH command requests start in /, including requests interpreted by the shell;
-use cd explicitly when a command needs a writable working directory.
+An SSH or authenticated local login shell starts with HOME=/home/operator
+and working directory /home/operator, so bare cd and tilde expansion select
+that writable home. SFTP sessions use the same initial directory and HOME.
+SSH command requests start with HOME=/ and working directory /, including
+requests interpreted by the shell; use cd explicitly when a command needs
+a writable working directory.
+Outside this session policy, the shell retains its HOME=/ fallback when
+no HOME is supplied. Setting HOME grants no additional filesystem access.
 .Pp
 Commands are looked up in /bin, or relative to the shell's working directory
 when their name contains a slash. PATH is passed to children but is not a
@@ -97,18 +105,56 @@ Outside an active loop, zero-argument break and continue print a diagnostic,
 return status 0 and allow following commands to run.
 Functions support positional arguments but no return builtin.
 .Pp
-Builtins are cd, pwd, echo (including -n), exit, status, help,
-true, false, :, export, unset, set --, shift, break, continue,
+Builtins are cd, pwd, echo (including -n), exit, status, help, lastcrash,
+true, false, :, export, unset, set (-e, +e or --), shift, break, continue,
 sh and dot (source).
 Plain ps asks the session server for this session's process list;
 ps with arguments invokes /bin/ps when that command is installed.
 The shell does not supply machine-wide process inspection itself.
-Shutdown, reboot and clock ask the session server, which applies its own authority
-and command policy.
+Shutdown, reboot, clock and svc ask the session server, which applies its own authority
+and command policy; svc's requests go on to init
+.Pq Xr svc 8 .
 See clock(1) for boot-local civil time and configured synchronization.
 A shell without session control cannot make those requests.
+.Ss Exit on command failure
+The command-line option
+.Fl e
+or
+.Ql set -e
+enables errexit;
+.Ql set +e
+disables it. These set options may be followed by
+.Ql --
+and new positional arguments. Other set options are refused.
+With errexit enabled, a nonzero pipeline status exits the current shell
+with that status before the next command.
+An earlier pipeline stage failing does not suffice: the last stage owns status.
+.Pp
+Errexit is ignored in if, elif, while and until conditions,
+in every nonfinal command of an && or || list, and throughout a ! pipeline.
+The ignored context extends into functions and compound commands,
+even when they enable -e themselves.
+A skipped final && or || command does not make an earlier tested failure fatal.
+A compound command's failure from such an ignored command stays nonfatal,
+except that a parenthesized group's resulting failure is tested anew by its caller.
+.Pp
+Parenthesized groups and command substitutions inherit the option;
+changes within them do not affect the surrounding shell.
+An assignment-only command takes its last substitution's status;
+an echo containing a failed substitution still returns echo's status.
+For a dot script or command substitution in a tested condition, inherited
+suppression follows Bash in POSIX mode. Linux dash 0.5.12 instead stops the
+sourced file or substitution at its first failing command.
+A fresh sh invocation or directly executed script starts with errexit disabled
+unless its own command line requests -e. Dot scripts share the caller's option.
+Both -e -c COMMAND and -ec COMMAND are accepted; -e also applies to FILE and -s.
+The existing restrictions on pipeline members, nested stdin shells and shebang
+flags still apply and are diagnosed explicitly.
 .Ss Scripts and files
-Use sh FILE ARG... or ./FILE ARG... .
+Use sh FILE ARG..., ./FILE ARG..., or the bare name of a script installed in /bin.
+Bare script names use the same fixed /bin lookup as native commands, regardless
+of PATH; the resolved /bin path becomes the script's $0.
+An explicit script path keeps its original spelling as $0.
 A directly invoked script must begin with exactly
 .Ql #!/bin/sh
 or
@@ -122,7 +168,7 @@ A shell parsing or evaluation error inside sh, a direct script or dot
 becomes status 2 for that
 invocation; the caller may handle it with if, && or ||.
 Errors whose command names depend on expansion are diagnosed when expanded.
-A script run with sh or a direct path has its own variable, argument,
+A script run with sh, a direct path or a bare /bin name has its own variable, argument,
 function and working-directory scope.
 .Pp
 Native commands accept < FILE, > FILE, >> FILE, 2> FILE and 2>> FILE.
@@ -172,6 +218,28 @@ delay the next control check. Direct filename arguments let a command read
 the file itself, without this shell-to-stdin copy.
 The prefixes ro and nofs give native commands read-only or no filesystem
 authority. They do not apply to interpreted builtins or scripts.
+.Pp
+The prefix net
+.Pq for example Ql net https-fetch URL FILE
+hands one native command one of the session's two network request
+channels; its standard streams, pipelines and redirections are unchanged.
+The word grants nothing: the issuer in the network-interface holder decides
+every name resolution and outbound TCP connection against the operator's
+.Pa /etc/net-access.conf
+.Pq absent: everything is refused ,
+under per-command and per-session totals and a fair share of the system's
+capacity, and revokes the command's grants when it ends (the issuer sees
+the channel's holders change), when the session ends, when the link goes
+down, or after a short drain when the system shuts down or its
+configuration changes.
+At most two net commands run at once; builtins cannot take it.
+This is the first slice of application networking (absd-coord #225):
+outbound IPv4 TCP only, with no listening, UDP, IPv6 or host
+firewall, served by sshd for now.
+A grant carries bytes and adds no TLS; a command that needs it brings its
+own, as
+.Xr https-fetch 1
+does.
 File output uses one shared 4 KiB buffer per opened endpoint, including
 stdout/stderr aliases. The copier flushes pending bytes when full, when its
 pipe is idle, or after 16 monotonic ticks between copier steps.
@@ -262,9 +330,31 @@ with the same command permissions as an interactive shell; quoted or patterned
 arguments are not passed as uninterpreted words. Plain native commands such as
 cat FILE retain direct execution.
 .Ss SSH terminal editing and history
+At a controlled shell prompt transition, SSH drains up to 1 MiB from the
+combined output pipe before enabling bracketed paste and replying to the shell.
+All bytes captured by that drain precede the enable sequence.
+If a detached command keeps writing beyond this limit, its remaining output
+can appear after the next prompt. SSH output backpressure can delay delivery
+of captured bytes and the next prompt.
 SSH PTY terminals support left and right arrows, Home, End and Delete.
+At a controlled SSH shell prompt, Ctrl-A and Ctrl-E move to the start and
+end of the line. Ctrl-B and Ctrl-F move back and forward by one character.
 Backspace removes the preceding character, Ctrl-W the preceding word and
-Ctrl-U the current line. Tabs are stored but displayed as ^I.
+Ctrl-U the current line. Ctrl-K erases from the cursor to the end of the
+line at a primary or continuation prompt outside staged paste.
+At a primary prompt, Tab in command-name position
+uses candidates that the shell read from the actual /bin directory with its
+own filesystem authority. A unique match replaces the unfinished command-name
+prefix and remains editable. Enter alone submits it. For an ambiguous prefix,
+Tab lists up to 16 candidates and restores the current draft and cursor.
+Candidate names use printable escapes and end with an ellipsis when their
+display exceeds 64 columns. An ellipsis on its own marks omitted candidates.
+Outside command-name position or with no match, Tab remains literal and is
+displayed as ^I.
+Path, option and variable completion are not provided. If the bounded
+candidate request cannot carry the directory's names, completion is unavailable
+and Tab retains its literal behavior. Continuation input, staged paste,
+application input and login input do not request candidates or enter command history.
 Editing handles single-column UTF-8 characters; wide and combining character
 layout and wrapped-line cursor motion are not implemented.
 PTY input must be valid UTF-8. A line longer than 65536 bytes or invalid
@@ -315,6 +405,12 @@ should be sent after that application starts.
 Up and down arrows recall up to 32 nonempty primary-prompt lines in this session,
 within a 128 KiB history-text budget;
 down past the newest entry restores the current draft.
+At a primary SSH prompt, Ctrl-R recalls the newest line beginning with the
+text before the cursor. Repeated Ctrl-R searches older matches. If there is
+no further match, the line stays as it is. Ctrl-G restores the draft and its
+cursor while searching, including after moving with Ctrl-A, Ctrl-E, Ctrl-B or
+Ctrl-F. Editing the recalled text keeps it as the editable draft. Enter
+submits the line. Prefix search uses the same session-local store.
 History is held in memory by the terminal service, has no history file,
 and ends with logout or disconnection. Consecutive duplicate lines use one
 entry.
@@ -335,7 +431,14 @@ did not read. Mode changes do not prove private consumption or purge that text.
 Complete lines already submitted to the input pipe remain queued as before.
 Ctrl-C cancels the unfinished draft and pending complete input, including
 bytes already forwarded to the shell. Further bytes are discarded until
-the shell finishes cancellation and prints a fresh prompt. This cannot undo
+the shell finishes cancellation and prints a fresh prompt.
+Before that prompt the terminal reports them:
+.Dq terminal: discarded N bytes typed while input was cancelled; enter them again .
+The same holds after a paste recovery's
+.Dq input recovered
+line.
+A count still pending when the session ends is reported at its end.
+This cannot undo
 commands that executed before cancellation. EOF and session retirement
 retain their existing behavior.
 .Pp
@@ -376,7 +479,12 @@ On the managed local console, unterminated input past that limit refuses the
 unfinished command once and discards its pending suffix until explicit Ctrl-C.
 The session survives and accepts a separate command after its fresh prompt.
 Newlines and heredoc delimiters cannot release refused input.
-SSH without a PTY still ends the shell session at that source limit.
+SSH without a PTY has no Ctrl-C and no input pause. There the shell refuses
+the command, prints a fresh 16-digit recovery code and discards all later
+input, including the rest of the same batch, until a line containing only
+that code arrives (a trailing CR is allowed). The session then continues at a
+fresh prompt. Without entropy for a code, input stays discarded and each later
+line retries; end of input then ends the shell with status 2.
 The SSH PTY path retains its terminal recovery protocol.
 Evaluation is limited to 64 nesting levels and 100000 commands per input;
 exceeding a limit reports an error rather than continuing indefinitely.
@@ -398,6 +506,34 @@ missing.
 The test command is the native
 .Pa /bin/test ;
 it is not a shell builtin.
+.Ss Temporary files
+SSH and local-console sessions provide
+.Ev TMPDIR
+as
+.Pa /tmp/session-ID ,
+the session's existing private scratch directory.
+Ordinary children inherit this value.
+The file server creates the directory when binding the session and removes
+its contents when the session's binding is released.
+.Pp
+Rust's
+.Fn std::env::temp_dir
+returns TMPDIR when set, including an explicitly empty value.
+Outside a normal session, an unset TMPDIR falls back to
+.Pa /tmp ;
+that fallback is not guaranteed writable.
+Changing TMPDIR grants no filesystem access: another session's scratch
+directory and other unauthorized paths remain inaccessible.
+An unmounted path such as
+.Pa /ssh
+is hidden from the session: creating a file below it reports not found,
+not permission denied.
+A more restricted child can inherit a path it cannot use.
+.Pp
+Obtaining this path does not create a temporary file.
+Use atomic exclusive creation, such as Rust's
+.Fn OpenOptions::create_new ,
+and handle a name collision or access refusal.
 .Sh EXAMPLES
 Create a script in a writable directory with the line editor:
 .Bd -literal -offset indent
@@ -462,8 +598,49 @@ diagnostic in addition to its own standard error.
 Shell syntax or unsupported forms return 2; redirection failure returns 1;
 missing executables return 127; refused starts return 126;
 abnormal termination returns 128 and managed interruption returns 130.
+A command that faulted is reported on standard error with the kernel's
+facts, for example
+.Dl absd-sh: /bin/prog: fault: page fault writing 0x10000000010 (not mapped, error 0x6) at pc 0x8000401a2b, vector 14
+where the address is the data the program touched and the pc the
+instruction that touched it (the pc is omitted on a kernel without
+.Xr wait_outcome_pc 2 ) ,
+or, for a fault other than a page fault, with the address of the faulting
+instruction:
+.Dl absd-sh: /bin/prog: fault: invalid opcode at pc 0x401234, vector 6
+Its status is 128: there are no signals, so there is no 128+n.
+.Pp
+The shell starts commands with crash records on, where the kernel
+supports them: if a command faults, the kernel keeps its general-purpose
+registers for this shell alone (never floating-point or vector state).
+They are never printed with the fault line; the builtin
+.Ic lastcrash
+shows the most recent record on request, program counter and stack
+pointer first, and returns 1 when there is none.
+The record protects nothing from the shell that started the command; it
+is crash diagnostics, not a debugger.
+Commands sshd runs directly are started without crash records.
+.Pp
+A command run directly by sshd
+.Pq Ic ssh host prog
+is reported the same way by sshd, with status 128.
+A command killed by the shell reports
+.Dq ended abnormally .
 .Sh SEE ALSO
 .Xr ed 1 ,
 .Xr ps 1 ,
 .Xr test 1 ,
-.Xr sbase 7
+.Xr sbase 7 ,
+.Xr svc 8
+.Sh SERVICE CONTROL
+The authenticated shell builtin
+.Xr svc 8
+shows the services init supervises and stops, kills or starts a named
+incarnation of the logger. It is a session control operation and cannot run
+in a pipeline or with redirections.
+.Sh CONFIGURATION ADMINISTRATION
+The authenticated shell builtin
+.Xr config 8
+inspects, validates, trials, confirms, and cancels bounded configuration
+generations. It is a session control operation and cannot run in a pipeline
+or with redirections. Read candidate files with the shell's existing rights;
+ordinary native commands receive no administration authority.

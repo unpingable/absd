@@ -3,8 +3,11 @@
 Mapped-page observations only, not retained-byte or allocator correctness proof.
 Callers own workload semantics, complete shapes and same-boot quiescent sampling.
 """
+import fsd_capacity
 import copy
 import re
+
+import console_join
 
 SSH_FIELDS = ('slots', 'pool', 'net_sockets', 'net_closing', 'processes',
               'handles', 'pipes', 'cells', 'frames', 'heap_pages_peak')
@@ -21,9 +24,19 @@ def require(ok, message):
 
 
 def latest_capacity(text, prefix):
-    """Only the newest named line is eligible; never reuse an older good line."""
-    lines = [line for line in text.splitlines() if line.startswith(prefix + ' ')]
-    if not lines:
+    """Only the newest named line is eligible; never reuse an older good line.
+
+    A record init's console arbiter split is read rejoined (console_join);
+    a newest fragment that cannot be rejoined yet leaves it unavailable.
+    """
+    if prefix == fsd_capacity.PREFIX:
+        return fsd_capacity.latest(text)
+    lines = console_join.records(text, prefix)
+    if not lines or lines[-1] is None:
+        return None
+    # The newest record after the last newline is still being written: unavailable, never an older one and
+    # never a value cut short. Steward decision 20261121T0450 (guest-wait-lines).
+    if len(console_join.records(text[:text.rfind('\n') + 1], prefix)) != len(lines):
         return None
     fields = {}
     for token in lines[-1][len(prefix) + 1:].split():

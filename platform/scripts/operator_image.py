@@ -7,7 +7,11 @@ one is not a test fixture.
 An output directory holds:
 
   absd-operator.iso   GRUB, the kernel, init, sshd (the served worker), and
-                      the file server, as a `net fsd served` durable boot
+                      the file server, as a `net fsd served acpi-poweroff`
+                      durable boot (OPERATOR_OPTIONS: an orderly shutdown
+                      powers the machine off through ACPI S5; failures
+                      still halt; --no-acpi-poweroff builds the halt-only
+                      `net fsd served` line)
   absd-operator.img   the disk: an ABSD filesystem holding
                         /bin         every command the platform installs,
                                      the shell, and the ports (uutils, rg)
@@ -43,6 +47,21 @@ reconfigured by `release.py reconfigure`, with the selected release's own
 importer, and anything else has no record to keep.
 """
 
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("operator_image: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
+
 import argparse
 import hashlib
 import importlib.util
@@ -62,13 +81,16 @@ from served_ram import served_qemu
 from served_kernel import kernel_make
 import operator_cpus
 import operator_geometry
+import operator_boot_binding as ob
 import absd_fs  # noqa: E402
 import release_record  # noqa: E402
 import ssh_absd  # noqa: E402
 import c_kit_source  # noqa: E402
+import config_generation
 import storage_fence_host
 import storage_fence_resume
 import manual_coverage
+import native_c
 
 spec = importlib.util.spec_from_file_location("exec_matrix", here / "exec-matrix.py")
 em = importlib.util.module_from_spec(spec)
@@ -84,27 +106,44 @@ ROOT = here.parent
 # installed one: check_successor_headroom() refuses a build whose successor
 # peak plus a quarter of it (em.fitted_image_bytes's rule) does not fit.
 # 64 MiB stopped fitting when the canonical composition gained
-# /bin/https-document (coordination record #28: peak 4448 blocks, free 4188). 128 MiB
+# /bin/https-document (absd-coord #28: peak 4448 blocks, free 4188). 128 MiB
 # (owner, 2026-11-02: not the smallest size that passes today) leaves room
 # for the composition to grow; one that outgrows it is refused at build and
 # install, not found by a stage.
 IMAGE_BYTES = operator_geometry.DEFAULT_IMAGE_BYTES
 DEVICE_SECTORS = IMAGE_BYTES // 512
 # storage_fence_resume checks the same disk and cannot import this module.
-assert storage_fence_resume.IMAGE_BYTES == IMAGE_BYTES, "operator image size differs from storage_fence_resume's"
+_oracle_require((storage_fence_resume.IMAGE_BYTES == IMAGE_BYTES), lambda: ("operator image size differs from storage_fence_resume's"))
 # The release id check_successor_headroom() lays a probe successor out under.
 SUCCESSOR_PROBE_ID = "successor-capacity-probe"
 ISO = "absd-operator.iso"
 IMAGE = "absd-operator.img"
+# The served boot words of the operator ISO. `acpi-poweroff` (kernel
+# src/acpi_boot.rs) makes an orderly end (exit code 0) enter ACPI S5, so the
+# machine powers off without QEMU's debug-exit device; a non-zero end, an
+# absent or refused S5 (`ACPI POWEROFF REFUSED fallback=halt`) or a returned
+# attempt (`ACPI S5 POWEROFF FAILED fallback=halt`) still ends through
+# debug-exit, else halts. With `served` it also arms the fixed power button
+# (kernel docs/POWER-BUTTON.md). Owner decision absd-coord #202, 2026-11-11.
+OPERATOR_OPTIONS = "net fsd served " + ob.POWEROFF_WORD
+HALT_ONLY_OPTIONS = "net fsd served"
 # The platform's own commands (commands/NAME) and the ports (ports/NAME:
 # uutils and ripgrep): every command /bin carries. No test helper (sshtest,
 # fsd-probe, sh-probe, exec-probe) is installed.
 NATIVE = ["echo", "pwd", "ls", "cat", "printenv", "uname", "mkdir", "rm", "mv", "cp", "head", "tail",
-          "wc", "sha256sum", "stat", "df", "sync", "man", "date", "uptime", "release", "sysinfo", "health", "net-status", "terminal-size", "ps", "interfaces", "dmesg", "logs", "absd-sftp"]
+          "wc", "sha256sum", "stat", "df", "sync", "man", "more", "date", "uptime", "release", "sysinfo", "health", "net-status", "terminal-size", "ps", "interfaces", "ifconfig", "netstat", "dmesg", "effects", "logs", "owe", "hinv", "alibi", "absd-sftp"]
 RUST_PORTS = ["basename", "seq", "cut", "fold", "nl", "uniq", "base64", "rg"]
 PORTS = ["basename", "seq", "cut", "fold", "nl", "uniq", "base64", "rg",
          # sbase ports (userland/PORTS.tsv, base-userland lane 2026-10-12; owner D-01)
-         "printf", "test", "grep", "sort", "sed", "od", "cmp", "ed", "find", "diff", "hexdump", "tar", "tr", "dirname", "tee", "sleep", "rmdir", "paste"]
+         "printf", "test", "grep", "sort", "sed", "od", "cmp", "ed", "find", "diff", "hexdump", "tar", "tr", "dirname", "tee", "sleep", "rmdir", "paste",
+         # pdpmake (cports/pdpmake, owner-approved dedication 2026-11-16)
+         "make",
+         # native developer tranche (userland/README.md, 2026-11-16)
+         "comm", "cksum", "expr", "split", "strings", "patch", "expand", "unexpand", "join",
+         # commands run through the shared spawn unit (cports/spawn, 2026-11-17)
+         "xargs", "env",
+         # stdin staging in a writable working directory
+         "sponge"]
 QEMU = "qemu-system-x86_64 -cpu max,vendor=GenuineIntel,+rdrand"
 
 
@@ -132,12 +171,72 @@ def c_ports_installed(root=ROOT):
         raise Failed("C KIT SOURCE REFUSED: " + str(error)) from error
 
 
-def command_names(https_document=False):
+SHELL_BUILTINS = ["authpath"]
+
+# Copied executable aliases; their target must be in this composition.
+ALIASES = {"sh": "absd-sh", "why": "alibi"}
+
+
+def command_names(https_document=False, *, private_https_fetch=False):
     """No-I/O declaration, shared with composition and manual coverage."""
-    return NATIVE + ["absd-sh", "sh"] + (["https-document"] if https_document else []) + PORTS
+    programs = NATIVE + ["absd-sh"]
+    aliases = [name for name, target in ALIASES.items() if target in programs]
+    optional = (["https-document"] if https_document else []) + (["https-fetch"] if private_https_fetch else [])
+    return programs + aliases + SHELL_BUILTINS + optional + PORTS
 
 
-def system_files(root=ROOT):
+def private_https_fetch_bytes(root, receipt_path):
+    """Select the client from this checkout and its exact native build receipt."""
+    binary = root.resolve() / "https-fetch.elf"
+    receipt_path = pathlib.Path(receipt_path)
+    try:
+        if receipt_path.is_symlink() or not receipt_path.is_file() or not 0 < receipt_path.stat().st_size <= 1 << 20:
+            raise ValueError("expected a bounded regular build receipt")
+        receipt = json.loads(receipt_path.read_bytes())
+        try:
+            revision, tree = subprocess.check_output(
+                ["git", "-C", str(root), "rev-parse", "HEAD", "HEAD^{tree}"], text=True, stderr=subprocess.DEVNULL
+            ).splitlines()
+            # As the client's build checked it: this tree only (a source
+            # release keeps the Platform in one directory of its repository).
+            dirty = subprocess.check_output(
+                ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all", "--", "."], text=True
+            )
+        except (OSError, subprocess.CalledProcessError):
+            raise ValueError("the receipt names a Git commit and this tree has none; build the client and the "
+                             "image from one Git checkout (docs/NATIVE-HTTPS-FETCH.md)") from None
+        if (dirty or receipt["schema_version"] != 1 or receipt["source_revision"] != revision
+                or receipt["source_tree"] != tree or receipt["tracked_dirty"] is not False
+                or receipt["untracked_source"] is not False):
+            raise ValueError("receipt does not match the clean checkout")
+        expected_inputs = {
+            "cargo_lock_sha256": root / "tls/Cargo.lock",
+            "target_sha256": root / "targets/x86_64-unknown-absd.json",
+        }
+        if any(receipt[field] != hashlib.sha256(path.read_bytes()).hexdigest()
+               for field, path in expected_inputs.items()):
+            raise ValueError("receipt lock or target differs")
+        application = receipt["application"]
+        if (application["schema"] != "absd-https-fetch-build/1"
+                or application["fixture_selectors"] is not False or receipt["root_der"] is not None
+                or receipt["service_selectors"] is not None or receipt["reused_client_sha256"] is not None):
+            raise ValueError("receipt is not an unprovisioned application build")
+        outputs = receipt["outputs"]
+        output = outputs["https_fetch"]
+        if (set(outputs) != {"https_fetch"} or output["path"] != str(binary) or binary.is_symlink()
+                or not binary.is_file()):
+            raise ValueError("expected this checkout's standalone https-fetch.elf")
+        with binary.open("rb") as stream:
+            data = stream.read((16 << 20) + 1)
+        if (not 0 < len(data) <= 16 << 20 or output["bytes"] != len(data)
+                or output["sha256"] != hashlib.sha256(data).hexdigest()):
+            raise ValueError("executable bytes differ from the build receipt")
+        return data
+    except (OSError, KeyError, TypeError, ValueError, subprocess.CalledProcessError) as error:
+        raise Failed(f"HTTPS fetch receipt: {error}") from error
+
+
+def system_files(root=ROOT, *, private_https_fetch_receipt=None):
     """The release's own files at the paths a session sees (/bin, /share);
     release_record.release_layout places them on the disk."""
     cports = c_ports_installed(root)
@@ -146,20 +245,30 @@ def system_files(root=ROOT):
     document = os.environ.get("ABSD_HTTPS_DOCUMENT", "0")
     if document not in {"0", "1"}:
         raise Failed("ABSD_HTTPS_DOCUMENT must be 0 or 1")
-    names = command_names(document == "1")
+    private_fetch = private_https_fetch_receipt is not None
+    names = command_names(document == "1", private_https_fetch=private_fetch)
     files = []
     for name in names:
-        if name in cports:
+        if name in SHELL_BUILTINS:
+            continue
+        if name == "https-fetch":
+            data = private_https_fetch_bytes(root, private_https_fetch_receipt)
+        elif name in cports:
             data = cports[name]
         else:
             directory = "ports" if name in RUST_PORTS else "commands"
             data = (root / directory / name).read_bytes()
-        if name == "sh" and data != (root / "commands" / "absd-sh").read_bytes():
-            raise Failed("/bin/sh must be byte-identical to /bin/absd-sh")
+        if name in ALIASES and data != (root / "commands" / ALIASES[name]).read_bytes():
+            raise Failed(f"/bin/{name} must be byte-identical to /bin/{ALIASES[name]}")
         files.append((f"/bin/{name}", data))
-    files += ssh_absd.manual(root)
     try:
-        manual_coverage.check(root, names, files)
+        files += native_c.files(root, os.environ.get("ABSD_NATIVE_C_TOOLCHAIN"))
+    except (native_c.Refused, OSError) as error:
+        raise Failed(f"NATIVE C TOOLCHAIN REFUSED: {error}") from error
+    files += ssh_absd.manual(root, native_c=bool(os.environ.get("ABSD_NATIVE_C_TOOLCHAIN")),
+                             private_https_fetch=private_fetch)
+    try:
+        manual_coverage.check(root, names, files, extra_man_dirs=[root / "target/absd-utils-source/man"])
     except manual_coverage.Refused as error:
         raise Failed(f"MANUAL COVERAGE REFUSED: {error}") from error
     return files
@@ -211,12 +320,16 @@ def local_login_files(out, token_file=None, verifier=None):
     return [("/ssh/local-login", data)]
 
 
-def kernel_iso(kernel, step, worker, options="", server="", input_bytes=b"", work=None, operator_smp=False, logger="", log=print):
+def kernel_iso(kernel, step, worker, options="", server="", input_bytes=b"", work=None, operator_smp=False, logger="", log=print, inspector="", logd_fault="0"):
+    if logd_fault not in ("0", "1"):
+        raise ValueError("logd_fault must be 0 or 1")
     input_path = pathlib.Path(work) / f"input-{hashlib.sha256(input_bytes).hexdigest()}.bin"
     input_path.write_bytes(input_bytes)
-    command = [*kernel_make(), *(["--operator-smp"] if operator_smp else []), "--no-print-directory", "-C", str(kernel), "durable-iso", f"DURABLE_STEP={step}",
+    command = [*kernel_make(release=True), *(["--operator-smp"] if operator_smp else []), "--no-print-directory", "-C", str(kernel), "durable-iso", f"DURABLE_STEP={step}",
+                    "ABSD_FORMAT_IMPORT=" + ("1" if step == 1 and pathlib.Path(worker).name == "fixture-import.elf" else ""),
                     f"EXTERNAL_USER_ELF={worker}", f"EXTERNAL_INPUT={input_path}", "EXTERNAL_READER_ELF=",
-                    "EXTERNAL_READER_INPUT=", f"DURABLE_OPTIONS={options}", f"FILE_SERVER_ELF={server}", f"LOGD_ELF={logger}", "LOGD_FAULT=0",
+                    "EXTERNAL_READER_INPUT=", f"DURABLE_OPTIONS={options}", f"FILE_SERVER_ELF={server}", f"LOGD_ELF={logger}", f"LOGD_FAULT={logd_fault}",
+                    f"MAINTENANCE_INSPECTOR_ELF={inspector}",
                     f"ABSD_LOCAL_CONSOLE={int(step == 0 and 'served' in options.split())}"]
     tail = bytearray()
     # Drain while make runs: neither memory nor a temporary log grows with
@@ -442,7 +555,7 @@ def identity(path):
 
 def manifest(out, kernel, files, release_id, root=ROOT):
     """`files` at their paths on the disk (the release layout)."""
-    lines = [f"platform {identity(root)}", f"kernel {identity(kernel)}", f"release {release_id}",
+    lines = [f"platform {identity(root)}", f"kernel {identity(kernel)}", f"utils {os.environ.get('ABSD_UTILS_COMMIT', 'unknown')}", f"release {release_id}",
              f"iso {hashlib.sha256((out / ISO).read_bytes()).hexdigest()}"]
     lines += [f"file {hashlib.sha256(data).hexdigest()} {path}" for path, data in sorted(files)]
     (out / "MANIFEST").write_text("\n".join(lines) + "\n")
@@ -486,12 +599,10 @@ def check_platform_release(root, release_id):
                      "set ABSD_RELEASE_ID to the id it was built with")
 
 
-def build(kernel, out, keys, etc_dir=None, qemu=QEMU, root=ROOT, log=print, release_id=None, disk_profile=None, *, local_token_file=None, local_login_verifier=None, no_local_login=False):
+def build(kernel, out, keys, etc_dir=None, qemu=QEMU, root=ROOT, log=print, release_id=None, disk_profile=None, *, local_token_file=None, local_login_verifier=None, maintenance_inspector=False, acpi_poweroff=True, private_https_fetch_receipt=None):
     """Builds the image and the ISO into `out`: the system files in the
     release layout (with the record and the selection) first, then the
     site files (/etc, authorized_keys) in a boot of their own."""
-    if no_local_login and (local_token_file is not None or local_login_verifier is not None):
-        raise Failed("--no-local-login cannot be combined with local enrollment options")
     cpus = operator_cpus.profile()
     operator_cpus.qemu(qemu)  # Refuse conflicting launch arguments before writing.
     size = IMAGE_BYTES if disk_profile is None else operator_geometry.image_bytes(disk_profile)
@@ -503,9 +614,10 @@ def build(kernel, out, keys, etc_dir=None, qemu=QEMU, root=ROOT, log=print, rele
         if (out / name).exists():
             raise Failed(f"{out / name}: fresh construction requires unused output paths")
     image = out / IMAGE
-    system = release_record.release_layout(system_files(root), release_id)
+    inputs = system_files(root, private_https_fetch_receipt=private_https_fetch_receipt)
+    system = release_record.release_layout(inputs, release_id)
     site = (etc_files(etc_dir, root) + [("/ssh/authorized_keys", authorized(keys))]
-            + ([] if no_local_login else local_login_files(out, local_token_file, local_login_verifier))
+            + local_login_files(out, local_token_file, local_login_verifier)
             + ssh_absd.storage_fence_state.fresh_files())
     with tempfile.TemporaryDirectory(prefix="operator-image-", dir=out) as work:
         # The disk will hold the host's private key (the file server makes
@@ -520,13 +632,21 @@ def build(kernel, out, keys, etc_dir=None, qemu=QEMU, root=ROOT, log=print, rele
         # The site files: one more creating boot (step 2).
         import_boots(kernel, image, [(2, site)], work, qemu, root, log, fresh=True)
         verify(image, system + site)
-        capacity = check_successor_headroom(image, system_files(root), release_id)
+        capacity = check_successor_headroom(image, inputs, release_id)
         log(f"OPERATOR IMAGE SUCCESSOR HEADROOM peak_extra_blocks={capacity['peak_extra_blocks']} "
             f"free_blocks={capacity['free_blocks']}")
+        # The maintenance inspector rides in its own slot (kernel
+        # docs/hardware/IGNER-CONTAINMENT.md, "Read-only maintenance target"):
+        # init starts it only in a boot the kernel granted a target.
+        inspector = root / "maintenance-inspector.elf" if maintenance_inspector else ""
         iso = kernel_iso(kernel, 0, root / "sshd.elf",
-                         options="net fsd served" + (f" smp-operator={cpus}" if cpus > 1 else ""),
-                         server=root / "absd-fsd.elf", work=work, operator_smp=cpus > 1, logger=root / "absd-logd.elf", log=log)
+                         options=(OPERATOR_OPTIONS if acpi_poweroff else HALT_ONLY_OPTIONS)
+                                 + (f" smp-operator={cpus}" if cpus > 1 else ""),
+                         server=root / "absd-fsd.elf", work=work, operator_smp=cpus > 1, logger=root / "absd-logd.elf", log=log,
+                         inspector=inspector)
         shutil.copyfile(iso, out / ISO)
+        import kernel_artifacts
+        kernel_artifacts.copy_sidecars(iso, out / ISO)
     manifest(out, kernel, system + site, release_id, root)
     log(f"OPERATOR IMAGE BUILT {out / ISO} {out / IMAGE} release={release_id} files={len(system) + len(site)}")
     return system + site
@@ -580,10 +700,14 @@ def reconfigure(kernel, out, etc_dir, keys=None, qemu=QEMU, root=ROOT, log=print
     # read-back and the manifest.
     try:
         with storage_fence_resume.mutation(out, image):
+            physical_config=tree(image)
+            try: files=config_generation.offline_plan(physical_config,files)
+            except config_generation.Refused as error: raise Failed(str(error)) from None
             manifest_text = manifest_destination()
+            config_generation.unchanged_selector(tree(image),physical_config.get(config_generation.SELECTOR))
             with tempfile.TemporaryDirectory(prefix="operator-image-", dir=out) as work:
                 import_boots(kernel, image, [(4, files)], work, qemu, root, log)
-            verify(image, files)
+            verify(image, config_generation.terminal_files(files))
             try:
                 manifest_replace(out, files, manifest_text)
             except OSError as error:
@@ -600,7 +724,8 @@ def reconfigure(kernel, out, etc_dir, keys=None, qemu=QEMU, root=ROOT, log=print
 def endpoint(image):
     """(guest address, guest port) as the image's /etc files set them, by
     the host's reader: what QEMU's port forward must name."""
-    found = tree(image)
+    try: found = config_generation.boot_view(tree(image))
+    except config_generation.Refused as error: raise Failed(f"configuration selection: {error}") from None
 
     def setting(path, keyword, default):
         for line in found.get(path, b"").decode(errors="replace").splitlines():
@@ -619,16 +744,25 @@ def main():
     b.add_argument("--kernel", required=True)
     b.add_argument("--authorized-keys", required=True)
     b.add_argument("--etc")
+    # The release image selects this. The second spelling is the earlier name.
+    b.add_argument("--https-fetch-receipt", "--private-https-fetch-receipt", dest="private_https_fetch_receipt",
+                   type=pathlib.Path, metavar="FILE",
+                   help="install the exact https-fetch build this receipt records as /bin/https-fetch, "
+                        "with its manual page")
     enrollment = b.add_mutually_exclusive_group()
-    enrollment.add_argument("--no-local-login", action="store_true",
-                            help="omit local-console enrollment for distributable preview media")
     enrollment.add_argument("--local-token-file", help="new owner-only token outside OUT (default: OUT.local-console-token)")
     enrollment.add_argument("--local-login-verifier", help="reuse an existing enrollment descriptor; never supply the token")
     b.add_argument("--qemu", default=QEMU)
+    b.add_argument("--no-acpi-poweroff", action="store_true",
+                   help="halt-only ISO: an orderly shutdown halts (QEMU debug-exit status 3) instead of ACPI S5")
     b.add_argument("--release-id", help="the release id the platform was built with "
                    "(default: ABSD_RELEASE_ID, else dev)")
+    b.add_argument("--maintenance-inspector", action="store_true",
+                   help="embed maintenance-inspector.elf in the boot image (its own kernel slot; "
+                        "init runs it once when the boot line names a maintenance target)")
     b.add_argument("--disk-profile", choices=operator_geometry.PROFILES,
-                   help="fresh disk size: 128m (default, 64 MiB filesystem) or 2g (1 GiB filesystem)")
+                   help="fresh disk size: 128m (default, 64 MiB filesystem), "
+                        "512m (256 MiB filesystem) or 2g (1 GiB filesystem)")
     b.add_argument("out")
     r = sub.add_parser("reconfigure")
     r.add_argument("--kernel", required=True)
@@ -644,7 +778,9 @@ def main():
             build(args.kernel, args.out, args.authorized_keys, args.etc, args.qemu,
                   release_id=args.release_id, disk_profile=args.disk_profile,
                   local_token_file=args.local_token_file, local_login_verifier=args.local_login_verifier,
-                  no_local_login=args.no_local_login)
+                  maintenance_inspector=args.maintenance_inspector,
+                  acpi_poweroff=not args.no_acpi_poweroff,
+                  private_https_fetch_receipt=args.private_https_fetch_receipt)
         elif args.command == "reconfigure":
             reconfigure(args.kernel, args.out, args.etc, args.authorized_keys, args.qemu)
         else:

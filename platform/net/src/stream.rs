@@ -1,8 +1,11 @@
 //! Native outbound TCP streams. Only the NIC holder constructs grants.
 //! Clients use a dedicated pipe capability, never an engine socket or NIC.
+#[cfg(feature = "smoltcp")]
 use super::*;
 use crate::datagram::Address;
+#[cfg(feature = "smoltcp")]
 use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "smoltcp")]
 use smoltcp::socket::Socket as EngineSocket;
 
 pub const MAX_ENDPOINTS: usize = 8;
@@ -73,7 +76,7 @@ impl Error {
             Self::FragmentationNeeded { .. } => mtu::STATUS,
         }
     }
-    fn decode(code: u8) -> Option<Self> {
+    pub(crate) fn decode(code: u8) -> Option<Self> {
         Some(match code {
             1 => Self::Invalid,
             2 => Self::Denied,
@@ -106,6 +109,7 @@ pub struct Endpoint {
     slot: usize,
     epoch: u64,
 }
+#[cfg(feature = "smoltcp")]
 struct Entry {
     grant: Grant,
     epoch: u64,
@@ -122,12 +126,15 @@ struct Entry {
     inbound: bool,
     accepted: bool,
 }
+#[cfg(feature = "smoltcp")]
 pub(super) struct Endpoints {
     instance: u64,
     next_epoch: u64,
     entries: Vec<Entry>,
 }
+#[cfg(feature = "smoltcp")]
 static INSTANCE: AtomicU64 = AtomicU64::new(1);
+#[cfg(feature = "smoltcp")]
 impl Endpoints {
     pub(super) fn new() -> Result<Self, NetError> {
         let instance = INSTANCE
@@ -161,6 +168,7 @@ impl Endpoints {
         self.next_epoch = epoch;
     }
 }
+#[cfg(feature = "smoltcp")]
 impl<L: Link> Stack<L> {
     /// Reserves authority/resources only; no TCP handshake until CONNECT.
     pub fn stream_grant(&mut self, grant: Grant) -> Result<Endpoint, Error> {
@@ -281,10 +289,7 @@ impl<L: Link> Stack<L> {
         }
         if self.streams.entries[slot].started.is_none() {
             let grant = self.streams.entries[slot].grant;
-            let mut socket = tcp::Socket::new(
-                tcp::SocketBuffer::new(vec![0; BUFFER_BYTES]),
-                tcp::SocketBuffer::new(vec![0; BUFFER_BYTES]),
-            );
+            let mut socket = self.tcp_socket(BUFFER_BYTES, BUFFER_BYTES);
             socket.set_timeout(None); // this grant has explicit connect/lifetime deadlines
             socket
                 .connect(
@@ -502,20 +507,20 @@ impl<L: Link> Stack<L> {
                 if let Some(handle) = e.socket {
                     let socket = self.sockets.get_mut::<tcp::Socket>(handle);
                     let state = socket.state();
-                    if matches!(state, TcpState::Established | TcpState::CloseWait) {
+                    if matches!(state, SocketState::Established | SocketState::CloseWait) {
                         e.connected = true;
                     }
                     if matches!(
                         state,
-                        TcpState::CloseWait
-                            | TcpState::Closing
-                            | TcpState::LastAck
-                            | TcpState::TimeWait
+                        SocketState::CloseWait
+                            | SocketState::Closing
+                            | SocketState::LastAck
+                            | SocketState::TimeWait
                     ) {
                         e.peer_finished = true;
                     }
                     if !e.connected && e.error.is_none() {
-                        if state == TcpState::Closed {
+                        if state == SocketState::Closed {
                             e.error = Some(Error::Closed);
                         } else if e.started.is_some_and(|start| {
                             now.saturating_sub(start) >= e.grant.connect_timeout_ms
@@ -524,7 +529,7 @@ impl<L: Link> Stack<L> {
                         }
                     }
                     if e.connected
-                        && state == TcpState::Closed
+                        && state == SocketState::Closed
                         && !e.peer_finished
                         && e.error.is_none()
                     {
@@ -543,7 +548,7 @@ impl<L: Link> Stack<L> {
                 // An aborted socket is Closed immediately, but smoltcp emits
                 // its reset during poll. Preserve that single opportunity;
                 // authority is already spent and Closed cannot transmit data.
-                if after_poll && !aborted_now && e.closing.is_some() && state == TcpState::Closed {
+                if after_poll && !aborted_now && e.closing.is_some() && state == SocketState::Closed {
                     self.sockets.remove(handle);
                     e.socket = None;
                     self.port.server_rules[slot] = None;
@@ -568,7 +573,7 @@ pub struct Session {
     mtu_refusal: bool,
 }
 impl Session {
-    pub fn grant<L: Link>(stack: &mut Stack<L>, grant: Grant) -> Result<Self, Error> {
+    pub fn grant<S: Service + ?Sized>(stack: &mut S, grant: Grant) -> Result<Self, Error> {
         Ok(Self {
             endpoint: stack.stream_grant(grant)?,
             peer: grant.peer,
@@ -576,6 +581,7 @@ impl Session {
             mtu_refusal: false,
         })
     }
+    #[cfg(feature = "smoltcp")]
     pub fn grant_mtu_refusal<L: Link>(stack: &mut Stack<L>, grant: Grant) -> Result<Self, Error> {
         Ok(Self {
             endpoint: stack.stream_grant_mtu_refusal(grant)?,
@@ -584,12 +590,12 @@ impl Session {
             mtu_refusal: true,
         })
     }
-    pub fn revoke<L: Link>(&mut self, stack: &mut Stack<L>) {
+    pub fn revoke<S: Service + ?Sized>(&mut self, stack: &mut S) {
         let _ = stack.stream_abort(self.endpoint);
     }
-    pub fn request<L: Link>(
+    pub fn request<S: Service + ?Sized>(
         &mut self,
-        stack: &mut Stack<L>,
+        stack: &mut S,
         request: &[u8],
         reply: &mut [u8; crate::datagram::MAX_MESSAGE],
     ) -> usize {
@@ -691,6 +697,8 @@ impl Session {
 }
 pub mod channel;
 pub mod client;
+mod service;
+pub use service::Service;
 pub use client::Client;
 
 pub mod server;

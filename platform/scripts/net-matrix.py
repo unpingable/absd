@@ -102,7 +102,9 @@ def stdout_of(log_path):
 def wait_output(log_path, pattern, qemu, timeout=BOOT_TIMEOUT):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        found = re.search(pattern, stdout_of(log_path))
+        # Only complete lines: a half-written "sockets=1" must not stand for sockets=12.
+        text = stdout_of(log_path)
+        found = re.search(pattern, text[:text.rfind(b"\n") + 1])
         if found:
             return found
         if qemu.poll() is not None:
@@ -119,11 +121,12 @@ def wait_network_ready(log_path, pattern, qemu, timeout=BOOT_TIMEOUT):
     return found
 
 
-def build_iso(kernel, elf, work, step, broker=(), options="net"):
+def build_iso(kernel, elf, work, step, broker=(), options="net", fault_qualification=False):
     empty = os.path.join(work, "empty")
     open(empty, "wb").close()
     built = subprocess.run(
-        [*kernel_make(), "-C", kernel, "--no-print-directory", "durable-iso", f"DURABLE_STEP={step}",
+        [*kernel_make(), *(["--fault-qualification"] if fault_qualification else []),
+         "-C", kernel, "--no-print-directory", "durable-iso", f"DURABLE_STEP={step}",
          f"DURABLE_OPTIONS={options}", f"EXTERNAL_USER_ELF={elf}", f"EXTERNAL_INPUT={empty}", *broker],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if built.returncode != 0:
@@ -449,7 +452,8 @@ def run_dead_nic(kernel, elf, work):
     """A `net` boot with the kernel's `nic-ring-fault` injection: the device
     disables itself at the stack's first ring access and the worker's
     poll/wait loop must then run at the idle cadence, not spin."""
-    iso, image = build_iso(kernel, elf, work, 3, options="net nic-ring-fault")
+    # Kernel #188 slice 3: nic-ring-fault exists only in the fault-qualification build.
+    iso, image = build_iso(kernel, elf, work, 3, options="net nic-ring-fault", fault_qualification=True)
     log = os.path.join(work, "deadnic.serial.log")
     qemu = start_qemu(iso, image, log, ["-netdev", "user,id=n0,restrict=on"])
     try:
@@ -499,26 +503,77 @@ def connect(port, timeout=30.0):
     return sock
 
 
-def receive_all(sock):
+def receive_all(sock, deadline=None):
     data = bytearray()
     while True:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("control absolute deadline")
+            sock.settimeout(remaining)
         chunk = sock.recv(65536)
         if not chunk:
             return bytes(data)
         data += chunk
 
 
-def control(port, command):
-    with connect(port) as sock:
+def control(port, command, deadline=None):
+    remaining = 20 if deadline is None else deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("control absolute deadline")
+    with connect(port, timeout=remaining) as sock:
         sock.sendall(command.encode() + b"\n")
-        return receive_all(sock).decode()
+        return receive_all(sock, deadline=deadline).decode()
 
 
-def stats(port):
-    line = control(port, "STATS")
+def stats(port, deadline=None):
+    line = control(port, "STATS", deadline=deadline)
     if not line.startswith("STATS "):
         fail(f"control reply {line!r}")
     return {key: int(value) for key, value in (item.split("=") for item in line.split()[1:])}
+
+
+def await_tcp_retirement(port, producer, log, identity, *, accepted, finished,
+                         resets, listening, deadline, phase="retirement"):
+    """Poll worker/stack retirement, then return one census for judgment.
+
+    Heap, link-error and exact final equality verdicts are never polled.
+    Fresh ports and the still-live Popen bind replies to this boot; the
+    serial inode must remain the one created by that invocation.
+    """
+    log = pathlib.Path(log)
+    sequence = 0
+    while time.monotonic() < deadline:
+        if producer.poll() is not None:
+            fail("INDETERMINATE: retirement producer ended before acknowledgement")
+        current = log.stat()
+        if (current.st_dev, current.st_ino) != identity:
+            fail("INDETERMINATE: retirement observation belongs to a different boot artifact")
+        try:
+            counters = stats(port, deadline=deadline)
+        except (OSError, TimeoutError) as error:
+            fail(f"INDETERMINATE: retirement acknowledgement unavailable: {error}")
+        observation = log.parent / f"{log.name}.{phase}-{sequence:04d}.json"
+        # Exclusive creation protects prior observations on an accidental
+        # reused work root. No successful later sample overwrites a failure.
+        with observation.open("x") as output:
+            json.dump(dict(producer_pid=producer.pid, boot_artifact=identity,
+                           sequence=sequence, counters=counters), output, sort_keys=True)
+        sequence += 1
+        current = log.stat()
+        if time.monotonic() >= deadline:
+            fail("INDETERMINATE: retirement acknowledgement arrived after absolute deadline")
+        if producer.poll() is not None or (current.st_dev, current.st_ino) != identity:
+            fail("INDETERMINATE: retirement producer identity changed during query")
+        if (counters["echo_accepted"] > accepted or counters["echo_finished"] > finished
+                or counters["echo_reset"] > resets):
+            fail(f"unexpected retirement counters: {counters}")
+        if (counters["echo_accepted"] == accepted and counters["echo_finished"] == finished
+                and counters["echo_reset"] == resets and counters["active"] == 0
+                and counters["sockets"] <= listening + 1):
+            return counters
+        time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+    fail("INDETERMINATE: TCP retirement not acknowledged before absolute deadline")
 
 
 def echo_stream(port, total, rng):
@@ -576,6 +631,8 @@ def run_tcp(kernel, elf, work):
     try:
         ready = wait_network_ready(log, rb"NETD TCP READY .* sockets=(\d+)", qemu)
         listening = int(ready.group(1))
+        boot_stat = pathlib.Path(log).stat()
+        boot_identity = (boot_stat.st_dev, boot_stat.st_ino)
         rng = random.Random(0x7C9)
         started = time.monotonic()
 
@@ -667,13 +724,25 @@ def run_tcp(kernel, elf, work):
         if sender_error or bytes(received) != payload:
             fail(f"backpressured stream differs ({len(received)} of {total}) {sender_error}")
         # Reset: data then RST; the guest drops the connection and goes on.
+        await_tcp_retirement(control_port, qemu, log, boot_identity,
+                             accepted=3, finished=3, resets=0, listening=listening,
+                             deadline=time.monotonic() + 30, phase="before-reset")
         sock = connect(echo_port)
-        sock.sendall(b"about to reset")
-        time.sleep(0.5)
+        reset_challenge = os.urandom(32)
+        sock.sendall(reset_challenge)
+        reset_reply = bytearray()
+        while len(reset_reply) < len(reset_challenge):
+            part = sock.recv(len(reset_challenge) - len(reset_reply))
+            if not part:
+                fail("reset connection ended before accepting its challenge")
+            reset_reply.extend(part)
+        if bytes(reset_reply) != reset_challenge:
+            fail("reset connection challenge differs")
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         sock.close()
-        time.sleep(1.0)
-        counters = stats(control_port)
+        counters = await_tcp_retirement(control_port, qemu, log, boot_identity,
+                                        accepted=4, finished=3, resets=1, listening=listening,
+                                        deadline=time.monotonic() + 30, phase="after-reset")
         if counters["echo_reset"] != 1 or counters["active"] != 0:
             fail(f"after reset: {counters}")
         print(f"TCP STREAM OK echo_bytes=2097152 writes={len(writes)} reads={len(reads)} source=1048576 "
@@ -690,10 +759,16 @@ def run_tcp(kernel, elf, work):
                 if receive_all(sock) != message:
                     fail(f"reconnect {index} echo differs")
             if index == 19:
-                heap_after_warmup = stats(control_port)["heap_pages"]
-        time.sleep(1.0)
-        final = stats(control_port)
+                warm = await_tcp_retirement(control_port, qemu, log, boot_identity,
+                                            accepted=4 + index + 1, finished=3 + index + 1,
+                                            resets=1, listening=listening,
+                                            deadline=time.monotonic() + 30, phase="warmup")
+                heap_after_warmup = warm["heap_pages"]
         expected_accepted = 1 + 1 + 1 + 1 + connections
+        final = await_tcp_retirement(control_port, qemu, log, boot_identity,
+                                     accepted=expected_accepted, finished=expected_accepted - 1,
+                                     resets=1, listening=listening,
+                                     deadline=time.monotonic() + 30, phase="reconnects")
         if (final["active"] != 0 or final["echo_accepted"] != expected_accepted
                 or final["echo_finished"] != expected_accepted - 1 or final["echo_reset"] != 1
                 or final["heap_pages"] != heap_after_warmup or final["link_errors"] != 0):

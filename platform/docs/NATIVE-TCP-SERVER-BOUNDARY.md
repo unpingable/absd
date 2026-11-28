@@ -103,7 +103,7 @@ guards. New boundary records have explicit version 1 text and terminal
 
 The offhost operator runs all **39 artifact methods** (the previous 30 names
 plus nine new native-record controls) and two unchanged cleanup methods. No
-control or compiler executes on build_host. With exact authenticated offline
+control or compiler ran during source preparation. With exact authenticated offline
 toolchains/std/cache, build the unchanged native build script in a clean
 product checkout, move only its completed child/parent ELFs into evidence,
 then build kernel 2775 through the existing `served_kernel.py`, SHA-256

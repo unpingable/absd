@@ -57,6 +57,9 @@ impl Link for End {
     fn read(&self) -> Option<LinkReading> {
         self.wire.borrow().reading
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 
 fn ip(last: u8) -> [u8; 16] {

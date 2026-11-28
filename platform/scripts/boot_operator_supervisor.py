@@ -13,6 +13,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import storage_fence_resume as recovery
+import operator_boot_binding as binding
 
 
 def diagnostic(text, fd=1):
@@ -37,6 +38,14 @@ def retire(child):
         # A host task stuck in uninterruptible I/O may delay reap. Keep the
         # recovery lock in that case rather than classify a running machine.
         child.wait()
+
+
+def powered_off(console):
+    try:
+        raw = Path(console).read_bytes()
+    except OSError:
+        return False
+    return binding.orderly_end(0, raw) == 'poweroff'
 
 
 def supervise(out, console, ident, console_stdio, command):
@@ -109,6 +118,10 @@ def supervise(out, console, ident, console_stdio, command):
         return 6
     if status == 3:
         diagnostic('boot-operator: the machine halted')
+        return 0
+    if status == 0 and powered_off(console):
+        # acpi-poweroff ISO: the orderly end entered ACPI S5 (QEMU exits 0).
+        diagnostic('boot-operator: the machine powered off (ACPI S5)')
         return 0
     diagnostic(f'boot-operator: QEMU exited with status {status} (see {console})', 2)
     return status

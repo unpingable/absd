@@ -100,7 +100,7 @@ impl Arbiter {
                 &escaped
             };
             // Count rendered bytes, and never cut an escape sequence.
-            if self.lines[stream].length + token.len() > PAYLOAD_BYTES {
+            if byte != b'\n' && self.lines[stream].length + token.len() > PAYLOAD_BYTES {
                 self.flush(console, stream, CONTINUED)?;
             }
             let line = &mut self.lines[stream];
@@ -108,8 +108,6 @@ impl Arbiter {
             line.length += token.len();
             if byte == b'\n' {
                 self.flush(console, stream, b"")?;
-            } else if line.length == PAYLOAD_BYTES {
-                self.flush(console, stream, CONTINUED)?;
             }
         }
         Ok(())
@@ -137,7 +135,6 @@ pub fn boundary(console: Console) -> Result<(), &'static str> {
     unsafe { (*core::ptr::addr_of_mut!(ARBITER)).boundary(console) }
 }
 pub fn frame(console: Console, bytes: &[u8]) -> Result<(), &'static str> {
-    boundary(console)?;
     unsafe { (*core::ptr::addr_of_mut!(ARBITER)).write(console, bytes) }
 }
 pub fn source_boundary(stream: usize) -> bool {

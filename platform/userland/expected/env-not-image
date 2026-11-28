@@ -1,0 +1,4 @@
+status 126
+--- stdout
+--- stderr
+/bin/env: ./words.txt: Permission denied

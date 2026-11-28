@@ -14,8 +14,6 @@ case "${ABSD_PORTABILITY_X86_ACCEL:-tcg}" in
 esac
 timeout 60 "$@" -cdrom build/absd-external.iso -display none -serial "file:$output/serial.log" -no-reboot -no-shutdown -nic none -device isa-debug-exit,iobase=0xf4,iosize=0x04 || status=$?
 test "$status" -eq 3
-for marker in 'PORTABLE MEMORY VALIDATION OK' 'PORTABLE HANDLE ISOLATION RIGHTS TRANSITIONS OK' 'PORTABLE FAULT ISOLATION OK' 'PORTABLE FP SIMD PREEMPTION OK' 'PORTABLE CAPACITY REUSE 200 REAPS OK' 'PORTABLE MACHINE AUTHORITY REFUSAL OK' 'PORTABLE SEMANTICS OK' 'PORTABLE B3 FAULT RECLAMATION FP HEALTH OK'; do
- test "$(grep -xc "$marker" "$output/serial.log")" -eq 1
-done
-if grep -q 'ABSD PANIC' "$output/serial.log"; then exit 1; fi
+# Required markers (incl. #231 crash record and fault PC) and the panic check: scripts/portability-markers.py.
+python3 -I scripts/portability-markers.py "$output/serial.log"
 printf '%s\n' 'PORTABILITY X86 PASS'

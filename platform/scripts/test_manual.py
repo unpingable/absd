@@ -41,9 +41,7 @@ class SourceCoverageTests(unittest.TestCase):
                 coverage.check(ROOT, [name])
 
     def test_shipped_sources_are_complete(self):
-        names = oi.command_names()
-        missing = [n for n in names if not any((ROOT / 'man' / f'{n}.{s}').is_file() for s in (1, 8))]
-        self.assertEqual(missing, [], f'{len(missing)} missing default pages: {missing}')
+        coverage.check(ROOT, oi.command_names(), extra_man_dirs=[ROOT / 'target/absd-utils-source/man'])
         self.assertTrue((ROOT / 'man/https-document.1').is_file(), 'missing optional https-document')
 
 
@@ -109,11 +107,15 @@ class ManualTests(unittest.TestCase):
             (self.root / 'commands' / name).write_bytes(b'program')
         (self.root / 'man/absd-sh.1').write_text('.Dt ABSD-SH 1\n.Nd shell\n')
         (self.root / 'man/sh.1').write_text('.Dt SH 1\n.Nd shell alias\n')
+        utils_man = self.root / 'target/absd-utils-source/man'
+        utils_man.mkdir(parents=True)
+        (utils_man / 'authpath.1').write_text('.Dt AUTHPATH 1\n.Nd authority paths\n')
         rendered = self.root / 'manpages/cat1'
         rendered.mkdir(parents=True)
-        for name in ('cat', 'absd-sh', 'sh'):
+        for name in ('cat', 'absd-sh', 'sh', 'authpath'):
             (rendered / f'{name}.0').write_bytes(b'rendered manual\n')
-        (rendered.parent / 'whatis').write_bytes(b'cat(1) - copy\nabsd-sh(1) - shell\nsh(1) - alias\n')
+        (rendered.parent / 'whatis').write_bytes(
+            b'cat(1) - copy\nabsd-sh(1) - shell\nsh(1) - alias\nauthpath(1) - authority paths\n')
         # Substitute only receipt acquisition, which is independent of manual
         # coverage. Real composition, reads and installed-manual reader run.
         with patch.object(oi, 'NATIVE', ['cat']), patch.object(oi, 'RUST_PORTS', []), \

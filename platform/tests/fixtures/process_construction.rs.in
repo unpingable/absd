@@ -1,0 +1,371 @@
+#![allow(dead_code,unused_imports)]
+extern crate alloc;
+extern crate self as absd_fs;
+extern crate self as absd_runtime;
+#[derive(Clone,Copy)] pub enum Kind { Dir, File }
+use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
+use std::sync::Mutex;
+static BLOCK:AtomicU64=AtomicU64::new(0);
+static INPUT:AtomicU64=AtomicU64::new(11);
+static OUTPUT:AtomicU64=AtomicU64::new(12);
+static ERROR:AtomicU64=AtomicU64::new(13);
+static ACCOUNTED:AtomicBool=AtomicBool::new(true);
+static DIAGNOSTICS:AtomicU64=AtomicU64::new(0);
+static OWN_TERMINAL:AtomicU64=AtomicU64::new(0);
+static EXPECTED_COUNT:AtomicU64=AtomicU64::new(5);
+static FAIL_OP:AtomicU64=AtomicU64::new(0);
+static LEGACY_FLAGS:AtomicU64=AtomicU64::new(0);
+static CONSTRUCT_FLAGS:AtomicU64=AtomicU64::new(0);
+static QUERY:AtomicU64=AtomicU64::new(0x535047330001);
+static ARM_TERMINAL:AtomicBool=AtomicBool::new(false);
+static ARM_FOREGROUND:AtomicBool=AtomicBool::new(false);
+static ARM_NETWORK:AtomicU64=AtomicU64::new(0);
+static ARM_SESSION:AtomicBool=AtomicBool::new(false);
+static FSD_ACTIVE:AtomicBool=AtomicBool::new(false);
+static NEXT_NOFS:AtomicBool=AtomicBool::new(true);
+static READ_CALLS:AtomicU64=AtomicU64::new(0);
+static NEXT:AtomicU64=AtomicU64::new(100);
+/// The legacy plan lends this process's own channel (31,32), else NoFs.
+static LEGACY_CHANNEL:AtomicBool=AtomicBool::new(false);
+/// The legacy plan reaches no file server (Plan::None): a block view.
+static LEGACY_VIEW:AtomicBool=AtomicBool::new(false);
+/// What a STAT of the child's explicit cwd finds: 0 a directory, 1 a file,
+/// negative that error; and the cwd the next request names (empty: none).
+static CWD_STAT:std::sync::atomic::AtomicI64=std::sync::atomic::AtomicI64::new(0);
+static REQUEST_CWD:Mutex<Vec<u8>>=Mutex::new(Vec::new());
+fn cwd_stat()->Result<Kind,i64>{match CWD_STAT.load(Ordering::SeqCst){0=>Ok(Kind::Dir),1=>Ok(Kind::File),error=>Err(error)}}
+static EVENTS:Mutex<Vec<u64>>=Mutex::new(Vec::new());
+/// The caller's working directory, the path the image open was handed, and
+/// the last startup record delivered (SPAWN-UNIT-DESIGN P2b).
+static CWD:Mutex<Vec<u8>>=Mutex::new(Vec::new());
+static OPENED:Mutex<Option<Vec<u8>>>=Mutex::new(None);
+static STARTUP:Mutex<Vec<u8>>=Mutex::new(Vec::new());
+/// What the label probe answers (V1: supported; -22: an older kernel).
+static LABEL_QUERY:std::sync::atomic::AtomicI64=std::sync::atomic::AtomicI64::new(0x4c41424c0001);
+/// The third argument of the last construct/begin call, decoded: None for 0.
+static LAST_LABEL:Mutex<Option<Option<String>>>=Mutex::new(None);
+fn record_label(c:u64){
+ let decoded=if c==0{None}else{let raw=unsafe{core::slice::from_raw_parts(c as *const u8,40)};let mut frame=[0u8;256];frame[120..160].copy_from_slice(raw);Some(observation::display_label::decode(&frame).expect("canonical label record").expect("nonempty label").to_string())};
+ *LAST_LABEL.lock().unwrap()=Some(decoded);
+}
+mod observation {#[path="@DISPLAY_LABEL@"]pub mod display_label;}
+const RIGHT_READ:u64=1;
+const RIGHT_WRITE:u64=2;
+fn diagnostics_handle()->u64{DIAGNOSTICS.load(Ordering::SeqCst)}
+fn ticks()->u64{0}
+unsafe fn syscall3(number:u64,a:u64,b:u64,c:u64)->i64 {
+ EVENTS.lock().unwrap().push(number);
+ if FAIL_OP.load(Ordering::SeqCst)==number && !(number==52 && a==0){return -12;}
+ match number {
+  58=>if ACCOUNTED.load(Ordering::SeqCst){0x465344410001}else{0},
+  52 if a==0=>{assert_eq!(b,0);if c==0{QUERY.load(Ordering::SeqCst) as i64}else{assert_eq!(c,0x4c41424c);LABEL_QUERY.load(Ordering::SeqCst)}},
+  52=>{record_label(c);CONSTRUCT_FLAGS.store(b,Ordering::SeqCst);let request=unsafe{&*(a as *const [u64;4])};assert_eq!(request[3],EXPECTED_COUNT.load(Ordering::SeqCst));assert_eq!(b&(1<<37)!=0,NEXT_NOFS.load(Ordering::SeqCst));99},
+  59=>{assert_eq!(a,99);assert_eq!(c,0);NEXT.fetch_add(1,Ordering::SeqCst) as i64},
+  16=>if ACCOUNTED.load(Ordering::SeqCst){-38}else{NEXT.fetch_add(1,Ordering::SeqCst) as i64},
+  10=>NEXT.fetch_add(1,Ordering::SeqCst) as i64,
+  13=>NEXT.fetch_add(1,Ordering::SeqCst) as i64,
+  53=>{assert_eq!((a,c),(99,0));let request=unsafe{&*(b as *const [u64;2])};assert_eq!(request[1],EXPECTED_COUNT.load(Ordering::SeqCst));
+   if request[1]==7 && DIAGNOSTICS.load(Ordering::SeqCst)!=0{let copies=unsafe{core::slice::from_raw_parts(request[0] as *const [u64;3],7)};assert_eq!(copies[4..],[[43,1,0],[42,1,0],[12,2,1]]);}0},
+  9|49|51=>0,
+  48=>{record_label(c);LEGACY_FLAGS.store(b,Ordering::SeqCst);assert!(!ACCOUNTED.load(Ordering::SeqCst));99},
+  50=>777,
+  60=>0,
+  63=>{assert_eq!((a,b,c),(99,0,100));777},
+  20 if a==0=>{assert_eq!(b,2);0x4b494c4c0001},
+  20=>{assert_eq!((a,b),(777,1));0},
+  6=>{unsafe{*(b as *mut [u64;4])=[1,7,0,0]};0},
+  19=>{unsafe{*(b as *mut [u64;4])=[888,0,0,0]};0},
+  21=>{let request=unsafe{&*(b as *const [u64;3])};*STARTUP.lock().unwrap()=unsafe{core::slice::from_raw_parts(request[0] as *const u8,request[1] as usize)}.to_vec();
+   if !NEXT_NOFS.load(Ordering::SeqCst) || ARM_SESSION.load(Ordering::SeqCst){let fsd=!NEXT_NOFS.load(Ordering::SeqCst);let bytes=unsafe{core::slice::from_raw_parts(request[0] as *const u8,request[1] as usize)};let startup=absd_broker::parse_startup(bytes,EXPECTED_COUNT.load(Ordering::SeqCst)as usize+if fsd{2}else{0}).unwrap();assert_eq!(startup.channel_count,usize::from(fsd));if fsd{assert_eq!((startup.channels[0].request,startup.channels[0].reply),(EXPECTED_COUNT.load(Ordering::SeqCst)as usize-1,EXPECTED_COUNT.load(Ordering::SeqCst)as usize));}if ARM_SESSION.load(Ordering::SeqCst){assert_eq!(startup.session_events,Some(4));assert_eq!(startup.session_requests,Some(5));}}
+   request[1] as i64},
+  _=>panic!("unexpected syscall {number} {a} {b} {c}"),
+ }
+}
+mod cwd {pub fn get()->&'static [u8]{let cwd=super::CWD.lock().unwrap();if cwd.is_empty(){b"/"}else{Box::leak(cwd.clone().into_boxed_slice())}}pub fn normalize(path:&[u8])->Vec<u8>{path.to_vec()}}
+mod broker {pub const SPAWN_NO_BROKER:i64=-2000;pub fn installed()->bool{false}}
+mod fsd {
+ pub struct EscrowSpawn;
+ pub enum Plan {None,NoFs,Escrow(EscrowSpawn),Lend((u64,u64))}
+ pub fn active()->bool{super::FSD_ACTIVE.load(super::Ordering::SeqCst)}
+ pub fn enable_private_channel()->Result<(),i64>{if active(){Ok(())}else{Err(-38)}}
+ pub fn plan_accounted_child(_:bool,_:Option<&[u8]>)->Result<Plan,i64>{if !next_child_is_nofs() && !active(){return Err(-38);}Ok(if next_child_is_nofs(){Plan::NoFs}else{Plan::Escrow(EscrowSpawn)})}
+ pub fn publish_loaded(token:u64,_:&EscrowSpawn)->Result<u64,i64>{let value=unsafe{super::syscall3(60,token,0,0)};if value<0{return Err(value);}let value=unsafe{super::syscall3(63,token,0,100)};if value<0{Err(value)}else{Ok(value as u64)}}
+ impl Plan {pub fn ends(&self)->Vec<(u64,u64)>{match self{Plan::Lend(own)=>vec![*own],_=>Vec::new()}}}
+ pub fn next_child_is_nofs()->bool{super::NEXT_NOFS.load(super::Ordering::SeqCst)}
+ fn legacy()->bool{super::LEGACY_CHANNEL.load(super::Ordering::SeqCst)}
+ fn view()->bool{super::LEGACY_VIEW.load(super::Ordering::SeqCst)}
+ pub fn plan_child()->Result<Plan,i64>{Ok(if legacy(){Plan::Lend((31,32))}else if view(){Plan::None}else{Plan::NoFs})}
+ pub fn peek_child_ends()->(bool,usize){if legacy(){(false,1)}else if view(){(false,0)}else{(true,0)}}
+ pub fn child_cwd_kind(plan:&Plan,_:&[u8])->Option<Result<super::Kind,i64>>{matches!(plan,Plan::Lend(_)).then(super::cwd_stat)}
+ pub fn planned_child_cwd_kind(_:&[u8])->Option<Result<super::Kind,i64>>{legacy().then(super::cwd_stat)}
+ pub fn child_failed(_:&Plan){}pub fn child_started(_:&Plan,_:u64){}
+ pub fn child_reaped(_:u64){}pub fn cancel_next_child(){}
+}
+#[path="@CHILD_ENDPOINTS@"]pub mod child_endpoints;
+#[path="@SESSION@"]mod session;
+fn duplicate(handle:u64,rights:u64)->Result<u64,i64>{let result=unsafe{syscall3(13,handle,rights,0)};if result<0{Err(result)}else{Ok(result as u64)}}
+fn close(handle:u64)->Result<(),i64>{let result=unsafe{syscall3(9,handle,0,0)};if result<0{Err(result)}else{Ok(())}}
+#[path="@KEYBOARD_WIRE@"]pub mod keyboard_wire;
+#[path="@FOREGROUND@"]mod foreground;
+#[path="@TERMINAL@"]mod terminal;
+#[path="@NETCHAN@"]mod netchan;
+fn read_within(_:u64,_:&mut[u8],_:u64)->Result<usize,i64>{Err(-110)}
+fn write_within(_:u64,_:&[u8],_:u64)->Result<usize,i64>{Err(-110)}
+#[path="@STAGED_IMAGE@"]mod staged_image;
+#[path="@OUTCOME_PC@"]#[allow(dead_code)]mod outcome_pc;
+#[path="@CRASH_RECORD@"]#[allow(dead_code)]mod crash_record;
+#[path="@STARTUP_DELIVERY@"]mod startup_delivery;
+#[path="@CONSTRUCTION@"]mod construction;
+mod storage {
+ pub struct ImageFile;
+ impl ImageFile {pub fn open(path:&[u8])->Result<Self,i64>{*super::OPENED.lock().unwrap()=Some(path.to_vec());Ok(Self)}}
+ impl super::staged_image::Reader for ImageFile {
+  fn length(&self)->u64{128}
+  fn read_at(&mut self,offset:u64,out:&mut [u8])->Result<usize,i64>{super::READ_CALLS.fetch_add(1,super::Ordering::SeqCst);let n=out.len().min(128-offset as usize);out[..n].fill(7);Ok(n)}
+ }
+ pub fn stat_kind(_:&[u8])->Option<Result<super::Kind,i64>>{Some(super::cwd_stat())}
+}
+#[path="@PROCESS@"]mod process;
+fn run(accounted:bool)->(i64,[u64;5],Vec<u64>){run_path(accounted,b"/bin/child")}
+fn run_path(accounted:bool,path:&[u8])->(i64,[u64;5],Vec<u64>){run_spawn(accounted,path,&[],&[])}
+fn run_spawn(accounted:bool,path:&[u8],args:&[&[u8]],env:&[&[u8]])->(i64,[u64;5],Vec<u64>){
+ *OPENED.lock().unwrap()=None;
+ let args:Vec<[usize;2]>=args.iter().map(|a|[a.as_ptr() as usize,a.len()]).collect();let env:Vec<[usize;2]>=env.iter().map(|e|[e.as_ptr() as usize,e.len()]).collect();
+ terminal::install(OWN_TERMINAL.load(Ordering::SeqCst));READ_CALLS.store(0,Ordering::SeqCst);ACCOUNTED.store(accounted,Ordering::SeqCst);EVENTS.lock().unwrap().clear();construction::reset_for_test();process::reset_display_labels_for_test();*LAST_LABEL.lock().unwrap()=None;
+ let cwd=REQUEST_CWD.lock().unwrap().clone();
+ let request=process::RawSpawn{path:path.as_ptr(),path_length:path.len(),args:args.as_ptr(),argc:args.len(),env:env.as_ptr(),envc:env.len(),cwd:cwd.as_ptr(),cwd_length:cwd.len(),stdio:[process::STDIO_INHERIT;3],handles:[0;3]};
+ let ticket=ARM_SESSION.load(Ordering::SeqCst).then(||session::arm_next_child().unwrap());
+ let foreground_ticket=ARM_FOREGROUND.load(Ordering::SeqCst).then(||foreground::arm_next_child().unwrap());
+ let network_ticket=(ARM_NETWORK.load(Ordering::SeqCst)!=0).then(||netchan::arm_fresh_next_child(ARM_NETWORK.load(Ordering::SeqCst)as usize).unwrap());
+ let terminal_ticket=ARM_TERMINAL.load(Ordering::SeqCst).then(||terminal::Publisher::arm_next_child(terminal::Size{columns:80,rows:24,source:terminal::SSH}).unwrap());
+ let scope=construction::ConstructionScope::begin().unwrap();let mut out=[0;5];
+ let result=unsafe{process::__absd_std_process_spawn_image(&request,&mut out)};
+ let _=scope.finish();if let Some(ticket)=ticket{drop(ticket.finish());}if let Some(ticket)=foreground_ticket{drop(ticket.finish());}if let Some(ticket)=network_ticket{drop(ticket.finish());}if let Some(ticket)=terminal_ticket{drop(ticket.finish());}(result,out,EVENTS.lock().unwrap().clone())
+}
+#[test]fn accounted_nofs_constructs_before_ordinary_allocation_and_load(){
+ let (result,out,events)=run(true);
+ assert_eq!(result,0,"actual runtime events: {events:?}");assert_eq!(out,[process::IMAGE_CHILD|777,888,0,0,0]);
+ assert_eq!(READ_CALLS.load(Ordering::SeqCst),1,"retained prefix must supply first LOAD without rereading the image");
+ assert!(!events.contains(&51),"successful publication disarms Created abort custody");
+ assert!(!events.contains(&16),"accounted path must not allocate anonymous pipes");
+ let construct=events.iter().rposition(|n|*n==52).unwrap();let pipe=events.iter().position(|n|*n==59).unwrap();let attach=events.iter().position(|n|*n==53).unwrap();let load=events.iter().position(|n|*n==49).unwrap();let commit=events.iter().position(|n|*n==50).unwrap();
+ assert!(construct<pipe && pipe<attach && attach<load && load<commit);
+ assert!(!events.iter().any(|n|matches!(*n,60..=67)),"NoFs creates no FSD reservation");
+}
+#[test]fn unassociated_legacy_spawn_preserves_its_existing_path(){let (result,_,events)=run(false);assert_eq!(result,0);assert!(events.contains(&16));assert!(events.contains(&48));assert!(!events.contains(&59));}
+
+#[test]fn prepublication_failures_abort_the_exact_created_target_once(){
+ for op in [59,13,53,49,50]{
+  FAIL_OP.store(op,Ordering::SeqCst);let(result,_,events)=run(true);
+  assert_eq!(result,-12,"phase {op}: {events:?}");
+  assert_eq!(events.iter().filter(|n|**n==51).count(),1,"phase {op}: {events:?}");
+  assert!(construction::pending_failed_start().is_none());
+ }
+ FAIL_OP.store(0,Ordering::SeqCst);
+}
+#[test]fn unsupported_construction_query_refuses_before_allocation(){
+ for reply in [-38i64,0,1,0x535047330002]{
+  QUERY.store(reply as u64,Ordering::SeqCst);let(result,_,events)=run(true);
+  assert_eq!(result,-38);assert!(!events.iter().any(|n|matches!(*n,16|59|51|53|49|50)));
+ }
+ QUERY.store(0x535047330001,Ordering::SeqCst);
+}
+#[test]fn accounted_fsd_without_private_channel_refuses_before_allocation(){
+ NEXT_NOFS.store(false,Ordering::SeqCst);let(result,_,events)=run(true);
+ assert_eq!(result,-38);assert!(!events.iter().any(|n|matches!(*n,16|52|59|48|50)));
+ NEXT_NOFS.store(true,Ordering::SeqCst);
+}
+#[test]fn postcommit_startup_failure_retains_the_real_child_without_abort_or_sync_cleanup(){
+ FAIL_OP.store(21,Ordering::SeqCst);let(result,_,events)=run(true);FAIL_OP.store(0,Ordering::SeqCst);
+ assert_eq!(result,-12);assert!(events.contains(&50));
+ assert!(!events.iter().any(|n|matches!(*n,51|20|6)),"postcommit cleanup must remain owned: {events:?}");
+ let mut failed=construction::pending_failed_start().unwrap();assert_eq!(failed.error(),-12);
+ failed.request_end().unwrap();assert_eq!(failed.try_reap(),Ok(Some([1,7,0,0])));
+ assert!(construction::pending_failed_start().is_none());
+}
+
+#[test]fn existing_terminal_and_diagnostic_copies_use_the_exact_reserved_vector_count(){
+ DIAGNOSTICS.store(42,Ordering::SeqCst);OWN_TERMINAL.store(43,Ordering::SeqCst);EXPECTED_COUNT.store(7,Ordering::SeqCst);
+ let(result,_,events)=run(true);assert_eq!(result,0,"{events:?}");
+ DIAGNOSTICS.store(0,Ordering::SeqCst);OWN_TERMINAL.store(0,Ordering::SeqCst);EXPECTED_COUNT.store(5,Ordering::SeqCst);
+}
+
+#[test]fn accounted_fsd_loads_before_private_reservation_and_commit_r(){
+ NEXT_NOFS.store(false,Ordering::SeqCst);FSD_ACTIVE.store(true,Ordering::SeqCst);let(result,out,events)=run(true);NEXT_NOFS.store(true,Ordering::SeqCst);FSD_ACTIVE.store(false,Ordering::SeqCst);
+ assert_eq!(result,0,"{events:?}");assert_eq!(out[0],process::IMAGE_CHILD|777);assert!(!events.iter().any(|n|matches!(*n,16|48|50|51)));
+ assert_eq!(events.iter().filter(|n|**n==60).count(),1);assert_eq!(events.iter().filter(|n|**n==63).count(),1);
+ let position=|op|events.iter().rposition(|n|*n==op).unwrap();assert!(position(52)<position(59));assert!(position(59)<position(53));assert!(position(53)<position(49));assert!(position(49)<position(60));assert!(position(60)<position(63));
+}
+#[test]fn accounted_fsd_reserve_or_commit_refusal_aborts_created_once(){
+ for op in [60,63]{
+  NEXT_NOFS.store(false,Ordering::SeqCst);FSD_ACTIVE.store(true,Ordering::SeqCst);FAIL_OP.store(op,Ordering::SeqCst);let(result,_,events)=run(true);
+  FAIL_OP.store(0,Ordering::SeqCst);NEXT_NOFS.store(true,Ordering::SeqCst);FSD_ACTIVE.store(false,Ordering::SeqCst);
+  assert_eq!(result,-12,"{events:?}");assert_eq!(events.iter().filter(|n|**n==51).count(),1);assert!(!events.contains(&50));assert!(construction::pending_failed_start().is_none());
+ }
+}
+
+#[test]fn root_nofs_selection_uses_real_construct_with_exact_origin_flags(){
+ process::root_account_next_child(process::RootOrigin::Local);let(result,_,events)=run(false);assert_eq!(result,0,"{events:?}");assert!(events.contains(&59));assert!(!events.contains(&48));
+ assert_eq!(CONSTRUCT_FLAGS.load(Ordering::SeqCst),process::SPAWN_PARENT_BOUND_V1|(1<<35)|(1<<37));
+ let(result,_,events)=run(false);assert_eq!(result,0);assert!(events.contains(&48));
+}
+#[test]fn fsd_startup_failure_retains_published_child_before_any_end_or_reap(){
+ NEXT_NOFS.store(false,Ordering::SeqCst);FSD_ACTIVE.store(true,Ordering::SeqCst);FAIL_OP.store(21,Ordering::SeqCst);let(result,_,events)=run(true);
+ FAIL_OP.store(0,Ordering::SeqCst);NEXT_NOFS.store(true,Ordering::SeqCst);FSD_ACTIVE.store(false,Ordering::SeqCst);
+ assert_eq!(result,-12);assert!(events.contains(&63));assert!(!events.iter().any(|n|matches!(*n,50|51|20|6)));
+ let mut failed=construction::pending_failed_start().unwrap();failed.request_end().unwrap();assert_eq!(failed.try_reap(),Ok(Some([1,7,0,0])));assert!(construction::pending_failed_start().is_none());
+}
+#[test]fn fsd_roles_follow_all_ordinary_copies_and_precede_console(){
+ NEXT_NOFS.store(false,Ordering::SeqCst);FSD_ACTIVE.store(true,Ordering::SeqCst);DIAGNOSTICS.store(42,Ordering::SeqCst);OWN_TERMINAL.store(43,Ordering::SeqCst);EXPECTED_COUNT.store(7,Ordering::SeqCst);let(result,_,events)=run(true);
+ NEXT_NOFS.store(true,Ordering::SeqCst);FSD_ACTIVE.store(false,Ordering::SeqCst);DIAGNOSTICS.store(0,Ordering::SeqCst);OWN_TERMINAL.store(0,Ordering::SeqCst);EXPECTED_COUNT.store(5,Ordering::SeqCst);assert_eq!(result,0,"{events:?}");
+}
+#[test]fn shell_account_policy_keeps_descendant_spawn_without_changing_legacy_default(){
+ ACCOUNTED.store(true,Ordering::SeqCst);process::select_descendant_spawn_policy(false).unwrap();let(result,_,events)=run(true);assert_eq!(result,0,"{events:?}");assert_eq!(CONSTRUCT_FLAGS.load(Ordering::SeqCst)&process::SPAWN_NO_SPAWN,0);
+ ACCOUNTED.store(false,Ordering::SeqCst);process::select_descendant_spawn_policy(false).unwrap();let(result,_,events)=run(false);process::deny_spawn_to_children(false);assert_eq!(result,0,"{events:?}");assert_ne!(LEGACY_FLAGS.load(Ordering::SeqCst)&process::SPAWN_NO_SPAWN,0);
+}
+
+#[test]fn actual_session_pair_materializes_after_created_and_enters_ordinary_attach(){
+ ARM_SESSION.store(true,Ordering::SeqCst);EXPECTED_COUNT.store(7,Ordering::SeqCst);let(result,_,events)=run(true);ARM_SESSION.store(false,Ordering::SeqCst);EXPECTED_COUNT.store(5,Ordering::SeqCst);
+ assert_eq!(result,0,"{events:?}");assert!(!events.contains(&16));let created=events.iter().rposition(|op|*op==52).unwrap();let charged=events.iter().position(|op|*op==59).unwrap();assert!(created<charged);assert_eq!(events.iter().filter(|op|**op==59).count(),3);
+}
+
+#[test]fn actual_foreground_pair_materializes_in_created_target_class(){
+ ARM_FOREGROUND.store(true,Ordering::SeqCst);EXPECTED_COUNT.store(7,Ordering::SeqCst);let(result,_,events)=run(true);ARM_FOREGROUND.store(false,Ordering::SeqCst);EXPECTED_COUNT.store(5,Ordering::SeqCst);assert_eq!(result,0,"{events:?}");assert!(!events.contains(&16));assert_eq!(events.iter().filter(|op|**op==59).count(),3);
+}
+#[test]fn actual_fresh_network_pairs_use_ordinary_attach_after_created(){
+ ARM_NETWORK.store(2,Ordering::SeqCst);EXPECTED_COUNT.store(9,Ordering::SeqCst);let(result,_,events)=run(true);ARM_NETWORK.store(0,Ordering::SeqCst);EXPECTED_COUNT.store(5,Ordering::SeqCst);assert_eq!(result,0,"{events:?}");assert!(!events.contains(&16));assert_eq!(events.iter().filter(|op|**op==59).count(),5);
+}
+#[test]fn deferred_endpoint_intent_never_falls_back_to_unassociated_legacy_spawn(){
+ ARM_SESSION.store(true,Ordering::SeqCst);let(result,_,events)=run(false);ARM_SESSION.store(false,Ordering::SeqCst);assert_eq!(result,-38);assert!(!events.iter().any(|op|matches!(*op,16|48|52|59)));
+}
+
+#[test]fn terminal_size_cell_is_created_only_after_created_admission(){
+ ARM_TERMINAL.store(true,Ordering::SeqCst);EXPECTED_COUNT.store(6,Ordering::SeqCst);let(result,_,events)=run(true);ARM_TERMINAL.store(false,Ordering::SeqCst);EXPECTED_COUNT.store(5,Ordering::SeqCst);assert_eq!(result,0,"{events:?}");let created=events.iter().rposition(|op|*op==52).unwrap();let cell=events.iter().position(|op|*op==10).unwrap();assert!(created<cell);assert_eq!(events.iter().filter(|op|**op==59).count(),1);
+}
+
+#[test]fn cancelled_root_origin_intent_cannot_reach_a_later_legacy_spawn(){
+ process::root_account_next_child(process::RootOrigin::Remote);process::cancel_root_next_child();let(result,_,events)=run(false);assert_eq!(result,0,"{events:?}");assert!(events.contains(&48));assert!(!events.contains(&59));assert_eq!(LEGACY_FLAGS.load(Ordering::SeqCst)&((1<<34)|(1<<35)|(1<<36)),0);
+}
+
+fn actual_sshd_root_spawn_policy(accounted:bool,shell:bool){
+ @SSHD_ROOT_SPAWN_POLICY@
+}
+#[test]fn direct_accounted_exec_preserves_spawn_ceiling_for_make_and_compiler_children(){
+ actual_sshd_root_spawn_policy(true,false);let(result,_,events)=run(true);let flags=CONSTRUCT_FLAGS.load(Ordering::SeqCst);process::deny_spawn_to_children(false);assert_eq!(result,0,"{events:?}");assert_eq!(flags&process::SPAWN_NO_SPAWN,0,"direct accounted make must retain its inherited ceiling");
+ actual_sshd_root_spawn_policy(false,false);let(result,_,events)=run(false);let flags=LEGACY_FLAGS.load(Ordering::SeqCst);process::deny_spawn_to_children(false);assert_eq!(result,0,"{events:?}");assert_ne!(flags&process::SPAWN_NO_SPAWN,0,"legacy direct-exec policy stays restricted");
+}
+#[test]fn display_label_rides_the_actual_construct_and_begin_calls(){
+ // Accounted: SPAWN_CONSTRUCT carries the basename record; attach keeps 0 (mock asserts).
+ let (result,_,events)=run(true);assert_eq!(result,0,"{events:?}");
+ assert_eq!(*LAST_LABEL.lock().unwrap(),Some(Some("child".to_string())));
+ assert_eq!(events.iter().filter(|n|**n==52).count(),3,"V1 query, label probe, construct");
+ // Unassociated legacy path: SPAWN_BEGIN carries the same record.
+ let (result,_,events)=run(false);assert_eq!(result,0,"{events:?}");assert!(events.contains(&48));
+ assert_eq!(*LAST_LABEL.lock().unwrap(),Some(Some("child".to_string())));
+}
+#[test]fn an_older_kernel_gets_no_label_and_spawn_still_succeeds(){
+ LABEL_QUERY.store(-22,Ordering::SeqCst);
+ let (result,_,events)=run(true);
+ let (legacy,_,legacy_events)=run(false);
+ LABEL_QUERY.store(0x4c41424c0001,Ordering::SeqCst);
+ assert_eq!(result,0,"{events:?}");assert_eq!(legacy,0,"{legacy_events:?}");
+ assert_eq!(*LAST_LABEL.lock().unwrap(),Some(None),"label sent to a kernel that refused the probe");
+}
+#[test]fn relative_image_path_reaches_the_open_verbatim_and_the_child_inherits_the_cwd(){
+ // The spawn entry hands a relative path to the image open unchanged (the
+ // open resolves it: image_path_resolution.rs.in) and, with an empty request
+ // cwd, gives the child the caller's working directory.
+ *CWD.lock().unwrap()=b"/w/src".to_vec();
+ for path in [&b"./tool"[..],b"sub/tool",b"../bin/tool"]{
+  let(result,_,events)=run_path(true,path);
+  assert_eq!(result,0,"{events:?}");
+  assert_eq!(OPENED.lock().unwrap().as_deref(),Some(path));
+  let bytes=STARTUP.lock().unwrap().clone();
+  let startup=absd_broker::parse_startup(&bytes,EXPECTED_COUNT.load(Ordering::SeqCst)as usize).unwrap();
+  assert_eq!(startup.cwd,b"/w/src");
+ }
+ CWD.lock().unwrap().clear();
+}
+
+/// A refused spawn leaves no kernel trace: no construct, legacy begin, pipe,
+/// duplicate, label probe or image open; only the account-mode query (58).
+fn assert_refused_without_trace(what:&str,result:i64,expected:i64,events:&[u64]){
+ assert_eq!(result,expected,"{what}: {events:?}");
+ assert!(events.iter().all(|n|*n==58),"{what}: refused spawn reached the kernel: {events:?}");
+ assert!(OPENED.lock().unwrap().is_none(),"{what}: refused spawn opened the image");
+ assert!(construction::pending_failed_start().is_none(),"{what}");
+}
+#[test]fn startup_limit_refusals_run_before_any_kernel_child_in_both_profiles(){
+ let many:Vec<Vec<u8>>=(0..33).map(|i|format!("M{i:02}={i}").into_bytes()).collect();
+ let many:Vec<&[u8]>=many.iter().map(|a|a.as_slice()).collect();
+ let big=vec![b'a';300];let huge:Vec<&[u8]>=(0..30).map(|_|big.as_slice()).collect();
+ let long_entry=[b"K=".as_slice(),&[b'v';1100]].concat();
+ for accounted in [true,false]{
+  let (result,_,events)=run_spawn(accounted,b"/bin/make",&many,&[]);
+  assert_refused_without_trace(&format!("33 arguments accounted={accounted}"),result,process::SPAWN_TOO_LARGE,&events);
+  let (result,_,events)=run_spawn(accounted,b"/bin/make",&[],&many);
+  assert_refused_without_trace(&format!("33 environment entries accounted={accounted}"),result,process::SPAWN_TOO_LARGE,&events);
+  let (result,_,events)=run_spawn(accounted,b"/bin/make",&huge,&[]);
+  assert_refused_without_trace(&format!("record over MAX_STARTUP accounted={accounted}"),result,process::SPAWN_TOO_LARGE,&events);
+  let (result,_,events)=run_spawn(accounted,b"/bin/make",&[],&[&long_entry]);
+  assert_refused_without_trace(&format!("environment entry over MAX_ENV_ENTRY accounted={accounted}"),result,process::SPAWN_INVALID,&events);
+  let (result,_,events)=run_spawn(accounted,b"/bin/make",&[],&[b"K=1",b"K=2"]);
+  assert_refused_without_trace(&format!("duplicate environment key accounted={accounted}"),result,process::SPAWN_INVALID,&events);
+  let (result,_,events)=run_spawn(accounted,b"/bin/make",&[b"a\0b"],&[]);
+  assert_refused_without_trace(&format!("NUL in argument accounted={accounted}"),result,process::SPAWN_INVALID,&events);
+  // Exactly at the limit still starts.
+  let (result,_,events)=run_spawn(accounted,b"/bin/make",&many[..32],&many[..32]);
+  assert_eq!(result,0,"32 arguments accounted={accounted}: {events:?}");
+ }
+}
+#[test]fn startup_size_boundary_is_exact_before_construction(){
+ // A vector with terminal and diagnostics copies (7 handles): the bound the
+ // early check applies must be the exact record, roles included, so the
+ // largest record that fits starts and one byte more is refused untouched.
+ DIAGNOSTICS.store(42,Ordering::SeqCst);OWN_TERMINAL.store(43,Ordering::SeqCst);EXPECTED_COUNT.store(7,Ordering::SeqCst);
+ let fill=vec![b'x';1000];
+ let fits=|n:usize|{let last=vec![b'y';n];let mut args:Vec<&[u8]>=(0..7).map(|_|fill.as_slice()).collect();args.push(&last);run_spawn(true,b"/bin/make",&args,&[])};
+ let mut n=0;while n<2000 && fits(n+1).0==0{n+=1;}
+ let (accepted,_,accepted_events)=fits(n);let (result,_,events)=fits(n+1);
+ DIAGNOSTICS.store(0,Ordering::SeqCst);OWN_TERMINAL.store(0,Ordering::SeqCst);EXPECTED_COUNT.store(5,Ordering::SeqCst);
+ assert!(n>0 && n<2000,"no fitting record found: {accepted_events:?}");assert_eq!(accepted,0,"{accepted_events:?}");
+ assert_refused_without_trace("one byte over MAX_STARTUP",result,process::SPAWN_TOO_LARGE,&events);
+}
+
+#[test]fn a_refused_explicit_cwd_leaves_no_trace_in_either_profile(){
+ for (stat,expected) in [(-2i64,-2i64),(1,process::SPAWN_NOT_A_DIRECTORY),(-13,-13)]{
+  for (accounted,legacy) in [(true,false),(false,false),(false,true)]{
+   CWD_STAT.store(stat,Ordering::SeqCst);LEGACY_CHANNEL.store(legacy,Ordering::SeqCst);*REQUEST_CWD.lock().unwrap()=b"/w/nowhere".to_vec();
+   let (result,_,events)=run_spawn(accounted,b"/bin/child",&[],&[]);
+   CWD_STAT.store(0,Ordering::SeqCst);LEGACY_CHANNEL.store(false,Ordering::SeqCst);REQUEST_CWD.lock().unwrap().clear();
+   assert_refused_without_trace(&format!("cwd stat {stat} accounted={accounted} legacy channel={legacy}"),result,expected,&events);
+  }
+ }
+ // A directory still starts, through the same check.
+ for (accounted,legacy) in [(true,false),(false,false),(false,true)]{
+  LEGACY_CHANNEL.store(legacy,Ordering::SeqCst);*REQUEST_CWD.lock().unwrap()=b"/w/nowhere".to_vec();let (result,_,events)=run_spawn(accounted,b"/bin/child",&[],&[]);LEGACY_CHANNEL.store(false,Ordering::SeqCst);REQUEST_CWD.lock().unwrap().clear();
+  assert_eq!(result,0,"accounted={accounted} legacy={legacy}: {events:?}");
+  let bytes=STARTUP.lock().unwrap().clone();let startup=absd_broker::parse_startup(&bytes,if legacy{7}else{5}).unwrap();assert_eq!(startup.cwd,b"/w/nowhere");
+ }
+}
+#[test]fn legacy_view_and_channel_shapes_are_predicted_exactly(){
+ // The legacy profile lends a channel ([startup, stdin, stdout, stderr,
+ // request, reply, console]) or, with no file server, gives a read-only
+ // view ([startup, stdin, stdout, stderr, view, console]); the early check
+ // must size each record exactly.
+ let fill=vec![b'x';1000];
+ for (channel,count) in [(true,7usize),(false,6)]{
+  LEGACY_CHANNEL.store(channel,Ordering::SeqCst);LEGACY_VIEW.store(!channel,Ordering::SeqCst);BLOCK.store(if channel{0}else{9},Ordering::SeqCst);
+  let fits=|n:usize|{let last=vec![b'y';n];let mut args:Vec<&[u8]>=(0..7).map(|_|fill.as_slice()).collect();args.push(&last);run_spawn(false,b"/bin/make",&args,&[])};
+  let mut n=0;while n<2000 && fits(n+1).0==0{n+=1;}
+  // A small record arrives in one write: its roles show the shape.
+  let (small,_,_)=run_spawn(false,b"/bin/make",&[],&[]);let startup=STARTUP.lock().unwrap().clone();
+  let (accepted,_,accepted_events)=fits(n);let (result,_,events)=fits(n+1);
+  LEGACY_CHANNEL.store(false,Ordering::SeqCst);LEGACY_VIEW.store(false,Ordering::SeqCst);BLOCK.store(0,Ordering::SeqCst);
+  assert!(n>0 && n<2000,"channel={channel}: no fitting record found: {accepted_events:?}");assert_eq!((small,accepted),(0,0),"{accepted_events:?}");
+  let parsed=absd_broker::parse_startup(&startup,count).unwrap();
+  if channel{assert_eq!(parsed.channel_count,1);assert_eq!((parsed.channels[0].request,parsed.channels[0].reply),(4,5));assert_eq!(parsed.fs,None);}
+  else{assert_eq!(parsed.channel_count,0);assert_eq!(parsed.fs,Some(4));}
+  assert_refused_without_trace(&format!("legacy channel={channel} record one byte over MAX_STARTUP"),result,process::SPAWN_TOO_LARGE,&events);
+ }
+}

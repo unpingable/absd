@@ -7,6 +7,7 @@ description = "absd-sh's line parser and builtins, host-tested; the ABSD binary 
 [dependencies]
 conch-parser = { path = "../vendor/conch-parser" }
 glob = { path = "../vendor/shell-glob" }
+absd-utils = { path = "../target/absd-utils-source" }
 
 # Tested on the host on its own; the ABSD binary includes src/lib.rs by path,
 # so the platform workspace and its lock do not change.

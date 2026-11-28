@@ -9,6 +9,8 @@ use std::vec::Vec;
 use super::*;
 
 mod datagram_link_feedback;
+mod entropy;
+mod frame_policy;
 
 struct Wire {
     queues: [VecDeque<Vec<u8>>; 2],
@@ -37,7 +39,7 @@ impl Link for End {
         }
         let mut wire = self.wire.borrow_mut();
         wire.sent += 1;
-        if wire.drop_every != 0 && wire.sent % wire.drop_every == 0 {
+        if wire.drop_every != 0 && wire.sent.is_multiple_of(wire.drop_every) {
             return Ok(());
         }
         wire.queues[1 - self.side].push_back(frame.to_vec());
@@ -65,9 +67,16 @@ impl Link for End {
         wire.pauses += 1;
         wire.now_ms += ms;
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 
 fn pair(drop_every: u64) -> (Rc<RefCell<Wire>>, Stack<End>, Stack<End>) {
+    pair_buffers(drop_every, 8 * 1024)
+}
+
+fn pair_buffers(drop_every: u64, buffer: usize) -> (Rc<RefCell<Wire>>, Stack<End>, Stack<End>) {
     let wire = Rc::new(RefCell::new(Wire {
         queues: [VecDeque::new(), VecDeque::new()],
         now_ms: 1,
@@ -79,8 +88,8 @@ fn pair(drop_every: u64) -> (Rc<RefCell<Wire>>, Stack<End>, Stack<End>) {
         address: Ipv4Address::new(10, 0, 2, last),
         prefix_len: 24,
         gateway: None,
-        rx_buffer: 8 * 1024,
-        tx_buffer: 8 * 1024,
+        rx_buffer: buffer,
+        tx_buffer: buffer,
     };
     let server = Stack::open(
         End {
@@ -263,6 +272,76 @@ fn accepted_socket_survives_transport_timeout_for_ssh_idle_policy() {
         }
     }
     assert_eq!(&received, b"still active");
+}
+
+/// A reply that follows another small one (sshd's prompt after its echo of
+/// Enter) against a peer that withholds acknowledgements for `silent_ms`.
+/// Returns the milliseconds until the second write is on the wire, and
+/// every byte the peer then reads.
+fn second_small_write_delay(opt_out: bool, silent_ms: u64) -> (u64, Vec<u8>) {
+    let (wire, mut server, mut client) = pair(0);
+    let listener = server.listen(7003, 1).unwrap();
+    let connection = client
+        .connect(Ipv4Address::new(10, 0, 2, 15), 7003, 40033)
+        .unwrap();
+    let mut accepted = None;
+    for _ in 0..1000 {
+        step(&wire, &mut server, &mut client);
+        accepted = accepted.or_else(|| server.accept(listener));
+        if accepted.is_some() && client.state(connection).unwrap() == TcpState::Established {
+            break;
+        }
+    }
+    let accepted = accepted.expect("accepted");
+    assert!(server.socket(accepted).unwrap().nagle_enabled());
+    if opt_out {
+        server.disable_nagle(accepted).unwrap();
+    }
+    // Only the server runs while the peer is silent.
+    let on_wire = |wire: &Rc<RefCell<Wire>>, payload: &[u8]| {
+        let wire = wire.borrow();
+        wire.queues[1].iter().any(|frame| frame.ends_with(payload))
+    };
+    assert_eq!(server.send(accepted, b"\r\n"), Ok(2));
+    server.poll();
+    assert!(on_wire(&wire, b"\r\n"), "the echo leaves at once");
+    assert_eq!(server.send(accepted, b"absd$ "), Ok(6));
+    let mut waited = 0;
+    loop {
+        server.poll();
+        if on_wire(&wire, b"absd$ ") {
+            break;
+        }
+        if waited >= silent_ms {
+            // The peer's delayed acknowledgement, at last (its own
+            // acknowledgement delay adds a few milliseconds).
+            client.poll();
+        }
+        wire.borrow_mut().now_ms += 1;
+        waited += 1;
+        assert!(waited <= silent_ms + 20, "the prompt never left");
+    }
+    let mut read = Vec::new();
+    let mut bytes = [0u8; 16];
+    for _ in 0..100 {
+        step(&wire, &mut server, &mut client);
+        let count = client.recv(connection, &mut bytes).unwrap();
+        read.extend_from_slice(&bytes[..count]);
+    }
+    (waited, read)
+}
+
+#[test]
+fn nagle_opt_out_sends_the_prompt_without_waiting_for_the_echo_ack() {
+    // Control: the default holds the prompt for the peer's whole silence.
+    let (held, held_bytes) = second_small_write_delay(false, 500);
+    assert!((500..=520).contains(&held), "default waited {held} ms");
+    // sshd's opt-out: the prompt is on the wire in the same poll.
+    let (prompt, prompt_bytes) = second_small_write_delay(true, 500);
+    assert_eq!(prompt, 0);
+    // The peer reads the same bytes either way.
+    assert_eq!(held_bytes, b"\r\nabsd$ ");
+    assert_eq!(prompt_bytes, held_bytes);
 }
 
 #[test]
@@ -668,6 +747,9 @@ impl Link for DeadLink {
         state.pauses.push(ms);
         state.now_ms += ms;
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 
 fn dead_config() -> Config {
@@ -761,6 +843,9 @@ impl Link for FlakyLink {
         let mut state = self.state.borrow_mut();
         state.pauses.push(ms);
         state.now_ms += ms;
+    }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
     }
 }
 
@@ -1026,6 +1111,9 @@ impl Link for SwitchLink {
         state.reads += 1;
         state.reading
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 
 fn reading(link_up: bool, disabled: bool, rx_missed: u64) -> Option<LinkReading> {
@@ -1232,6 +1320,9 @@ impl Link for CarrierLink {
     fn pause(&self, ms: u64) {
         self.0.borrow_mut().now_ms += ms;
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 
 fn carrier(refuse: u64) -> (Rc<RefCell<CarrierState>>, Stack<CarrierLink>, NetWatch) {
@@ -1305,7 +1396,8 @@ fn smoltcp_sends_refused_for_carrier_set_the_hold() {
 }
 
 /// A link whose sends return the scripted results in order, then succeed.
-struct ScriptLink(Rc<RefCell<(u64, VecDeque<Result<(), i64>>)>>);
+type ScriptState = (u64, VecDeque<Result<(), i64>>);
+struct ScriptLink(Rc<RefCell<ScriptState>>);
 
 impl Link for ScriptLink {
     fn mac(&self) -> [u8; 6] {
@@ -1330,6 +1422,9 @@ impl Link for ScriptLink {
 
     fn pause(&self, ms: u64) {
         self.0.borrow_mut().0 += ms;
+    }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
     }
 }
 
@@ -1933,4 +2028,123 @@ fn reused_tx_buffer_cannot_supply_icmpv4_unused_fields_after_udp_retirement() {
 
 mod tcp_mtu_refusal_cases {
     include!("stream/mtu_tests.rs");
+}
+
+#[test]
+fn configuration_changes_require_real_endpoint_quiescence_and_do_not_revive_listener_handles(){
+    let (_,mut server,_)=pair(0);let old=server.config();
+    let listener=server.listen(7001,1).unwrap();
+    let candidate=Config{address:Ipv4Address::new(10,0,2,17),..old};
+    assert_eq!(server.reconfigure_ipv4(candidate),Err(NetError::InUse));
+    assert_eq!(server.config().address,old.address);
+    server.unlisten(listener).unwrap();assert_eq!(server.socket_count(),0);
+    server.reconfigure_ipv4(candidate).unwrap();assert_eq!(server.config().address,candidate.address);
+    let successor=server.listen(7002,1).unwrap();assert_eq!(server.unlisten(listener),Err(NetError::Unknown));
+    server.unlisten(successor).unwrap();server.reconfigure_ipv4(old).unwrap();assert_eq!(server.config().address,old.address);
+    server.divert(Some(0x88b5));assert!(server.configuration_busy());assert_eq!(server.reconfigure_ipv4(candidate),Err(NetError::InUse));
+    server.divert(None);assert!(!server.configuration_busy());
+}
+
+#[test]
+fn effective_ipv4_reads_installed_interface_and_route_instead_of_cached_request() {
+    let (_, mut stack, _) = pair(0);
+    let request = Config {
+        address: Ipv4Address::new(10, 0, 3, 15),
+        prefix_len: 24,
+        gateway: Some(Ipv4Address::new(10, 0, 3, 1)),
+        ..stack.config()
+    };
+    let listener = stack.listen(22, 1).unwrap();
+    assert_eq!(stack.reconfigure_ipv4(request), Err(NetError::InUse));
+    assert_ne!(serve::Host::effective_ipv4(&stack).unwrap().address, request.address.octets());
+    stack.unlisten(listener).unwrap();
+    stack.reconfigure_ipv4(request).unwrap();
+    let expected = serve::Ipv4State {
+        address: request.address.octets(), prefix: 24, gateway: Some([10, 0, 3, 1]),
+    };
+    assert_eq!(serve::Host::effective_ipv4(&stack), Some(expected));
+
+    // Change the actual route without changing the request cache.
+    stack.iface.routes_mut().remove_default_ipv4_route();
+    assert_eq!(stack.config().gateway, request.gateway);
+    assert_eq!(serve::Host::effective_ipv4(&stack), Some(serve::Ipv4State {gateway: None, ..expected}));
+    stack.iface.update_ip_addrs(|addresses| addresses.clear());
+    assert_eq!(serve::Host::effective_ipv4(&stack), None);
+}
+
+/// The most TCP payload `senders` connections had in the receiving stack's
+/// NIC queue at once, each with data always queued and a receiver that
+/// reads everything on every pass. Both ends use the 64 KiB buffers of
+/// `Config::qemu_user`, so both offer window scaling. The first quarter of
+/// the transfer is not measured: a window advertised before another
+/// connection opened stands until this side's next segment replaces it.
+fn concurrent_receive_burst(senders: usize) -> usize {
+    const TOTAL: usize = 256 * 1024;
+    let (wire, mut server, mut client) = pair_buffers(0, 64 * 1024);
+    let listener = server.listen(7000, senders).unwrap();
+    let connections: Vec<Connection> = (0..senders)
+        .map(|index| {
+            client
+                .connect(Ipv4Address::new(10, 0, 2, 15), 7000, 40000 + index as u16)
+                .unwrap()
+        })
+        .collect();
+    let mut accepted = Vec::new();
+    for _ in 0..1000 {
+        step(&wire, &mut server, &mut client);
+        accepted.extend(server.accept(listener));
+        if accepted.len() == senders {
+            break;
+        }
+    }
+    assert_eq!(accepted.len(), senders);
+    let payload = |frame: &Vec<u8>| frame.len().saturating_sub(54);
+    let chunk = [0x5au8; 4096];
+    let mut out = [0u8; 4096];
+    let mut sent = vec![0usize; senders];
+    let (mut received, mut burst) = (0usize, 0usize);
+    let started = wire.borrow().now_ms;
+    while received < TOTAL * senders {
+        assert!(wire.borrow().now_ms - started < 600_000, "stalled at {received}");
+        for (index, &connection) in connections.iter().enumerate() {
+            while sent[index] < TOTAL {
+                let count = (TOTAL - sent[index]).min(chunk.len());
+                match client.send(connection, &chunk[..count]).unwrap() {
+                    0 => break,
+                    n => sent[index] += n,
+                }
+            }
+        }
+        client.poll();
+        if received >= TOTAL * senders / 4 {
+            burst = burst.max(wire.borrow().queues[0].iter().map(payload).sum());
+        }
+        server.poll();
+        wire.borrow_mut().now_ms += 1;
+        for &connection in &accepted {
+            while let Ok(n @ 1..) = server.recv(connection, &mut out) {
+                received += n;
+            }
+        }
+    }
+    burst
+}
+
+/// The burst cap is what a peer may send, whether or not it scales the
+/// window: smoltcp clamps the encoded field, so a receive buffer that
+/// selected a window shift would invite twice the cap.
+#[test]
+fn a_scaling_peer_is_held_to_the_receive_burst() {
+    let burst = concurrent_receive_burst(1);
+    assert!(burst > FRAME_MAX, "peer was held to one frame per window");
+    assert!(burst <= RX_BURST_FRAMES * 1460, "burst {burst}");
+}
+
+/// What concurrent bulk senders may have in a 32-frame NIC ring at once:
+/// three bursts leave a quarter of it, four fill it. Nothing bounds the sum
+/// over connections.
+#[test]
+fn concurrent_bulk_senders_each_get_one_burst() {
+    assert_eq!(concurrent_receive_burst(3), 3 * RX_BURST_FRAMES * 1460);
+    assert_eq!(concurrent_receive_burst(4), 4 * RX_BURST_FRAMES * 1460);
 }

@@ -10,6 +10,7 @@ mod document_interop_tests;
 #[cfg(test)]
 mod document_tests;
 pub mod engine;
+pub mod fetch;
 pub mod fixture_cases;
 pub mod http;
 pub mod ipv6_fixture;

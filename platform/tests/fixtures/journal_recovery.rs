@@ -324,6 +324,129 @@ fn actual_budget_allows_115_tick_commit_but_bounds_ordinary_operations_and_drain
     assert_eq!(c.journal.written, c.journal.flushed);
 }
 #[test]
+fn health_close_uses_persistence_budget_without_exceeding_operation_or_pass_caps() {
+    use journal::Store;
+    use absd_fs::OpenFlags;
+    use absd_fsd::journal_rpc::bounded_request;
+    use std::sync::atomic::Ordering::Relaxed;
+    const HEALTH: &[u8] = b"/var/log/journal-health";
+    #[derive(Clone, Copy, Debug)]
+    enum Action { Publish, ReadOnlyClose, Commit }
+    #[derive(Debug)]
+    struct Trace {
+        op: u8, path: Vec<u8>, budget: u64, elapsed: u64,
+        flushes: u64, server_status: i64, delivered: bool,
+    }
+    // A failed assertion must not arm another existing fixture's device.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { FLUSH_DELAY_TICKS.store(0, Relaxed); }
+    }
+    fn run(action: Action, delay: u64, remaining: u64)
+        -> (Result<(), Error>, bool, Vec<Trace>)
+    {
+        let _reset = Reset;
+        FLUSH_DELAY_TICKS.store(0, Relaxed);
+        let mut server = fresh_server();
+        let h = server.fs.open(HEALTH, OpenFlags {
+            write: true, create: true, ..Default::default()
+        }).unwrap();
+        server.fs.close(h).unwrap();
+        NOW.store(900000, Relaxed);
+        let deadline = ticks() + remaining;
+        let mut handles = BTreeMap::<u64, Vec<u8>>::new();
+        let mut trace = Vec::new();
+        let (result, reattach) = {
+            let mut store = RpcStore::new(|frame: Vec<u8>| {
+                bounded_request(frame, ticks(), deadline, |frame, budget| {
+                    let mut fields = Reader(&frame[proto::HEADER..frame.len()-proto::TRAILER]);
+                    let op = fields.u8().unwrap();
+                    let path = match op {
+                        proto::op::OPEN => { fields.u32().unwrap(); fields.rest().to_vec() }
+                        proto::op::CLOSE => handles.get(&fields.u64().unwrap()).cloned().unwrap(),
+                        _ => Vec::new(),
+                    };
+                    let inject = match action {
+                        Action::Commit => op == proto::op::COMMIT,
+                        _ => op == proto::op::CLOSE && path == HEALTH,
+                    };
+                    if inject { FLUSH_DELAY_TICKS.store(delay, Relaxed); }
+                    let before = ticks();
+                    let flush_before = FLUSH_CALLS.load(Relaxed);
+                    // This is the actual Inbox/Server/Fs dispatch. Latency is
+                    // incurred inside Device::flush, never added by opcode.
+                    let reply = request(&mut server, frame);
+                    let elapsed = ticks() - before;
+                    let flushes = FLUSH_CALLS.load(Relaxed) - flush_before;
+                    if op == proto::op::OPEN && reply.0 >= 0 {
+                        handles.insert(reply.0 as u64, path.clone());
+                    }
+                    let delivered = elapsed < budget;
+                    trace.push(Trace { op, path, budget, elapsed, flushes,
+                        server_status: reply.0, delivered });
+                    // A real completed server operation can outlive its
+                    // caller's deadline. This model withholds its late reply.
+                    if delivered { Ok(reply) } else { Err(-110) }
+                })
+            });
+            store.begin().unwrap();
+            let result = match action {
+                Action::Publish => {
+                    let mut journal = journal::Journal::new(*b"0123456789abcdef0123456789abcdef");
+                    let mut publisher = journal::HealthPublisher::new();
+                    publisher.publish(&mut journal, &mut store, ticks()).map(|_| ())
+                }
+                Action::ReadOnlyClose => {
+                    let h = store.open(HEALTH, OpenFlags { read: true, ..Default::default() }).unwrap();
+                    store.close(h)
+                }
+                Action::Commit => store.sync(),
+            };
+            (result, store.needs_reattachment())
+        };
+        for entry in &trace {
+            println!("PERSISTENCE-RPC action={action:?} op={} path={} budget={} elapsed={} flushes={} server_status={} delivered={}",
+                entry.op, String::from_utf8_lossy(&entry.path), entry.budget,
+                entry.elapsed, entry.flushes, entry.server_status, entry.delivered);
+        }
+        assert!(trace.iter().all(|e| e.budget <= 1000 && e.budget <= remaining));
+        (result, reattach, trace)
+    }
+    // Baseline goes through the same real publisher and written CLOSE.
+    let (result, reattach, baseline) = run(Action::Publish, 0, 4000);
+    assert_eq!(result, Ok(())); assert!(!reattach);
+    assert!(baseline.iter().any(|e| e.op == proto::op::CLOSE && e.path == HEALTH && e.flushes > 0));
+    // A read-only close does not flush, regardless of its operation allowance.
+    let (result, reattach, readonly) = run(Action::ReadOnlyClose, 115, 4000);
+    assert_eq!(result, Ok(())); assert!(!reattach);
+    let close = readonly.iter().find(|e| e.op == proto::op::CLOSE).unwrap();
+    assert_eq!((close.flushes, close.elapsed), (0, 0));
+    // Existing explicit COMMIT persistence allowance admits the same device cost.
+    let (result, reattach, commit) = run(Action::Commit, 115, 4000);
+    assert_eq!(result, Ok(())); assert!(!reattach);
+    assert!(commit.iter().any(|e| e.op == proto::op::COMMIT && e.elapsed == 115 && e.flushes > 0 && e.delivered));
+    // Neither the operation ceiling nor a short remainder of the enclosing
+    // drain deadline may be extended to make persistence succeed.
+    for (delay, remaining) in [(1001, 4000), (115, 50)] {
+        let (result, reattach, trace) = run(Action::Publish, delay, remaining);
+        assert_eq!(result, Err(Error::Device(-110))); assert!(reattach);
+        let close = trace.iter().find(|e| e.op == proto::op::CLOSE).unwrap();
+        assert_eq!(close.elapsed, delay); assert!(close.flushes > 0);
+        assert_eq!(close.server_status, 0); assert!(!close.delivered);
+        assert!(!trace.iter().any(|e| e.op == proto::op::COMMIT), "uncertain CLOSE fences the later publisher COMMIT");
+    }
+    // Regression: real health CLOSE carries persistence work. Its completed
+    // 115-tick flush must fit the persistence allowance, rather than forcing
+    // an unnecessary new collector generation. This fails on current CLOSE100.
+    let (result, reattach, trace) = run(Action::Publish, 115, 4000);
+    let close = trace.iter().find(|e| e.op == proto::op::CLOSE).unwrap();
+    assert_eq!(close.elapsed, 115); assert!(close.flushes > 0);
+    assert_eq!(close.server_status, 0);
+    assert_eq!(result, Ok(()), "115-tick health persistence failed: {trace:?}");
+    assert!(!reattach); assert!(close.delivered);
+}
+
+#[test]
 fn drain_immediately_retries_pending_backoff_once_then_stops_on_no_progress() {
     use std::sync::atomic::Ordering::Relaxed;
     let mut server = fresh_server();
@@ -479,14 +602,18 @@ fn drain_stops_after_one_failed_immediate_retry_without_spinning_through_backoff
 }
 
 #[test]
-fn premain_logger_version_timeout_stays_transient_and_below_watchdog_but_other_refusals_do_not() {
+fn premain_logger_version_timeout_stays_transient_at_the_startup_allowance_but_other_refusals_do_not() {
     use absd_fsd::{client_startup, proto, version};
     for _ in 0..30 {
         let result = client_startup::check(b"logd", false, |frame, ticks| {
             assert_eq!(frame[proto::HEADER], proto::op::VERSION);
+            // FSD answers only after its mount, host-key preparation and
+            // sync (docs/RELEASE.md section 3, item 5). The logger beats its
+            // liveness cell through that wait: scripts/test-logs-startup.py.
             assert_eq!(
-                ticks, 1000,
-                "logger cannot enter the generic 60000 tick pre-main wait"
+                ticks,
+                version::ANSWER_TICKS,
+                "logger waits out FSD's pre-ready work on the ordinary startup allowance"
             );
             Err(version::TIMEOUT)
         });
@@ -538,7 +665,7 @@ fn premain_protocol_failures_are_not_free_retries_and_generic_clients_keep_start
     let compiled = version::compiled();
     assert_eq!(
         client_startup::check(b"logd", false, |_, ticks| {
-            assert_eq!(ticks, 1000);
+            assert_eq!(ticks, version::ANSWER_TICKS);
             Ok((0, version::encode(&compiled)))
         }),
         Ok(compiled)
@@ -625,38 +752,44 @@ fn actual_supervisor_formatter_kernel_lifecycle_and_health_consumer_share_confor
 #[test]
 fn a_thirty_second_storage_outage_reaches_healing_without_charging_a_crash() {
     use absd_fsd::{client_startup, version};
-    let mut policy = kernel_policy::Policy::new();
-    let mut now = 0;
-    let mut attempts = 0;
-    loop {
-        assert!(policy.begin(now));
-        policy.spawned();
-        attempts += 1;
-        let result = client_startup::check(b"logd", false, |_, budget| {
-            assert_eq!(budget, 1000);
-            if now < 30000 {
-                now += budget;
-                Err(-110)
-            } else {
-                Ok((0, version::encode(&version::compiled())))
+    // One VERSION conversation spans FSD's silence up to the startup
+    // allowance; only silence past it ends the generation, with status 75.
+    for (outage, expected_attempts) in [(30000, 1), (90000, 2)] {
+        let mut policy = kernel_policy::Policy::new();
+        let mut now = 0;
+        let mut attempts = 0;
+        loop {
+            assert!(policy.begin(now));
+            policy.spawned();
+            attempts += 1;
+            let result = client_startup::check(b"logd", false, |_, budget| {
+                assert_eq!(budget, version::ANSWER_TICKS);
+                if outage <= now + budget {
+                    now = now.max(outage);
+                    Ok((0, version::encode(&version::compiled())))
+                } else {
+                    now += budget;
+                    Err(-110)
+                }
+            });
+            match result {
+                Ok(_) => break,
+                Err((version::Refusal::NoAnswer, 75)) => {
+                    policy.ended(now, 75);
+                    now = policy.due;
+                }
+                other => panic!("unexpected disposition {other:?}"),
             }
-        });
-        match result {
-            Ok(_) => break,
-            Err((version::Refusal::NoAnswer, 75)) => {
-                policy.ended(now, 75);
-                now = policy.due;
-            }
-            other => panic!("unexpected disposition {other:?}"),
         }
+        assert_eq!(attempts, expected_attempts);
+        assert_eq!(now, outage, "startup proceeds when storage answers");
+        assert_eq!(policy.restarts, 0);
+        assert_eq!(
+            policy.unproductive,
+            expected_attempts - 1,
+            "VERSION success is not collection credit"
+        );
     }
-    assert_eq!(attempts, 6);
-    assert_eq!(now, 36000);
-    assert_eq!(policy.restarts, 0);
-    assert_eq!(
-        policy.unproductive, 5,
-        "VERSION success is not collection credit"
-    );
 }
 
 #[test]

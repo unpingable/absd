@@ -2,7 +2,7 @@
 """Host-only checks of the named tar-create fixture projection/custody path.
 No guest execution, compiler invocation or general archive validation claim.
 """
-import importlib.util,io,json,pathlib,sys,tarfile,tempfile
+import importlib.util,io,json,pathlib,sys,tarfile,tempfile,types,hashlib
 root=pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(root/'scripts'))
 def load(name,path):
@@ -37,12 +37,17 @@ with tempfile.TemporaryDirectory(prefix='tar-matrix-fixture-') as td:
     m.expected=root/'userland/expected';m.divergences={}
     m.judged={'images':[],'objects':[]}
     m.stable=lambda *a:m.judged
-    m.compare_census=lambda *a:('fixture','fixture')
+    m.compare_census=lambda *a,**k:('fixture','fixture')
     m.fresh_dir=lambda c:None
     m.run_text=lambda *a:''
     m.shell_ssh=lambda *a,**k:(0,b'',b'',100,[101])
     m.check=lambda label,ok,detail: None if ok else (_ for _ in ()).throw(AssertionError((label,detail)))
     m.below=lambda path:{**cu.FIXTURES,'made.ustar':raw}
+    # The actual lifecycle now observes directory records as well as raw files.
+    files={**cu.FIXTURES,'made.ustar':raw}
+    observations=[(um.RUN+'/'+name,False,False,len(data),hashlib.sha256(data).hexdigest()) for name,data in files.items()]
+    observations += [(um.RUN+'/'+name,True,False,0,hashlib.sha256(b'').hexdigest()) for name,data in entries if data is None]
+    m.t=types.SimpleNamespace(system_objects=lambda:observations)
     removed=[]
     def remove(case):
         label='repeat' if case.name.endswith(' repeat') else 'first'

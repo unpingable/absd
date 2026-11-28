@@ -12,6 +12,7 @@ _Static_assert(ABSD_STACK_PRETOUCH_BYTES >= 4096 && ABSD_STACK_PRETOUCH_BYTES % 
                "ABSD_STACK_PRETOUCH_BYTES is a whole number of 4 KiB pages, at least one");
 
 struct absd_raw_attr;
+struct absd_raw_attr_v2;
 struct stat;
 
 int absd_errno_from_native(long code);          /* errno_map.c */
@@ -25,6 +26,8 @@ int absd_fd_access_mode(int fd);
    (directory): the kit never chooses a mode for an object kind it does not
    know (SPEC A13, C-INTERFACE.md 6). */
 int absd_stat_from_attr(const struct absd_raw_attr *attr, struct stat *out);
+/* V2 adds whole UTC seconds,0 unknown; unrepresentable time is EOVERFLOW. */
+int absd_stat_from_attr_v2(const struct absd_raw_attr_v2 *attr, struct stat *out);
 /* Advisory lock on a file descriptor: mode 0 unlock, 1 shared, 2 exclusive.
    Never waits: a conflicting lock is -1 with EAGAIN. */
 int absd_fd_lock(int fd, int mode);

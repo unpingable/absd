@@ -26,10 +26,17 @@ for file in sshd.elf absd-fsd.elf absd-fsd-regenerate.elf sshtest.elf fsd-probe.
     commands/absd-sh commands/cat; do
     test -f "$root/$file"
 done
+# Refuse a fixture selection that disagrees with the compiled services.
+python3 -I - "$root" <<'PY'
+import os, sys
+sys.path.insert(0, sys.argv[1] + "/scripts")
+import operator_image
+operator_image.check_platform_release(sys.argv[1], os.environ.get("ABSD_RELEASE_ID") or "dev")
+PY
 rm -rf "${work:?}"
 mkdir -p "$work"
 absd_mark_work "$work"
-python3 "$root/scripts/served-matrix.py" --work "$work" --kernel "$kernel" --shell "$root/commands/absd-sh" \
+python3 -I "$root/scripts/served-matrix.py" --work "$work" --kernel "$kernel" --shell "$root/commands/absd-sh" \
     --qemu "$qemu -cpu max,vendor=GenuineIntel,+rdrand" "$@"
 rm -rf "${work:?}"
 printf '%s\n' 'ABSD RUST SERVED OK'

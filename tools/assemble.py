@@ -3,7 +3,8 @@
 
     assemble.py build OUT [--config assembly.toml] [--report DIR]
                           [--require-publishable]
-    assemble.py commit OUT -m MESSAGE [--staging]
+    assemble.py commit OUT -m MESSAGE [--staging] [--identity "NAME <EMAIL>"]
+    assemble.py archive OUT FILE [--prefix DIR/]
 
 `build` replaces the contents of OUT (keeping OUT/.git) with the tree the
 configuration describes, writes OUT/SOURCE-MANIFEST.toml and
@@ -26,7 +27,10 @@ a pass.
 OUT carries NOT-FOR-PUBLICATION.md from the first moment of a build until
 the end of one that found the tree publishable. `commit` records only the
 tree the last build produced, and a tree that is not publishable only with
---staging and never on `main`.
+--staging and never on `main`. It needs an explicit Git identity (given, or
+configured) and reports success only when HEAD holds that tree. `archive`
+writes the committed tree as a gzip tar and reports success only when the
+file, read back, is that tree.
 
 Licensing decisions belong to each component's provenance.toml and
 scripts/provenance.py; this tool runs them and carries what they record.
@@ -35,6 +39,7 @@ It adds no inventory of its own. Standard library only.
 
 import argparse
 import fnmatch
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -65,7 +70,10 @@ GENERATED = ["SOURCE-MANIFEST.toml", "THIRD-PARTY.md", "tools/assemble.py", "too
 # a finding: ABSD has a /home. 10.0.2.0/24 is QEMU's user network.
 USER = pwd.getpwuid(os.getuid()).pw_name
 HOST = socket.gethostname().split(".")[0]
-INTERNAL_COORDINATION_NAME = "-".join(("absd", "coord"))
+# The coordination tracker's name. The name is public (the published Preview 2
+# helper carries it); the tracker is not. It is a finding of its own kind so
+# that each place it stays needs an accept row with a reason and a line count.
+TRACKER_NAME = "-".join(("absd", "coord"))
 GENERIC = [
     ("home-path", re.compile(r"/home/(?!operator/)[a-z][a-z0-9_-]*/\.[a-z]|/Users/[A-Za-z]|" + re.escape(str(Path.home())))),
     ("assembler-user", re.compile(rf"(?<![A-Za-z0-9]){re.escape(USER)}(?![A-Za-z0-9])", re.I)),
@@ -75,8 +83,16 @@ GENERIC = [
         r"(?<![\d.])(?:192\.168\.\d{1,3}\.\d{1,3}|10\.(?!0\.2\.)\d{1,3}\.\d{1,3}\.\d{1,3}"
         r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?![\d.])")),
     ("project-board", re.compile(r"github\.com/users/[\w-]+/projects/")),
-    ("private-coordination", re.compile(rf"\b(?:{INTERNAL_COORDINATION_NAME}|PVTI_[A-Za-z0-9_-]+|card\s+[0-9]{{6,}})\b", re.I)),
+    ("tracker-name", re.compile(rf"\b{TRACKER_NAME}\b", re.I)),
+    # A link into the private tracker, in any form (web, API, raw-content, clone
+    # or SSH address, the owner/name#N shorthand, an issue-comment id), is not
+    # the name: never waivable.
+    ("private-tracker-url", re.compile(rf"(?:github\.com[:/]+(?:repos/)?|githubusercontent\.com/)[\w.-]+/{TRACKER_NAME}(?![A-Za-z0-9_-])|[\w.-]+/{TRACKER_NAME}#[0-9]+|issuecomment-[0-9]+", re.I)),
+    ("private-coordination", re.compile(r"\b(?:PVTI_[A-Za-z0-9_-]+|card\s+[0-9]{6,})\b", re.I)),
 ]
+
+
+UNWAIVABLE = {"private-coordination", "private-tracker-url"}
 
 
 class Problem(Exception):
@@ -162,7 +178,9 @@ def extract(component, out, pinned):
             if member.isdir() or member.name == "pax_global_header":
                 continue
             (members if wanted(member.name) else dropped).append(member)
-        tar.extractall(dest, members=members, filter="tar")
+        # Git can store relative symlinks. Require the filtered archive to
+        # keep every extracted file and link target within this component.
+        tar.extractall(dest, members=members, filter="data")
     expected, count = tree_of_commit(repo, commit, wanted)
     record = {
         "name": component["name"], "role": component["role"], "source": component["source"],
@@ -292,7 +310,7 @@ def private_scan(config, out, prov):
     by_name = {c["name"]: c for c in config["component"]}
     accepted = []
     for rule in config.get("accept", []):
-        if "private-coordination" in rule["kinds"]:
+        if UNWAIVABLE & set(rule["kinds"]):
             raise Problem("private coordination findings cannot be waived")
         if "public" in rule and not is_public(by_name[rule["public"]]):
             continue  # the claim "already public" does not hold: the rule accepts nothing
@@ -353,9 +371,15 @@ def source_verdicts(config):
     """Each component's own readiness report, run in a clean checkout of its
     pin. An open obligation the configuration lists under `discharged` is
     one the development repository cannot close and the assembled tree
-    answers; every other open one keeps SOURCE from clearing."""
+    answers; every other open one keeps SOURCE from clearing.
+
+    A component's `staged` table names inputs its own build stages from
+    another pinned component (`path = "component"`). The report reads them
+    there, so the clean checkout gets that component's pinned files at that
+    path, as the build's staging step would put them."""
     rows = []
     discharged = {(d["component"], d["obligation"]): d["reason"] for d in config.get("discharged", [])}
+    by_name = {c["name"]: c for c in config["component"]}
     for component in config["component"]:
         if not component.get("readiness"):
             continue
@@ -363,6 +387,26 @@ def source_verdicts(config):
             clone = Path(scratch) / "c"
             git("clone", "-q", "--shared", "--no-checkout", component["repo"], str(clone))
             git("checkout", "-q", "--detach", component["commit"], cwd=clone)
+            for path, name in component.get("staged", {}).items():
+                rel = Path(path)
+                if rel.is_absolute() or ".." in rel.parts or name not in by_name or os.path.lexists(clone / rel):
+                    raise Problem(f"{component['name']}: invalid staged input {path} = {name}")
+                # No tracked symlink among the parents may move the staged tree.
+                if (clone / rel).resolve() != clone.resolve() / rel:
+                    raise Problem(f"{component['name']}: staged input {path} is reached through a link")
+                (clone / rel).mkdir(parents=True)
+                commit, repo = by_name[name]["commit"], by_name[name]["repo"]
+                data = git("archive", "--format=tar", commit, cwd=repo, text=False)
+                with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+                    tar.extractall(clone / rel, filter="data")
+                # An archive attribute (export-ignore, export-subst) can change
+                # what was written. The build's own staging re-hashes; so does this.
+                staged, pinned = tree_id(clone / rel), git("rev-parse", f"{commit}^{{tree}}", cwd=repo)
+                if staged != pinned:
+                    raise Problem(f"{component['name']}: staged input {path} is tree {staged}, "
+                                  f"{name} {commit} is {pinned}")
+                if git("status", "--porcelain", cwd=clone):
+                    raise Problem(f"{component['name']}: staged input {path} is not ignored by the component")
             run = subprocess.run([sys.executable, "scripts/provenance.py", "report", "--require", "source"],
                                  cwd=clone, capture_output=True, text=True)
         verdicts = dict(re.findall(r"^## ([A-Z_]+): ([A-Z_]+)", run.stdout, re.M))
@@ -510,6 +554,13 @@ def assemble(config, out):
     shutil.copy2(Path(__file__).resolve(), out / "tools/assemble.py")
     shutil.copy2(HERE / "check_inputs.py", out / "tools/check_inputs.py")
     shutil.copy2(config["_config_path"], out / "tools/assembly.toml")
+    for name in config.get("source_tools", []):
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*\.py", name):
+            raise Problem(f"invalid source tool name: {name!r}")
+        source, target = HERE / name, out / "tools" / name
+        if source.is_symlink() or not source.is_file() or os.path.lexists(target):
+            raise Problem(f"missing or colliding source tool: {name}")
+        shutil.copy2(source, target)
     for path in sorted(overlay.rglob("*.md")):
         for named in re.findall(r"`((?:kernel|platform|examples|tools|docs)/[^`\s*<>]+)`", path.read_text()):
             if not (out / named).exists():
@@ -674,13 +725,76 @@ def commit(args):
         if other:
             raise Problem(f"this repository has refs besides main and release tags ({other[0]}): "
                           "commit a release in a fresh repository")
+    # An identity Git would guess from the account and host name is not one
+    # anybody chose: take the one given, or one configured, or refuse here.
+    identity = ["-c", "user.useConfigOnly=true"]
+    if args.identity:
+        found = re.fullmatch(r"([^<>\n]+?) <([^<>\s]+@[^<>\s]+)>", args.identity)
+        if not found:
+            raise Problem("--identity must be 'NAME <EMAIL>'")
+        identity += ["-c", f"user.name={found.group(1)}", "-c", f"user.email={found.group(2)}"]
+    env = {k: v for k, v in os.environ.items() if not re.fullmatch(r"GIT_(AUTHOR|COMMITTER)_(NAME|EMAIL)", k)}
+    if subprocess.run(["git", *identity, "var", "GIT_COMMITTER_IDENT"], cwd=out, env=env, capture_output=True).returncode:
+        raise Problem("no Git identity for the commit: pass --identity 'NAME <EMAIL>' or configure user.name and user.email")
+    before = git("rev-parse", "-q", "--verify", "HEAD", cwd=out, check=False)
     git("add", "-A", "-f", ".", cwd=out)
     for entry in tomllib.loads((out / "SOURCE-MANIFEST.toml").read_text())["component"]:
         staged = git("write-tree", f"--prefix={entry['path']}/", cwd=out)
         if staged != entry["tree"]:
             raise Problem(f"{entry['path']}/ is tree {staged}, the manifest says {entry['tree']}")
-    git("commit", "-q", "-m", args.message, cwd=out)
+    git(*identity, "commit", "-q", "-m", args.message, cwd=out, env=env)
+    # Success is a new commit that holds exactly what is in OUT, not the
+    # absence of an error message.
+    head = git("rev-parse", "--verify", "HEAD^{commit}", cwd=out)
+    if head == before or git("rev-parse", "HEAD^{tree}", cwd=out) != tree_id(out) or git("status", "--porcelain", cwd=out):
+        raise Problem("the commit did not record the assembled tree")
     print(git("log", "-1", "--format=%H %s", cwd=out))
+    return 0
+
+
+def archive(args):
+    """The committed tree as FILE (gzip tar, no name or time in the gzip
+    header). Nothing is reported, and FILE is removed, unless FILE read back
+    is the tree the last build produced."""
+    out, target = Path(args.out).resolve(), Path(args.file).absolute()
+    prefix = args.prefix or ""
+    if prefix and (not prefix.endswith("/") or prefix.startswith("/") or ".." in Path(prefix).parts):
+        raise Problem("--prefix must be a relative directory name ending in /")
+    stamp = out / ".git" / STAMP
+    if not stamp.exists():
+        raise Problem("no completed build of this tree (run build first)")
+    built = stamp.read_text().split()[0]
+    if tree_id(out, without=[MARKER]) != built:
+        raise Problem("the tree has changed since the last build")
+    if subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD^{commit}"], cwd=out, capture_output=True).returncode:
+        raise Problem("nothing is committed in this tree (run commit first)")
+    tree = git("rev-parse", "HEAD^{tree}", cwd=out)
+    if tree != tree_id(out) or git("status", "--porcelain", cwd=out):
+        raise Problem("HEAD is not the assembled tree (run commit after the last build)")
+    if os.path.lexists(target):
+        raise Problem(f"{target} exists")
+    data = git("archive", "--format=tar", f"--prefix={prefix}", "HEAD", cwd=out, text=False)
+    try:
+        with target.open("xb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", filename="", mtime=0) as packed:
+            packed.write(data)
+        with tempfile.TemporaryDirectory() as scratch, tarfile.open(target, "r:gz") as tar:
+            members = [m for m in tar if m.name != "pax_global_header"]
+            if not any(m.isfile() for m in members):
+                raise Problem("the archive is empty")
+            tar.extractall(scratch, members=members, filter="data")
+            written = tree_id(Path(scratch) / prefix) if (Path(scratch) / prefix).is_dir() else None
+            extra = sorted(p.name for p in Path(scratch).iterdir()) if prefix else []
+            if written != tree or (prefix and extra != [prefix.split("/")[0]]):
+                raise Problem(f"the archive holds tree {written}, the assembled tree is {tree}")
+    except tarfile.ReadError:
+        # What `git archive` writes when every path is left out: not a tar at all.
+        target.unlink(missing_ok=True)
+        raise Problem("the archive is empty") from None
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    print(f"{digest}  {target.name}\ntree {tree} commit {git('rev-parse', 'HEAD', cwd=out)}")
     return 0
 
 
@@ -697,9 +811,14 @@ def main():
     p.add_argument("out")
     p.add_argument("-m", "--message", required=True)
     p.add_argument("--staging", action="store_true")
+    p.add_argument("--identity")
+    p = sub.add_parser("archive")
+    p.add_argument("out")
+    p.add_argument("file")
+    p.add_argument("--prefix")
     args = parser.parse_args()
     try:
-        return {"build": build, "commit": commit}[args.command](args)
+        return {"build": build, "commit": commit, "archive": archive}[args.command](args)
     except Problem as problem:
         print(f"assemble: {problem}", file=sys.stderr)
         return 3

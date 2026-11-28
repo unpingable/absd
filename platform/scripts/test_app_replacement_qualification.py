@@ -91,7 +91,7 @@ class Decisions(unittest.TestCase):
             self.assertNotEqual(subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', upstream],
                                               capture_output=True).returncode, 0)
             manifest = Path(tmp) / 'release.toml'
-            manifest.write_text('schema="absd-release-manifest/2"\n[source]\nkernel_commit="' + upstream
+            manifest.write_text('schema="absd-release-manifest/3"\n[source]\nkernel_commit="' + upstream
                                 + '"\nkernel_repository="' + str(repo) + '"\n[source.kernel_snapshot]\nkind="public"\n')
             output = Path(tmp) / 'must-not-exist'
             result = subprocess.run(['sh', str(m.HERE / 'reconstruct-release.sh'), '--workdir', str(output), str(manifest)],

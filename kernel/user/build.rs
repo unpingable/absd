@@ -3,6 +3,13 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=ABSD_FSD_ACCOUNTED");
+    let accounted = env::var("ABSD_FSD_ACCOUNTED").unwrap_or_else(|_| "0".into());
+    assert!(
+        ["0", "1"].contains(&accounted.as_str()),
+        "ABSD_FSD_ACCOUNTED must be 0 or 1"
+    );
+    println!("cargo:rustc-env=ABSD_FSD_ACCOUNTED={accounted}");
     println!("cargo:rerun-if-env-changed=ABSD_LOGD_FAULT");
     let logd_fault = env::var("ABSD_LOGD_FAULT").unwrap_or_else(|_| "0".into());
     assert!(
@@ -10,6 +17,18 @@ fn main() {
         "ABSD_LOGD_FAULT must be 0 or 1"
     );
     println!("cargo:rustc-env=ABSD_LOGD_FAULT={logd_fault}");
+    // E24 development profile: the kernel build.rs derives init's headroom
+    // from its record; empty (the fixed total) in every other build.
+    for name in [
+        "ABSD_SERVED_INIT_HEADROOM",
+        "ABSD_SERVED_INIT_HEADROOM_RECORD",
+    ] {
+        println!("cargo:rerun-if-env-changed={name}");
+        println!(
+            "cargo:rustc-env={name}={}",
+            env::var(name).unwrap_or_default()
+        );
+    }
     println!("cargo:rerun-if-env-changed=ABSD_LOGD_PRESENT");
     println!(
         "cargo:rustc-env=ABSD_LOGD_PRESENT={}",
@@ -23,6 +42,12 @@ fn main() {
         );
     }
     println!("cargo:rerun-if-env-changed=ABSD_USER_SUCCESSOR");
+    println!("cargo:rerun-if-env-changed=ABSD_USER_SESSION");
+    if env::var("ABSD_USER_SESSION").as_deref() == Ok("1")
+        && env::var("ABSD_USER_SUCCESSOR").as_deref() != Ok("1")
+    {
+        panic!("ABSD_USER_SESSION requires ABSD_USER_SUCCESSOR=1");
+    }
     println!("cargo:rerun-if-env-changed=ABSD_EXTERNAL_USER_ELF");
     let digest = if env::var("ABSD_USER_SUCCESSOR").as_deref() == Ok("1") {
         env::var_os("ABSD_EXTERNAL_USER_ELF")
@@ -55,6 +80,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ABSD_EXTERNAL_READER_PRESENT");
     let present = env::var("ABSD_EXTERNAL_READER_PRESENT").unwrap_or_default();
     println!("cargo:rustc-env=ABSD_EXTERNAL_READER_PRESENT={present}");
+    println!("cargo:rerun-if-env-changed=ABSD_MAINTENANCE_INSPECTOR_PRESENT");
+    let inspector = env::var("ABSD_MAINTENANCE_INSPECTOR_PRESENT").unwrap_or_default();
+    println!("cargo:rustc-env=ABSD_MAINTENANCE_INSPECTOR_PRESENT={inspector}");
     println!("cargo:rerun-if-env-changed=ABSD_FILE_SERVER_PRESENT");
     let server = env::var("ABSD_FILE_SERVER_PRESENT").unwrap_or_default();
     println!("cargo:rustc-env=ABSD_FILE_SERVER_PRESENT={server}");
@@ -67,6 +95,14 @@ fn main() {
         "ABSD_NET_WAIT_TICKS must be a positive number of ticks"
     );
     println!("cargo:rustc-env=ABSD_NET_WAIT_TICKS={ticks}");
+    // Dedicated first-import image: a fixed ten-minute format allowance.
+    println!("cargo:rerun-if-env-changed=ABSD_FORMAT_IMPORT");
+    let format = env::var("ABSD_FORMAT_IMPORT").unwrap_or_default();
+    assert!(
+        format.is_empty() || format == "1",
+        "ABSD_FORMAT_IMPORT must be empty or 1"
+    );
+    println!("cargo:rustc-env=ABSD_FORMAT_IMPORT={format}");
     // A dedicated enrollment image (init `ENROLL_STREAM`): empty or 1.
     println!("cargo:rerun-if-env-changed=ABSD_ENROLL_STREAM");
     let enroll = env::var("ABSD_ENROLL_STREAM").unwrap_or_default();

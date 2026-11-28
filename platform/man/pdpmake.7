@@ -1,0 +1,33 @@
+.Dd November 16, 2026
+.Dt PDPMAKE 7
+.Os ABSD
+.Sh NAME
+.Nm pdpmake
+.Nd source and license of make
+.Sh DESCRIPTION
+ABSD's
+.Xr make 1
+is adapted from pdpmake (github.com/rmyorston/pdpmake), a snapshot of its
+master branch at commit 02f03e299ac141817675e2b0d876741ceef136a4. Only the nine C sources,
+make.h and the license were taken; the upstream test suite, which carries a
+different license, is not included. The exact archive and file identities
+live in the source repository's cports/pdpmake/UPSTREAM.json.
+.Sh LICENSE
+.Bd -literal
+This is free and unencumbered software released into the public domain.
+
+Anyone is free to copy, modify, publish, use, compile, sell, or
+distribute this software, either in source code form or as a compiled
+binary, for any purpose, commercial or non-commercial, and by any
+means.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+.Ed
+.Sh SEE ALSO
+.Xr make 1

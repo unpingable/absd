@@ -1,0 +1,27 @@
+.Dd November 23, 2026
+.Dt TOP 1
+.Os ABSD
+.Sh NAME
+.Nm top
+.Nd find native process and resource snapshots
+.Sh STATUS
+Not provided as an ABSD executable.
+ABSD has no interactive process monitor under this name.
+.Sh CURRENTLY AVAILABLE
+.Bl -tag -width "sysinfo"
+.It Xr ps 1 Fl A
+Read the kernel process table once, one slot at a time.
+Each record includes a process identity, state, and handle count.
+The CPU column is a kernel CPU claim. It does not measure utilization.
+.It Xr sysinfo 1
+Read system-wide object counts and allocator frame totals.
+.It Xr uptime 1
+Read boot identity and elapsed boot time.
+.El
+.Pp
+These commands do not show per-process CPU percentages or resident
+memory, and they do not provide load averages or an interactive display.
+.Sh SEE ALSO
+.Xr ps 1 ,
+.Xr sysinfo 1 ,
+.Xr uptime 1

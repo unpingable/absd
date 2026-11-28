@@ -199,7 +199,7 @@ ISO_MAGIC = b"FAKEISO\n"
 
 
 def fake_kernel_iso(kernel, step, worker, options="", server="", input_bytes=b"", work=None,
-                    operator_smp=False, logger="", log=print):
+                    operator_smp=False, logger="", log=print, inspector=""):
     """What the kernel's durable-iso target would make, as a description:
     the step, the worker's digest, and the importer's input stream."""
     assert operator_smp is False, "release fixture models only the default UP profile"
@@ -208,7 +208,11 @@ def fake_kernel_iso(kernel, step, worker, options="", server="", input_bytes=b""
     path.write_bytes(ISO_MAGIC + json.dumps({"step": step, "worker": sha(worker),
                                           "server": sha(server) if server else None,
                                           "logger": sha(logger) if logger else None,
+                                          "inspector": sha(inspector) if inspector else None,
                                           "input": input_bytes.hex()}).encode())
+    # The simulated producer also supplies its two fixed sidecar artifacts.
+    pathlib.Path(str(path) + ".kernel.debug").write_bytes(b"FAKE FULL KERNEL\n")
+    pathlib.Path(str(path) + ".kernel.json").write_text('{"fixture": "simulated importer"}\n')
     return path
 
 
@@ -500,7 +504,7 @@ class ReleaseToolRefusals(unittest.TestCase):
 
     # version pair: the kernel copy and the release's manifest (check_kernel, Release.kernel_commit)
 
-    # operator-authorized recovery (coordination record #63): the hand-off boundary
+    # operator-authorized recovery (absd-coord #63): the hand-off boundary
 
     def with_slot(self, out, value):
         """The fake disk's resume slot set to `value` (none, a record, bytes)."""
@@ -691,7 +695,7 @@ class ReleaseToolRefusals(unittest.TestCase):
                        f"{COMMIT_B[:12]}> (release rel-b)", release=str(self.B.path), target=str(out))
 
     def test_kernel_commit_refuses_a_manifest_identity_mismatch(self):
-        bad = rel.Release(make_release(self.work / "bad", "bad", manifest_identity={"fsd_protocol": 3}))
+        bad = rel.Release(make_release(self.work / "bad", "bad", manifest_identity={"fsd_protocol": rr.IDENTITY["fsd_protocol"]+1}))
         self.refused(rel.cmd_install, "manifest identity_mismatch", release=str(bad.path), kernel=str(self.KA),
                      target=str(self.work / "out"), target_identity="lab-1")
 
@@ -1497,19 +1501,22 @@ class ReleaseToolRefusals(unittest.TestCase):
         desc = json.loads((out / rel.oi.ISO).read_bytes()[len(ISO_MAGIC):])
         self.assertEqual(desc["server"], sha(self.A.path / "absd-fsd.elf"))
         self.assertNotEqual(desc["server"], sha(self.A.path / "absd-fsd-regenerate.elf"))
+        self.assertEqual(desc["logger"], sha(self.A.path / "absd-logd.elf"))
         self.assertEqual(imports.call_count, 2)
         self.assertTrue(all(call.kwargs["fresh"] for call in imports.call_args_list))
 
     def test_install_refuses_a_disk_without_successor_headroom_before_publishing(self):
         self.guest()
-        out = self.work / 'out'
-        tight = lambda image, plan: {"peak_extra_blocks": 100, "free_blocks": 124, "data_blocks": 300}
-        with mock.patch.object(rel.oi.em, "check_import_capacity", side_effect=tight):
-            with self.assertRaisesRegex(rel.Failed, r"successor_headroom peak_extra_blocks=100 free_blocks=124 needs 125"):
-                rel.cmd_install(Args(release=str(self.A.path), kernel=str(self.KA), target=str(out),
-                                     target_identity='lab-1'), log=lambda _: None)
-        self.assertFalse((out / rel.IMAGE).exists())
-        self.assertFalse((out / rel.TARGET).exists())
+        for profile in (None, "512m"):
+            with self.subTest(profile=profile):
+                out = self.work / ('out-' + (profile or 'default'))
+                tight = lambda image, plan: {"peak_extra_blocks": 100, "free_blocks": 124, "data_blocks": 300}
+                with mock.patch.object(rel.oi.em, "check_import_capacity", side_effect=tight):
+                    with self.assertRaisesRegex(rel.Failed, r"successor_headroom peak_extra_blocks=100 free_blocks=124 needs 125"):
+                        rel.cmd_install(Args(release=str(self.A.path), kernel=str(self.KA), target=str(out),
+                                             target_identity='lab-1', **({} if profile is None else {'disk_profile': profile})), log=lambda _: None)
+                self.assertFalse((out / rel.IMAGE).exists())
+                self.assertFalse((out / rel.TARGET).exists())
 
     def test_install_seeds_one_fresh_guard_before_publishing(self):
         self.guest()
@@ -2010,7 +2017,7 @@ class ReleaseToolRefusals(unittest.TestCase):
     def test_backup_command_line_names_image_in_use(self):
         out = self.a_selected()
         self.hold_open(out / rel.IMAGE)
-        run = subprocess.run([sys.executable, "-I", "-B", "-X", f"pycache_prefix={sys.pycache_prefix or ''}", str(here / "release.py"), "backup", "--target", str(out),
+        run = subprocess.run([sys.executable, "-I", str(here / "release.py"), "backup", "--target", str(out),
                               str(self.work / "backup")], capture_output=True, text=True)
         self.assertEqual(run.returncode, 1)
         self.assertTrue(run.stderr.startswith("release: refused: image_in_use: "), run.stderr)
@@ -2036,7 +2043,11 @@ class ReleaseToolRefusals(unittest.TestCase):
         dest = self.work / "restored"
         shutil.rmtree(dest, ignore_errors=True)
         dest.mkdir()
-        write_disk(dest / rel.IMAGE, {"/home/operator/keep": b"keep\n", **(target_files or {})})
+        # A valid legacy-unmanaged destination reaches the backup defect
+        # under test. Unknown selections now refuse before backup admission.
+        write_disk(dest / rel.IMAGE, {rr.SELECTED: rr.selected_bytes("rel-a"),
+                   "/releases/rel-a/release": record_bytes("rel-a"),
+                   "/home/operator/keep": b"keep\n", **(target_files or {})})
         (dest / rel.LEDGER).write_text("2026-10-12T00:00:00Z installed other\n")
         if identity:
             (dest / rel.TARGET).write_text(identity + "\n")
@@ -2058,7 +2069,7 @@ class ReleaseToolRefusals(unittest.TestCase):
         self.restore_refused(backup, "no image")
 
     def test_restore_refuses_a_truncated_image(self):
-        # Reads take the image's own size (coordination record #28), so a truncated
+        # Reads take the image's own size (absd-coord #28), so a truncated
         # copy is refused by the digest backup.toml records, before anything
         # is written; a ragged size by the sector check.
         backup = self.backup_of(self.a_selected())
@@ -2106,7 +2117,7 @@ class ReleaseToolRefusals(unittest.TestCase):
 
     def test_restore_refuses_a_backup_whose_selected_record_is_altered(self):
         files = disk_files(self.A, selected="rel-a")
-        files["/releases/rel-a/release"] = files["/releases/rel-a/release"].replace(b"kernel_abi=1", b"kernel_abi=2")
+        files["/releases/rel-a/release"] = files["/releases/rel-a/release"].replace(b"kernel_abi=2", b"kernel_abi=1")
         backup = self.backup_of(self.target(files))
         self.restore_refused(backup, "check_mismatch")
 
@@ -2118,7 +2129,9 @@ class ReleaseToolRefusals(unittest.TestCase):
     def test_restore_refuses_over_an_existing_image_without_replace(self):
         backup = self.backup_of(self.a_selected())
         dest = self.work / "restored"
-        write_disk(dest / rel.IMAGE, {"/home/operator/keep": b"keep\n"})
+        write_disk(dest / rel.IMAGE, {rr.SELECTED: rr.selected_bytes("rel-a"),
+                   "/releases/rel-a/release": record_bytes("rel-a"),
+                   "/home/operator/keep": b"keep\n"})
         before = sha(dest / rel.IMAGE)
         self.refused(rel.cmd_restore, "exists; --replace to restore over it", target=str(dest), backup=str(backup))
         self.assertEqual(sha(dest / rel.IMAGE), before)
@@ -2628,7 +2641,7 @@ class ReleaseToolRefusals(unittest.TestCase):
     # the command line
 
     def test_main_refuses_a_command_without_its_kernel(self):
-        run = subprocess.run([sys.executable, "-I", "-B", "-X", f"pycache_prefix={sys.pycache_prefix or ''}", str(here / "release.py"), "select", "--release", "x", "--target",
+        run = subprocess.run([sys.executable, "-I", str(here / "release.py"), "select", "--release", "x", "--target",
                               str(self.work / "out")], capture_output=True, text=True)
         self.assertEqual(run.returncode, 2)
         self.assertIn("select needs --kernel", run.stderr)
@@ -2743,6 +2756,72 @@ class ReleaseToolRefusals(unittest.TestCase):
         self.assertIs(section["target_effects_possible"], state != "REFUSED")
         self.assertIn(text, section["error"])
         return message
+
+    def managed_configuration(self, out):
+        cfg=rel.config_generation
+        tree=fake_tree(out / rel.IMAGE)
+        state=cfg.State(2,1,0,0,2)
+        tree[cfg.SELECTOR]=state.encode()
+        tree[rr.SELECTED]=rr.selected_bytes(rr.parse_selected(tree[rr.SELECTED]),True)
+        for index,data in enumerate((b"address 10.0.2.16\n",b"port 2201\n",b"public fixture\n",b"absd\n")):
+            tree[cfg.generation_path(1,index)]=data
+        write_disk(out / rel.IMAGE,tree)
+
+    def test_managed_compatible_select_and_cached_rollback_preserve_fence(self):
+        self.guest();out=self.both();self.managed_configuration(out)
+        before=fake_tree(out / rel.IMAGE)[rel.config_generation.SELECTOR]
+        rel.cmd_rollback(Args(target=str(out),release=str(self.A.path),kernel=str(self.KA)),log=lambda line:None)
+        tree=fake_tree(out / rel.IMAGE);self.assertEqual(rr.parse_selection(tree[rr.SELECTED]),('rel-a',True))
+        self.assertEqual(tree[rel.config_generation.SELECTOR],before)
+        self.assertEqual(rel.select_cache(rel.Target(out),'rel-a')['selection_sha256'],hashlib.sha256(rr.selected_bytes('rel-a',True)).hexdigest())
+        rel.cmd_select(Args(target=str(out),release=str(self.B.path),kernel=str(self.KB)),log=lambda line:None)
+        rel.cmd_rollback(Args(target=str(out),release=None,kernel=None),log=lambda line:None)
+        self.assertEqual(rr.parse_selection(fake_tree(out / rel.IMAGE)[rr.SELECTED]),('rel-a',True))
+        self.assertTrue(all(rr.parse_selection(dict(boot['entries'])[rr.SELECTED])[1] for boot in self.boots))
+
+    def test_managed_legacy_cached_selection_refuses_before_import(self):
+        self.guest();out=self.both();self.with_cache(out,self.A,self.KA);self.managed_configuration(out)
+        self.boots.clear()
+        with self.assertRaisesRegex(rel.Failed,'select_cache_mismatch'):
+            rel.cmd_rollback(Args(target=str(out),release=None,kernel=None),log=lambda line:None)
+        self.assertEqual(self.boots,[])
+
+    def test_managed_migration_and_replacement_restore_refuse_without_dropping_authority(self):
+        self.guest();out=self.both();self.managed_configuration(out);before=snapshot(out)
+        with self.assertRaisesRegex(rel.Failed,'configuration reader required'):
+            rel.cmd_migrate(Args(target=str(out),release=str(self.A.path),kernel=str(self.KA)),log=lambda line:None)
+        self.assertEqual(snapshot(out),before)
+        with self.assertRaisesRegex(rel.Failed,'configuration reader required'):
+            rel.cmd_restore(Args(target=str(out),backup=str(self.work/'never-read-backup'),replace=True),log=lambda line:None)
+        self.assertEqual(snapshot(out),before);self.assertEqual(self.boots,[])
+
+    def test_managed_rollback_refuses_older_reader_before_import(self):
+        self.guest();out=self.both();self.managed_configuration(out)
+        tree=fake_tree(out / rel.IMAGE);tree["/releases/rel-a/release"]=record_bytes("rel-a",fsd_protocol=2);write_disk(out / rel.IMAGE,tree)
+        with self.assertRaisesRegex(rel.Failed,"config.*reader|reader.*config"):
+            rel.cmd_rollback(Args(target=str(out),release=str(self.A.path),kernel=str(self.KA)),log=lambda line:None)
+        self.assertEqual(self.boots,[])
+
+    def test_reconfigure_managed_profile_through_actual_release_consumer(self):
+        out=self.installed();self.managed_configuration(out)
+        self.reconfigure(out)
+        tree=fake_tree(out / rel.IMAGE);cfg=rel.config_generation
+        self.assertEqual(tree["/etc/network.conf"],b"address 10.0.2.15\n")
+        self.assertEqual(cfg.boot_view(tree)["/etc/network.conf"],b"address 10.0.2.20\n")
+        self.assertEqual(rel.oi.endpoint(out / rel.IMAGE),("10.0.2.20","2201"))
+        entries=self.boots[-1]["entries"]
+        self.assertEqual(entries[0][0],cfg.SELECTOR);self.assertEqual(entries[-1][0],cfg.SELECTOR)
+        self.assertEqual(cfg.State.decode(entries[0][1]).good,1)
+        self.assertEqual(cfg.State.decode(entries[-1][1]).good,2)
+
+    def test_reconfigure_managed_profile_through_actual_operator_manifest_consumer(self):
+        out=self.build_output();self.managed_configuration(out)
+        with self.oi_guest():
+            rel.oi.reconfigure(self.KA,out,self.etc_dir(),root=self.platform(),log=lambda line:None)
+        cfg=rel.config_generation;tree=fake_tree(out / rel.IMAGE)
+        self.assertEqual(rel.oi.endpoint(out / rel.IMAGE),("10.0.2.20","2201"))
+        selector_lines=[line for line in (out / "MANIFEST").read_text().splitlines() if line.endswith(" "+cfg.SELECTOR)]
+        self.assertEqual(selector_lines,["file "+hashlib.sha256(tree[cfg.SELECTOR]).hexdigest()+" "+cfg.SELECTOR])
 
     def test_reconfigure_a_release_installed_target_with_the_selected_release_importer(self):
         out = self.installed()
@@ -3062,7 +3141,7 @@ class ReleaseToolRefusals(unittest.TestCase):
         self.assertEqual(list((out / "receipts").glob("reconfigure-failed-*")), [])
 
     def test_reconfigure_command_line_needs_release_and_kernel(self):
-        run = subprocess.run([sys.executable, "-I", "-B", "-X", f"pycache_prefix={sys.pycache_prefix or ''}", str(here / "release.py"), "reconfigure", "--target", "x",
+        run = subprocess.run([sys.executable, "-I", str(here / "release.py"), "reconfigure", "--target", "x",
                               "--etc", "y"], capture_output=True, text=True)
         self.assertEqual(run.returncode, 2)
         self.assertIn("reconfigure needs --release", run.stderr)
@@ -3378,7 +3457,7 @@ class RealBoundaryPreflight(unittest.TestCase):
 
     def old_disk(self, **kw):
         """A full-layout disk whose v3 descriptor and filesystem were made
-        for 64 MiB, as every operator image before coordination record #28."""
+        for 64 MiB, as every operator image before absd-coord #28."""
         old = 64 << 20
         sectors = old // 512
         with mock.patch.multiple(self.resume, DEVICE_SECTORS=sectors, FS_FIRST=sectors // 2,
@@ -3483,8 +3562,8 @@ class RealBoundaryPreflight(unittest.TestCase):
         return path
 
     def test_stage_on_a_real_64_mib_disk_is_refused_and_leaves_the_disk_unchanged(self):
-        # coordination record #28: a full-layout disk whose v3 descriptor was written
-        # for 64 MiB, as every operator image before coordination record #28. The
+        # absd-coord #28: a full-layout disk whose v3 descriptor was written
+        # for 64 MiB, as every operator image before absd-coord #28. The
         # REAL recovery boundary and stage path refuse it, and the disk's
         # bytes are the same before and after (sha256).
         old = 64 << 20
@@ -3545,7 +3624,7 @@ def runbook_commands():
 
 
 class OperatorImageCapacity(unittest.TestCase):
-    """coordination record #28: the operator image must stage a successor release of
+    """absd-coord #28: the operator image must stage a successor release of
     the canonical composition (with /bin/https-document) beside the installed
     one. Figures from RC2 run rc2-run-1, resume/s1: the installed release used
     3954 of the 64 MiB image's 8142 data blocks, and staging the next needed a

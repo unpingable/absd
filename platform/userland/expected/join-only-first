@@ -1,0 +1,4 @@
+status 0
+--- stdout
+bin/cc 2222
+--- stderr

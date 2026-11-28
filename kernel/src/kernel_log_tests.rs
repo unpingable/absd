@@ -1,6 +1,6 @@
 use crate::handle::{Object, RIGHT_READ, RIGHT_WRITE};
 use crate::kernel_log::{
-    CAPACITY, EMERGENCY, Log, MAX_MESSAGE, PARTIAL, TRUNCATED, reader_authorized,
+    CAPACITY, EMERGENCY, LOSS, Log, MAX_MESSAGE, PARTIAL, TRUNCATED, reader_authorized,
 };
 use std::vec::Vec;
 
@@ -75,6 +75,10 @@ fn diagnostic_authority_refuses_wrong_object_or_missing_right() {
 #[test]
 fn concurrent_writers_readers_never_publish_torn_records() {
     let log = std::sync::Arc::new(Log::new());
+    // Append is deliberately best effort: a schedule may lose every
+    // concurrent write. Seed an accepted record so payload checks remain
+    // meaningful even in that permitted schedule.
+    assert!(log.emit(b"test", 6, Some(0), &[b'A'; 100], 0));
     let threads: Vec<_> = (0..4)
         .map(|n| {
             let log = log.clone();
@@ -121,6 +125,8 @@ fn held_lock_refuses_nested_reader_and_counts_dropped_writer_without_waiting() {
         assert!(!log.emit(b"irq", 3, None, b"interrupt reentry", 0));
     });
     assert_eq!(log.read(0).unwrap().producer_dropped, 1);
+    assert_eq!(log.read(0).unwrap().end, 1);
+    assert!(log.read(0).unwrap().record.is_none());
     assert!(log.emit(b"recovered", 6, None, b"ordinary write continues", 0));
 }
 #[test]
@@ -303,8 +309,23 @@ fn real_service_parser_rejects_forged_layout_and_assigns_fixed_attribution() {
         &collector.message[..collector.len],
         b"pid=55 stream=stderr x\ny"
     );
+    // diag-231 G8b: service 4 is the service manager's own source.
     b[16] = 4;
-    assert!(service_request(&b, 0).is_err());
+    b[24] = 3;
+    b[8..16].copy_from_slice(&1u64.to_le_bytes());
+    let manager = service_request(&b, 0).unwrap();
+    assert_eq!(manager.source, b"service.svcmgr");
+    assert_eq!(manager.severity, 5);
+    assert_eq!(
+        &manager.message[..manager.len],
+        b"pid=1 stream=lifecycle x\ny"
+    );
+    b[8..16].copy_from_slice(&55u64.to_le_bytes());
+    b[24] = 2;
+    for service in [0, 5, 255] {
+        b[16] = service;
+        assert!(service_request(&b, 0).is_err(), "service {service}");
+    }
     b[16] = 2;
     b[24] = 3;
     let lifecycle = service_request(&b, 0).unwrap();
@@ -349,4 +370,68 @@ fn init_collector_exhaustion_notice_is_retained_without_a_logger() {
     // PID zero remains invalid: a missing incarnation is never fabricated.
     frame[8..16].fill(0);
     assert!(crate::kernel_log::service_request(&frame, 0).is_err());
+}
+
+/// The records committed so far, as (sequence, text), read one cursor at a
+/// time. The cursor is the reader's own `next`, so it always advances, and the
+/// walk is bounded by the ring's capacity whatever sequences it finds.
+fn committed(log: &Log) -> Vec<(u64, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut cursor = 1;
+    for _ in 0..CAPACITY {
+        let read = log.read(cursor).unwrap();
+        let Some(record) = read.record else { break };
+        assert!(read.next > cursor, "the reader's cursor did not advance");
+        out.push((record.sequence, record.text().to_vec()));
+        cursor = read.next;
+    }
+    out
+}
+
+/// K1 (docs/KERNEL-LOG.md): a record's sequence is assigned at commit. A line
+/// begun first but committed second takes the later sequence, a refused emit
+/// takes none, and committed records are consecutive from 1.
+#[test]
+fn sequence_is_assigned_at_commit_consecutively() {
+    let log = Log::new();
+    for &b in b"SPAWN OK pid=5 parent=1 program=sh" {
+        log.byte(b, None);
+    }
+    assert!(log.emit(b"nic", 6, None, b"carrier up", 0));
+    log.test_while_locked(|| assert!(!log.emit(b"nic", 6, None, b"refused", 0)));
+    log.byte(b'\n', None);
+    assert!(log.emit(b"nic", 6, None, b"carrier down", 0));
+    assert_eq!(
+        committed(&log),
+        [
+            (1, b"carrier up".to_vec()),
+            (2, b"SPAWN OK pid=5 parent=1 program=sh".to_vec()),
+            (3, b"carrier down".to_vec()),
+        ]
+    );
+    let end = log.read(0).unwrap();
+    assert_eq!((end.end, end.producer_dropped), (4, 1));
+}
+
+/// K1: a byte refused by a busy ring takes no sequence; its line is committed
+/// once, marked LOSS, and the loss is counted for the reader.
+#[test]
+fn a_lost_byte_takes_no_sequence_and_marks_its_line() {
+    let log = Log::new();
+    assert!(log.emit(b"nic", 6, None, b"first", 0));
+    log.byte(b'a', None);
+    log.test_while_locked(|| log.byte(b'b', None));
+    log.byte(b'\n', None);
+    assert!(log.emit(b"nic", 6, None, b"last", 0));
+    let records = committed(&log);
+    assert_eq!(
+        records
+            .iter()
+            .map(|(sequence, _)| *sequence)
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    let damaged = log.read(2).unwrap();
+    assert_ne!(damaged.record.unwrap().flags & LOSS, 0);
+    assert_eq!(damaged.producer_dropped, 1);
 }

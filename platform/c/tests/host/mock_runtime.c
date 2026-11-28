@@ -179,7 +179,7 @@ int64_t __absd_std_fs_lock(uint64_t h, uint32_t mode) {
     return 0;
 }
 
-/* stdio: 256 bytes per call like the kernel; stdout can be made "no reader" */
+/* stdio: 256 bytes per call like the runtime; stdout can be made "no reader" */
 static unsigned char stdin_data[8192]; static size_t stdin_len, stdin_pos;
 void mock_stdin(const void *data, size_t len) { memcpy(stdin_data, data, len); stdin_len = len; stdin_pos = 0; }
 ptrdiff_t __absd_std_read(unsigned char *b, size_t n) {

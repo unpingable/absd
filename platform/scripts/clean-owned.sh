@@ -27,7 +27,7 @@ rm -f "$root/probe.elf" "$root/pulse-std.elf" "$root/exit-std.elf" \
     "$root/sshtest.elf" "$root/.pulse-host-report.json" \
     "$root/pulse-frame-pressure-cycle.elf" "$root/pulse-frame-pressure-resolver.elf" \
     "$root/pulse-frame-pressure-resolver-test.elf"
-rm -rf "$root/ssh/target" "$root/scripts/__pycache__"
+rm -rf "$root/ssh/target" "$root/ssh/terminal/target" "$root/scripts/__pycache__"
 rm -rf "$root/compat-commands" "$root/compat-linux" "$root/ports"
 rm -f "$root/compat-launch.elf" "$root/fsd-probe.elf"
 rm -rf "$root/.operator-work" "$root/.operator-work.log" "$root/.host-target-ssh"

@@ -1,4 +1,5 @@
 #!/bin/sh
+boot_iso_tool=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/boot_iso.py
 # Gate for the physical survey ISO (docs/hardware/HP-Z2-MINI-G3-FIRST-BOOT.md).
 # The survey entry must identify the machine by reads only: after the
 # kernel's first line QEMU's device traces may show writes to COM1, the
@@ -22,14 +23,24 @@ mkdir -p "$work/iso/boot/grub"
 
 say() { printf 'survey-gate: %s\n' "$*"; }
 die() { printf 'SURVEY GATE FAILED: %s\n' "$*" >&2; exit 1; }
+# Case ISOs reuse the survey ISO's kernel bytes; its bound sidecars go beside
+# each one, so boot_iso.py verifies them instead of refusing a stripped kernel.
+build_iso() { # ISO TREE
+    cp "$iso.kernel.debug" "$1.kernel.debug"
+    cp "$iso.kernel.json" "$1.kernel.json"
+    python3 -I "$boot_iso_tool" -o "$1" "$2" >"$1.log" 2>&1 \
+        || { cat "$1.log" >&2; die "boot ISO step failed for $1"; }
+}
 has() { grep -qx "$1" "$2" || die "$2 lacks '$1'"; }
 has_re() { grep -q "$1" "$2" || die "$2 lacks /$1/"; }
 
 # 1. The ISO file: the read-only kernel, the survey as the default entry,
 # no entry that names the NIC or a writable disk, every entry halting.
-xorriso -osirrox on -indev "$iso" -extract /boot/absd-kernel "$work/kernel" \
-    -extract /boot/grub/grub.cfg "$work/grub.cfg" >/dev/null 2>&1 || die "cannot extract from $iso"
-cmp -s "$work/kernel" "$built" || die "ISO kernel differs from $built"
+xorriso -osirrox on -indev "$iso" -extract /boot/grub/grub.cfg "$work/grub.cfg" >/dev/null 2>&1 \
+    || die "cannot extract from $iso"
+# The ISO carries the stripped boot copy bound to $built (docs/BOOT-ARTIFACTS.md).
+sh scripts/check-iso-boot-kernel.sh "$iso" absd-kernel "$built" "$work/kernel" \
+    || die "ISO kernel is not the bound boot copy of $built"
 grep -aq 'BLOCK WRITES DISABLED: read-only build' "$work/kernel" || die "kernel lacks the read-only banner"
 grep -qx 'set default=0' "$work/grub.cfg" || die "default entry is not the first"
 test "$(grep -m1 '^ *multiboot2 ' "$work/grub.cfg")" = '  multiboot2 /boot/absd-kernel survey halt-on-exit' \
@@ -50,7 +61,7 @@ attach() { # name firmware -> QEMU device arguments over fresh witness images
     # SeaBIOS's i440fx has the legacy IDE channel the ata driver speaks to.
     [ "$2" = efi ] || printf ' %s' "-drive file=$work/$1-ata.img,format=raw,if=ide,index=0"
 }
-digests() { sha256sum "$work/$1"-*.img | cut -c1-64 | tr '\n' ' '; }
+digests() { raw=$(sha256sum "$work/$1"-*.img) || { printf '%s\n' "$raw" >&2; return 1; }; printf '%s\n' "$raw" | cut -c1-64 | tr '\n' ' '; }
 
 survey_boot() { # name iso firmware
     name=$1 image=$2 firmware=$3
@@ -58,7 +69,7 @@ survey_boot() { # name iso firmware
     before=$(digests "$name")
     extra=""; [ "$firmware" = efi ] && extra="--firmware $ovmf"
     log="$work/$name.log"
-    python3 scripts/framebuffer-check.py --iso "$image" --serial "$log" --screen "$work/$name.ppm" \
+    python3 -I scripts/framebuffer-check.py --iso "$image" --serial "$log" --screen "$work/$name.ppm" \
         --until 'SAFE TO POWER OFF' --halt-code 0 --timeout 240 \
         --qemu "$qemu $devices $traces -D $work/$name.trace" $extra > "$work/$name.screen" \
         || die "$name: screen does not match serial"
@@ -77,9 +88,10 @@ survey_boot() { # name iso firmware
     has_re '^RECORD PCI [0-9a-f:.]* id=00101b36 ' "$log"
     ! grep -Eq '^(NVME |NIC |NETWORK LINK|BLOCK |block:|SPAWN|USER )' "$log" || die "$name: a device driver or userspace ran"
     ! grep -q 'PANIC\|KERNEL FAULT\|FAILED' "$log" || die "$name: failure text"
-    python3 scripts/survey-check.py trace "$work/$name.trace" > "$work/$name.writes" || die "$name: trace"
-    python3 scripts/survey-check.py visible "$log" > "$work/$name.visible" || die "$name: summary"
-    test "$before" = "$(digests "$name")" || die "$name: a disk image changed"
+    python3 -I scripts/survey-check.py trace "$work/$name.trace" > "$work/$name.writes" || die "$name: trace"
+    python3 -I scripts/survey-check.py visible "$log" > "$work/$name.visible" || die "$name: summary"
+    after=$(digests "$name") || die "$name: digest"
+    test "$before" = "$after" || die "$name: a disk image changed"
     say "$name: $(cat "$work/$name.screen" | cut -d' ' -f1-3); $(cat "$work/$name.visible"); $(cat "$work/$name.writes"); images unchanged"
 }
 
@@ -93,7 +105,7 @@ cp "$work/kernel" "$work/iso/boot/absd-kernel"
 line='survey net nvme-write=absd halt-on-exit'
 printf '%s\n' 'insmod all_video' 'set timeout=0' "menuentry \"edited\" {" "  multiboot2 /boot/absd-kernel $line" '  boot' '}' \
     > "$work/iso/boot/grub/grub.cfg"
-grub-mkrescue -o "$work/edited.iso" "$work/iso" >/dev/null 2>&1
+build_iso "$work/edited.iso" "$work/iso"
 survey_boot edited "$work/edited.iso" bios
 
 # 4. Positive control: the ordinary boot with `net` starts the NVMe
@@ -101,7 +113,7 @@ survey_boot edited "$work/edited.iso" bios
 line='kernel-fault-test net'
 printf '%s\n' 'set timeout=0' "menuentry \"control\" {" "  multiboot2 /boot/absd-kernel $line" '  boot' '}' \
     > "$work/iso/boot/grub/grub.cfg"
-grub-mkrescue -o "$work/control.iso" "$work/iso" >/dev/null 2>&1
+build_iso "$work/control.iso" "$work/iso"
 devices=$(attach control bios)
 status=0
 timeout 180s $qemu -cdrom "$work/control.iso" $devices -display none -serial file:"$work/control.log" \
@@ -110,7 +122,7 @@ timeout 180s $qemu -cdrom "$work/control.iso" $devices -display none -serial fil
 test "$status" -eq 11 || die "control: qemu status $status, expected 11 (kernel fault test, halt code 2)"
 has_re '^NVME CONTROLLER .* serial=absd ' "$work/control.log"
 has_re '^NIC CONTROLLER ' "$work/control.log"
-python3 scripts/survey-check.py trace "$work/control.trace" --expect-forbidden > "$work/control.writes" \
+python3 -I scripts/survey-check.py trace "$work/control.trace" --expect-forbidden > "$work/control.writes" \
     || die "control: the trace did not see device initialization"
 say "control (kernel-fault-test net): $(cat "$work/control.writes")"
 
@@ -119,7 +131,7 @@ say "control (kernel-fault-test net): $(cat "$work/control.writes")"
 truncate -s 2M "$work/laptop.img"
 printf 'ABSD SURVEY LAPTOP WITNESS' | dd of="$work/laptop.img" conv=notrunc status=none
 before=$(sha256sum < "$work/laptop.img")
-python3 scripts/laptop-boot.py --qemu "$qemu" --iso "$iso" --log "$work/laptop.log" --screen "$work/laptop.ppm" \
+python3 -I scripts/laptop-boot.py --qemu "$qemu" --iso "$iso" --log "$work/laptop.log" --screen "$work/laptop.ppm" \
     --nvme "$work/laptop.img:laptop-witness" --qemu-extra "-device e1000e,romfile=" --timeout 300 \
     > "$work/laptop.result" || { cat "$work/laptop.result"; die "laptop boot"; }
 has_re '^LAPTOP BOOT boot status=3 halt=0 lines=[0-9]* gaps=0 profile=thinkpad$' "$work/laptop.result"
@@ -131,8 +143,9 @@ has_re '^NETWORK CONTROLLER [0-9a-f:.]* 8086:10d3 class=02.00.00 driver=none NOT
 has 'SAFE TO POWER OFF' "$work/laptop.log"
 ! grep -q '^RECORD ' "$work/laptop.log" || die "a serial-only record reached the screen"
 ! grep -Eq '^(NVME |NIC |BLOCK |SPAWN|USER )' "$work/laptop.log" || die "laptop: a device driver or userspace ran"
-python3 scripts/survey-check.py visible "$work/laptop.log" > "$work/laptop.visible" || die "laptop: summary"
-test "$before" = "$(sha256sum < "$work/laptop.img")" || die "laptop: the NVMe image changed"
+python3 -I scripts/survey-check.py visible "$work/laptop.log" > "$work/laptop.visible" || die "laptop: summary"
+after=$(sha256sum < "$work/laptop.img") || die "laptop: digest"
+test "$before" = "$after" || die "laptop: the NVMe image changed"
 say "laptop: $(head -n 1 "$work/laptop.result"); $(cat "$work/laptop.visible"); image unchanged"
 rm -f "$work"/*.img
 echo "SURVEY GATE OK iso_sha256=$(sha256sum < "$iso" | cut -c1-64) kernel_sha256=$(sha256sum < "$built" | cut -c1-64)"

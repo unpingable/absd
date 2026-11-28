@@ -43,6 +43,9 @@ impl Link for TestLink {
             packet.len()
         }))
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 fn entropy(bytes: &mut [u8]) -> Result<(), i64> {
     bytes.copy_from_slice(&[

@@ -122,7 +122,7 @@ fn wrong_peer_syn_cannot_occupy_the_single_listener() {
         step(&wire, &mut owner, &mut client);
     }
     assert_eq!(owner.stream_accept(e), Err(s::Error::Again));
-    assert!(owner.sockets.iter().any(|(_,socket)|matches!(socket,smoltcp::socket::Socket::Tcp(t) if t.state()==TcpState::Listen)));
+    assert!(owner.sockets.iter().any(|(_,socket)|matches!(socket,smoltcp::socket::Socket::Tcp(t) if t.state()==smoltcp::socket::tcp::State::Listen)));
     client.abort(wrong).unwrap();
     let _peer = client
         .connect(Ipv4Address::new(10, 0, 2, 15), 7005, 42030)
@@ -286,6 +286,9 @@ impl Link for LateReceive {
     fn pause(&self, n: u64) {
         self.end.pause(n)
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 #[test]
 fn expiry_observed_during_interface_poll_prevents_queued_application_send() {
@@ -427,6 +430,9 @@ impl Link for IoRefusal {
         self.end.pause(n)
     }
     // Link::read deliberately stays healthy after either transient refusal.
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 fn io_refusal_pair(
     uncertain_effect: bool,
@@ -899,7 +905,7 @@ fn half_close_echo_backpressure_and_eof_remain_distinct() {
 }
 #[test]
 fn accept_and_lifetime_bounds_discard_queued_bytes_without_rearming() {
-    let (wire, mut owner, mut client) = pair(0);
+    let (wire, mut owner, _client) = pair(0);
     let e = owner.stream_server_grant(grant(7005)).unwrap();
     owner.stream_listen(e).unwrap();
     wire.borrow_mut().now_ms += 1000;

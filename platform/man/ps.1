@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 5, 2026
+.Dd November 19, 2026
 .Dt PS 1
 .Os ABSD
 .Sh NAME
@@ -7,7 +7,7 @@
 .Nd inspect session processes or current kernel process state
 .Sh SYNOPSIS
 .Nm
-.Op Fl A
+.Op Fl A Op Fl -json
 .Sh DESCRIPTION
 .Fl A
 runs the shipped
@@ -15,9 +15,79 @@ runs the shipped
 program and reports the kernel's boot-scoped process identities, parent,
 running/runnable/waiting/terminal state, wait class, handle count and CPU
 claim. It works in pipelines and does not acquire state through SSH or FSD.
-Each row is a separate snapshot. Image indices identify the boot worker,
-file server or a filesystem-loaded image; command arguments, CPU percentages
-and per-process memory are not reported. No process-control right is granted.
+Each row is a separate snapshot. The IMAGE column is the kernel's program
+index for the row: a name from the kernel's embedded program catalog (for
+example
+.Ql init ,
+.Ql boot-worker ,
+.Ql file-server ,
+.Ql logd ,
+.Ql shell ) ,
+the word
+.Ql filesystem-image
+for a program loaded from a file, or
+.Ql embedded:N
+for an index this ps does not know. Command arguments, CPU percentages and per-process memory
+are not reported. No process-control right is granted.
+.Pp
+When the kernel reports it, a row ends with
+.Li incarnation= Ns Ar N ,
+the number the kernel issued when it created that process. A pid can be
+given out again (a process that never started may hand its pid back), an
+incarnation never is, so a pid and its incarnation together name one
+process. A process the kernel binds to an account (a parent-bound subtree:
+its end ends the subtree under it) also shows
+.Li bound-root= Ns Ar P
+and
+.Li bound-root-incarnation= Ns Ar J ,
+the pid and incarnation of that subtree's root, its own for the root.
+A row without them is unbound; from a kernel that reports no incarnation
+the row has neither field and its binding is unknown.
+.Pp
+Catalog names are ps's own copy of the kernel's catalog order, naming the
+catalog slot; they do not say which file a platform build placed there.
+.Pp
+The kernel record carries no path or other identity for a filesystem
+image, so ps does not name one: such rows stay
+.Ql filesystem-image .
+sshd's log records of the programs it starts are not used, because their
+text is not authenticated as a spawn event.
+.Pp
+.Fl -json
+prints one JSON object per line instead of the table and the closing note,
+one per process record, in slot order. Each object has
+.Li v
+(always 1) and
+.Li snapshot
+(always
+.Qq per-slot :
+rows are read one slot at a time, not atomically), then
+.Li slot , pid , ppid , state , wait , handles ,
+.Li cpu
+(null when the kernel reports no CPU claim),
+.Li image , image_index ,
+.Li exit
+(the exit status, null unless the state is exited),
+.Li fault_vector
+(null unless the state is faulted) and
+.Li declared_name
+(the display label the parent declared for the process, null when it declared
+none; it is shown beside the image, never in its place, and is not identity),
+.Li incarnation
+(null when the kernel does not report one),
+.Li binding
+.Po
+.Qq bound ,
+.Qq unbound ,
+or null when the kernel does not report it
+.Pc ,
+.Li bound_root_pid
+and
+.Li bound_root_incarnation
+(null unless bound).
+Unknown values, including an unrecognised
+state or wait code, are null, never a default. Every field comes from the
+kernel record.
 .Pp
 The bare command
 .Nm
@@ -67,8 +137,10 @@ The session builtin returns 0 when its service answered, or 1 when its
 session control channel is absent or the service did not answer.
 The kernel-view program returns 0 after reading the process snapshots,
 or 1 when a snapshot is unavailable.
-Unsupported arguments return 2; the supported kernel-view option is
-.Fl A .
+Unsupported arguments return 2; the supported kernel-view options are
+.Fl A
+and
+.Fl A Fl -json .
 .Sh EXAMPLES
 .Bd -literal -offset indent
 absd$ ps
@@ -79,6 +151,10 @@ other holders: input 0, file server channels 0
 absd$ ps -A
   PID  PPID STATE     WAIT       HANDLES CPU IMAGE
 \&...
+   23     9 waiting   pipe             1 -   filesystem-image incarnation=31 bound-root=20 bound-root-incarnation=27
+absd$ ps -A --json
+\&...
+{"v":1,"snapshot":"per-slot","slot":3,"pid":23,"ppid":9,"state":"waiting","wait":"pipe","handles":1,"cpu":null,"image":"filesystem-image","image_index":4294967295,"exit":null,"fault_vector":null,"declared_name":null,"incarnation":31,"binding":"bound","bound_root_pid":20,"bound_root_incarnation":27}
 .Ed
 .Sh SEE ALSO
 .Xr absd-sh 1 ,
@@ -92,3 +168,8 @@ The process table bound is queried from the kernel. If that query is unsupported
 or malformed, ps exits with status 1 and reports that no partial census was
 produced. An older ps that assumes sixteen slots can miss upper-half processes
 on the 32-slot profile. Snapshots remain independent per row.
+.Pp
+A row shows a process that exists now. It does not show that a process
+which is gone ended completely: whether a bound process's end has been
+fully recorded is read from the kernel log, and where the log's retained
+window cannot show it, the answer is unknown, not complete.

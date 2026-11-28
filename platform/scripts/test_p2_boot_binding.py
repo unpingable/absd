@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boot_artifacts as ba
 import operator_boot_binding as ob
 import p2_boot_binding as p2
@@ -191,7 +192,7 @@ class Binding(unittest.TestCase):
               "patch.object(p.ba,'launch',return_value=SimpleNamespace(wait=lambda:-9)).start();"
               "sys.exit(p.proxy("+repr(argv)+"))")
         env={**os.environ,'ABSD_P2_BOUND_INPUTS':str(self.inputs)}
-        done=subprocess.run([sys.executable,'-I','-B','-X',f"pycache_prefix={sys.pycache_prefix or ''}",'-c',code],env=env,capture_output=True)
+        done=subprocess.run([sys.executable,'-I','-c',code],env=env,capture_output=True)
         self.assertEqual(done.returncode,-signal.SIGKILL,done.stderr)
 
     def test_unclean_stop_targets_actual_owned_qemu_identity(self):

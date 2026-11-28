@@ -6,6 +6,9 @@ publish = false
 
 [workspace]
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("absd"))'] }
+
 [lib]
 name = "health_observation"
 path = "../src/health_observation.rs"
@@ -16,6 +19,15 @@ sha2 = "0.10"
 absd-fsd = { path = "../fsd" }
 absd-release = { path = "../release" }
 serde_json = "1.0"
+absd-utils = { path = "../target/absd-utils-source" }
+
+[[test]]
+name = "authpath_shell"
+path = "authpath-shell.rs"
+
+[[test]]
+name = "owe"
+path = "../src/bin/owe.rs"
 
 [[test]]
 name = "projection"
@@ -36,3 +48,19 @@ path = "fixture-import-file.rs"
 [[test]]
 name = "logs_query"
 path = "../src/bin/logs.rs"
+
+[[test]]
+name = "alibi"
+path = "alibi.rs"
+
+[[test]]
+name = "alibi_transport"
+path = "alibi-transport.rs"
+
+[[test]]
+name = "alibi_sshd"
+path = "alibi-sshd.rs"
+
+[[test]]
+name = "pager"
+path = "pager.rs"

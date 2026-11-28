@@ -22,7 +22,7 @@ mkdir -p "$linux"
 absd_stage_input Nightshift "$nightshift" "$commit" "$tree" "$linux"
 (cd "$linux" && env -u RUSTFLAGS cargo build --release --locked --offline -p nightshiftd \
     --bin nightshift --bin nightshift-observation-resolver)
-python3 "$root/scripts/nightshift-matrix.py" --kernel "$kernel" \
+python3 -I "$root/scripts/nightshift-matrix.py" --kernel "$kernel" \
     --importer "$root/fixture-import.elf" --resolver "$root/nightshift-resolver.elf" \
     --writer "$root/nightshift-writer.elf" \
     --linux-resolver "$linux/target/release/nightshift-observation-resolver" \

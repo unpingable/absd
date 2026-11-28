@@ -4,6 +4,21 @@
 --tap uses an existing isolated TAP with host 10.0.2.2/24; Linux's kernel is
 then the TCP wire peer. Default QEMU user networking proxies TCP via libslirp.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-tcp-matrix: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 import hashlib
 import importlib.util
@@ -18,8 +33,6 @@ import subprocess
 import threading
 import time
 
-if not __debug__ or os.environ.get('PYTHONOPTIMIZE'):
-    raise SystemExit('native-tcp-matrix: optimized Python is refused; oracle assertions are required')
 
 spec=importlib.util.spec_from_file_location('dns_fixture',Path(__file__).with_name('native-dns-matrix.py'))
 d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d);n=d.n
@@ -83,7 +96,7 @@ class Fixture:
                         if not part:break
                         received.extend(part);stream.sendall(part[:1]);stream.sendall(part[1:])
                         if len(received)>len(echo_pattern()):raise AssertionError('echo bytes exceed bound')
-                    assert bytes(received)==echo_pattern(),'independent echo bytes'
+                    _oracle_require((bytes(received)==echo_pattern()), lambda: ('independent echo bytes'))
                     self.record({'transport':'echo','mode':mode,'bytes':len(received),'sha256':hashlib.sha256(received).hexdigest()});return
                 if mode==1:
                     received=bytearray()
@@ -91,8 +104,8 @@ class Fixture:
                         stream.settimeout(max(0.01,deadline-time.monotonic()));part=stream.recv(100)
                         if not part:break
                         received.extend(part)
-                        assert len(received)<=7
-                    assert received==b'request';stream.sendall(b'after-fin');self.record({'transport':'half-close','mode':mode,'reply_after_fin':True});return
+                        _oracle_require((len(received)<=7))
+                    _oracle_require((received==b'request'));stream.sendall(b'after-fin');self.record({'transport':'half-close','mode':mode,'reply_after_fin':True});return
                 if mode==11:
                     stream.settimeout(3)
                     try:received=stream.recv(100)
@@ -117,7 +130,7 @@ class Fixture:
                     if name=='tcpbig.example':
                         txt=b''.join(bytes([200])+b'x'*200 for _ in range(3))
                         answer=d.response(query,[d.rr(b'\xc0\x0c',1,bytes([192,0,2,9])),d.rr(b'\xc0\x0c',16,txt)])
-                        assert len(answer)>512
+                        _oracle_require((len(answer)>512))
                     if mode==8:
                         wrong=bytes([answer[0]^1])+answer[1:]
                         other=bytearray(answer);other[13]^=1
@@ -145,10 +158,10 @@ def linux_control():
     try:
         with socket.create_connection(('127.0.0.1',fixture.ports[0]),timeout=2) as stream:
             data=echo_pattern();stream.sendall(data);stream.shutdown(socket.SHUT_WR)
-            assert exact(stream,len(data),time.monotonic()+5)==data;assert stream.recv(1)==b''
+            _oracle_require((exact(stream,len(data),time.monotonic()+5)==data));_oracle_require((stream.recv(1)==b''))
             results.append({'case':'stream-short-io-echo','bytes':len(data)})
         with socket.create_connection(('127.0.0.1',fixture.ports[1]),timeout=2) as stream:
-            stream.sendall(b'request');stream.shutdown(socket.SHUT_WR);assert exact(stream,9,time.monotonic()+2)==b'after-fin';assert stream.recv(1)==b''
+            stream.sendall(b'request');stream.shutdown(socket.SHUT_WR);_oracle_require((exact(stream,9,time.monotonic()+2)==b'after-fin'));_oracle_require((stream.recv(1)==b''))
             results.append({'case':'half-close','reply_after_fin':True})
         with socket.create_connection(('127.0.0.1',fixture.ports[2]),timeout=2) as stream:
             try:stream.recv(1)
@@ -156,12 +169,12 @@ def linux_control():
             else:raise AssertionError('reset fixture returned orderly EOF')
         for name in ['tc.example','tcpbig.example']:
             command=['dig','@127.0.0.1','-p',str(fixture.ports[4]),name,'A','+tcp','+noedns','+noadflag','+time=2','+tries=1']
-            result=subprocess.run(command,capture_output=True,text=True,timeout=5);assert result.returncode==0 and '192.0.2.9' in result.stdout,(result.stdout,result.stderr)
+            result=subprocess.run(command,capture_output=True,text=True,timeout=5);_oracle_require((result.returncode==0 and '192.0.2.9' in result.stdout), lambda: ((result.stdout,result.stderr)))
             results.append({'case':'dig-tcp','name':name,'stdout':result.stdout})
         query=b'\x23\x45\x01\x00\x00\x01'+b'\0'*6+d.wire('negative.example')+b'\0\x01\0\x01'
         for mode,expected in [(5,b'\0\1\0'),(6,(4097).to_bytes(2,'big')),(7,b'\0\x64short')]:
             with socket.create_connection(('127.0.0.1',fixture.ports[mode]),timeout=2) as stream:
-                stream.sendall(len(query).to_bytes(2,'big')+query);assert exact(stream,len(expected),time.monotonic()+2)==expected;assert stream.recv(1)==b''
+                stream.sendall(len(query).to_bytes(2,'big')+query);_oracle_require((exact(stream,len(expected),time.monotonic()+2)==expected));_oracle_require((stream.recv(1)==b''))
                 results.append({'case':'negative-framing-control','mode':mode,'bytes':expected.hex()})
     finally:fixture.close()
     return {'case':'independent-linux','results':results}
@@ -175,19 +188,19 @@ def guest(kernel,elf,work,tap=None):
         qemu=n.start_qemu(iso,image,log,['-netdev',netdev])
         n.wait_output(log,rb'TCP SERVICE READY',qemu,timeout=90)
         with socket.create_connection(('10.0.2.15',7000) if tap else ('127.0.0.1',port),timeout=5) as stream:
-            data=b'independent TCP alongside native stream capabilities\n';stream.sendall(data);assert exact(stream,len(data),time.monotonic()+5)==data
+            data=b'independent TCP alongside native stream capabilities\n';stream.sendall(data);_oracle_require((exact(stream,len(data),time.monotonic()+5)==data))
         _,counters=n.finish_boot(qemu,log,rb'TCP SERVICE DONE streams=4 dns=6 partial=1 interrupted=1 tcp_bytes=\d+ sockets=0')
-        out=n.stdout_of(log).decode();assert out.count('TCP DNS LOOKUP')==8,out
-        assert 'TCP CHILD DONE mode=12 kind=3 status=0' in out
-        assert 'TCP CLIENT OK mode=0' in out and 'TCP CLIENT OK mode=1' in out
-        assert 'TCP REFUSED result=Err(Closed)' in out and 'TCP RESET result=Err(Closed)' in out
-        for mode in [0,1,2,4,5,6,7,8,9]:assert len([r for r in fixture.records if r['transport']=='accept' and r['mode']==mode])==1,(mode,fixture.records)
+        out=n.stdout_of(log).decode();_oracle_require((out.count('TCP DNS LOOKUP')==8), lambda: (out))
+        _oracle_require(('TCP CHILD DONE mode=12 kind=3 status=0' in out))
+        _oracle_require(('TCP CLIENT OK mode=0' in out and 'TCP CLIENT OK mode=1' in out))
+        _oracle_require(('TCP REFUSED result=Err(Closed)' in out and 'TCP RESET result=Err(Closed)' in out))
+        for mode in [0,1,2,4,5,6,7,8,9]:_oracle_require((len([r for r in fixture.records if r['transport']=='accept' and r['mode']==mode])==1), lambda: ((mode,fixture.records)))
         # One TCP query per fallback, no fallback for a.example; UDP may
         # legitimately transmit twice with the same question under its bound.
-        tcp_queries=[r for r in fixture.records if r['transport']=='tcp-dns'];assert len(tcp_queries)==7,tcp_queries
-        assert not any(r['name']=='a.example' for r in tcp_queries)
-        assert any(r['transport']=='echo' and r['bytes']==31904 for r in fixture.records)
-        assert any(r['transport']=='half-close' for r in fixture.records)
+        tcp_queries=[r for r in fixture.records if r['transport']=='tcp-dns'];_oracle_require((len(tcp_queries)==7), lambda: (tcp_queries))
+        _oracle_require((not any(r['name']=='a.example' for r in tcp_queries)))
+        _oracle_require((any(r['transport']=='echo' and r['bytes']==31904 for r in fixture.records)))
+        _oracle_require((any(r['transport']=='half-close' for r in fixture.records)))
         return {'case':'native-linux-peer','network':'linux-kernel-tap' if tap else 'qemu-user-libslirp','tap':tap,'counters':counters,'output':out,'fixture':fixture.records}
     finally:
         try:fixture.close()

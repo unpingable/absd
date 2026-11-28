@@ -58,7 +58,7 @@ run() { # name options extra nvme
     log=$work/$name.log
     start=$(date +%s)
     # shellcheck disable=SC2086
-    python3 scripts/laptop-boot.py --qemu "$qemu" --iso "$iso" --log "$log" --screen "$work/$name.ppm" \
+    python3 -I scripts/laptop-boot.py --qemu "$qemu" --iso "$iso" --log "$log" --screen "$work/$name.ppm" \
         --describe "$work/$name.machine" --timeout 300 $options $attach ${extra:+--qemu-extra "$extra"} \
         > "$work/$name.result" 2> "$work/$name.err" || true
     elapsed=$(( $(date +%s) - start ))

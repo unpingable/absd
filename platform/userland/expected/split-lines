@@ -1,0 +1,13 @@
+status 0
+--- stdout
+--- stderr
+--- files
+file xaa 4
+b
+a
+file xab 4
+a
+c
+file xac 4
+c
+c

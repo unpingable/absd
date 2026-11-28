@@ -1,0 +1,134 @@
+//! Actual cleanup/controller state; kernel/Child boundaries explicit, no data I/O.
+#![allow(dead_code)]
+extern crate alloc;
+use std::{cell::{Cell,RefCell},collections::BTreeMap,io};
+use std::os::unix::process::ExitStatusExt as _;
+#[derive(Default)]struct KernelChild{ready_after:usize,observations:usize,reaped:bool,intent_error:i64,wait_error:i64}
+thread_local!{
+ static EVENTS:RefCell<Vec<(char,u64)>>=const{RefCell::new(Vec::new())};
+ static KERNEL:RefCell<BTreeMap<u64,KernelChild>>=const{RefCell::new(BTreeMap::new())};
+ static NOW:Cell<u64>=const{Cell::new(0)};
+ static QUERY:Cell<i64>=const{Cell::new(0x4b494c4c0001)};
+}
+#[path="@CONSTRUCTION@"]mod construction;
+unsafe fn syscall3(number:u64,handle:u64,mode:u64,reserved:u64)->i64{
+ assert_eq!((number,reserved),(20,0));
+ if handle==0{assert_eq!(mode,2);EVENTS.with(|e|e.borrow_mut().push(('Q',0)));return QUERY.with(Cell::get);}
+ assert_eq!(mode,1,"synchronous fallback forbidden");EVENTS.with(|e|e.borrow_mut().push(('I',handle)));
+ KERNEL.with(|kernel|kernel.borrow().get(&handle).unwrap().intent_error)
+}
+mod process{
+ pub const IMAGE_CHILD:u64=1<<63;
+ pub(crate)fn wait(token:u64,nonblocking:bool,record:&mut[u64;4])->i64{
+  assert!(nonblocking);if super::construction::intent_mode(){return -22;}
+  let handle=token&!IMAGE_CHILD;super::EVENTS.with(|e|e.borrow_mut().push(('W',handle)));
+  super::NOW.with(|now|{now.set(now.get()+1000);assert!(now.get()<=20_000,"observation budget ignored");});
+  super::KERNEL.with(|kernel|{let mut kernel=kernel.borrow_mut();let child=kernel.get_mut(&handle).unwrap();assert!(!child.reaped);
+   if child.wait_error<0{return child.wait_error;}child.observations+=1;
+   if child.observations<=child.ready_after{return 0;}child.reaped=true;*record=[handle,0,0,0];1
+  })
+ }
+}
+mod observation{pub fn read_with_handle(_:u64,_:u64)->Result<[u8;256],i64>{Err(-1001)}}
+mod absd_runtime{
+ pub fn ticks()->u64{super::NOW.with(super::Cell::get)}
+ pub mod process{pub use crate::construction::{FailedStart,with_end_intents};}
+ pub mod authority_trace {@AUTHORITY_BODY@}
+}
+struct Child{handle:u64,status:Option<std::process::ExitStatus>}
+impl Child{
+ fn id(&self)->u32{self.handle as u32}
+ fn request_end(&mut self)->io::Result<()>{if self.status.is_some(){return Ok(());}construction::request_end_owned(self.handle).map_err(|code|io::Error::from_raw_os_error(-code as i32))}
+ fn try_reap(&mut self)->io::Result<Option<std::process::ExitStatus>>{
+  if let Some(status)=self.status{return Ok(Some(status));}let mut record=[0;4];
+  match process::wait(process::IMAGE_CHILD|self.handle,true,&mut record){
+   0=>Ok(None),1=>{let status=std::process::ExitStatus::from_raw(9);self.status=Some(status);Ok(Some(status))},code=>Err(io::Error::from_raw_os_error(-code as i32))
+  }
+ }
+ fn kill(&mut self)->io::Result<()>{panic!("synchronous kill forbidden")}
+ fn wait(&mut self)->io::Result<std::process::ExitStatus>{panic!("stream-draining wait forbidden")}
+}
+#[derive(Debug)]enum Exit{Other,Interrupted}
+#[derive(Debug)]struct Ran{exit:io::Result<Exit>,redirect:Option<io::Error>}
+fn exit_of(status:io::Result<std::process::ExitStatus>)->io::Result<Exit>{status.map(|_|Exit::Other)}
+const END_OBSERVATION_TICKS:u64=5000;
+@METHODS@
+fn setup(failed:bool)->(Vec<Option<Child>>,Vec<Ran>,Option<construction::FailedStart>){
+ construction::reset_for_test();EVENTS.with(|e|e.borrow_mut().clear());NOW.with(|v|v.set(0));QUERY.with(|v|v.set(0x4b494c4c0001));
+ KERNEL.with(|kernel|{let mut kernel=kernel.borrow_mut();kernel.clear();for handle in [41,42,99]{kernel.insert(handle,KernelChild::default());}});
+ let children=vec![Some(Child{handle:41,status:None}),Some(Child{handle:42,status:None})];
+ let mut ran=vec![Ran{exit:Ok(Exit::Other),redirect:None},Ran{exit:Ok(Exit::Other),redirect:None}];
+ let failed=if failed{let scope=construction::ConstructionScope::begin().unwrap();assert!(construction::retain_failed_start(99,-110));ran.push(Ran{exit:Err(io::Error::other("original startup deadline")),redirect:None});scope.finish()}else{None};
+ (children,ran,failed)
+}
+fn barrier(expected:&[u64]){let events=EVENTS.with(|e|e.borrow().clone());let first=events.iter().position(|event|event.0=='W').unwrap_or(events.len());let mut intents:Vec<_>=events[..first].iter().filter(|event|event.0=='I').map(|event|event.1).collect();intents.sort();assert_eq!(intents,expected);assert!(!events[first..].iter().any(|event|event.0=='I'));}
+#[test]fn every_intent_precedes_reap_including_failed_start_and_a_slow_child(){
+ let(mut children,mut ran,mut failed)=setup(true);KERNEL.with(|k|k.borrow_mut().get_mut(&41).unwrap().ready_after=1);
+ assert!(strict_end_children(&mut children,&mut ran,&mut failed,false,&mut None));barrier(&[41,42,99]);assert!(children.iter().all(Option::is_none));assert!(failed.is_none());assert!(construction::pending_failed_start().is_none());assert!(ran[2].exit.as_ref().unwrap_err().to_string().contains("original startup deadline"));
+}
+#[test]fn one_intent_refusal_still_submits_every_other_intent_and_never_reaps(){
+ let(mut children,mut ran,mut failed)=setup(true);KERNEL.with(|k|k.borrow_mut().get_mut(&41).unwrap().intent_error=-22);
+ assert!(!strict_end_children(&mut children,&mut ran,&mut failed,false,&mut None));barrier(&[41,42,99]);assert!(EVENTS.with(|e|e.borrow().iter().all(|event|event.0!='W')));assert!(children.iter().all(Option::is_some));assert!(construction::pending_failed_start().is_some());assert!(ran[0].exit.is_err());
+}
+#[test]fn failed_reap_keeps_custody_and_original_failure_visible(){
+ let(mut children,mut ran,mut failed)=setup(true);KERNEL.with(|k|k.borrow_mut().get_mut(&99).unwrap().wait_error=-14);
+ assert!(!strict_end_children(&mut children,&mut ran,&mut failed,false,&mut None));barrier(&[41,42,99]);assert!(failed.is_some());assert!(construction::pending_failed_start().is_some());assert!(ran[2].exit.as_ref().unwrap_err().to_string().contains("original startup deadline"));
+}
+#[test]fn observation_timeout_never_turns_pending_into_reaped(){
+ let(mut children,mut ran,mut failed)=setup(false);KERNEL.with(|k|k.borrow_mut().get_mut(&41).unwrap().ready_after=usize::MAX);
+ assert!(!strict_end_children(&mut children,&mut ran,&mut failed,true,&mut None));barrier(&[41,42]);assert!(children[0].is_some());assert!(children[1].is_none());assert!(!KERNEL.with(|k|k.borrow().get(&41).unwrap().reaped));assert!(ran[0].exit.is_err());
+}
+#[test]fn unsupported_negotiation_has_no_sync_or_wait_fallback(){
+ let(mut children,mut ran,mut failed)=setup(true);QUERY.with(|v|v.set(-38));assert!(!strict_end_children(&mut children,&mut ran,&mut failed,false,&mut None));assert_eq!(EVENTS.with(|e|e.borrow().clone()),[('Q',0)]);assert!(construction::pending_failed_start().is_some());
+}
+
+struct File;
+struct Sink;
+struct Stage<S,W>(S,W);
+struct Observation{complete:bool}
+struct Traced{ran:Ran,observation:Observation}
+struct Absd{equal_empty:bool}
+impl Absd{
+ fn run_pipeline(&mut self,_:Vec<Stage<File,Sink>>,_:bool)->(Vec<Ran>,Vec<Observation>){
+  if self.equal_empty{return(Vec::new(),Vec::new());}
+  (vec![Ran{exit:Err(io::Error::other("account status -116")),redirect:None}],Vec::new())
+ }
+ @RUN_TRACED@
+}
+#[test]fn traced_setup_failure_is_not_zipped_into_success(){
+ let result=Absd{equal_empty:false}.run_traced(Vec::new());
+ assert!(result.is_err(),"a setup error and empty observation vector became Ok(empty)");
+}
+#[test]fn equal_empty_provenance_setup_failure_is_not_success(){
+ let result=Absd{equal_empty:true}.run_traced(Vec::new());
+ assert!(result.is_err(),"equal-empty provenance setup became Ok(empty)");
+}
+
+#[test]fn terminal_reap_discloses_the_pre_reap_capture_cutoff(){
+ let(mut children,mut ran,mut failed)=setup(false);
+ let mut captures=Some(vec![absd_runtime::authority_trace::Capture::new(41),absd_runtime::authority_trace::Capture::new(41)]);
+ assert!(strict_end_children(&mut children,&mut ran,&mut failed,false,&mut captures));
+ assert!(captures.unwrap().into_iter().map(|mut capture|capture.finish()).all(|capture|!capture.complete),"a pre-reap snapshot was presented as a complete terminal trace");
+}
+
+fn unresolved_captures()->Option<Vec<absd_runtime::authority_trace::Capture>>{Some(vec![absd_runtime::authority_trace::Capture::new(41),absd_runtime::authority_trace::Capture::new(41)])}
+#[test]fn intent_refusal_marks_unresolved_history_incomplete(){
+ let(mut children,mut ran,mut failed)=setup(false);KERNEL.with(|k|k.borrow_mut().get_mut(&41).unwrap().intent_error=-22);
+ let mut captures=unresolved_captures();assert!(!strict_end_children(&mut children,&mut ran,&mut failed,false,&mut captures));
+ assert!(captures.unwrap().into_iter().map(|mut capture|capture.finish()).all(|capture|!capture.complete),"intent refusal returned complete-empty history");
+}
+#[test]fn deadline_construction_failure_marks_unresolved_history_incomplete(){
+ let(mut children,mut ran,mut failed)=setup(false);NOW.with(|now|now.set(u64::MAX));
+ let mut captures=unresolved_captures();assert!(!strict_end_children(&mut children,&mut ran,&mut failed,false,&mut captures));
+ assert!(captures.unwrap().into_iter().map(|mut capture|capture.finish()).all(|capture|!capture.complete),"deadline construction failure returned complete-empty history");
+}
+#[test]fn reap_refusal_marks_unresolved_history_incomplete(){
+ let(mut children,mut ran,mut failed)=setup(false);KERNEL.with(|k|k.borrow_mut().get_mut(&41).unwrap().wait_error=-14);
+ let mut captures=unresolved_captures();assert!(!strict_end_children(&mut children,&mut ran,&mut failed,false,&mut captures));
+ assert!(captures.unwrap().into_iter().map(|mut capture|capture.finish()).all(|capture|!capture.complete),"reap refusal returned complete-empty history");
+}
+#[test]fn observation_timeout_marks_unresolved_history_incomplete(){
+ let(mut children,mut ran,mut failed)=setup(false);KERNEL.with(|k|k.borrow_mut().get_mut(&41).unwrap().ready_after=usize::MAX);
+ let mut captures=unresolved_captures();assert!(!strict_end_children(&mut children,&mut ran,&mut failed,true,&mut captures));
+ assert!(captures.unwrap().into_iter().map(|mut capture|capture.finish()).all(|capture|!capture.complete),"observation timeout returned complete-empty history");
+}

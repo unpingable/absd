@@ -1,0 +1,5 @@
+status 0
+--- stdout
+1111 bin/cat cat
+4444 lib/libc.a libc
+--- stderr

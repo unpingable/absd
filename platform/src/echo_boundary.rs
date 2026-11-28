@@ -11,6 +11,8 @@ use absd_net::{
 };
 use std::{cell::Cell, rc::Rc, vec::Vec};
 
+// Used by the native probe binaries that include this file; the net host tests do not.
+#[allow(dead_code)]
 pub const WHOLE_MS: u64 = 20_000;
 pub const PEER: [u8; 4] = [192, 0, 2, 1];
 pub const REQUESTS: [[u8; 8]; 7] = [
@@ -56,6 +58,9 @@ pub struct CountedLink<L> {
 impl<L: Link> Link for CountedLink<L> {
     fn mac(&self) -> [u8; 6] {
         self.inner.mac()
+    }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        self.inner.fill_entropy(bytes)
     }
     fn now_ms(&self) -> u64 {
         self.inner.now_ms()
@@ -150,12 +155,13 @@ impl<P: Pipe> Pipe for ObservedPipe<P> {
 }
 /// The same sequence is used by the native parent and real Owner host controls.
 /// The successful constructor grant is closed here, without START or poll.
+pub type ConstructorRows = Vec<(&'static str, u8, usize)>;
 pub fn constructors<L: Link>(
     owner: &mut Owner<L>,
     now: u64,
     until: u64,
     mut entropy: impl FnMut(&mut [u8]) -> Result<(), i64>,
-) -> Result<(Vec<(&'static str, u8, usize)>, Endpoint), &'static str> {
+) -> Result<(ConstructorRows, Endpoint), &'static str> {
     let mut rows = Vec::new();
     for (name, peer) in [
         ("unspecified", [0, 0, 0, 0]),

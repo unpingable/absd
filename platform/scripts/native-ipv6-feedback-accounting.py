@@ -4,6 +4,21 @@
 The accepted helper source and sidecar-equality check remain unchanged.
 Only this module's private imported classifier gains the explicit new profile.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-ipv6-feedback-accounting: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import importlib.util
 from pathlib import Path
 import struct
@@ -13,7 +28,7 @@ reasons = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(reasons)
 original = reasons.original
 PROFILE = {"guest": "fd00:ab5d::15", "host": "fd00:ab5d::2", "udp": [7002,42019], "tcp": None}
-assert "feedback" not in original.PROFILES
+_oracle_require(("feedback" not in original.PROFILES))
 original.PROFILES["feedback"] = PROFILE
 base_classify = original.classify
 

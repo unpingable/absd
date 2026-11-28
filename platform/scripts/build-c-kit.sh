@@ -21,12 +21,13 @@ out=${ABSD_CKIT_BUILD:-$camp/ckit-build}
 mkdir -p "$out"
 # Read an own-checkout identity strictly; a broken .git is not a snapshot.
 python3 -I "$root/scripts/c_kit_source.py" source "$root" > "$out/SOURCE-IDENTITY.json"
-commit=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["commit"])' "$out/SOURCE-IDENTITY.json")
-dirty=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dirty"])' "$out/SOURCE-IDENTITY.json")
-dirty_paths=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dirty_paths"])' "$out/SOURCE-IDENTITY.json")
+commit=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["commit"])' "$out/SOURCE-IDENTITY.json")
+dirty=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["dirty"])' "$out/SOURCE-IDENTITY.json")
+dirty_paths=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["dirty_paths"])' "$out/SOURCE-IDENTITY.json")
 if ! [ -d "$sysroot/lib/rustlib/src/rust/library" ]; then
     "$root/scripts/stage-library.sh"
 fi
+"$root/scripts/stage-utils.sh"
 # The archive must not depend on where the tree is checked out. The
 # first-party crates are workspace members through c/absd-c/tree/ (see its
 # Cargo.toml), so Cargo names their sources relative to c/absd-c: tree/ is
@@ -34,16 +35,20 @@ fi
 # too, which Cargo sees from the working directory; so the staged sysroot's
 # library sources) is remapped to /absd, and the Cargo registry's sources to
 # /cargo/registry/src.
-mkdir -p "$root/c/absd-c/tree"
+mkdir -p "$root/c/absd-c/tree/target"
 for crate in runtime broker fs fsd release; do
     ln -sfn "../../../$crate" "$root/c/absd-c/tree/$crate"
 done
+ln -sfn ../../../../target/absd-utils-source "$root/c/absd-c/tree/target/absd-utils-source"
 root_physical=$(CDPATH= cd -- "$root" && pwd -P)
 us=$(printf '\037')
 rustflags="--remap-path-prefix=tree=/absd$us--remap-path-prefix=$root=/absd"
 [ "$root_physical" = "$root" ] || rustflags="$rustflags$us--remap-path-prefix=$root_physical=/absd"
 rustflags="$rustflags$us--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry/src=/cargo/registry/src"
-(cd "$root/c/absd-c" && env -u CARGO_ENCODED_RUSTFLAGS -u RUSTFLAGS -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER \
+# C ports identify the running release through the served release query/record.
+# Keep the per-release Rust-service label out of this shared runtime archive.
+# Cargo must observe it as absent, including its environment fingerprint.
+(cd "$root/c/absd-c" && env -u ABSD_RELEASE_ID -u CARGO_ENCODED_RUSTFLAGS -u RUSTFLAGS -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER \
 CARGO_ENCODED_RUSTFLAGS="$rustflags" \
 ABSD_REAL_RUSTC=$toolchain/bin/rustc \
 ABSD_STAGED_SYSROOT=$sysroot \
@@ -62,7 +67,8 @@ for archive in libc.a libm.a; do
     if ! [ -f "$pico/lib/$archive" ]; then
         echo "build-c-kit: $pico/lib/$archive is missing: run scripts/build-picolibc.sh" >&2; exit 1
     fi
-    got=$(sha256sum "$pico/lib/$archive" | cut -d' ' -f1)
+    got=$(sha256sum "$pico/lib/$archive") || { printf '%s\n' "$got" >&2; exit 1; }
+    got=${got%% *}
     if [ "$got" != "$want" ]; then
         echo "build-c-kit: $pico/lib/$archive is $got, c/picolibc/PIN says $want: rebuild it with scripts/build-picolibc.sh" >&2; exit 1
     fi
@@ -84,7 +90,8 @@ for src in crt0 malloc fd errno_map clock locale strerror_hook; do
 done
 # -ffreestanding must keep the compiler from folding malloc+memset into a
 # call to calloc (or any allocator call) inside the allocator itself.
-if llvm-nm-18 -u "$out/malloc.o" | awk '{print $NF}' | grep -qx 'calloc\|malloc'; then
+malloc_symbols=$(llvm-nm-18 -u "$out/malloc.o") || { printf '%s\n' "$malloc_symbols" >&2; exit 1; }
+if printf '%s\n' "$malloc_symbols" | awk '{print $NF}' | grep -qx 'calloc\|malloc'; then
     echo "build-c-kit: malloc.o references calloc/malloc from within itself" >&2; exit 1
 fi
 rm -f "$kit/lib/libabs.a"
@@ -95,7 +102,8 @@ llvm-ar-18 rcs "$kit/lib/libabs.a" $objs
 # getpid/sleep/..., the runtime's mem*) must win over Picolibc's libos
 # fallbacks; one archive cannot sit both before and after libc.a, so the
 # builtins member moves to libabs_builtins.a, linked after libc.a and libm.a.
-cb=$(llvm-ar-18 t "$kit/lib/libabs.a" | grep '^compiler_builtins-')
+cb=$(llvm-ar-18 t "$kit/lib/libabs.a") || { printf '%s\n' "$cb" >&2; exit 1; }
+cb=$(printf '%s\n' "$cb" | grep '^compiler_builtins-')
 test "$(printf '%s\n' "$cb" | wc -l)" = 1
 mkdir -p "$out/cb"; rm -f "$out/cb/"*
 (cd "$out/cb" && llvm-ar-18 x "$kit/lib/libabs.a" "$cb")

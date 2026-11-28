@@ -79,6 +79,8 @@ fn hash_range<D: Device>(
 /// Returns the prior prefix length. New files use rename-no-replace; appends
 /// replace only after both copied prefix and supplied suffix pass readback.
 /// `boundary` is an observation/test hook, not a grant to another process.
+// Each argument is a distinct input of one import; a parameter struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 pub fn import_file<D: Device>(
     fs: &mut Fs<D>,
     input: &mut impl Read,

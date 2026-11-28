@@ -5,7 +5,6 @@ import io
 import os
 from pathlib import Path
 import subprocess
-import tempfile
 import sys
 import unittest
 from unittest.mock import patch
@@ -28,33 +27,6 @@ class ProducerValidation(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             result = media.main(self.arguments(producer))
         return result, validate, run
-
-    def test_preview_option_reaches_the_actual_image_builder_command(self):
-        class Captured(Exception):
-            pass
-        for disabled in (False, True):
-            with self.subTest(disabled=disabled), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                args = ["operator-image", "--profile", "vm-operator", "--platform-tree", str(root),
-                        "--kernel-run", str(root), "--kernel-commit", "a" * 40,
-                        "--platform-commit", "b" * 40, "--authorized-keys", str(root / "keys"),
-                        "--out", str(root / "out")]
-                if disabled:
-                    args.append("--no-local-login")
-                with patch.object(media_operator, "load_operator_profile", return_value={}), \
-                     patch.object(media_operator, "checkout_at"), \
-                     patch.object(media, "check_pins", return_value=[]), \
-                     patch.object(media_operator, "epoch_of", return_value=0), \
-                     patch.object(media_operator, "operator_env", return_value={}), \
-                     patch.object(media, "confined"), \
-                     patch.object(media, "tool", side_effect=lambda name: name), \
-                     patch.object(media_operator.subprocess, "run", side_effect=Captured) as run:
-                    with self.assertRaises(Captured):
-                        media.main(args)
-                command = run.call_args.args[0]
-                self.assertEqual(command[2:4], [str(root / "scripts/operator_image.py"), "build"])
-                self.assertEqual(command.count("--no-local-login"), int(disabled))
-                self.assertIn("--authorized-keys", command)
 
     def test_producer_binds_its_own_fixture_and_requires_all_five_cases(self):
         with patch.dict(os.environ, dict(ABSD_REQUIRE_S4="0", ABSD_OPERATOR_FIXTURE="/stale/media",

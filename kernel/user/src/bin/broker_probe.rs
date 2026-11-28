@@ -10,7 +10,8 @@
 
 use absd_user::broker::{
     Channel, MAX_STARTUP_BYTES, REFUSED_NOT_PERMITTED, REFUSED_RESOURCES, REFUSED_SLOT,
-    REPLY_EXITED, REPLY_REFUSED, REPLY_STARTED, ROLE_STEP, Startup, read_to_end,
+    REPLY_EXITED, REPLY_REFUSED, REPLY_STARTED, ROLE_STDERR, ROLE_STDOUT, ROLE_STEP, Startup,
+    read_to_end,
 };
 use absd_user::{Cell, Console, Error, MultiStart, Pipe, program, sleep, spawn};
 
@@ -106,8 +107,9 @@ fn main(start: MultiStart<'_>) -> i32 {
         }
         7 => {
             // A running child, then the worker fails init's collection: it
-            // closes its console and outlives init's wait. The child must
-            // still be reclaimed.
+            // closes every output alias and outlives init's outcome wait.
+            // The child must still be reclaimed; do not hit the unrelated
+            // general collection deadline by retaining stdout/stderr.
             if channel
                 .send(0, b"/owners/sleep", &[b"sleep", b"1000000"])
                 .is_err()
@@ -116,7 +118,17 @@ fn main(start: MultiStart<'_>) -> i32 {
                 return 80;
             }
             let _ = absd_user::cprintln!(console, "BROKER PROBE abandoning init's wait");
-            let _ = absd_user::close(console.raw());
+            for role in [ROLE_STDOUT, ROLE_STDERR] {
+                let Some(index) = startup.role(role, 0) else {
+                    return 81;
+                };
+                if absd_user::close(handles[index]).is_err() {
+                    return 82;
+                }
+            }
+            if absd_user::close(console.raw()).is_err() {
+                return 83;
+            }
             sleep(1_000_000);
             0
         }
@@ -319,16 +331,13 @@ fn reply_flood(console: Console, channel: &Channel) -> i32 {
     0
 }
 
-/// Holds every pipe but three, so init can make a nested requester's
-/// startup, request, and reply pipes but not its slot. The refusal must
-/// leave init holding nothing: afterwards the worker can make exactly as
-/// many pipes as before.
+/// Bounded broker-started holders leave enough handles in this process to reach
+/// the global pipe bound. Leave exactly three pipes for the nested requester's
+/// startup/request/reply construction, then require slot construction to refuse
+/// without leaking any of them.
 fn pipe_pressure(console: Console, channel: &Channel) -> i32 {
-    if absd_abi::syscall::MAX_PROCESS_HANDLES > absd_user::MAX_SPAWN_HANDLES {
-        let _ = console.write_str("BROKER PROBE pipe-pressure UNSUPPORTED reason=process/global-capacity-decoupled required=two-producer-offline-fixture\n");
-        // Explicit unsupported status: do not emit the historical PASS marker.
-        return 77;
-    }
+    // Add only as many real holders as needed to reach the global table
+    // before this worker's handle table. Reserve one policy slot for nesting.
     let mut held = [0u64; absd_abi::syscall::MAX_PROCESS_HANDLES];
     let fill = |held: &mut [u64; absd_abi::syscall::MAX_PROCESS_HANDLES]| {
         let mut count = 0;
@@ -338,34 +347,95 @@ fn pipe_pressure(console: Console, channel: &Channel) -> i32 {
                     held[count] = pipe.raw();
                     count += 1;
                 }
-                Err(_) => break,
+                Err(error) => return (count, error),
             }
         }
-        count
+        (count, Error::TooManyHandles)
     };
-    let before = fill(&mut held);
-    if before < 3 {
-        return 82;
-    }
+    let mut holders = 0usize;
+    let before = loop {
+        if holders + 1 >= channel.slots.len() {
+            return 80;
+        }
+        let slot = holders as u8;
+        if channel
+            .send(slot, b"/owners/pipe-hold", &[b"pipe-hold"])
+            .is_err()
+            || !matches!(channel.next_reply(), Ok((REPLY_STARTED, s, _, _)) if s == slot)
+        {
+            return 80;
+        }
+        let mut ready = [0u8; 1];
+        if Pipe::from_raw(channel.slots[holders].1).read_once(&mut ready) != Ok(1) || ready != [96]
+        {
+            return 81;
+        }
+        holders += 1;
+        let (count, reason) = fill(&mut held);
+        if reason == Error::NoMemory {
+            if count < 3 {
+                return 82;
+            }
+            break count;
+        }
+        for &pipe in &held[..count] {
+            if absd_user::close(pipe).is_err() {
+                return 83;
+            }
+        }
+        if reason != Error::TooManyHandles {
+            return 82;
+        }
+    };
+    let nested = holders as u8;
     for &pipe in &held[before - 3..before] {
-        let _ = absd_user::close(pipe);
+        if absd_user::close(pipe).is_err() {
+            return 83;
+        }
     }
-    let refused = channel.send(0, b"/owners/nest", &[b"nest"]).is_ok()
+    let refused = channel.send(nested, b"/owners/nest", &[b"nest"]).is_ok()
         && matches!(
             channel.next_reply(),
-            Ok((REPLY_REFUSED, 0, REFUSED_RESOURCES, _))
+            Ok((REPLY_REFUSED, slot, REFUSED_RESOURCES, _)) if slot == nested
         );
     for &pipe in &held[..before - 3] {
-        let _ = absd_user::close(pipe);
+        if absd_user::close(pipe).is_err() {
+            return 84;
+        }
     }
-    let after = fill(&mut held);
+    let (after, reason) = fill(&mut held);
+    let recovered = after == before && reason == Error::NoMemory;
     for &pipe in &held[..after] {
-        let _ = absd_user::close(pipe);
+        if absd_user::close(pipe).is_err() {
+            return 85;
+        }
+    }
+    for slot in 0..holders {
+        if Pipe::from_raw(channel.slots[slot].0)
+            .write_all(&[1])
+            .is_err()
+        {
+            return 86;
+        }
+    }
+    let mut exited = 0u8;
+    for _ in 0..holders {
+        match channel.next_reply() {
+            Ok((REPLY_EXITED, slot, _, 0))
+                if usize::from(slot) < holders && exited & (1 << slot) == 0 =>
+            {
+                exited |= 1 << slot
+            }
+            _ => return 87,
+        }
     }
     let _ = absd_user::cprintln!(
         console,
-        "BROKER PROBE pipe-pressure refused={refused} recovered={}",
-        after == before
+        "BROKER PROBE pipe-pressure refused={refused} recovered={recovered}"
     );
-    0
+    if refused && recovered && u16::from(exited) == (1u16 << holders) - 1 {
+        0
+    } else {
+        88
+    }
 }

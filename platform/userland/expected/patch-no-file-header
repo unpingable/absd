@@ -1,0 +1,4 @@
+status 2
+--- stdout
+--- stderr
+/bin/patch: malformed patch at line 1: hunk outside a file

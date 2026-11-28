@@ -1,4 +1,4 @@
-//! Opt-in RTL8125B bring-up entries (docs/RTL8125.md), coordination record #109.
+//! Opt-in RTL8125B bring-up entries (docs/RTL8125.md), absd-coord #109.
 //! Each `rtl8125-*` entry is a separate boot mode that runs on the BSP
 //! before storage, SMP or user space, reports on serial and ends the boot.
 //! The `net-rtl8125` NIC (end of this file) is the only path `nic_device`
@@ -248,7 +248,7 @@ const COM2: u16 = 0x2f8;
 const GO_WAIT_MS: u32 = 60_000;
 
 /// The physical-check handshake (owner condition on #109, 6528357691).
-/// Under VFIO the guest sees its own view of Device Control; the reference_host
+/// Under VFIO the guest sees its own view of Device Control; the larry
 /// harness reads the physical register (`setpci -s 02:00.0
 /// CAP_EXP+8.w`) when it sees the line below, and answers `G` on COM2 only
 /// if Relaxed Ordering and No Snoop are clear there. Bounded; anything but

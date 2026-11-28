@@ -587,6 +587,9 @@ fn actual_tx_token_failed_link_call_never_creates_tcp_history() {
         fn receive(&mut self, _: &mut [u8; FRAME_MAX], _: u64) -> Result<Option<usize>, i64> {
             Ok(None)
         }
+        fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+            crate::predictable_test_entropy(bytes)
+        }
     }
     let packet = sent(100);
     let mut tcp = feedback();

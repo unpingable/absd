@@ -1,0 +1,15 @@
+status 0
+--- stdout
+patching pt-fuzz.c
+Hunk #1 succeeded at 1 with fuzz 2.
+--- stderr
+--- files
+file pt-fuzz.c 16
+a
+B
+c
+D
+e
+f
+g
+h

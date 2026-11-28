@@ -1,0 +1,7 @@
+status 0
+--- stdout
+creating pt-epoch.c
+--- stderr
+--- files
+file pt-epoch.c 2
+x

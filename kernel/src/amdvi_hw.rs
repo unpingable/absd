@@ -2562,7 +2562,7 @@ pub fn oracle(ahci: AhciSelection) -> ! {
         }
     };
     // Inherited bus masters, now that the unit is enabled (or refused).
-    if !session.as_ref().is_some_and(|s| s.devices[1].is_some()) {
+    if session.as_ref().is_none_or(|s| s.devices[1].is_none()) {
         report_inherited(true, session.as_ref());
     }
     // Enforced path: inherited masters are left as they are (the sweep is

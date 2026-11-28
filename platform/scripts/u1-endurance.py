@@ -65,6 +65,7 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import fsd_capacity
 import operator_image as oi  # noqa: E402
 from served_ram import served_qemu
 from e1000_rx import wait_rx_setup
@@ -102,8 +103,7 @@ RESET_MARKERS = ["ABSD PANIC", "KERNEL FAULT", "SERVED RECOVERY BEGIN", "MACHINE
 FAULT_MARKERS = RESET_MARKERS + ["SERVED SHUTDOWN action="]
 CAPACITY = re.compile(r"SERVED CAPACITY boot=([0-9a-f]+) accepted_reclaimed=(\d+) slots=(\d+) pool=(\d+) net_sockets=(\d+) "
                       r"net_closing=(\d+) processes=(\d+) handles=(\d+) pipes=(\d+) cells=(\d+) frames=(\d+) heap_pages_peak=(\d+)")
-FSD_CAPACITY = re.compile(r"FSD CAPACITY boot=([0-9a-f]+) settled_releases=(\d+) fs_objects=(\d+) rotated_logs=(\d+) "
-                          r"bound=(\d+) opens=(\d+) draining=(\d+) heap_pages_peak=(\d+)")
+
 HALT = re.compile(r"SERVED SHUTDOWN action=halt worker_status=\d+ file_server_status=\d+ orphans_reaped=\d+ drained=\w+")
 UPTIME = re.compile(rb"up (\d+) days (\d\d):(\d\d):(\d\d), (\d+) ticks since boot, boot ([0-9a-f]{32})\n")
 
@@ -240,14 +240,14 @@ class Run:
         boots = raw.count(b"ABSD KERNEL BOOT")
         faults = {m: text.count(m) for m in FAULT_MARKERS if m in text}
         cap = CAPACITY.findall(text)
-        fsd = FSD_CAPACITY.findall(text)
+        fsd = fsd_capacity.records(text)
         keys = ["boot", "accepted_reclaimed", "slots", "pool", "net_sockets", "net_closing", "processes", "handles",
                 "pipes", "cells", "frames", "heap_pages_peak"]
         fkeys = ["boot", "settled_releases", "fs_objects", "rotated_logs", "bound", "opens", "draining", "heap_pages_peak"]
         return {"bytes": len(raw), "boots": boots, "faults": faults, "listening": text.count("SSH LISTENING"),
                 "census_count": len(cap), "fsd_census_count": len(fsd),
                 "census": dict(zip(keys, [cap[-1][0]] + [int(x) for x in cap[-1][1:]])) if cap else None,
-                "fsd_census": dict(zip(fkeys, [fsd[-1][0]] + [int(x) for x in fsd[-1][1:]])) if fsd else None}
+                "fsd_census": {key: fsd[-1][key] for key in fkeys} if fsd and fsd[-1] is not None else None}
 
     # ssh
     def ssh_argv(self, extra=()):

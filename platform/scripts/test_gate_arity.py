@@ -110,6 +110,21 @@ class Arity(unittest.TestCase):
             arity.check(self.original.replace('artifact_summary\n\nrun=',
                                              '    second_hashes=$first_hashes\nartifact_summary\n\nrun='))
 
+    def test_alias_addition_follows_owning_image_declaration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "check-gate-arity.py").write_bytes((HERE / "check-gate-arity.py").read_bytes())
+            owner = (HERE / "operator_image.py").read_text()
+            owner, count = re.subn(r"(?m)^ALIASES = \{", 'ALIASES = {"gate-proof": "alibi", ', owner)
+            self.assertEqual(count, 1)
+            (root / "operator_image.py").write_text(owner)
+            gate = root / "check-all.sh"
+            gate.write_text(self.original.replace("commands/why", "commands/why commands/gate-proof"))
+            result = subprocess.run(["python3", "-B", "-I", str(root / "check-gate-arity.py"), str(gate)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("ABSD HASH ARITY OK", result.stdout)
+
     def test_shipped_native_command_cannot_be_omitted(self):
         with self.assertRaises(arity.Refused):
             arity.check(self.original.replace('commands/terminal-size', 'commands/wrong'))

@@ -213,6 +213,7 @@ fn finds_the_partition() {
         found,
         Ok(Partition {
             guid: guid(ABSD_UNIQUE),
+            disk_guid: guid(DISK_GUID),
             first_lba: 4096,
             sectors: 8192 - 34 - 4096 + 1,
             index: 1,
@@ -680,7 +681,7 @@ fn both_copies_are_validated() {
     );
 }
 
-/// The second Codex review (coordination record #123): every used entry is checked,
+/// The second Codex review (absd-coord #123): every used entry is checked,
 /// not only the selected one.
 #[test]
 fn every_used_entry_is_checked() {

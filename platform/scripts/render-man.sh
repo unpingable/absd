@@ -24,10 +24,11 @@ run_groff() {
     env -i PATH=/usr/bin:/bin LC_ALL=C "$groff" "$@"
 }
 
-version=$(run_groff --version | sed -n 1p)
+version=$(run_groff --version) || { printf '%s\n' "$version" >&2; exit 1; }
+version=$(printf '%s\n' "$version" | sed -n 1p)
 test "$version" = "GNU groff version 1.23.0" || fail "unexpected groff: $version"
 
-python3 -B -I "$root/scripts/check-manual.py" --source-only --https-document
+python3 -B -I "$root/scripts/check-manual.py" --source-only --https-document --private-https-fetch
 
 rm -rf "${out:?}"
 mkdir -p "$out"
@@ -35,7 +36,7 @@ index=$out/whatis.unsorted
 : >"$index"
 count=0
 names=
-for source in "$root"/man/*.[1-9]; do
+for source in "$root"/man/*.[1-9] "$root"/target/absd-utils-source/man/*.[1-9]; do
     test -f "$source" || fail "no pages under $root/man"
     file=$(basename "$source")
     name=${file%.*}
@@ -65,4 +66,5 @@ LC_ALL=C sort "$index" >"$out/whatis"
 rm -f "$index"
 printf '%s\n' "ABSD MAN RENDERED pages=$count names=$names"
 
-python3 -B -I "$root/scripts/check-manual.py" --rendered "$out" --https-document
+python3 -B -I "$root/scripts/check-manual.py" --rendered "$out" --https-document --private-https-fetch
+python3 -B -I "$root/scripts/test_manual_catalog.py"

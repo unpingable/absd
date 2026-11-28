@@ -1,0 +1,160 @@
+.\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
+.Dd November 6, 2026
+.Dt KEYBOARD 2
+.Os ABSD
+.Sh NAME
+.Nm keyboard
+.Nd exclusive physical keyboard events and explicit lease authority
+.Sh SYNOPSIS
+.In absd/syscall.h
+.Ft int64_t
+.Fn absd_keyboard_control "uint64_t handle" "uint64_t op" "uint64_t arg"
+.Ft int64_t
+.Fn absd_keyboard_admin_open "void"
+.Ft int64_t
+.Fn absd_keyboard_designate_self "uint64_t admin"
+.Ft int64_t
+.Fn absd_keyboard_claim "uint64_t claim"
+.Ft int64_t
+.Fn absd_keyboard_revoke "uint64_t admin"
+.Sh DESCRIPTION
+Physical keyboard events have an exclusive lease.
+They are distinct from Console text: UART input remains Console input.
+While an event lease is active, physical keyboard input is not also Console text.
+No mouse, layout translation, repeat policy, or controller service is provided.
+.Ss Control and rights
+The original init alone can open admin authority.
+Parentage, adoption, a PID, or restarting init does not grant it.
+All handle values are local to their owning process.
+.Bl -tag -width "DESIGNATE_SELF (1)"
+.It OPEN_ADMIN (0)
+Pass handle zero and argument zero.
+Return a caller-local admin handle with WRITE rights.
+.It DESIGNATE_SELF (1)
+Pass an admin handle with WRITE rights and argument zero.
+Return a caller-local claim view with READ rights.
+.It CLAIM (3)
+Pass the designated claim view with READ rights and argument zero.
+An available source and an observed valid baseline are required.
+Return a caller-local READ handle for the exclusive event lease.
+The claim view itself is not readable.
+.It REVOKE (4)
+Pass an admin handle with WRITE rights and argument zero.
+Retire the designation and lease; return zero.
+.El
+.Pp
+Explicit caller-local duplication may narrow rights, but keyboard objects cannot
+be copied into another process, even with rights zero.
+No interprocess keyboard transfer exists.
+All defined operations require argument zero.
+Operation 2 is unused and returns Invalid (\-22) from the current kernel.
+.Ss Reading and ownership
+Read from the READ handle using the existing read syscall 15 with zero timeout.
+Keyboard reads are nonblocking: an empty live queue returns \-11.
+Use wait_readable with zero ticks for an indefinite wait.
+Only 64, 128, 192, or 256 byte requests are valid, returning whole 64-byte records.
+.Xr wait_readable 2
+accepts the READ handle and reports level readiness for queued records.
+It requires READ, not WAIT rights; claim-control views cannot be waited on.
+.Pp
+Rust exposes the same control names without the
+.Ql absd_
+prefix in
+.Ql absd_runtime .
+Controls return Result values containing a handle or negative i64 error;
+.Ql keyboard_revoke
+returns Result<(), i64>.
+Typed handle helpers refuse a zero handle with \-22; typed revoke refuses a
+nonzero successful result with \-22.
+The raw helper preserves nonnegative results unchanged.
+The raw
+.Ql keyboard_control
+always reaches the kernel, including malformed requests.
+It never synthesizes support or falls back to polling.
+.Pp
+.Ql KeyboardReader::borrow(handle)
+borrows an existing READ handle without duplication or rights changes.
+The owner must keep it open during use and explicitly close it afterward;
+dropping the reader does not close it.
+.Ql read_records(&mut [[u8; 64]])
+accepts one through four records, makes one read with zero timeout,
+and returns a record count.
+Empty or larger slices return \-22 before any multiplication or syscall.
+Negative read errors propagate unchanged.
+Zero, partial-record, or oversized positive completions return \-22;
+the output buffer may already have changed.
+These raw bindings do not decode or validate wire contents.
+.Ss Lifetime and recovery
+Closing the final alias with READ rights retires the active lease.
+Closing the final admin alias with WRITE rights, explicit revoke, owner retirement, or a source
+fence retires the affected authority and queued events.
+A source fence prevents the old attachment from continuing its lease.
+A fresh claim needs a valid observed baseline; unavailable source
+or baseline, an active lease, or ineligible CPU ownership returns AGAIN (\-11).
+SYNC describes current held state and never replays presses for held keys.
+LOST reports lost continuity truthfully, including an unknown baseline when one
+cannot be established; it does not invent a release or a clean state.
+Consumers must discard uncertain state and wait for fresh recovery.
+Identity numbers alone grant no authority and establish no continuity.
+.Pp
+The Phase 1 consumer path is init-self/MWM; this manual and these
+bindings establish no native integration or qualification result.
+A wedged init has no independent recovery controller or display fence in Phase 1.
+.Sh WIRE FORMAT
+Version 1 records contain exactly 64 little-endian bytes.
+Use the
+.Ql ABSD_KEYBOARD_*
+constants and byte offsets in the C header, or the constants in
+.Ql absd_runtime::keyboard ;
+no native struct layout is transferred.
+.Bl -column "Bytes" "Type" "Meaning" -compact
+.It 0..2 Ta u16 Ta version 1
+.It 2..4 Ta u16 Ta kind: PRESS 1, RELEASE 2, SYNC 3, LOST 4
+.It 4..8 Ta u32 Ta flags: BASELINE_VALID 1 only for SYNC or LOST
+.It 8..16 Ta u64 Ta seat identity
+.It 16..24 Ta u64 Ta attachment generation
+.It 24..32 Ta u64 Ta lease generation
+.It 32..40 Ta u64 Ta sequence
+.It 40..48 Ta u64 Ta delivered timer ticks
+.El
+.Pp
+PRESS and RELEASE have usage u16 at 48, modifier bitmap u8 at 50,
+and zero bytes at 51..64; flags are zero.
+Usages are keyboard-page 0x04..0xa4 or modifier usages 0xe0..0xe7.
+SYNC and LOST have modifier bitmap u8 at 48, key count u8 at 49,
+and six canonical nonmodifier key usages at 50..56.
+The count is at most six; keys are unique, increasing values 0x04..0xa4,
+followed by zero padding.
+Reason u16 is at 56, bytes 58..60 are zero, and omitted u32 is at 60.
+SYNC has BASELINE_VALID set, reason zero, and omitted count zero.
+A LOST with unknown baseline clears BASELINE_VALID and zeroes bytes 48..56.
+LOST reasons are malformed 1, rollover 2, unsupported 3, and overflow 4.
+No other flags, kinds, reasons, or nonzero reserved bytes are valid.
+.Sh RETURN VALUES
+C controls return raw signed kernel results.
+Successful OPEN_ADMIN, DESIGNATE_SELF, and CLAIM return positive
+handles; REVOKE returns zero.
+.Sh ERRORS
+.Bl -tag -width "-38"
+.It \-1
+Missing original-init authority or required rights.
+.It \-9
+Invalid, stale, wrong-kind, or wrong-owner handle identity.
+.It \-11
+No observed baseline or source, active lease, or ineligible CPU ownership.
+.It \-22
+Invalid operation, reserved argument, or request shape.
+.It \-24
+No local handle-table space.
+.It \-38
+The kernel does not implement keyboard control.
+.El
+.Sh ABI
+Syscall 0x7fa9 (32681) is additive to kernel ABI generation 1.
+The C kit wrapper is x86-64: int 0x80, number in RAX,
+handle in RDI, operation in RSI, argument in RDX, signed result in RAX.
+All raw requests reach the kernel, including invalid ones, so a kernel without
+this additive call consistently returns \-38.
+.Sh SEE ALSO
+.Xr wait_readable 2 ,
+.Xr handles 7

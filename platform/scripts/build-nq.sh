@@ -50,7 +50,8 @@ build nq.elf "--config /nq/nq.toml --json diagnostics qualify $artifact"
 build nq-unknown.elf "--config /nq/nq.toml --json diagnostics qualify $unknown"
 # The profile digest compiled into the ABSD image, from nq-profiles's own
 # build script over the staged (unchanged) inputs.
-digest=$(cat "$stage"/absd-nq/target/x86_64-unknown-absd/release/build/nq-profiles-*/output |
+digest_raw=$(cat "$stage"/absd-nq/target/x86_64-unknown-absd/release/build/nq-profiles-*/output) || { printf '%s\n' "$digest_raw" >&2; exit 1; }
+digest=$(printf '%s\n' "$digest_raw" |
     sed -n 's/^cargo:rustc-env=NQ_PROFILES_SOURCE_DIGEST=//p' | sort -u)
 test "$(printf '%s\n' "$digest" | wc -l)" -eq 1
 printf '%s\n' "$digest" > "$root/nq-profile-digest.txt"

@@ -1,0 +1,177 @@
+// The REAL runtime spawn, wait and handle hooks (process.rs, construction.rs,
+// broker.rs, staged_image.rs, startup_delivery.rs; the stub layer above is
+// process_construction.rs.in's, which also substitutes cwd, FSD planning and
+// lifecycle, image storage, timed helper I/O and internal ticks), built as a
+// static library for C callers: the spawn unit and its consumers link against
+// it on the host (scripts/test-spawn-runtime.py, which lists every
+// substitution). No child executes. syscall3 below answers with the kernel's
+// own numbers, scripted by SPAWN_RT, read once at start-up (spawn_rt_init,
+// from a C constructor, before env -i can clear it):
+//   account=N      SYS 58 (account mode) answer; default accounted
+//   fail=S:N       syscall S answers N (construct's capability query excepted)
+//   open=N         the image open refuses N
+//   reads=L        stdout transfers, in order: T (-110, the timeout), Z (EOF),
+//                  E<n> (n), D<hex> (bytes); past the list: Z
+//   waits=L        outcome waits, in order: P (-110: not yet), X<n> exited n,
+//                  F<n> faulted n, K<n> killed n, E<n> (n); past the list: X0
+//   intent=N       the end-intent answer (SYS 20 on a child); default 0
+//   close=N        closing the stdout reader answers N; default 0
+//   inherit=N      the crash-record INHERIT probe's answer (SYS 52 with
+//                  INHERIT_PROBE); default INHERIT_V1, a kernel that takes it
+// Every syscall and each delivered startup record go to SPAWN_RT_LOG.
+use std::collections::VecDeque;
+use std::io::Write as _;
+use std::sync::OnceLock;
+
+#[derive(Clone)]
+enum Step { Pending, Value(i64), Data(Vec<u8>), Outcome(u64, u64) }
+struct Knobs {
+    account: i64,
+    fail: Option<(u64, i64)>,
+    open: Option<i64>,
+    intent: i64,
+    close: i64,
+    inherit: i64,
+    log: Option<String>,
+}
+static KNOBS: OnceLock<Knobs> = OnceLock::new();
+static READS: Mutex<VecDeque<Step>> = Mutex::new(VecDeque::new());
+static WAITS: Mutex<VecDeque<Step>> = Mutex::new(VecDeque::new());
+static READER: AtomicU64 = AtomicU64::new(0);
+static RECORD: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static CLOCK: AtomicU64 = AtomicU64::new(0);
+
+fn number(text: &str) -> i64 {
+    match text.strip_prefix("0x") {
+        Some(hex) => i64::from_str_radix(hex, 16).expect("hex knob"),
+        None => text.parse().expect("numeric knob"),
+    }
+}
+fn steps(list: &str) -> VecDeque<Step> {
+    list.split(',').filter(|s| !s.is_empty()).map(|s| {
+        let (kind, rest) = s.split_at(1);
+        match kind {
+            "T" | "P" => Step::Pending,
+            "Z" => Step::Value(0),
+            "E" => Step::Value(number(rest)),
+            "D" => Step::Data((0..rest.len()).step_by(2).map(|i| u8::from_str_radix(&rest[i..i + 2], 16).unwrap()).collect()),
+            "X" => Step::Outcome(1, rest.parse().unwrap()),
+            "F" => Step::Outcome(2, rest.parse().unwrap()),
+            "K" => Step::Outcome(3, rest.parse().unwrap()),
+            _ => panic!("unknown step {s}"),
+        }
+    }).collect()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn spawn_rt_init() {
+    let script = std::env::var("SPAWN_RT").unwrap_or_default();
+    let mut knobs = Knobs { account: 0x465344410001, fail: None, open: None, intent: 0, close: 0,
+                            inherit: crate::crash_record::INHERIT_V1,
+                            log: std::env::var("SPAWN_RT_LOG").ok() };
+    for item in script.split(';').filter(|s| !s.is_empty()) {
+        let (key, value) = item.split_once('=').expect("key=value");
+        match key {
+            "account" => knobs.account = number(value),
+            "fail" => { let (s, n) = value.split_once(':').unwrap(); knobs.fail = Some((s.parse().unwrap(), number(n))); }
+            "open" => knobs.open = Some(number(value)),
+            "intent" => knobs.intent = number(value),
+            "close" => knobs.close = number(value),
+            "inherit" => knobs.inherit = number(value),
+            "reads" => *READS.lock().unwrap() = steps(value),
+            "waits" => *WAITS.lock().unwrap() = steps(value),
+            _ => panic!("unknown knob {key}"),
+        }
+    }
+    let _ = KNOBS.set(knobs);
+}
+fn knobs() -> &'static Knobs { KNOBS.get().expect("spawn_rt_init ran") }
+pub(crate) fn knob_open() -> Option<i64> { knobs().open }
+fn log(line: &str) {
+    if let Some(path) = &knobs().log {
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+}
+fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+fn log_startup() {
+    let record = std::mem::take(&mut *RECORD.lock().unwrap());
+    let startup = (absd_broker::MIN_RECORD_HANDLES..=64).rev()
+        .find_map(|count| absd_broker::parse_startup(&record, count).ok())
+        .expect("a startup record the runtime's own parser takes");
+    let args: Vec<String> = startup.args().map(hex).collect();
+    let env: Vec<String> = startup.env().map(hex).collect();
+    log(&format!("startup name={} args=[{}] env=[{}]", hex(startup.name), args.join(","), env.join(",")));
+}
+
+/// The kernel, as the hooks above reach it. Unscripted calls answer as an
+/// accounted kernel with a NoFs child does (process_construction.rs.in).
+unsafe fn syscall3(number: u64, a: u64, b: u64, c: u64) -> i64 {
+    let knobs = knobs();
+    if number != 21 && number != 0x7faa {
+        log(&format!("sys {number} {a} {b} {c}"));
+    }
+    if let Some((which, code)) = knobs.fail {
+        if which == number && !(number == 52 && a == 0) { return code; }
+    }
+    match number {
+        58 => knobs.account,
+        52 if a == 0 && c == crate::crash_record::INHERIT_PROBE => knobs.inherit,
+        52 if a == 0 => if c == 0 { 0x535047330001 } else { 0x4c41424c0001 },
+        52 => { RECORD.lock().unwrap().clear(); 99 }
+        59 | 16 | 10 | 13 => NEXT.fetch_add(1, Ordering::SeqCst) as i64,
+        53 | 49 | 51 | 60 => 0,
+        9 => if a != 0 && a == READER.load(Ordering::SeqCst) { knobs.close } else { 0 },
+        48 => 99,
+        50 => 777,
+        63 => 777,
+        20 if a == 0 => 0x4b494c4c0001,
+        20 => knobs.intent,
+        19 => { unsafe { *(b as *mut [u64; 4]) = [888, 0, 0, 0] }; log_startup(); 0 }
+        21 if c == 1 => {
+            let request = unsafe { &*(b as *const [u64; 3]) };
+            let bytes = unsafe { core::slice::from_raw_parts(request[0] as *const u8, request[1] as usize) };
+            RECORD.lock().unwrap().extend_from_slice(bytes);
+            request[1] as i64
+        }
+        21 => {
+            READER.store(a, Ordering::SeqCst);
+            let request = unsafe { &*(b as *const [u64; 3]) };
+            let step = READS.lock().unwrap().pop_front().unwrap_or(Step::Value(0));
+            log(&format!("read {a} -> {}", match &step { Step::Pending => "T".into(), Step::Value(v) => v.to_string(), Step::Data(d) => format!("D{}", hex(d)), Step::Outcome(..) => unreachable!() }));
+            match step {
+                Step::Pending => -110,
+                Step::Value(v) => v,
+                Step::Data(mut data) => {
+                    let n = data.len().min(request[1] as usize);
+                    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), request[0] as *mut u8, n) };
+                    if n < data.len() { READS.lock().unwrap().push_front(Step::Data(data.split_off(n))); }
+                    n as i64
+                }
+                Step::Outcome(..) => unreachable!(),
+            }
+        }
+        6 | 0x7faa => {
+            let step = WAITS.lock().unwrap().pop_front().unwrap_or(Step::Outcome(1, 0));
+            log(&format!("wait {a} -> {}", match &step { Step::Pending => "P".into(), Step::Value(v) => v.to_string(), Step::Outcome(k, s) => format!("{k}:{s}"), Step::Data(_) => unreachable!() }));
+            match step {
+                Step::Pending => -110,
+                Step::Value(v) => v,
+                Step::Outcome(kind, status) => {
+                    let words = if number == 6 { 4 } else { 5 };
+                    let record = unsafe { core::slice::from_raw_parts_mut(b as *mut u64, words) };
+                    record.fill(0);
+                    record[0] = kind;
+                    record[1] = status;
+                    0
+                }
+                Step::Data(_) => unreachable!(),
+            }
+        }
+        _ => panic!("unexpected syscall {number} {a} {b} {c}"),
+    }
+}
+
+/// The runtime's tick hook (runtime/src/lib.rs), as a clock that moves one
+/// tick per call.
+#[unsafe(no_mangle)]
+pub extern "C" fn __absd_std_ticks() -> u64 { CLOCK.fetch_add(1, Ordering::SeqCst) + 1 }

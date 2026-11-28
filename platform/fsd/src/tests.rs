@@ -1,6 +1,7 @@
 //! Host tests of the dispatcher: what a binding lets a channel see and
 //! change, isolation between channels, the binding checks, and durability.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::vec;
@@ -8,10 +9,13 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
-use absd_fs::{Device, Error, Fs, OpenFlags, SECTOR};
+use absd_fs::{Device, Error, Fs, Kind, OpenFlags, SECTOR};
 
 use crate::proto::{self, Frame, Mount, Reader, derive, op, status};
 use crate::{CONTROL, Inbox, PipeState, Server, Taken};
+
+#[path = "effects_tests.rs"]
+mod effects_tests;
 
 #[derive(Clone)]
 struct Disk(Rc<RefCell<BTreeMap<u64, [u8; SECTOR]>>>);
@@ -26,11 +30,20 @@ impl Device for Disk {
     }
     fn write(&mut self, sector: u64, buffer: &[u8; SECTOR]) -> Result<(), Error> {
         self.0.borrow_mut().insert(sector, *buffer);
+        DEVICE_WRITES.with(|count| count.set(count.get() + 1));
         Ok(())
     }
     fn flush(&mut self) -> Result<(), Error> {
         Ok(())
     }
+}
+
+std::thread_local! {
+    /// Sector writes on this thread's disks (a counter: no allocation).
+    static DEVICE_WRITES: Cell<u64> = const { Cell::new(0) };
+}
+fn device_writes() -> u64 {
+    DEVICE_WRITES.with(|count| count.get())
 }
 
 const SEED: &[u8] = b"0123456789abcdef0123456789abcdef";
@@ -73,7 +86,7 @@ fn network_sample_day_count_is_bounded_and_preserves_startup_history() {
     put(&mut fs,PATH.as_bytes(),&[0;BYTES]);
     let handle=fs.open(PATH.as_bytes(),OpenFlags {read:true,write:true,..Default::default()}).unwrap();
     let objects=fs.object_count();let blocks=fs.free_blocks();
-    let mut record=Record {boot:*b"0123456789abcdef0123456789abcdef",recovery:7,start:0,end:0,
+    let mut record=Record {boot:*b"0123456789abcdef0123456789abcdef",recovery:7,start:0,end:0,ipv4_source:crate::net_status::Ipv4Source::Requested,
         address:[10,0,2,15],prefix:24,gateway:Some([10,0,2,2]),carrier:Carrier::Up,
         disabled:Some(false),origin:Origin::Defaults,listener:Listener::Listening,port:22};
     let mut read=[0;BYTES];
@@ -272,6 +285,21 @@ fn names(list: &[&[u8]]) -> Vec<Vec<u8>> {
 /// A finished frame's body: what `dispatch` takes.
 fn body(frame: &[u8]) -> &[u8] {
     &frame[proto::HEADER..frame.len() - proto::TRAILER]
+}
+
+#[test]
+fn tmpdir_override_cannot_create_in_an_unmounted_existing_directory() {
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    assert_eq!(h.bind(1, &[], &session_mounts(b"s1")), 0);
+    let path = b"/ssh/std-tmpdir-7";
+    assert_eq!(h.server.fs.stat(b"/ssh").unwrap().kind, Kind::Dir);
+    // The helper uses write + create_new, exactly this request shape.
+    assert_eq!(h.open(1, 2 | 16, path), status::NOT_FOUND);
+    assert_eq!(h.server.fs.stat(path), Err(Error::NotFound));
+    assert_eq!(h.read_all(CONTROL, b"/ssh/host_ed25519_seed").unwrap(), SEED);
+    // A real owned scratch path is still writable under the same binding.
+    assert!(h.open(1, 2 | 16, b"/tmp/s1/std-tmpdir-7") > 0);
 }
 
 #[test]
@@ -2222,7 +2250,8 @@ fn the_release_record_check_names_each_reason() {
         select(&release_image(&id, Some(&huge), Some(&selected))),
         Err(Refusal::MalformedRecord)
     );
-    let fields: [(fn(&mut absd_release::Record), Refusal); 5] = [
+    type FieldChange = (fn(&mut absd_release::Record), Refusal);
+    let fields: [FieldChange; 5] = [
         (|r| r.release = b"other".to_vec(), Refusal::ReleaseMismatch),
         (|r| r.kernel_abi += 1, Refusal::KernelAbiMismatch),
         (|r| r.fsd_protocol += 1, Refusal::FsdProtocolMismatch),
@@ -2420,7 +2449,7 @@ fn version_answers_on_every_channel_with_the_compiled_identity() {
         let version = crate::version::decode(&payload).unwrap();
         assert_eq!(
             (version.fsd_protocol, version.fs_format, version.release.as_slice()),
-            (2, 2, absd_release::RELEASE_ID.as_bytes())
+            (3, 2, absd_release::RELEASE_ID.as_bytes())
         );
     }
     // A request with fields after the op is not a VERSION request.
@@ -2442,9 +2471,11 @@ fn the_handshake_bound_covers_the_file_servers_own_startup() {
     // operations; a storage latency episode stretched a 0.6 s startup to
     // 11_168 ms (acceptance-7, 2026-10-31) and the former 5000-tick bound
     // refused the served worker pre-ready. Sixty seconds, no less.
-    assert!(ANSWER_TICKS >= 60_000, "handshake bound shrank below the file server's startup allowance");
-    assert!(ANSWER_TICKS >= 3 * 20_000);
-    assert!(ANSWER_TICKS > 5 * 11_168);
+    const {
+        assert!(ANSWER_TICKS >= 60_000, "handshake bound shrank below the file server's startup allowance");
+        assert!(ANSWER_TICKS >= 3 * 20_000);
+        assert!(ANSWER_TICKS > 5 * 11_168);
+    }
     // The kernel's timeout code still reads as the one-line no_answer refusal.
     assert_eq!(check(Err(TIMEOUT), false), Err(Refusal::NoAnswer));
     assert_eq!(check(Err(TIMEOUT), true), Err(Refusal::NoAnswer));
@@ -2463,19 +2494,20 @@ fn the_client_check_refuses_every_wrong_answer_with_one_line() {
         Ok((0i64, payload))
     };
     let me = absd_release::RELEASE_ID.as_bytes();
-    assert!(check(answer(2, me), false).is_ok());
-    assert!(check(answer(2, me), true).is_ok());
+    assert!(check(answer(3, me), false).is_ok());
+    assert!(check(answer(3, me), true).is_ok());
     // A client that does not ask for the release ignores it; sshd does.
-    assert!(check(answer(2, b"other"), false).is_ok());
-    let cases: [(Result<(i64, Vec<u8>), i64>, bool, Refusal, &str); 7] = [
-        (answer(3, me), false, Refusal::Protocol { server: 3 }, "FSD PROTOCOL REFUSED server=3 required=2"),
+    assert!(check(answer(3, b"other"), false).is_ok());
+    type AnswerCase = (Result<(i64, Vec<u8>), i64>, bool, Refusal, &'static str);
+    let cases: [AnswerCase; 7] = [
+        (answer(2, me), false, Refusal::Protocol { server: 2 }, "FSD PROTOCOL REFUSED server=2 required=3"),
         (Err(-110), false, Refusal::NoAnswer, "FSD PROTOCOL REFUSED reason=no_answer"),
         (Err(-5), false, Refusal::NoServer(-5), "FSD PROTOCOL REFUSED reason=no_server status=-5"),
         (Ok((-95, Vec::new())), false, Refusal::Refused(-95), "FSD PROTOCOL REFUSED reason=refused status=-95"),
         (Ok((0, vec![2, 0, 0])), false, Refusal::Malformed, "FSD PROTOCOL REFUSED reason=malformed_answer"),
-        (answer(2, b"Bad Id"), false, Refusal::Malformed, "FSD PROTOCOL REFUSED reason=malformed_answer"),
+        (answer(3, b"Bad Id"), false, Refusal::Malformed, "FSD PROTOCOL REFUSED reason=malformed_answer"),
         (
-            answer(2, b"other"),
+            answer(3, b"other"),
             true,
             Refusal::Release { server: b"other".to_vec() },
             "",
@@ -2707,8 +2739,74 @@ fn journal_read_write_and_retention_authority_are_distinct() {
 }
 
 #[test]
+fn maintenance_channel_writes_the_report_directory_and_nothing_else() {
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    h.server.fs.mkdir(b"/var").unwrap();
+    h.server.fs.mkdir(crate::maintenance::DIR).unwrap();
+    assert!(h.server.attach_maintenance(6));
+    assert!(!h.server.attach_maintenance(0));
+    assert!(!h.server.attach_maintenance(6));
+    assert_eq!(h.write_file(6, crate::maintenance::REPORT, b"ABSD_MAINTENANCE_REPORT v1\n"), 0);
+    assert_eq!(h.open(6, 2, b"/ssh/host_ed25519_seed"), status::NOT_FOUND);
+    assert_eq!(h.write_file(6, b"/home/operator/forged", b"x"), status::NOT_FOUND);
+    assert_eq!(h.status(6, Frame::request(op::BIND).u8(2).u8(0).mounts(&[]).finish()), status::DENIED);
+    assert_eq!(h.status(6, Frame::request(op::LOGGER_BEGIN).finish()), status::DENIED);
+    // A session sees the report read-only and cannot replace it.
+    assert_eq!(h.bind(1, &[], &[Mount::new(crate::maintenance::DIR, false)]), 0);
+    assert_eq!(h.write_file(1, crate::maintenance::REPORT, b"forged"), status::READ_ONLY);
+    assert_eq!(h.read_all(1, crate::maintenance::REPORT).unwrap(), b"ABSD_MAINTENANCE_REPORT v1\n");
+}
+
+/// Startup without the inspection selected leaves `/var/maintenance` alone,
+/// whatever is there; selected, the directory is required or created.
+#[test]
+fn maintenance_directory_is_prepared_only_when_the_inspection_is_selected() {
+    use crate::maintenance::{DIR, prepare};
+    let disk = image();
+    let mut fs = Fs::mount(disk.clone(), true).unwrap();
+    fs.mkdir(b"/var").unwrap();
+    // An ordinary boot: nothing is created.
+    assert_eq!(prepare(&mut fs, false), Ok(()));
+    assert_eq!(fs.stat(DIR).map(|a| a.kind), Err(Error::NotFound));
+    // A regular file in the way stops nothing in an ordinary boot ...
+    let handle = fs.open(DIR, OpenFlags { write: true, create: true, ..Default::default() }).unwrap();
+    fs.close(handle).unwrap();
+    assert_eq!(prepare(&mut fs, false), Ok(()));
+    assert_eq!(fs.stat(DIR).map(|a| a.kind), Ok(Kind::File));
+    // ... and is refused only when the inspection is selected.
+    assert_eq!(prepare(&mut fs, true), Err(Error::NotDir));
+    fs.unlink(DIR).unwrap();
+    assert_eq!(prepare(&mut fs, true), Ok(()));
+    assert_eq!(fs.stat(DIR).map(|a| a.kind), Ok(Kind::Dir));
+    assert_eq!(prepare(&mut fs, true), Ok(()));
+}
+
+/// sshd asks for the report directory in every session; the server grants
+/// it only in a boot whose init attached the inspector's channel.
+#[test]
+fn sessions_mount_the_report_directory_only_in_an_inspector_boot() {
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    h.server.fs.mkdir(b"/var").unwrap();
+    h.server.fs.mkdir(crate::maintenance::DIR).unwrap();
+    let mounts = [Mount::new(b"/home/operator", true), Mount::new(crate::maintenance::DIR, false)];
+    // No inspector: the ceiling is dropped, the session's other mounts stand.
+    assert_eq!(h.bind(1, &[], &mounts), 0);
+    assert_eq!(h.write_file(1, b"/home/operator/note", b"ok"), 0);
+    assert_eq!(h.open(1, 1, crate::maintenance::DIR), status::NOT_FOUND);
+    assert_eq!(h.open(1, 1, crate::maintenance::REPORT), status::NOT_FOUND);
+    // The inspector attached: a session bound afterwards sees the report.
+    assert!(h.server.attach_maintenance(6));
+    assert_eq!(h.write_file(6, crate::maintenance::REPORT, b"ABSD_MAINTENANCE_REPORT v1\n"), 0);
+    assert_eq!(h.bind(2, &[], &mounts), 0);
+    assert_eq!(h.read_all(2, crate::maintenance::REPORT).unwrap(), b"ABSD_MAINTENANCE_REPORT v1\n");
+    assert_eq!(h.write_file(2, crate::maintenance::REPORT, b"forged"), status::READ_ONLY);
+}
+
+#[test]
 fn dedicated_logger_channel_restarts_retire_opens_and_refuse_other_authority() {
-    use crate::journal::{Journal,Store};
+    use crate::journal::Journal;
     use crate::journal_rpc::RpcStore;
     let disk=image();let mut h=Harness::new(&disk);
     h.server.fs.mkdir(b"/var").unwrap();h.server.fs.mkdir(b"/var/log").unwrap();
@@ -2773,4 +2871,1729 @@ fn six_shell_groups_bind_all_eighteen_session_channels_without_touching_logger()
     assert!(h.status(CONTROL,Frame::request(op::RELEASE).u8(7).finish())>=0);
     assert_eq!(h.bind(7,&[8,9],&session_mounts(b"replacement")),0);
     assert_eq!(h.server.capacity().0,6);
+}
+
+#[test]
+fn configuration_owner_admits_initial_snapshot_without_lending_session_write_rights() {
+    let mut fs = Fs::mount(image(), true).unwrap();
+    configuration_selection(&mut fs);
+    let mut server = Server::new(fs, 1, vec![Mount::new(b"/etc", false)]);
+    let mut request = Frame::request(25).u8(2).u64(0);
+    for bytes in [b"address 10.0.2.15\nnetmask 255.255.255.0\n".as_slice(), b"port 22\n", b"ssh-ed25519 test-public-only\n", b"absd\n"] {
+        request = request.u16(bytes.len() as u16).bytes(bytes);
+    }
+    let frame = request.finish();
+    let body = &frame[proto::HEADER..frame.len()-proto::TRAILER];
+    let reply = server.dispatch(CONTROL, body, &|_| None, 100);
+    assert_eq!(i64::from_le_bytes(reply[proto::HEADER..proto::HEADER+8].try_into().unwrap()), 0,
+               "configuration persistence belongs to FSD's existing control owner");
+    let reply = server.dispatch(1, body, &|_| None, 100);
+    assert_eq!(i64::from_le_bytes(reply[proto::HEADER..proto::HEADER+8].try_into().unwrap()), status::DENIED);
+}
+
+fn configuration_snapshot(label: &[u8])->crate::config::Snapshot {
+    crate::config::Snapshot([label.to_vec(),b"port 22\n".to_vec(),b"public keys only\n".to_vec(),b"absd\n".to_vec()])
+}
+fn configuration_selection(fs:&mut Fs<Disk>){
+    if fs.stat(b"/absd").is_err(){fs.mkdir(b"/absd").unwrap();}
+    if fs.stat(crate::release::SELECTED).is_err(){put(fs,crate::release::SELECTED,b"dev\n");fs.sync().unwrap();}
+}
+fn configuration_init(store:&mut crate::config::Store, fs:&mut Fs<Disk>){
+    configuration_selection(fs);
+    let mut bytes=vec![crate::config::INIT];bytes.extend_from_slice(&0u64.to_le_bytes());configuration_snapshot(b"old").encode(&mut bytes);
+    store.request(fs,&mut Reader(&bytes),100,&[]).unwrap();
+}
+fn configuration_leak_replacement_slots(fs: &mut Fs<Disk>, directory: &[u8]) {
+    for index in 0..64 {
+        let mut path = directory.to_vec();
+        path.extend_from_slice(format!("/.absd-replace-{index:04}").as_bytes());
+        put(fs, &path, b"interrupted temporary");
+    }
+    fs.sync().unwrap();
+}
+#[test]
+fn configuration_collect_reclaims_all_orphan_slots_in_owned_directories() {
+    let mut fs = Fs::mount(image(), true).unwrap();
+    let mut store = crate::config::Store::default();
+    configuration_init(&mut store, &mut fs);
+    let good = store.selected().unwrap();
+    let generation = format!("/absd/config/g{good:016x}");
+    configuration_leak_replacement_slots(&mut fs, crate::config::ROOT);
+    configuration_leak_replacement_slots(&mut fs, generation.as_bytes());
+    // The same spelling outside config custody is not ours to collect.
+    put(&mut fs, b"/home/.absd-replace-0000", b"unrelated");
+    store.collect(&mut fs, &[]).unwrap();
+    assert_eq!(fs.stat(b"/absd/config/.absd-replace-0000"), Err(Error::NotFound));
+    assert_eq!(fs.stat(format!("{generation}/.absd-replace-0063").as_bytes()), Err(Error::NotFound));
+    assert!(fs.stat(b"/home/.absd-replace-0000").is_ok());
+    configuration_try(&mut store, &mut fs, 500);
+    assert_eq!(store.state.unwrap().good, good);
+}
+#[test]
+fn configuration_pending_recovery_reclaims_64_slots_before_selector_publication() {
+    let disk = image();
+    let mut fs = Fs::mount(disk.clone(), true).unwrap();
+    let mut store = crate::config::Store::default();
+    configuration_init(&mut store, &mut fs);
+    let good = store.selected();
+    configuration_try(&mut store, &mut fs, 500);
+    configuration_leak_replacement_slots(&mut fs, crate::config::ROOT);
+    drop(fs);
+    let mut fs = Fs::mount(disk, true).unwrap();
+    let mut recovered = crate::config::Store::default();
+    recovered.recover(&mut fs).unwrap();
+    assert_eq!(recovered.selected(), good);
+    assert_eq!(recovered.state.unwrap().pending, 0);
+    configuration_try(&mut recovered, &mut fs, 1000);
+}
+
+fn configuration_try(store:&mut crate::config::Store,fs:&mut Fs<Disk>,now:u64)->u64{
+    let state=store.state.unwrap();let mut bytes=vec![crate::config::TRY];bytes.extend_from_slice(&state.revision.to_le_bytes());bytes.extend_from_slice(&5u16.to_le_bytes());configuration_snapshot(b"new").encode(&mut bytes);
+    store.request(fs,&mut Reader(&bytes),now,&[]).unwrap();store.state.unwrap().pending
+}
+#[test]
+fn configuration_pending_never_boots_and_no_confirmation_expires_monotonically(){
+    let disk=image();let mut fs=Fs::mount(disk.clone(),true).unwrap();let mut store=crate::config::Store::default();configuration_init(&mut store,&mut fs);
+    let old=store.state.unwrap();let pending=configuration_try(&mut store,&mut fs,500);
+    assert_ne!(pending,old.good);assert_eq!(store.selected(),Some(pending));
+    assert!(!store.expire(&mut fs,5499).unwrap());
+    assert!(store.expire(&mut fs,5500).unwrap());assert_eq!(store.selected(),Some(old.good));
+    let second=configuration_try(&mut store,&mut fs,6000);assert!(second>pending,"retired candidate IDs never revive");
+    drop(fs);
+    // Fresh mount models a new boot epoch, not a concurrent second writer.
+    let mut recovered=crate::config::Store::default();let mut reboot=Fs::mount(disk,true).unwrap();recovered.recover(&mut reboot).unwrap();
+    assert_eq!(recovered.selected(),Some(old.good));assert_eq!(recovered.state.unwrap().pending,0);
+}
+#[test]
+fn configuration_authorization_trial_is_refused_at_store_boundary_before_writes() {
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    configuration_init(&mut h.server.config, &mut h.server.fs);
+    let state = h.server.config.state.unwrap();
+    let before = disk.0.borrow().clone();
+    let mut candidate = configuration_snapshot(b"new transport");
+    candidate.0[2] = b"new provisional authority\n".to_vec();
+    let mut request = Frame::request(op::CONFIG).u8(crate::config::TRY).u64(state.revision).u16(5).0;
+    candidate.encode(&mut request);
+    assert_eq!(h.status(CONTROL, Frame(request).finish()), status::DENIED);
+    assert_eq!(h.server.config.state, Some(state));
+    assert_eq!(*disk.0.borrow(), before, "refusal must precede persistence and generation allocation");
+    assert_eq!(h.server.config.selected(), Some(state.good));
+}
+#[test]
+fn configuration_confirm_refuses_stale_revision_candidate_and_deadline(){
+    let mut fs=Fs::mount(image(),true).unwrap();let mut store=crate::config::Store::default();configuration_init(&mut store,&mut fs);let old=store.state.unwrap();let id=configuration_try(&mut store,&mut fs,1000);let state=store.state.unwrap();
+    let request=|revision:u64,candidate:u64,basis:u8|{let mut out=vec![crate::config::CONFIRM];out.extend_from_slice(&revision.to_le_bytes());out.extend_from_slice(&candidate.to_le_bytes());out.push(basis);out.extend_from_slice(&9u64.to_le_bytes());out};
+    for (rev,candidate,basis) in [(old.revision,id,1),(state.revision,id-1,1),(state.revision,id,0)]{
+        assert!(store.request(&mut fs,&mut Reader(&request(rev,candidate,basis)),1001,&[]).is_err());assert_eq!(store.state,Some(state));
+    }
+    assert!(store.request(&mut fs,&mut Reader(&request(state.revision,id,1)),6000,&[]).is_err());
+    store.request(&mut fs,&mut Reader(&request(state.revision,id,2)),5999,&[]).unwrap();
+    assert_eq!(store.state.unwrap().good,id);assert_eq!(store.state.unwrap().previous,old.good);
+    let confirmation=crate::config::read(&mut fs,&format!("/absd/config/g{id:016x}/confirmation").into_bytes(),200).unwrap();
+    assert!(confirmation.starts_with(b"basis=local-operator session=9"));
+}
+#[test]
+fn configuration_bootstrap_reserves_ids_before_partial_staging_and_collects_only_owned_retirements(){
+    use crate::config::{State,Store,SELECTOR,ROOT,directory};
+    let mut fs=Fs::mount(image(),true).unwrap();fs.mkdir(b"/absd").unwrap();fs.mkdir(ROOT).unwrap();
+    put(&mut fs,crate::release::SELECTED,&absd_release::selected_bytes(b"dev",true).unwrap());
+    let legacy=State{revision:1,good:0,previous:0,pending:0,next:2};put(&mut fs,SELECTOR,&legacy.encode());fs.mkdir(&directory(1)).unwrap();fs.sync().unwrap();
+    let mut store=Store::default();store.recover(&mut fs).unwrap();assert_eq!(store.selected(),None);
+    let mut request=vec![crate::config::INIT];request.extend_from_slice(&1u64.to_le_bytes());configuration_snapshot(b"new").encode(&mut request);
+    store.request(&mut fs,&mut Reader(&request),100,&[]).unwrap();assert_eq!(store.state.unwrap().good,2);assert_eq!(fs.stat(&directory(1)),Err(Error::NotFound));
+    fs.mkdir(&directory(1)).unwrap();assert_eq!(store.collect(&mut fs,&[1]),Err(Error::WouldBlock));assert!(fs.stat(&directory(1)).is_ok());
+    store.collect(&mut fs,&[]).unwrap();assert_eq!(fs.stat(&directory(1)),Err(Error::NotFound));
+}
+
+#[test]
+fn configuration_selector_matches_shared_host_vectors(){
+    for line in include_str!("../config-selector.vectors").lines().filter(|line|!line.starts_with('#')&&!line.is_empty()){
+        let fields:Vec<_>=line.split('\t').collect();let text=fields[3].as_bytes();let bytes:Vec<u8>=text.chunks(2).map(|p|u8::from_str_radix(core::str::from_utf8(p).unwrap(),16).unwrap()).collect();
+        let result=crate::config::State::decode(&bytes);
+        if fields[1]=="valid" {let state=result.unwrap();assert_eq!(state.good,fields[2].parse::<u64>().unwrap(),"{}",fields[0]);assert_eq!(state.encode().as_slice(),bytes);}
+        else {assert!(result.is_err(),"{}",fields[0]);}
+    }
+}
+
+#[derive(Clone)]
+struct ConfigurationFaultDisk {
+    disk:Disk,
+    at:Rc<Cell<Option<usize>>>,
+    count:Rc<Cell<usize>>,
+}
+impl ConfigurationFaultDisk {
+    fn event(&self)->Result<(),Error>{let index=self.count.get();self.count.set(index+1);if self.at.get()==Some(index){return Err(Error::Device(-5));}Ok(())}
+}
+impl Device for ConfigurationFaultDisk {
+    fn sectors(&self)->u64{self.disk.sectors()}
+    fn read(&mut self,sector:u64,bytes:&mut [u8;SECTOR])->Result<(),Error>{self.disk.read(sector,bytes)}
+    fn write(&mut self,sector:u64,bytes:&[u8;SECTOR])->Result<(),Error>{self.event()?;self.disk.write(sector,bytes)}
+    fn flush(&mut self)->Result<(),Error>{self.event()?;self.disk.flush()}
+}
+fn configuration_fault_copy(disk:&Disk)->ConfigurationFaultDisk {
+    ConfigurationFaultDisk{disk:Disk(Rc::new(RefCell::new(disk.0.borrow().clone()))),at:Rc::new(Cell::new(None)),count:Rc::new(Cell::new(0))}
+}
+fn configuration_trial_bytes(state:crate::config::State)->Vec<u8>{let mut out=vec![crate::config::TRY];out.extend_from_slice(&state.revision.to_le_bytes());out.extend_from_slice(&5u16.to_le_bytes());configuration_snapshot(b"new").encode(&mut out);out}
+#[test]
+fn configuration_trial_every_write_or_flush_failure_keeps_known_good_on_reboot(){
+    let base=image();let mut fs=Fs::mount(base.clone(),true).unwrap();let mut initial=crate::config::Store::default();configuration_init(&mut initial,&mut fs);let good=initial.state.unwrap().good;drop(fs);
+    let probe=configuration_fault_copy(&base);let mut fs=Fs::mount(probe.clone(),true).unwrap();let mut store=crate::config::Store::default();store.recover(&mut fs).unwrap();probe.count.set(0);
+    store.request(&mut fs,&mut Reader(&configuration_trial_bytes(store.state.unwrap())),100,&[]).unwrap();let boundaries=probe.count.get();drop(fs);
+    assert!(boundaries>0);
+    for failure in 0..boundaries {
+        let disk=configuration_fault_copy(&base);let mut fs=Fs::mount(disk.clone(),true).unwrap();let mut store=crate::config::Store::default();store.recover(&mut fs).unwrap();disk.count.set(0);disk.at.set(Some(failure));
+        let result=store.request(&mut fs,&mut Reader(&configuration_trial_bytes(store.state.unwrap())),100,&[]);assert!(result.is_err(),"failure {failure} was not observed");drop(fs);disk.at.set(None);
+        let mut reboot=Fs::mount(disk,true).unwrap();let mut recovered=crate::config::Store::default();recovered.recover(&mut reboot).unwrap();
+        assert_eq!(recovered.state.unwrap().good,good,"failure {failure}");assert_eq!(recovered.state.unwrap().pending,0);assert_eq!(recovered.snapshot(&mut reboot,good).unwrap().0[0],b"old");
+    }
+}
+#[test]
+fn configuration_confirm_failure_is_old_or_new_and_never_guessed_from_missing_ack(){
+    let base=image();let mut fs=Fs::mount(base.clone(),true).unwrap();let mut initial=crate::config::Store::default();configuration_init(&mut initial,&mut fs);let candidate=configuration_try(&mut initial,&mut fs,100);drop(fs);
+    let request=|state:crate::config::State|{let mut out=vec![crate::config::CONFIRM];out.extend_from_slice(&state.revision.to_le_bytes());out.extend_from_slice(&candidate.to_le_bytes());out.push(1);out.extend_from_slice(&7u64.to_le_bytes());out};
+    let probe=configuration_fault_copy(&base);let mut fs=Fs::mount(probe.clone(),true).unwrap();let mut store=crate::config::Store{state:Some(crate::config::State::decode(&crate::config::read(&mut fs,crate::config::SELECTOR,crate::config::STATE_BYTES).unwrap()).unwrap()),deadline:Some(5100)};
+    probe.count.set(0);store.request(&mut fs,&mut Reader(&request(store.state.unwrap())),101,&[]).unwrap();let boundaries=probe.count.get();drop(fs);let mut committed_despite_error=0;
+    for failure in 0..boundaries {
+        let disk=configuration_fault_copy(&base);let mut fs=Fs::mount(disk.clone(),true).unwrap();let state=crate::config::State::decode(&crate::config::read(&mut fs,crate::config::SELECTOR,crate::config::STATE_BYTES).unwrap()).unwrap();let mut store=crate::config::Store{state:Some(state),deadline:Some(5100)};
+        disk.count.set(0);disk.at.set(Some(failure));assert!(store.request(&mut fs,&mut Reader(&request(state)),101,&[]).is_err());drop(fs);disk.at.set(None);
+        let mut reboot=Fs::mount(disk,true).unwrap();let actual=crate::config::State::decode(&crate::config::read(&mut reboot,crate::config::SELECTOR,crate::config::STATE_BYTES).unwrap()).unwrap();
+        if actual.good==candidate{committed_despite_error+=1;}
+        let expected=actual.good;let mut recovered=crate::config::Store::default();recovered.recover(&mut reboot).unwrap();assert_eq!(recovered.state.unwrap().good,expected,"failure {failure}");assert_eq!(recovered.state.unwrap().pending,0);
+    }
+    assert!(committed_despite_error>0,"the negative control must witness a durable new selector despite a failed acknowledgement");
+}
+
+#[test]
+fn configuration_retention_uses_actual_session_open_serials_and_denies_writes_through_aliases(){
+    use crate::config;
+    let disk=image();let mut h=Harness::new(&disk);configuration_init(&mut h.server.config,&mut h.server.fs);
+    assert_eq!(h.bind(1,&[],&[Mount::new(b"/etc",false)]),0);
+    let handle=h.open(1,1,b"/etc/network.conf");assert!(handle>0);
+    assert_eq!(h.open(1,2,b"/etc/network.conf"),status::READ_ONLY);
+    assert_eq!(h.open(1,1,b"/absd/config/selector"),status::NOT_FOUND);
+    for _ in 0..2 {
+        let id=configuration_try(&mut h.server.config,&mut h.server.fs,100);
+        let state=h.server.config.state.unwrap();let body=Frame::request(op::CONFIG).u8(config::CONFIRM).u64(state.revision).u64(id).u8(3).u64(1).finish();
+        assert_eq!(h.status(CONTROL,body),0);
+    }
+    let state=h.server.config.state.unwrap();let mut body=Frame::request(op::CONFIG).u8(config::TRY).u64(state.revision).u16(5).0;
+    // Finish the body with the same typed snapshot used by the real owner.
+    let mut fields=Vec::new();configuration_snapshot(b"next").encode(&mut fields);body.extend_from_slice(&fields);let request=Frame(body).finish();
+    assert_eq!(h.status(CONTROL,request.clone()),status::AGAIN);
+    assert_eq!(h.server.config.state,Some(state),"blocked retention cannot allocate another ID");
+    assert_eq!(h.status(1,Frame::request(op::CLOSE).u64(handle as u64).finish()),0);
+    assert_eq!(h.status(CONTROL,request),0);
+    let names=h.server.fs.read_dir(config::ROOT).unwrap();assert!(names.iter().filter(|(name,_)|name.starts_with(b"g")).count()<=3);
+}
+
+#[test]
+fn managed_configuration_refuses_legacy_enrollment_before_writable_admission_even_for_bad_selector(){
+    let disk=image();let mut fs=Fs::mount(disk,true).unwrap();
+    assert_eq!(crate::config::legacy_enrollment_allowed(&fs),Ok(()));
+    fs.mkdir(b"/absd").unwrap();fs.mkdir(crate::config::ROOT).unwrap();
+    let handle=fs.open(crate::config::SELECTOR,absd_fs::OpenFlags{write:true,create:true,..Default::default()}).unwrap();
+    fs.write_at(handle,0,b"malformed selector").unwrap();fs.close(handle).unwrap();fs.sync().unwrap();
+    let sequence=fs.sequence();assert_eq!(crate::config::legacy_enrollment_allowed(&fs),Err(absd_fs::Error::WouldBlock));assert_eq!(fs.sequence(),sequence);
+}
+
+#[test]
+fn configuration_reader_fence_precedes_every_bootstrap_storage_boundary(){
+    let base=image();let mut fs=Fs::mount(base.clone(),true).unwrap();configuration_selection(&mut fs);drop(fs);
+    let mut request=vec![crate::config::INIT];request.extend_from_slice(&0u64.to_le_bytes());configuration_snapshot(b"initial").encode(&mut request);
+    let disk=configuration_fault_copy(&base);let mut fs=Fs::mount(disk.clone(),true).unwrap();let mut store=crate::config::Store::default();disk.count.set(0);store.request(&mut fs,&mut Reader(&request),100,&[]).unwrap();let boundaries=disk.count.get();drop(fs);
+    assert!(boundaries>0);
+    for failure in 0..boundaries {
+        let disk=configuration_fault_copy(&base);let mut fs=Fs::mount(disk.clone(),true).unwrap();let mut store=crate::config::Store::default();disk.count.set(0);disk.at.set(Some(failure));assert!(store.request(&mut fs,&mut Reader(&request),100,&[]).is_err());drop(fs);disk.at.set(None);
+        let mut reboot=Fs::mount(disk,true).unwrap();let selected=crate::config::read(&mut reboot,crate::release::SELECTED,1024).unwrap();
+        if reboot.stat(crate::config::SELECTOR).is_ok(){assert!(absd_release::parse_selection(&selected).unwrap().1,"managed selector without reader fence at failure {failure}");}
+        let mut recovered=crate::config::Store::default();recovered.recover(&mut reboot).unwrap();
+    }
+}
+#[test]
+fn managed_recovery_refuses_a_removed_reader_fence_before_serving(){
+    let disk=image();let mut fs=Fs::mount(disk.clone(),true).unwrap();let mut store=crate::config::Store::default();configuration_init(&mut store,&mut fs);put(&mut fs,crate::release::SELECTED,b"dev\n");fs.sync().unwrap();drop(fs);
+    let mut reboot=Fs::mount(disk,true).unwrap();assert_eq!(crate::config::Store::default().recover(&mut reboot),Err(Error::Invalid));
+}
+#[test]
+fn protocol_three_refuses_well_formed_protocol_two_frames_before_dispatch(){
+    let mut old=Frame::request(op::VERSION).finish();old[3]=b'2';proto::stamp_seq(&mut old,7);
+    assert!(proto::parse_header(&old).is_none());let mut inbox=Inbox::new();inbox.push(&old);assert_eq!(inbox.take(),Taken::Nothing);
+    let current=Frame::request(op::VERSION).finish();assert_eq!(proto::parse_header(&current).unwrap().0,1);
+}
+
+
+#[test]
+fn release_revokes_delegated_slot_effects_and_preserves_independent_binding() {
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    assert_eq!(h.bind(1, &[2, 3], &session_mounts(b"trial")), 0);
+    assert_eq!(h.bind(4, &[5, 6], &session_mounts(b"independent")), 0);
+    // A shell spends a spare on its command through the real DERIVE RPC.
+    let derive = Frame::request(op::DERIVE).u8(1).u8(derive::LIST).mounts(&session_mounts(b"trial")).finish();
+    assert_eq!(h.status(1, derive), 0);
+    let child = h.open(2, 2 | 8, b"/home/operator/trial-child");
+    let independent = h.open(4, 2 | 8, b"/home/operator/independent");
+    assert!(child > 0 && independent > 0);
+    let write = |handle, bytes: &[u8]| Frame::request(op::WRITE_AT)
+        .u64(handle as u64).u64(0).bytes(bytes).finish();
+    assert_eq!(h.status(2, write(child, b"before")), 6);
+    assert_eq!(h.status(4, write(independent, b"before")), 6);
+    assert!(h.status(CONTROL, Frame::request(op::RELEASE).u8(1).finish()) >= 0);
+    // A surviving child cannot use its pre-release open or open a new file.
+    assert_eq!(h.status(2, write(child, b"after")), status::DENIED);
+    assert_eq!(h.open(2, 2, b"/home/operator/trial-child"), status::DENIED);
+    assert_eq!(h.open(1, 1, b"/home/operator/trial-child"), status::DENIED);
+    assert_eq!(h.open(3, 1, b"/bin/ls"), status::DENIED);
+    // Keep an independent binding's old open live: release must be scoped.
+    assert_eq!(h.status(4, write(independent, b"after!")), 6);
+    assert!(h.open(4, 1, b"/home/operator/independent") > 0);
+    assert_eq!(h.server.capacity().0, 1);
+}
+
+fn configuration_apply_bytes(state:crate::config::State)->Vec<u8>{
+    let mut out=vec![6];out.extend_from_slice(&state.revision.to_le_bytes());out.push(2);out.extend_from_slice(&11u64.to_le_bytes());
+    let mut snapshot=configuration_snapshot(b"immediate");snapshot.0[1]=b"port 2201\n".to_vec();snapshot.0[2]=b"new explicit authority\n".to_vec();snapshot.0[3]=b"new-host\n".to_vec();snapshot.encode(&mut out);out
+}
+#[test]
+fn configuration_apply_control_selects_good_without_provisional_authority_or_timeout(){
+    let disk=image();let mut h=Harness::new(&disk);configuration_init(&mut h.server.config,&mut h.server.fs);
+    let old=h.server.config.state.unwrap();let body=configuration_apply_bytes(old);
+    let request=Frame::request(op::CONFIG).bytes(&body).finish();
+    assert_eq!(h.status(1,request.clone()),status::DENIED);
+    assert_eq!(h.status(CONTROL,request),0,"explicit APPLY must commit without TRY");
+    let state=h.server.config.state.unwrap();assert_eq!(state.good,old.next);assert_eq!(state.previous,old.good);assert_eq!(state.pending,0);assert_eq!(h.server.config.deadline,None);
+    assert_eq!(h.server.config.snapshot(&mut h.server.fs,state.good).unwrap().0[2],b"new explicit authority\n");
+    assert!(!h.server.config.expire(&mut h.server.fs,u64::MAX).unwrap());
+    // Deterministic stale-cache negative control: GET must use the selected
+    // file and not turn a lost response into a cached old-selector verdict.
+    h.server.config.state=Some(old);
+    assert_eq!(h.status(CONTROL,Frame::request(op::CONFIG).u8(crate::config::GET).finish()),0);
+    assert_eq!(h.server.config.state,Some(state));
+    let receipt=crate::config::read(&mut h.server.fs,&format!("/absd/config/g{:016x}/confirmation",state.good).into_bytes(),256).unwrap();
+    assert!(receipt.starts_with(b"basis=explicit-local-operator session=11"));
+    drop(h);let mut fs=Fs::mount(disk,true).unwrap();let mut reboot=crate::config::Store::default();reboot.recover(&mut fs).unwrap();assert_eq!(reboot.state.unwrap().good,state.good);assert_eq!(reboot.state.unwrap().pending,0);
+}
+#[test]
+fn configuration_apply_faults_never_expose_pending_and_get_refuses_poisoned_storage(){
+    let base=image();let mut fs=Fs::mount(base.clone(),true).unwrap();let mut initial=crate::config::Store::default();configuration_init(&mut initial,&mut fs);let good=initial.state.unwrap().good;drop(fs);
+    let probe=configuration_fault_copy(&base);let mut fs=Fs::mount(probe.clone(),true).unwrap();let mut store=crate::config::Store::default();store.recover(&mut fs).unwrap();probe.count.set(0);
+    store.request(&mut fs,&mut Reader(&configuration_apply_bytes(store.state.unwrap())),100,&[]).unwrap();let boundaries=probe.count.get();drop(fs);let mut committed=0;
+    for failure in 0..boundaries {
+        let disk=configuration_fault_copy(&base);let mut fs=Fs::mount(disk.clone(),true).unwrap();let mut store=crate::config::Store::default();store.recover(&mut fs).unwrap();let before=store.state.unwrap();disk.count.set(0);disk.at.set(Some(failure));
+        assert!(store.request(&mut fs,&mut Reader(&configuration_apply_bytes(before)),100,&[]).is_err());
+        assert_eq!(store.state.unwrap().pending,0);assert_eq!(store.deadline,None);disk.at.set(None);
+        assert!(store.request(&mut fs,&mut Reader(&[crate::config::GET]),101,&[]).is_err(),"poisoned mount must not turn UNKNOWN into cached success");drop(fs);
+        let mut reboot=Fs::mount(disk,true).unwrap();let mut recovered=crate::config::Store::default();recovered.recover(&mut reboot).unwrap();let state=recovered.state.unwrap();assert_eq!(state.pending,0);assert!(state.good==good||state.good==before.next);
+        let selected=recovered.snapshot(&mut reboot,state.good).unwrap();
+        if state.good==before.next {
+            committed+=1;
+            assert_eq!(selected,crate::config::Snapshot([b"immediate".to_vec(),b"port 2201\n".to_vec(),b"new explicit authority\n".to_vec(),b"new-host\n".to_vec()]));
+        } else { assert_eq!(selected,configuration_snapshot(b"old")); }
+    }
+    assert!(committed>0,"must witness selection committed despite failed acknowledgment");
+    std::println!("APPLY STORAGE BOUNDARIES tested={boundaries} committed-despite-error={committed}");
+}
+
+// Lease observations below stand in for the authenticated kernel adapter.
+// Filesystem dispatch, mounts, opens and device effects are the real Server.
+fn lease_observation(row:u64,issue:u64,constructor:u64,pid:u64,source:Option<crate::lease_status::Reservation>)->crate::lease_status::LeaseStatus {
+    let mut words=[0u64;32];
+    words[..10].copy_from_slice(&[row,issue,constructor,pid,pid+100,0,17,12,20,21]);
+    if let Some(source)=source {let [row,issue]=source.words();words[10..14].copy_from_slice(&[1,row,issue,0]);}
+    else {words[7]=pid;if pid!=12{words[5]=1;words[6]=18;}words[10..14].copy_from_slice(&[0,constructor,22,0]);}
+    words[14]=17;words[15]=5000;words[22]=1;words[24..28].fill(4);
+    crate::lease_status::LeaseStatus::from_words(words).unwrap()
+}
+fn lease_committed(status:crate::lease_status::LeaseStatus)->crate::lease_status::LeaseStatus {
+    let mut words=status.words();words[16]=2;words[18]=1;words[20]=2;words[22]=2;words[23]=3;words[28..].copy_from_slice(&[100,101,102,103]);
+    crate::lease_status::LeaseStatus::from_words(words).unwrap()
+}
+fn lease_retired(status:crate::lease_status::LeaseStatus)->crate::lease_status::LeaseStatus {
+    let mut words=lease_committed(status).words();words[16]=4;words[19]=1;words[20]=0;
+    crate::lease_status::LeaseStatus::from_words(words).unwrap()
+}
+fn lease_server(disk:&Disk)->Server<Disk>{Server::new(Fs::mount(disk.clone(),true).unwrap(),48,vec![Mount::new(b"/bin",false)])}
+#[test]
+fn lease_data_admission_requires_prepared_exact_committed_observation(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();
+    let status=lease_observation(0,100,11,12,None);
+    let mounts=server.lease_mounts(CONTROL,None,&crate::lease_request::Policy::Root(session_mounts(b"lease-a"))).unwrap();
+    let channel=server.install_lease(status,mounts).unwrap();assert_eq!(channel,1);assert!(!server.active(channel));
+    assert!(server.activate_lease(lease_committed(status)).is_err(),"namespace preparation cannot be skipped");
+    server.prepare_lease(status.reference()).unwrap();assert!(!server.active(channel));
+    assert!(server.activate_lease(status).is_err(),"PREPARING is never data admission");
+    server.activate_lease(lease_committed(status)).unwrap();assert!(server.active(channel));
+    assert_eq!(server.lease_source(channel),Some((status.reference(),12)));
+    assert!(server.install_lease(lease_observation(0,101,11,22,None),session_mounts(b"other")).is_err());
+}
+#[test]
+fn lease_mount_selection_uses_registered_source_and_longest_prefix_narrowing(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();
+    let status=lease_observation(0,100,11,12,None);
+    let mounts=vec![Mount::new(b"/home",true),Mount::new(b"/home/locked",false)];
+    server.install_lease(status,mounts.clone()).unwrap();server.prepare_lease(status.reference()).unwrap();server.activate_lease(lease_committed(status)).unwrap();
+    use crate::lease_request::Policy;
+    assert_eq!(server.lease_mounts(1,Some(status.reference()),&Policy::Same),Ok(mounts));
+    assert!(server.lease_mounts(1,Some(status.reference()),&Policy::ReadOnly).unwrap().iter().all(|m|!m.writable));
+    assert!(server.lease_mounts(1,Some(status.reference()),&Policy::Mounts(vec![Mount::new(b"/home",true)])).is_err(),"omitted carve-out widens authority");
+    assert!(server.lease_mounts(1,None,&Policy::Root(vec![Mount::new(b"/bin",false)])).is_err());
+    assert!(server.lease_mounts(CONTROL,None,&Policy::Same).is_err());
+    let foreign=crate::lease_status::Reservation::from_words([0,101]).unwrap();
+    assert!(server.lease_mounts(1,Some(foreign),&Policy::Same).is_err());
+}
+#[test]
+fn lease_root_scratch_settlement_waits_for_related_bindings_not_unrelated_leases(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();
+    let root=lease_observation(0,100,11,12,None);let mounts=session_mounts(b"lease-root");
+    server.install_lease(root,mounts.clone()).unwrap();server.prepare_lease(root.reference()).unwrap();server.activate_lease(lease_committed(root)).unwrap();
+    let related=lease_observation(1,101,12,13,Some(root.reference()));
+    server.install_lease(related,mounts).unwrap();server.prepare_lease(related.reference()).unwrap();server.activate_lease(lease_committed(related)).unwrap();
+    let unrelated=lease_observation(2,102,12,14,Some(root.reference()));
+    server.install_lease(unrelated,vec![Mount::new(b"/home/operator",true)]).unwrap();server.prepare_lease(unrelated.reference()).unwrap();server.activate_lease(lease_committed(unrelated)).unwrap();
+    assert_eq!(server.fence_lease(root.reference()),Ok(false));assert!(!server.active(1));
+    assert!(server.fs.stat(b"/tmp/lease-root").is_ok());
+    assert_eq!(server.fence_lease(related.reference()),Ok(true));
+    assert_eq!(server.fence_lease(root.reference()),Ok(true));assert_eq!(server.fs.stat(b"/tmp/lease-root"),Err(Error::NotFound));
+    assert!(server.active(3),"Home-only sibling lease is independent");
+    assert_eq!(server.forget_lease(lease_retired(root)),Ok(()));
+    assert!(server.active(3),"forgetting Root transport does not require sibling physical/process settlement");
+}
+#[test]
+fn lease_stale_retirement_cannot_touch_a_successor_scope(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();
+    let old=lease_observation(0,100,11,12,None);
+    server.install_lease(old,session_mounts(b"old-lease")).unwrap();server.prepare_lease(old.reference()).unwrap();server.activate_lease(lease_committed(old)).unwrap();
+    assert_eq!(server.fence_lease(old.reference()),Ok(true));server.forget_lease(lease_retired(old)).unwrap();
+    let mut words=lease_observation(0,101,11,22,None).words();words[5]=1;words[6]=18;let next=crate::lease_status::LeaseStatus::from_words(words).unwrap();
+    server.install_lease(next,session_mounts(b"new-lease")).unwrap();server.prepare_lease(next.reference()).unwrap();server.activate_lease(lease_committed(next)).unwrap();
+    assert!(server.fence_lease(old.reference()).is_err());assert!(server.forget_lease(lease_retired(old)).is_err());
+    assert!(server.active(1));assert!(server.fs.stat(b"/tmp/new-lease").is_ok());
+}
+#[test]
+fn lease_mode_refuses_legacy_binding_operations_and_overlapping_unsettled_scratch(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();
+    let mut h=Harness{server,pipes:quiet,now:1};
+    assert_eq!(h.bind(1,&[],&session_mounts(b"legacy-bypass")),status::UNSUPPORTED);
+    let old=lease_observation(0,100,11,12,None);h.server.install_lease(old,session_mounts(b"exclusive")).unwrap();h.server.prepare_lease(old.reference()).unwrap();
+    let next=lease_observation(1,101,11,22,None);
+    assert!(h.server.install_lease(next,session_mounts(b"exclusive")).is_err());
+    assert!(h.server.fs.stat(b"/tmp/exclusive").is_ok());
+}
+#[test]
+fn lease_namespace_cleanup_failure_stays_unknown_after_opens_are_empty(){
+    let disk=image();let fail_next_write=Rc::new(Cell::new(false));let failures=Rc::new(Cell::new(0));
+    let device=ReleaseWriteFailureDisk{disk,fail_next_write:fail_next_write.clone(),failures:failures.clone()};
+    let mut server=Server::new(Fs::mount(device,true).unwrap(),48,vec![Mount::new(b"/bin",false)]);server.enable_lease_mode().unwrap();
+    let root=lease_observation(0,100,11,12,None);server.install_lease(root,session_mounts(b"unknown-lease")).unwrap();server.prepare_lease(root.reference()).unwrap();server.activate_lease(lease_committed(root)).unwrap();
+    fail_next_write.set(true);assert!(server.fence_lease(root.reference()).is_err());assert_eq!(failures.get(),1);
+    assert!(server.fs.poisoned());assert_eq!(server.capacity().1,0);
+    assert!(server.fence_lease(root.reference()).is_err());assert!(server.forget_lease(lease_retired(root)).is_err());
+}
+
+#[test]
+fn lease_local_fence_precedes_scratch_cleanup_and_refuses_late_writes(){
+    let disk=image();let mut h=Harness{server:lease_server(&disk),pipes:quiet,now:1};h.server.enable_lease_mode().unwrap();
+    let root=lease_observation(0,100,11,12,None);let mounts=session_mounts(b"lease-late");
+    h.server.install_lease(root,mounts.clone()).unwrap();h.server.prepare_lease(root.reference()).unwrap();h.server.activate_lease(lease_committed(root)).unwrap();
+    let child=lease_observation(1,101,12,13,Some(root.reference()));h.server.install_lease(child,mounts).unwrap();h.server.prepare_lease(child.reference()).unwrap();h.server.activate_lease(lease_committed(child)).unwrap();
+    assert_eq!(h.server.fence_lease(root.reference()),Ok(false));
+    assert!(h.server.activate_lease(lease_committed(root)).is_err(),"old observation cannot reopen a locally fenced source");
+    let handle=h.open(2,2|8,b"/tmp/lease-late/data");assert!(handle>0);
+    assert_eq!(h.status(2,Frame::request(op::WRITE_AT).u64(handle as u64).u64(0).bytes(b"accepted").finish()),8);
+    assert!(h.server.fs.stat(b"/tmp/lease-late/data").is_ok());
+    assert_eq!(h.server.fence_lease(child.reference()),Ok(true));
+    assert_eq!(h.status(2,Frame::request(op::WRITE_AT).u64(handle as u64).u64(0).bytes(b"late").finish()),status::DENIED);
+    assert_eq!(h.server.fence_lease(root.reference()),Ok(true));
+    assert_eq!(h.server.fs.stat(b"/tmp/lease-late"),Err(Error::NotFound));
+    assert_eq!(h.status(1,Frame::request(op::MKDIR).bytes(b"/tmp/lease-late/recreated").finish()),status::DENIED);
+}
+#[derive(Clone)]
+struct LeaseFlushFailureDisk{disk:Disk,fail:Rc<Cell<bool>>}
+impl Device for LeaseFlushFailureDisk {
+    fn sectors(&self)->u64{self.disk.sectors()}
+    fn read(&mut self,sector:u64,buffer:&mut[u8;SECTOR])->Result<(),Error>{self.disk.read(sector,buffer)}
+    fn write(&mut self,sector:u64,buffer:&[u8;SECTOR])->Result<(),Error>{self.disk.write(sector,buffer)}
+    fn flush(&mut self)->Result<(),Error>{if self.fail.get(){Err(Error::Device(status::IO))}else{self.disk.flush()}}
+}
+#[test]
+fn lease_accepted_write_sync_failure_does_not_settle_an_empty_open_table(){
+    let fail=Rc::new(Cell::new(false));let device=LeaseFlushFailureDisk{disk:image(),fail:fail.clone()};
+    let mut server=Server::new(Fs::mount(device,true).unwrap(),48,vec![Mount::new(b"/bin",false)]);server.enable_lease_mode().unwrap();
+    let root=lease_observation(0,100,11,12,None);server.install_lease(root,vec![Mount::new(b"/home/operator",true)]).unwrap();server.prepare_lease(root.reference()).unwrap();server.activate_lease(lease_committed(root)).unwrap();
+    let mut reader=Reader(&[]);let frame=Frame::request(op::OPEN).u32(2|8).bytes(b"/home/operator/dirty").finish();
+    let reply=server.dispatch(1,body(&frame),&quiet,1);reader.0=body(&reply);let handle=reader.i64().unwrap();assert!(handle>0);
+    let frame=Frame::request(op::WRITE_AT).u64(handle as u64).u64(0).bytes(b"pending").finish();let reply=server.dispatch(1,body(&frame),&quiet,1);assert_eq!(Reader(body(&reply)).i64(),Some(7));
+    fail.set(true);assert!(server.fence_lease(root.reference()).is_err());assert!(server.fs.poisoned());assert_eq!(server.capacity().1,0);
+    fail.set(false);assert!(server.fence_lease(root.reference()).is_err());assert!(server.forget_lease(lease_retired(root)).is_err());
+}
+
+// Kernel effects are explicit host inputs here; filesystem operations below
+// still use the actual Server and sector device, not a model dispatcher.
+#[derive(Clone)]
+struct LeaseServiceKernel(Rc<std::cell::RefCell<LeaseServiceFacts>>);
+struct LeaseServiceFacts {
+    observation:crate::lease_status::LeaseStatus,
+    prepared:bool,pipes:usize,fail_pipe:usize,fail_close:bool,fail_status:bool,violate:bool,fail_cancel:bool,
+    /// Kernel retire refused (RetirementPending), or accepted with the row still not retired.
+    retire_pending:bool,retire_noop:bool,
+    handles:std::collections::BTreeSet<u64>,events:Vec<&'static str>,
+    /// Asked at `finish` and `retire`: whether the lease's filesystem
+    /// effects are durable then (recorded as "durable" or "volatile").
+    probe:Option<Box<dyn Fn()->bool>>,
+}
+impl crate::lease_service::Kernel for LeaseServiceKernel {
+    fn prepare(&mut self,constructor:u64,token:u64,_:Option<crate::lease_status::Reservation>,_:u64,_:&[u8;32])->Result<(crate::lease_status::Reservation,bool),i64>{
+        let mut f=self.0.borrow_mut();assert_eq!([constructor,token],[f.observation.words()[2],f.observation.words()[4]]);
+        f.events.push("prepare");let fresh=!f.prepared;f.prepared=true;Ok((f.observation.reference(),fresh))
+    }
+    fn status(&mut self,_:u64)->Result<Option<crate::lease_status::LeaseStatus>,i64>{let f=self.0.borrow();if f.violate{Err(crate::lease_status::PRE_COMMIT_FENCED)}else if f.fail_status{Err(-9)}else{Ok(Some(f.observation))}}
+    fn pipe(&mut self,_:crate::lease_status::Reservation)->Result<[u64;2],i64>{
+        let mut f=self.0.borrow_mut();f.pipes+=1;f.events.push("pipe");if f.pipes==f.fail_pipe{return Err(-24);}
+        let ends=[f.pipes as u64*2+100,f.pipes as u64*2+101];f.handles.extend(ends);Ok(ends)
+    }
+    fn finish(&mut self,_:crate::lease_status::Reservation,_:u64,_:u64,ends:[u64;4])->Result<(),i64>{
+        let mut f=self.0.borrow_mut();if let Some(probe)=&f.probe{let durable=probe();f.events.push(if durable{"durable"}else{"volatile"});}f.events.push("finish");assert!(f.handles.remove(&ends[1]));assert!(f.handles.remove(&ends[2]));
+        let mut w=f.observation.words();w[16]=1;w[20]=2;w[23]=3;w[28..32].copy_from_slice(&[100,101,102,103]);f.observation=crate::lease_status::LeaseStatus::from_words(w).unwrap();Ok(())
+    }
+    fn cancel(&mut self,_:crate::lease_status::Reservation)->Result<(),i64>{
+        let mut f=self.0.borrow_mut();f.events.push("cancel");if f.fail_cancel{return Err(-5);}f.violate=false;let mut w=f.observation.words();if w[18]==0{w[16]=3;w[17]=1;w[19]=1;f.observation=crate::lease_status::LeaseStatus::from_words(w).unwrap();}Ok(())
+    }
+    fn fence(&mut self,_:crate::lease_status::Reservation)->Result<(),i64>{
+        let mut f=self.0.borrow_mut();f.events.push("fence");let mut w=f.observation.words();w[19]=1;f.observation=crate::lease_status::LeaseStatus::from_words(w).unwrap();Ok(())
+    }
+    fn retire(&mut self,_:crate::lease_status::Reservation,settled:bool)->Result<(),i64>{
+        let mut f=self.0.borrow_mut();if let Some(probe)=&f.probe{let durable=probe();f.events.push(if durable{"durable"}else{"volatile"});}f.events.push("retire");assert!(settled);assert!(f.handles.is_empty());assert!(!f.observation.process_settled());
+        if f.retire_pending{return Err(-11);}else if f.retire_noop{return Ok(());}
+        let mut w=f.observation.words();w[16]=4;w[17]=0;w[20]=0;f.observation=crate::lease_status::LeaseStatus::from_words(w).unwrap();Ok(())
+    }
+    fn close(&mut self,handle:u64)->Result<(),i64>{
+        let mut f=self.0.borrow_mut();f.events.push("close");if f.fail_close{return Err(-5);}assert!(f.handles.remove(&handle));Ok(())
+    }
+}
+/// One management visit, then the commit cycles the loop would step in the
+/// passes that follow (management-path tickets wait for them).
+fn manage<K:crate::lease_service::Kernel>(registry:&mut crate::lease_service::Registry<K>,server:&mut Server<Disk>)->Result<(),i64>{
+    let result=registry.management(server);
+    while server.commit_due(u64::MAX/4){if server.commit_step(u64::MAX/4).is_err(){break;}}
+    result
+}
+fn lease_service_kernel()->(LeaseServiceKernel,Rc<std::cell::RefCell<LeaseServiceFacts>>){
+    let facts=Rc::new(std::cell::RefCell::new(LeaseServiceFacts{observation:lease_observation(0,100,11,12,None),prepared:false,pipes:0,fail_pipe:usize::MAX,fail_close:false,fail_status:false,violate:false,fail_cancel:false,retire_pending:false,retire_noop:false,handles:Default::default(),events:vec![],probe:None}));
+    (LeaseServiceKernel(facts.clone()),facts)
+}
+fn lease_service_request(cwd:Option<&[u8]>)->Vec<u8>{
+    crate::lease_request::ReserveRequest{constructor:11,token:112,serial:1,policy:crate::lease_request::Policy::Root(session_mounts(b"registry")),cwd:cwd.map(|s|s.to_vec())}.frame().unwrap()
+}
+#[test]
+fn lease_service_replay_does_not_reallocate_or_repeat_scratch_preparation(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();let (kernel,facts)=lease_service_kernel();let mut registry=crate::lease_service::Registry::new(kernel);
+    let request=lease_service_request(None);let ready=registry.reserve(&mut server,CONTROL,body(&request)).unwrap();assert_eq!(ready.phase(),1);assert!(registry.endpoints(0).is_some());assert!(!server.active(1));
+    let committed=lease_committed(ready);facts.borrow_mut().observation=committed;
+    manage(&mut registry,&mut server).unwrap();assert!(server.active(1));
+    let path=b"/tmp/registry/replay-marker";server.fs.mkdir(path).unwrap();
+    assert_eq!(registry.reserve(&mut server,CONTROL,body(&request)).unwrap(),committed);
+    assert!(server.fs.stat(path).is_ok());assert_eq!(facts.borrow().pipes,2);
+    registry.mark_dead(&mut server,0);for _ in 0..49{manage(&mut registry,&mut server).unwrap();}
+    assert_eq!(registry.endpoints(0),None);assert!(facts.borrow().handles.is_empty());assert!(!server.active(1));assert!(server.fs.stat(path).is_err());
+    let f=facts.borrow();let fence=f.events.iter().position(|x|*x=="fence").unwrap();let close=f.events.iter().position(|x|*x=="close").unwrap();assert!(fence<close);assert_eq!(f.observation.phase(),4);
+}
+#[test]
+fn lease_service_retires_a_ready_row_whose_target_the_constructor_aborted(){
+    // #234: a resumable start cancelled after the server answered RESERVE
+    // never commits. The kernel cancels the row when the aborted Created is
+    // dropped (K 8e3e1d69 sched_staged.rs Unpublished::drop ->
+    // fsd_escrow cancel_target -> Cancelled(TargetAborted), its pair dropped;
+    // kernel test failed_commit_returns_both_references_and_exact_abort_cancels_them).
+    // The server then settles it without any client exchange.
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();let (kernel,facts)=lease_service_kernel();let mut registry=crate::lease_service::Registry::new(kernel);
+    let request=lease_service_request(None);let ready=registry.reserve(&mut server,CONTROL,body(&request)).unwrap();assert_eq!(ready.phase(),1);assert_eq!(registry.pending(),1);
+    {let mut f=facts.borrow_mut();let mut w=f.observation.words();w[16]=3;w[17]=3;w[19]=1;f.observation=crate::lease_status::LeaseStatus::from_words(w).unwrap();}
+    let before=facts.borrow().events.len();
+    for _ in 0..48{manage(&mut registry,&mut server).unwrap();}
+    let f=facts.borrow();
+    assert_eq!(registry.pending(),0,"the aborted target's row stayed in custody");assert!(f.handles.is_empty(),"server-held ends leaked");
+    assert_eq!(f.observation.phase(),4);assert!(!f.events[before..].contains(&"cancel"),"no cancel is needed: the kernel already cancelled it");
+    assert!(f.events[before..].contains(&"retire"));assert!(!server.active(1));
+}
+#[test]
+fn lease_service_partial_allocation_keeps_handles_until_cancelled_management(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();let (kernel,facts)=lease_service_kernel();facts.borrow_mut().fail_pipe=2;let mut registry=crate::lease_service::Registry::new(kernel);
+    let request=lease_service_request(None);assert_eq!(registry.reserve(&mut server,CONTROL,body(&request)),Err(-24));assert_eq!(facts.borrow().handles.len(),2);assert_eq!(registry.endpoints(0),None);
+    manage(&mut registry,&mut server).unwrap();assert!(facts.borrow().handles.is_empty());
+    // Retirement waits for the commit of the fence's settlement: the next visit.
+    manage(&mut registry,&mut server).unwrap();assert_eq!(facts.borrow().observation.phase(),4);
+}
+#[test]
+fn lease_service_close_refusal_keeps_exact_handles_for_retry(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();let (kernel,facts)=lease_service_kernel();let mut registry=crate::lease_service::Registry::new(kernel);
+    let request=lease_service_request(None);registry.reserve(&mut server,CONTROL,body(&request)).unwrap();registry.mark_dead(&mut server,0);facts.borrow_mut().fail_close=true;
+    assert_eq!(manage(&mut registry,&mut server),Err(-5));assert_eq!(facts.borrow().handles.len(),2);assert_ne!(facts.borrow().observation.phase(),4);
+    facts.borrow_mut().fail_close=false;for _ in 0..49{manage(&mut registry,&mut server).unwrap();}assert!(facts.borrow().handles.is_empty());assert_eq!(facts.borrow().observation.phase(),4);
+}
+#[test]
+fn lease_service_shutdown_refuses_clean_stop_until_every_owned_row_settles(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();let(kernel,facts)=lease_service_kernel();let mut registry=crate::lease_service::Registry::new(kernel);
+    let request=lease_service_request(None);let ready=registry.reserve(&mut server,CONTROL,body(&request)).unwrap();facts.borrow_mut().observation=lease_committed(ready);
+    manage(&mut registry,&mut server).unwrap();assert!(server.active(1));registry.begin_shutdown(&mut server);
+    assert_eq!(registry.pending(),1);assert_eq!(registry.endpoints(0),None);
+    let events=facts.borrow().events.len();assert_eq!(registry.reserve(&mut server,CONTROL,body(&request)),Err(status::DENIED));assert_eq!(facts.borrow().events.len(),events);
+    facts.borrow_mut().fail_close=true;for _ in 0..49{let _=manage(&mut registry,&mut server);}
+    assert_eq!(crate::readiness::stop_ready(true,registry.pending(),1999),Ok(false));
+    assert_eq!(crate::readiness::stop_ready(true,registry.pending(),2000),Err(-110));
+    assert!(!facts.borrow().events.contains(&"retire"));
+    facts.borrow_mut().fail_close=false;for _ in 0..49{manage(&mut registry,&mut server).unwrap();}
+    assert_eq!(registry.pending(),0);assert_eq!(crate::readiness::stop_ready(true,registry.pending(),2000),Ok(true));
+    assert!(!facts.borrow().observation.process_settled(),"shutdown does not wait for process record settlement");
+}
+/// A committed, served lease row (channel 1) on the real Registry and Server.
+fn lease_service_served()->(Disk,Server<Disk>,crate::lease_service::Registry<LeaseServiceKernel>,Rc<std::cell::RefCell<LeaseServiceFacts>>){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();let (kernel,facts)=lease_service_kernel();let mut registry=crate::lease_service::Registry::new(kernel);
+    let ready=registry.reserve(&mut server,CONTROL,body(&lease_service_request(None))).unwrap();facts.borrow_mut().observation=lease_committed(ready);
+    manage(&mut registry,&mut server).unwrap();assert!(server.active(1));assert!(registry.endpoints(0).is_some());
+    (disk,server,registry,facts)
+}
+/// fsd_server's idle wait set for channel 1, after the visit's view refresh.
+fn lease_service_idle_wait_set(server:&Server<Disk>,registry:&crate::lease_service::Registry<LeaseServiceKernel>)->Vec<u64>{
+    lease_service_wait_set_for(server,registry.endpoints(0).unwrap_or([0,0])[0])
+}
+/// The idle wait set for channel 1 when its I/O view holds `request`.
+fn lease_service_wait_set_for(server:&Server<Disk>,request:u64)->Vec<u64>{
+    crate::readiness::WaitPlan::collect(core::iter::once(crate::readiness::Channel{
+        request,active:server.active(1),reply_pending:false,buffered_work:false,request_ended:false,
+    })).handles().to_vec()
+}
+/// diag-231 (fsd status 3): a dead row stays out of every active-channel use
+/// from the death transition on, not from management's later fence.
+fn lease_service_assert_withdrawn(server:&Server<Disk>,registry:&crate::lease_service::Registry<LeaseServiceKernel>){
+    assert_eq!(registry.endpoints(0),None);
+    assert!(!server.active(1),"a dead row is never served");
+    assert_eq!(server.lease_source(1),None,"a dead row grants no child reservation");
+    assert_eq!(lease_service_idle_wait_set(server,registry),Vec::<u64>::new(),"handle 0 never reaches wait_readable");
+}
+#[test]
+fn lease_service_child_eof_withdraws_the_row_before_management(){
+    let (_disk,mut server,mut registry,facts)=lease_service_served();
+    registry.mark_dead(&mut server,0);lease_service_assert_withdrawn(&server,&registry);
+    for _ in 0..49{manage(&mut registry,&mut server).unwrap();lease_service_assert_withdrawn(&server,&registry);}
+    assert!(facts.borrow().handles.is_empty());assert_eq!(facts.borrow().observation.phase(),4);
+}
+#[test]
+fn lease_service_withdrawn_row_excludes_its_stale_live_handle(){
+    // Before the visit's refresh, the I/O view still holds the old, nonzero
+    // request handle. Exclusion must come from `active`, not from handle 0.
+    let (_disk,mut server,mut registry,_facts)=lease_service_served();
+    let stale=registry.endpoints(0).unwrap()[0];assert_ne!(stale,0);
+    assert_eq!(lease_service_wait_set_for(&server,stale),vec![stale],"a served row waits on its request");
+    registry.mark_dead(&mut server,0);
+    assert_eq!(lease_service_wait_set_for(&server,stale),Vec::<u64>::new(),"the stale live handle is excluded");
+    lease_service_assert_withdrawn(&server,&registry);
+}
+#[test]
+fn lease_service_fenced_pre_commit_row_is_recorded_and_ended_never_fatal(){
+    // diag-231 H1a defence: the kernel reports a Ready row as fenced.
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();let (kernel,facts)=lease_service_kernel();let mut registry=crate::lease_service::Registry::new(kernel);
+    let ready=registry.reserve(&mut server,CONTROL,body(&lease_service_request(None))).unwrap();assert_eq!(ready.phase(),1);
+    facts.borrow_mut().violate=true;
+    let code=registry.management(&mut server).unwrap_err();
+    assert!(matches!(code,-5|-11|-16),"fsd_server tolerates the code, it is not fatal: {code}");
+    assert_eq!(registry.take_violation(),Some(ready.reference()),"recorded with the row, never silent");
+    assert_eq!(registry.take_violation(),None);
+    assert_eq!(registry.endpoints(0),None,"handled as ended");assert!(!server.active(1));
+    assert!(facts.borrow().events.contains(&"cancel"),"the row is cancelled through the kernel");
+    // One more visit: retirement waits for the fence's cycle, then the row is taken out of turn.
+    for _ in 0..49{manage(&mut registry,&mut server).unwrap();}
+    assert_eq!(registry.take_violation(),None,"a coherent row is not a violation");
+    assert!(facts.borrow().handles.is_empty());assert_eq!(facts.borrow().observation.phase(),4);assert_eq!(registry.pending(),0);
+}
+#[test]
+fn lease_service_refused_cancel_of_a_fenced_pre_commit_row_retains_custody_and_retries(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();let (kernel,facts)=lease_service_kernel();let mut registry=crate::lease_service::Registry::new(kernel);
+    let ready=registry.reserve(&mut server,CONTROL,body(&lease_service_request(None))).unwrap();
+    let held=facts.borrow().handles.len();assert_ne!(held,0);
+    facts.borrow_mut().violate=true;facts.borrow_mut().fail_cancel=true;
+    for visit in 0..3{
+        let code=registry.management(&mut server).unwrap_err();assert!(matches!(code,-5|-11|-16),"never fatal: {code}");
+        assert_eq!(registry.take_violation(),Some(ready.reference()),"recorded again on visit {visit}");
+        assert!(!server.active(1));assert_eq!(facts.borrow().handles.len(),held,"custody is retained");
+        for _ in 1..48{manage(&mut registry,&mut server).unwrap();}
+    }
+    assert_eq!(facts.borrow().events.iter().filter(|e|**e=="cancel").count(),3,"each visit retries the cancel");
+    facts.borrow_mut().fail_cancel=false;
+    assert!(registry.management(&mut server).is_err());assert_eq!(registry.take_violation(),Some(ready.reference()));
+    for _ in 0..49{manage(&mut registry,&mut server).unwrap();}
+    assert_eq!(registry.take_violation(),None);
+    assert!(facts.borrow().handles.is_empty());assert_eq!(facts.borrow().observation.phase(),4);assert_eq!(registry.pending(),0);
+}
+#[test]
+fn lease_service_fenced_pre_commit_row_at_reserve_is_recorded_and_cancelled(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();let (kernel,facts)=lease_service_kernel();let mut registry=crate::lease_service::Registry::new(kernel);
+    facts.borrow_mut().violate=true;let reference=facts.borrow().observation.reference();
+    assert_eq!(registry.reserve(&mut server,CONTROL,body(&lease_service_request(None))).unwrap_err(),crate::lease_status::PRE_COMMIT_FENCED);
+    assert_eq!(registry.take_violation(),Some(reference),"recorded at reserve");
+    assert_eq!(facts.borrow().events,vec!["prepare","cancel"],"cancelled before any custody or pipe");
+    assert_eq!(registry.pending(),0);assert_eq!(registry.endpoints(0),None);
+}
+#[test]
+fn lease_service_shutdown_withdraws_every_served_row(){
+    let (_disk,mut server,mut registry,_facts)=lease_service_served();
+    registry.begin_shutdown(&mut server);lease_service_assert_withdrawn(&server,&registry);
+    assert_eq!(registry.pending(),1,"withdrawal is not settlement");
+}
+#[test]
+fn lease_service_refused_close_after_exit_withdraws_the_row(){
+    let (_disk,mut server,mut registry,facts)=lease_service_served();
+    // The child exits while the row is still served; the kernel refuses the close.
+    let mut words=facts.borrow().observation.words();words[22]=3;
+    facts.borrow_mut().observation=crate::lease_status::LeaseStatus::from_words(words).unwrap();facts.borrow_mut().fail_close=true;
+    let mut refused=false;
+    for _ in 0..49{if manage(&mut registry,&mut server)==Err(-5){refused=true;break;}}
+    assert!(refused,"management reached the row and the close was refused");
+    assert!(!facts.borrow().handles.is_empty(),"refused ends stay in custody");
+    lease_service_assert_withdrawn(&server,&registry);
+    facts.borrow_mut().fail_close=false;for _ in 0..49{manage(&mut registry,&mut server).unwrap();}
+    assert!(facts.borrow().handles.is_empty());assert_eq!(facts.borrow().observation.phase(),4);
+}
+#[test]
+fn lease_withdrawal_leaves_fencing_and_related_scratch_to_fence_lease(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();
+    let root=lease_observation(0,100,11,12,None);let mounts=session_mounts(b"lease-withdrawn");
+    server.install_lease(root,mounts.clone()).unwrap();server.prepare_lease(root.reference()).unwrap();server.activate_lease(lease_committed(root)).unwrap();
+    let child=lease_observation(1,101,12,13,Some(root.reference()));
+    server.install_lease(child,mounts).unwrap();server.prepare_lease(child.reference()).unwrap();server.activate_lease(lease_committed(child)).unwrap();
+    server.withdraw_lease(child.reference());assert!(!server.active(2));assert!(server.active(1));
+    assert_eq!(server.forget_lease(lease_retired(child)),Err(status::BUSY),"withdrawal is not a fence");
+    assert_eq!(server.fence_lease(root.reference()),Ok(false),"a withdrawn, unfenced child still holds the related scratch");
+    assert!(server.fs.stat(b"/tmp/lease-withdrawn").is_ok());
+    assert_eq!(server.fence_lease(child.reference()),Ok(true));
+    assert_eq!(server.fence_lease(root.reference()),Ok(true));assert_eq!(server.fs.stat(b"/tmp/lease-withdrawn"),Err(Error::NotFound));
+    assert_eq!(server.forget_lease(lease_retired(child)),Ok(()));
+}
+#[test]
+fn lease_withdrawal_is_terminal_at_the_server(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();
+    let root=lease_observation(0,100,11,12,None);
+    server.install_lease(root,session_mounts(b"lease-terminal")).unwrap();server.prepare_lease(root.reference()).unwrap();
+    server.activate_lease(lease_committed(root)).unwrap();assert!(server.active(1));
+    server.withdraw_lease(root.reference());assert!(!server.active(1));
+    assert_eq!(server.activate_lease(lease_committed(root)),Err(status::DENIED),"a withdrawn lease is never served again");
+    assert!(!server.active(1));assert_eq!(server.lease_source(1),None);
+    // Withdrawal before activation is terminal too.
+    let mut words=lease_observation(1,101,11,22,None).words();words[5]=1;words[6]=18;let early=crate::lease_status::LeaseStatus::from_words(words).unwrap();
+    server.install_lease(early,session_mounts(b"lease-early")).unwrap();server.prepare_lease(early.reference()).unwrap();
+    server.withdraw_lease(early.reference());assert_eq!(server.activate_lease(lease_committed(early)),Err(status::DENIED));
+    // Fencing and retirement are unchanged, and a successor on the channel starts fresh.
+    assert_eq!(server.fence_lease(root.reference()),Ok(true));server.forget_lease(lease_retired(root)).unwrap();
+    let mut words=lease_observation(0,102,11,23,None).words();words[5]=1;words[6]=18;let next=crate::lease_status::LeaseStatus::from_words(words).unwrap();
+    server.install_lease(next,session_mounts(b"lease-successor")).unwrap();server.prepare_lease(next.reference()).unwrap();
+    server.activate_lease(lease_committed(next)).unwrap();assert!(server.active(1),"the successor is not withdrawn");
+}
+#[test]
+fn lease_service_dead_is_written_only_by_withdraw(){
+    // Whitespace-free source: any spelling of a write to `dead` is counted.
+    let source:alloc::string::String=include_str!("lease_service.rs").chars().filter(|c|!c.is_whitespace()).collect();
+    let writes=source.matches(".dead=").count()+source.matches(".dead|=").count()+source.matches("dead:true").count();
+    assert_eq!(writes,1,"exactly one write of dead");
+    let at=source.find("dead=true").expect("the death write");
+    let withdraw=source.find("fnwithdraw<").expect("withdraw exists");
+    let next_fn=withdraw+3+source[withdraw+3..].find("fn").unwrap();
+    assert!(withdraw<at && at<next_fn,"the write is inside withdraw");
+    assert!(source[at..next_fn].starts_with("dead=true;server.withdraw_lease(entry.reference);"),"withdraw sets dead and withdraws together");
+}
+#[test]
+fn lease_service_cwd_is_checked_in_prepared_child_view_before_any_pipe(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();let (kernel,facts)=lease_service_kernel();let mut registry=crate::lease_service::Registry::new(kernel);
+    let request=lease_service_request(Some(b"/ssh"));assert_eq!(registry.reserve(&mut server,CONTROL,body(&request)),Err(status::NOT_FOUND));assert_eq!(facts.borrow().pipes,0);manage(&mut registry,&mut server).unwrap();manage(&mut registry,&mut server).unwrap();assert_eq!(facts.borrow().observation.phase(),4);
+}
+#[test]
+fn lease_exact_inbox_never_recovers_embedded_frame_from_partial_payload(){
+    let nested=Frame::request(op::STAT).bytes(b"/bin").finish();let mut payload=vec![b'x';200];payload.extend_from_slice(&nested);
+    let outer=Frame::request(op::WRITE_AT).bytes(&payload).finish();let mut inbox=Inbox::new();
+    let cut=outer.len()-crate::proto::TRAILER-1;inbox.push(&outer[..cut]);assert_eq!(inbox.take_exact(),Ok(Taken::Nothing));
+    inbox.push(&outer[cut..]);assert!(matches!(inbox.take_exact(),Ok(Taken::Frame{body:found,..})if found==body(&outer)));
+}
+#[test]
+fn lease_exact_inbox_refuses_garbage_and_bad_checksum_without_header_scanning(){
+    let nested=Frame::request(op::STAT).bytes(b"/bin").finish();let mut inbox=Inbox::new();inbox.push(b"stray header bytes");inbox.push(&nested);assert_eq!(inbox.take_exact(),Err(-74));
+    let mut bad=nested.clone();*bad.last_mut().unwrap()^=1;bad.extend_from_slice(&nested);let mut inbox=Inbox::new();inbox.push(&bad);assert_eq!(inbox.take_exact(),Err(-74));
+}
+
+#[test]fn lease_service_lost_status_authority_fences_local_data_and_server_end_custody(){
+ let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();let(kernel,facts)=lease_service_kernel();let mut registry=crate::lease_service::Registry::new(kernel);let request=lease_service_request(None);
+ let ready=registry.reserve(&mut server,CONTROL,body(&request)).unwrap();facts.borrow_mut().observation=lease_committed(ready);manage(&mut registry,&mut server).unwrap();assert!(server.active(1));facts.borrow_mut().fail_status=true;
+ let mut refused=false;for _ in 0..49{if manage(&mut registry,&mut server)==Err(-9){refused=true;}}
+ assert!(refused);assert!(!server.active(1));assert_eq!(registry.endpoints(0),None);assert!(facts.borrow().handles.is_empty());assert!(!facts.borrow().events.contains(&"retire"));
+}
+
+/// The collector's transport as the kernel delivers it: a reply crosses a
+/// 1024-byte pipe (kernel object.rs PIPE_CAPACITY) and the server refills it
+/// from one idle wait a pass (readiness::IDLE_TICKS: up to two delivered
+/// ticks plus scheduling). A client that reads ends that wait early
+/// (readiness::drain_wait), by as little as one byte; this model charges a
+/// wait that never ends early, two ticks per started KiB. A request that
+/// outlives its allowance is abandoned and the runtime refuses the channel
+/// from then on (runtime fsd.rs: fenced, or the private conversation's
+/// pending exchange).
+#[test]
+fn logger_recovery_scan_of_a_rotated_journal_fits_each_request_allowance() {
+    use crate::journal::{FILE_LIMIT, Journal, Record};
+    use crate::journal_rpc::{RpcStore, bounded_request};
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    h.server.fs.mkdir(b"/var").unwrap();
+    h.server.fs.mkdir(b"/var/log").unwrap();
+    h.server.fs.mkdir(crate::journal::DIR).unwrap();
+    // What one boot with a rotation leaves behind: a full `current.0` and a
+    // partly filled `current`, as on the deck3 image (131057 and 66907 bytes).
+    let previous_boot = *b"148609bc4fcda1f198dec44bd218bcca";
+    let mut sequence = 0;
+    let mut history = |limit: u64| {
+        let mut bytes = Vec::new();
+        loop {
+            sequence += 1;
+            let record = Record {
+                boot: previous_boot,
+                sequence,
+                ticks: sequence,
+                severity: 6,
+                source: "service.sshd".into(),
+                kernel_sequence: Some(sequence),
+                flags: 0,
+                message: "x".repeat(160),
+            }
+            .encode();
+            if (bytes.len() + record.len()) as u64 > limit {
+                return bytes;
+            }
+            bytes.extend_from_slice(&record);
+        }
+    };
+    let rotated = history(FILE_LIMIT);
+    let current = history(FILE_LIMIT / 2);
+    assert!(rotated.len() > 120 * 1024);
+    put(&mut h.server.fs, b"/var/log/journal/current.0", &rotated);
+    put(&mut h.server.fs, b"/var/log/journal/current", &current);
+    assert!(h.server.attach_logger(6));
+    let now = Cell::new(0u64);
+    let abandoned = Cell::new(None);
+    let mut rpc = RpcStore::new(|frame: Vec<u8>| {
+        if abandoned.get().is_some() {
+            return Err(-116);
+        }
+        let opcode = frame[proto::HEADER];
+        bounded_request(frame, now.get(), 4000, |frame, allowance| {
+            let reply = h.call(6, frame);
+            let wire = proto::HEADER + 8 + reply.1.len() + proto::TRAILER;
+            let cost = 1 + 2 * wire.div_ceil(1024) as u64;
+            now.set(now.get() + cost.min(allowance));
+            if cost > allowance {
+                abandoned.set(Some((opcode, wire)));
+                return Err(-110);
+            }
+            Ok(reply)
+        })
+    });
+    rpc.begin().unwrap();
+    let mut journal = Journal::new(*b"0b3cfd152638d8274fba04db7bd957f0");
+    let opened = journal.open(&mut rpc);
+    assert_eq!(
+        abandoned.get(),
+        None,
+        "(opcode, reply bytes) outlived its allowance at tick {}",
+        now.get()
+    );
+    assert_eq!(opened, Ok(()));
+    assert!(!rpc.needs_reattachment());
+    // The whole scan and rollover stay far inside the 4000-tick pass.
+    assert!(now.get() < 1000, "scan took {} ticks", now.get());
+    let record = journal
+        .capture(
+            1,
+            "service.sshd",
+            6,
+            Some(1),
+            0,
+            b"first record of the new boot",
+        )
+        .unwrap();
+    assert_eq!(journal.flush_one(&mut rpc, 1), Ok(Some(record)));
+    assert_eq!(
+        h.server.logger_opens(),
+        1,
+        "only the journal's own append handle"
+    );
+    for (path, kept) in [
+        (b"/var/log/journal/previous.0".as_slice(), &rotated),
+        (b"/var/log/journal/previous".as_slice(), &current),
+    ] {
+        let fs = &mut h.server.fs;
+        let handle = fs
+            .open(
+                path,
+                OpenFlags {
+                    read: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut bytes = vec![0; kept.len() + 1];
+        let count = fs.read_at(handle, 0, &mut bytes).unwrap();
+        fs.close(handle).unwrap();
+        assert!(
+            bytes[..count] == kept[..],
+            "{} holds the prior boot",
+            alloc::string::String::from_utf8_lossy(path)
+        );
+    }
+}
+
+/// A legacy log whose size cannot be read must not keep its new handle:
+/// each failed append would otherwise strand one server handle until the
+/// channel's quota (MAX_OPEN) ends the collector generation.
+#[test]
+fn legacy_log_open_returns_its_handle_when_fstat_fails() {
+    use crate::journal_rpc::RpcStore;
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    h.server.fs.mkdir(b"/var").unwrap();
+    h.server.fs.mkdir(b"/var/log").unwrap();
+    assert!(h.server.attach_logger(6));
+    let opened = Cell::new(0usize);
+    let closed = Cell::new(0usize);
+    let mut rpc = RpcStore::new(|frame: Vec<u8>| {
+        let opcode = frame[proto::HEADER];
+        if opcode == op::FSTAT {
+            return Err(-110);
+        }
+        let reply = h.call(6, frame);
+        if reply.0 >= 0 {
+            match opcode {
+                op::OPEN => opened.set(opened.get() + 1),
+                op::CLOSE => closed.set(closed.get() + 1),
+                _ => {}
+            }
+        }
+        Ok(reply)
+    });
+    rpc.begin().unwrap();
+    let mut log = crate::log::LogFile::new(b"/var/log/sshd", "sshd");
+    for attempt in 0..=crate::server::MAX_OPEN {
+        assert_eq!(
+            log.append(&mut rpc, None, b"test line\n"),
+            Err(Error::Device(-110)),
+            "attempt {attempt}"
+        );
+        assert_eq!(
+            (opened.get(), closed.get()),
+            (attempt + 1, attempt + 1),
+            "attempt {attempt} left its handle open"
+        );
+        assert!(!rpc.needs_reattachment(), "attempt {attempt}");
+    }
+    assert_eq!(h.server.logger_opens(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// logd's private conversation with an FSD that is busy at boot.
+//
+// The actual dispatcher answers on the logger channel through the actual
+// `exact_exchange::Client` (the private transport logd uses, runtime
+// fsd.rs), over a wire whose server takes no request before `busy_until`:
+// FSD serves one request at a time, and at boot it is still doing sshd's
+// startup persistence work when the collector asks. A stalled server never
+// answers. On every served boot before this, generation 1 reached the
+// 100-tick ordinary allowance there, the abandoned conversation refused the
+// next request, and the next OPEN or CLOSE ended the generation (exit 75).
+
+const LOGGER: usize = 6;
+
+struct BusyWire {
+    h: Harness,
+    now: u64,
+    busy_until: u64,
+    stalled: bool,
+    wrong_sequence: bool,
+    inbox: Inbox,
+    reply: std::collections::VecDeque<u8>,
+}
+impl BusyWire {
+    fn serve(&mut self) {
+        while let Ok(Taken::Frame { seq, body }) = self.inbox.take_exact() {
+            let pipes = self.h.pipes;
+            let mut reply = self.h.server.dispatch(LOGGER, &body, &pipes, self.now);
+            let seq = if self.wrong_sequence { seq ^ 1 } else { seq };
+            proto::stamp_seq(&mut reply, seq);
+            self.reply.extend(reply);
+        }
+    }
+}
+impl crate::exact_exchange::Transport for BusyWire {
+    fn ticks(&mut self) -> u64 {
+        self.now
+    }
+    fn write(&mut self, bytes: &[u8], _: u64) -> Result<usize, i64> {
+        self.inbox.push(bytes);
+        Ok(bytes.len())
+    }
+    fn read(&mut self, bytes: &mut [u8], ticks: u64) -> Result<usize, i64> {
+        if self.reply.is_empty() {
+            let end = self.now + ticks;
+            if self.stalled || self.busy_until > end {
+                self.now = end;
+                return Err(-110);
+            }
+            self.now = self.now.max(self.busy_until);
+            self.serve();
+            if self.reply.is_empty() {
+                self.now = end;
+                return Err(-110);
+            }
+        }
+        let n = bytes.len().min(self.reply.len());
+        for byte in &mut bytes[..n] {
+            *byte = self.reply.pop_front().unwrap();
+        }
+        Ok(n)
+    }
+}
+
+struct BootFsd {
+    client: crate::exact_exchange::Client,
+    wire: BusyWire,
+    seq: u64,
+    /// logd's pass deadline (absd_logd.rs: 4000 ticks per pass).
+    pass_end: u64,
+    reconciles: usize,
+    late: Vec<u64>,
+}
+impl BootFsd {
+    fn new(disk: &Disk) -> RefCell<Self> {
+        let mut h = Harness::new(disk);
+        h.server.fs.mkdir(b"/var").unwrap();
+        h.server.fs.mkdir(b"/var/log").unwrap();
+        assert!(h.server.attach_logger(LOGGER));
+        RefCell::new(Self {
+            client: crate::exact_exchange::Client::new(),
+            wire: BusyWire {
+                h,
+                now: 1000,
+                busy_until: 0,
+                stalled: false,
+                wrong_sequence: false,
+                inbox: Inbox::new(),
+                reply: Default::default(),
+            },
+            seq: 0,
+            pass_end: 5000,
+            reconciles: 0,
+            late: Vec::new(),
+        })
+    }
+    /// Busy from now for `ticks`, and a new pass starts now.
+    fn busy_for(&mut self, ticks: u64) {
+        self.wire.busy_until = self.wire.now + ticks;
+        self.pass_end = self.wire.now + 4000;
+    }
+}
+
+/// logd's request closure (absd_logd.rs), with the model's clock and wire.
+fn logd_call(model: &RefCell<BootFsd>, frame: Vec<u8>) -> Result<(i64, Vec<u8>), i64> {
+    let deadline = model.borrow().pass_end;
+    let (result, late) = crate::journal_rpc::settled_request(
+        frame,
+        || model.borrow().wire.now,
+        deadline,
+        |frame, ticks| {
+            let m = &mut *model.borrow_mut();
+            m.seq += 1;
+            m.client.request(&mut m.wire, frame, m.seq, ticks)
+        },
+        |ticks| {
+            let m = &mut *model.borrow_mut();
+            m.reconciles += 1;
+            m.client.reconcile(&mut m.wire, ticks)
+        },
+    );
+    if let Some(waited) = late {
+        model.borrow_mut().late.push(waited);
+    }
+    result
+}
+
+fn sshd_log(model: &RefCell<BootFsd>) -> Vec<u8> {
+    let fs = &mut model.borrow_mut().wire.h.server.fs;
+    let handle = fs.open(b"/var/log/sshd", OpenFlags { read: true, ..Default::default() }).unwrap();
+    let mut bytes = vec![0; 4096];
+    let count = fs.read_at(handle, 0, &mut bytes).unwrap();
+    fs.close(handle).unwrap();
+    bytes.truncate(count);
+    bytes
+}
+
+/// The svc-13 boot: the first OPEN of a pass meets FSD still busy for 300
+/// ticks (past the 100-tick allowance, inside the persistence allowance).
+#[test]
+fn logd_settles_an_open_answered_late_by_a_busy_boot_fsd() {
+    use crate::journal_rpc::RpcStore;
+    let disk = image();
+    let model = BootFsd::new(&disk);
+    let mut rpc = RpcStore::new(|frame| logd_call(&model, frame));
+    rpc.begin().unwrap();
+    model.borrow_mut().busy_for(300);
+    let start = model.borrow().wire.now;
+    let mut log = crate::log::LogFile::new(b"/var/log/sshd", "sshd");
+    assert_eq!(log.append(&mut rpc, None, b"sshd: network up\n"), Ok(()));
+    assert!(!rpc.needs_reattachment(), "a late reply is a known outcome");
+    let m = model.borrow();
+    assert_eq!(m.reconciles, 1);
+    assert_eq!(m.late, vec![300]);
+    assert_eq!(m.wire.now - start, 300);
+    assert_eq!(m.wire.h.server.logger_opens(), 1, "the late OPEN's handle is the one in use");
+    drop(m);
+    assert_eq!(sshd_log(&model), b"sshd: network up\n");
+}
+
+/// A WRITE_AT answered late used to leave the conversation pending; the
+/// next OPEN was then refused unsent (-116) and its outcome called unknown.
+#[test]
+fn logd_settles_a_late_write_so_the_next_open_is_sent() {
+    use crate::journal_rpc::RpcStore;
+    let disk = image();
+    let model = BootFsd::new(&disk);
+    let mut rpc = RpcStore::new(|frame| logd_call(&model, frame));
+    rpc.begin().unwrap();
+    let mut log = crate::log::LogFile::new(b"/var/log/sshd", "sshd");
+    assert_eq!(log.append(&mut rpc, None, b"first\n"), Ok(()));
+    model.borrow_mut().busy_for(250);
+    assert_eq!(log.append(&mut rpc, None, b"second\n"), Ok(()));
+    assert_eq!(
+        crate::journal::read_bounded(&mut rpc, b"/var/log/sshd"),
+        Ok(b"first\nsecond\n".to_vec())
+    );
+    assert!(!rpc.needs_reattachment());
+    assert_eq!(model.borrow().late, vec![250]);
+}
+
+/// A server that never answers is still an unknown outcome: the OPEN ends
+/// the generation after exactly the persistence allowance, not later.
+#[test]
+fn logd_still_reattaches_after_the_settle_bound_when_fsd_is_stalled() {
+    use crate::journal_rpc::{RpcStore, SETTLE_TICKS};
+    for stall in [None, Some(SETTLE_TICKS + 500)] {
+        let disk = image();
+        let model = BootFsd::new(&disk);
+        let mut rpc = RpcStore::new(|frame| logd_call(&model, frame));
+        rpc.begin().unwrap();
+        match stall {
+            None => {
+                model.borrow_mut().busy_for(0);
+                model.borrow_mut().wire.stalled = true;
+            }
+            Some(ticks) => model.borrow_mut().busy_for(ticks),
+        }
+        let start = model.borrow().wire.now;
+        let mut log = crate::log::LogFile::new(b"/var/log/sshd", "sshd");
+        assert_eq!(log.append(&mut rpc, None, b"lost\n"), Err(Error::Device(-110)));
+        assert!(rpc.needs_reattachment(), "{stall:?}: an unanswered OPEN is unknown");
+        assert_eq!(model.borrow().wire.now - start, SETTLE_TICKS, "{stall:?}");
+        assert!(model.borrow().late.is_empty());
+        // Nothing more is sent before the generation is reaped.
+        let before = model.borrow().wire.now;
+        assert_eq!(log.append(&mut rpc, None, b"later\n"), Err(Error::Device(-110)));
+        assert_eq!(model.borrow().wire.now, before);
+    }
+}
+
+/// Settling never runs past logd's pass deadline (init's liveness bound).
+#[test]
+fn logd_settle_stops_at_the_pass_deadline() {
+    use crate::journal_rpc::RpcStore;
+    let disk = image();
+    let model = BootFsd::new(&disk);
+    let mut rpc = RpcStore::new(|frame| logd_call(&model, frame));
+    rpc.begin().unwrap();
+    model.borrow_mut().busy_for(600);
+    let start = model.borrow().wire.now;
+    model.borrow_mut().pass_end = start + 400;
+    let mut log = crate::log::LogFile::new(b"/var/log/sshd", "sshd");
+    assert_eq!(log.append(&mut rpc, None, b"late\n"), Err(Error::Device(-110)));
+    assert!(rpc.needs_reattachment());
+    assert_eq!(model.borrow().wire.now, start + 400);
+}
+
+/// Only a timeout is settled. A broken conversation (a reply for another
+/// request) is refused at once, and a prompt reply needs no settling.
+#[test]
+fn logd_settles_only_timeouts() {
+    use crate::journal_rpc::RpcStore;
+    let disk = image();
+    let model = BootFsd::new(&disk);
+    let mut rpc = RpcStore::new(|frame| logd_call(&model, frame));
+    rpc.begin().unwrap();
+    let mut log = crate::log::LogFile::new(b"/var/log/sshd", "sshd");
+    assert_eq!(log.append(&mut rpc, None, b"prompt\n"), Ok(()));
+    assert_eq!(model.borrow().reconciles, 0);
+    assert!(model.borrow().late.is_empty());
+    model.borrow_mut().wire.wrong_sequence = true;
+    assert_eq!(
+        crate::journal::read_bounded(&mut rpc, b"/var/log/sshd"),
+        Err(Error::Device(-74))
+    );
+    assert!(rpc.needs_reattachment());
+    assert_eq!(model.borrow().reconciles, 0);
+}
+
+/// A reply carrying another request's sequence word that arrives while the
+/// late OPEN is being reconciled is never that OPEN's outcome. The server
+/// did open a handle, so only the reattachment's LOGGER_BEGIN can retire it.
+#[test]
+fn logd_refuses_a_late_wrong_sequence_reply_during_settle() {
+    use crate::journal_rpc::RpcStore;
+    let disk = image();
+    let model = BootFsd::new(&disk);
+    let mut rpc = RpcStore::new(|frame| logd_call(&model, frame));
+    rpc.begin().unwrap();
+    model.borrow_mut().busy_for(300);
+    model.borrow_mut().wire.wrong_sequence = true;
+    let start = model.borrow().wire.now;
+    let mut log = crate::log::LogFile::new(b"/var/log/sshd", "sshd");
+    assert_eq!(log.append(&mut rpc, None, b"sshd: network up\n"), Err(Error::Device(-74)));
+    assert!(rpc.needs_reattachment());
+    let m = model.borrow();
+    assert_eq!(m.reconciles, 1, "the wrong reply arrived during reconciliation");
+    assert_eq!(m.wire.now - start, 300);
+    assert!(m.late.is_empty());
+    assert_eq!(m.wire.h.server.logger_opens(), 1, "an unreachable handle the BEGIN retires");
+}
+
+// Composition audit 2026-11-20 #2, D3: fence settlement against the effects ledger.
+fn d3_body(frame: &[u8]) -> Vec<u8> { frame[proto::HEADER..frame.len() - proto::TRAILER].to_vec() }
+#[test]
+fn fence_after_a_synchronous_mkdir_is_durable(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();
+    let lease=lease_observation(0,100,11,12,None);
+    server.install_lease(lease,vec![Mount::new(b"/home/operator",true)]).unwrap();
+    server.prepare_lease(lease.reference()).unwrap();server.activate_lease(lease_committed(lease)).unwrap();
+    server.dispatch(1,&d3_body(&Frame::request(op::MKDIR).bytes(b"/home/operator/x").finish()),&quiet,1);
+    server.withdraw_lease(lease.reference());
+    assert_eq!(server.fence_lease(lease.reference()),Ok(true));
+    assert!(Fs::mount(disk.clone(),false).unwrap().stat(b"/home/operator/x").is_ok());
+}
+#[test]
+fn fence_never_settles_while_the_ledger_lists_a_pending_truncate(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();
+    server.enable_effect_records(b"boot",1);
+    let lease=lease_observation(0,100,11,12,None);
+    server.install_lease(lease,vec![Mount::new(b"/home/operator",true)]).unwrap();
+    server.prepare_lease(lease.reference()).unwrap();server.activate_lease(lease_committed(lease)).unwrap();
+    let h=server.fs.open(b"/home/operator/f",OpenFlags{write:true,create:true,..Default::default()}).unwrap();
+    server.fs.write_at(h,0,&[7u8;4096]).unwrap();server.fs.close(h).unwrap();server.fs.sync().unwrap();
+    // O_WRONLY|O_TRUNC, then CLOSE (handle did not "write": no sync).
+    let r=server.dispatch(1,&d3_body(&Frame::request(op::OPEN).u32(2|32).bytes(b"/home/operator/f").finish()),&quiet,1);
+    let handle=Reader(&r[proto::HEADER..]).i64().unwrap();assert!(handle>0);
+    server.dispatch(1,&d3_body(&Frame::request(op::CLOSE).u64(handle as u64).finish()),&quiet,1);
+    // Truncation is a write: its CLOSE commits it, records on or off.
+    assert_eq!(Fs::mount(disk.clone(),false).unwrap().stat(b"/home/operator/f").unwrap().size,0,"durable at CLOSE");
+    server.withdraw_lease(lease.reference());
+    assert_eq!(server.fence_lease(lease.reference()),Ok(true));
+    let listing=server.dispatch(CONTROL,&d3_body(&Frame::request(op::EFFECTS).finish()),&quiet,1);
+    let text=std::string::String::from_utf8_lossy(&listing[proto::HEADER+8..]).into_owned();
+    std::println!("AUDIT listing after fence Settled:\n{text}");
+    let size=Fs::mount(disk.clone(),false).unwrap().stat(b"/home/operator/f").unwrap().size;
+    std::println!("AUDIT durable size after fence={size}");
+    assert_eq!(size,0,"fence settled (retire effects_settled=true follows) while the truncate is not durable");
+    assert!(text.contains("state=committed") && !text.contains("state=pending"),"{text}");
+}
+/// A lease with no scratch on the real Registry: its fence commits nothing
+/// by itself, so settlement turns on the ledger alone.
+fn settle_fixture<D:Device>(mut server:Server<D>)->(Server<D>,crate::lease_service::Registry<LeaseServiceKernel>,Rc<std::cell::RefCell<LeaseServiceFacts>>){
+    server.enable_lease_mode().unwrap();server.enable_effect_records(b"boot",1);
+    let (kernel,facts)=lease_service_kernel();let mut registry=crate::lease_service::Registry::new(kernel);
+    let request=crate::lease_request::ReserveRequest{constructor:11,token:112,serial:1,policy:crate::lease_request::Policy::Root(vec![Mount::new(b"/home/operator",true)]),cwd:None}.frame().unwrap();
+    let ready=registry.reserve(&mut server,CONTROL,body(&request)).unwrap();facts.borrow_mut().observation=lease_committed(ready);
+    registry.management(&mut server).unwrap();assert!(server.active(1));
+    let h=server.fs.open(b"/home/operator/f",OpenFlags{write:true,create:true,..Default::default()}).unwrap();
+    server.fs.write_at(h,0,&[7u8;4096]).unwrap();server.fs.close(h).unwrap();server.fs.sync().unwrap();
+    let r=server.dispatch(1,&d3_body(&Frame::request(op::OPEN).u32(2|32).bytes(b"/home/operator/f").finish()),&quiet,1);
+    let handle=Reader(&r[proto::HEADER..]).i64().unwrap();assert!(handle>0);
+    // The requester dies with the truncating handle open: its CLOSE, which
+    // would commit the truncation, never comes. Fence owns the commit.
+    registry.mark_dead(&mut server,0);
+    (server,registry,facts)
+}
+fn settle_listing<D:Device>(server:&mut Server<D>)->std::string::String{
+    let listing=server.dispatch(CONTROL,&d3_body(&Frame::request(op::EFFECTS).finish()),&quiet,1);
+    std::string::String::from_utf8_lossy(&listing[proto::HEADER+8..]).into_owned()
+}
+/// One management visit to every row (management visits one row per call);
+/// the results of all 48 calls, for the caller to assert.
+fn settle_round<D:Device>(registry:&mut crate::lease_service::Registry<LeaseServiceKernel>,server:&mut Server<D>)->Vec<Result<(),i64>>{
+    (0..48).map(|_|registry.management(server)).collect()
+}
+fn settle_round_ok<D:Device>(registry:&mut crate::lease_service::Registry<LeaseServiceKernel>,server:&mut Server<D>){
+    assert!(settle_round(registry,server).iter().all(|r|r.is_ok()),"management refused");
+}
+fn retired(facts:&Rc<std::cell::RefCell<LeaseServiceFacts>>)->bool{facts.borrow().events.contains(&"retire")}
+std::thread_local!{static SETTLE_CALLS:Cell<u32>=const{Cell::new(0)};}
+/// The first settle commit has not completed; later ones are `Server::sync`.
+fn defer_once_then_sync<D:Device>(server:&mut Server<D>)->Result<(),Error>{
+    if SETTLE_CALLS.with(|c|{let n=c.get();c.set(n+1);n})==0{Ok(())}else{server.sync()}
+}
+#[test]
+fn fence_reports_a_pending_truncate_unknown_when_its_commit_fails(){
+    let fail=Rc::new(Cell::new(false));let device=LeaseFlushFailureDisk{disk:image(),fail:fail.clone()};
+    let (mut server,mut registry,facts)=settle_fixture(Server::new(Fs::mount(device,true).unwrap(),48,vec![Mount::new(b"/bin",false)]));
+    let reference=facts.borrow().observation.reference();
+    assert!(settle_listing(&mut server).contains("op=1.1 authority=12 lease=0.100 state=pending"));
+    // Fence's first commit (for the written handle it closes) has not
+    // completed; the ledger guard's own commit then fails.
+    SETTLE_CALLS.with(|c|c.set(0));server.set_settle_commit(defer_once_then_sync);
+    server.events.clear();fail.set(true);
+    assert_eq!(server.fence_lease(reference),Err(status::IO),"the failed settling commit is an error, not settlement");
+    assert_eq!(server.lease_effects_settled(reference),Some(false));
+    // Per operation: the guard's observe after the failed commit settles op 1 unknown.
+    let records:Vec<std::string::String>=server.events.iter().filter_map(|e|match e{crate::Event::Effect(r)=>Some(r.short()),_=>None}).collect();
+    assert_eq!(records,["effect op=1 authority=12 event=unknown"]);
+    let text=settle_listing(&mut server);
+    assert!(text.contains("op=1.1 authority=12 lease=0.100 state=unknown"),"{text}");
+    assert!(!text.contains("state=pending") && !text.contains("state=committed"),"{text}");
+    // Management meets the same refusal for row 0, every round, and never retires.
+    for _ in 0..3{
+        let results=settle_round(&mut registry,&mut server);
+        assert!(results.contains(&Err(status::IO)),"{results:?}");
+        assert!(results.iter().all(|r|*r==Ok(())||*r==Err(status::IO)),"{results:?}");
+    }
+    assert!(!retired(&facts),"the kernel is never told effects_settled=true");
+    assert_eq!(server.lease_effects_settled(reference),Some(false));
+}
+#[test]
+fn a_commit_that_has_not_completed_leaves_the_lease_unsettled_until_it_does(){
+    let disk=image();
+    let (mut server,mut registry,facts)=settle_fixture(Server::new(Fs::mount(disk.clone(),true).unwrap(),48,vec![Mount::new(b"/bin",false)]));
+    let reference=facts.borrow().observation.reference();
+    server.set_settle_commit(|_|Ok(()));
+    assert_eq!(server.fence_lease(reference),Ok(false),"pending after the requested commit");
+    assert_eq!(server.lease_effects_settled(reference),Some(false));
+    assert!(settle_listing(&mut server).contains("state=pending"));
+    for _ in 0..2{settle_round_ok(&mut registry,&mut server);}
+    assert!(!retired(&facts),"not retired while the truncate is pending");
+    assert_eq!(server.lease_effects_settled(reference),Some(false));
+    assert_eq!(Fs::mount(disk.clone(),false).unwrap().stat(b"/home/operator/f").unwrap().size,4096);
+    server.set_settle_commit(Server::sync);
+    assert_eq!(server.fence_lease(reference),Ok(true),"the retry after the commit completes settles");
+    assert_eq!(server.lease_effects_settled(reference),Some(true));
+    let text=settle_listing(&mut server);
+    assert!(text.contains("state=committed") && !text.contains("state=pending"),"{text}");
+    assert_eq!(Fs::mount(disk.clone(),false).unwrap().stat(b"/home/operator/f").unwrap().size,0);
+    settle_round_ok(&mut registry,&mut server);
+    assert!(retired(&facts),"and management then retires it");
+}
+/// The bound is the synchronous fence's: a deferred fence waits for its
+/// ticket's cycle instead (next test).
+#[test]
+fn a_commit_that_never_completes_is_reported_unknown_after_the_bound(){
+    let disk=image();
+    let (mut server,_registry,facts)=settle_fixture(Server::new(Fs::mount(disk.clone(),true).unwrap(),48,vec![Mount::new(b"/bin",false)]));
+    let reference=facts.borrow().observation.reference();
+    server.set_settle_commit(|_|Ok(()));
+    for _ in 0..crate::server::SETTLE_PASSES-1{assert_eq!(server.fence_lease(reference),Ok(false),"within the bound: unsettled");}
+    assert!(settle_listing(&mut server).contains("state=pending"));
+    assert_eq!(server.fence_lease(reference),Ok(true),"at the bound it settles on reported unknown");
+    let text=settle_listing(&mut server);
+    assert!(text.contains("state=unknown") && !text.contains("state=pending") && !text.contains("state=committed"),"{text}");
+}
+/// D1 with D3: on the management path the fence is deferred, so the commit
+/// it asks for is a cycle the loop has not completed yet. However many
+/// fence passes that takes, the pending ops are never settled `unknown` by
+/// the pass bound; they read `committed` once their cycle completes, and
+/// only then is the lease retired, over durable effects.
+#[test]
+fn a_deferred_fence_settles_pending_effects_on_its_cycle_not_the_pass_bound(){
+    let disk=image();
+    let (mut server,mut registry,facts)=settle_fixture(Server::new(Fs::mount(disk.clone(),true).unwrap(),48,vec![Mount::new(b"/bin",false)]));
+    let probe=disk.clone();
+    facts.borrow_mut().probe=Some(Box::new(move||Fs::mount(probe.clone(),false).unwrap().stat(b"/home/operator/f").unwrap().size==0));
+    for _ in 0..=crate::server::SETTLE_PASSES{settle_round_ok(&mut registry,&mut server);}
+    let text=settle_listing(&mut server);
+    assert!(text.contains("op=1.1 authority=12 lease=0.100 state=pending") && !text.contains("state=unknown"),"past the bound, still pending: {text}");
+    assert!(!retired(&facts),"not retired before its cycle completes");
+    // The cycles the serving loop steps.
+    while server.commit_due(u64::MAX/4){server.commit_step(u64::MAX/4).unwrap();}
+    for _ in 0..2{settle_round_ok(&mut registry,&mut server);}
+    let text=settle_listing(&mut server);
+    assert!(text.contains("op=1.1 authority=12 lease=0.100 state=committed") && !text.contains("state=unknown"),"{text}");
+    let f=facts.borrow();let retire=f.events.iter().position(|e|*e=="retire").expect("retired");
+    assert_eq!(f.events[retire-1],"durable","retired only over durable effects: {:?}",f.events);
+}
+// Steward ruling 2026-11-20 (D3 residual): truncation is a write in every
+// profile, so a CLOSE after an O_TRUNC that changed the size is a writing
+// CLOSE and commits. Effect records off here.
+fn otrunc_fixture(size:usize)->(Disk,Harness){
+    let disk=image();let mut h=Harness::new(&disk);
+    assert_eq!(h.bind(1,&[],&session_mounts(b"otrunc")),0);
+    let fh=h.server.fs.open(b"/home/operator/t",OpenFlags{write:true,create:true,..Default::default()}).unwrap();
+    if size>0{h.server.fs.write_at(fh,0,&vec![7u8;size]).unwrap();}
+    h.server.fs.close(fh).unwrap();h.server.fs.sync().unwrap();
+    (disk,h)
+}
+#[test]
+fn a_close_after_a_size_changing_truncate_commits_it_with_records_off(){
+    let (disk,mut h)=otrunc_fixture(4096);
+    let handle=h.open(1,2|32,b"/home/operator/t");assert!(handle>0);
+    assert_eq!(h.status(1,Frame::request(op::CLOSE).u64(handle as u64).finish()),0);
+    // A crash now keeps what is durable: a fresh mount of the same disk.
+    assert_eq!(Fs::mount(disk.clone(),false).unwrap().stat(b"/home/operator/t").unwrap().size,0,"the truncation is durable after its CLOSE");
+}
+#[derive(Clone)]
+struct FlushCountingDisk{disk:Disk,flushes:Rc<Cell<u32>>}
+impl Device for FlushCountingDisk {
+    fn sectors(&self)->u64{self.disk.sectors()}
+    fn read(&mut self,sector:u64,buffer:&mut[u8;SECTOR])->Result<(),Error>{self.disk.read(sector,buffer)}
+    fn write(&mut self,sector:u64,buffer:&[u8;SECTOR])->Result<(),Error>{self.disk.write(sector,buffer)}
+    fn flush(&mut self)->Result<(),Error>{self.flushes.set(self.flushes.get()+1);self.disk.flush()}
+}
+#[test]
+fn a_truncate_of_an_empty_file_is_not_a_write(){
+    let disk=image();let flushes=Rc::new(Cell::new(0));
+    let mut server=Server::new(Fs::mount(FlushCountingDisk{disk,flushes:flushes.clone()},true).unwrap(),2,vec![Mount::new(b"/bin",false)]);
+    let bind=Frame::request(op::BIND).u8(1).u8(0).mounts(&session_mounts(b"otrunc")).finish();
+    assert_eq!(Reader(body(&server.dispatch(CONTROL,body(&bind),&quiet,1))).i64(),Some(0));
+    let fh=server.fs.open(b"/home/operator/t",OpenFlags{write:true,create:true,..Default::default()}).unwrap();
+    server.fs.close(fh).unwrap();server.fs.sync().unwrap();
+    let (before,sequence)=(flushes.get(),server.fs.sequence());
+    let open=server.dispatch(1,body(&Frame::request(op::OPEN).u32(2|32).bytes(b"/home/operator/t").finish()),&quiet,1);
+    let handle=Reader(body(&open)).i64().unwrap();assert!(handle>0);
+    let close=server.dispatch(1,body(&Frame::request(op::CLOSE).u64(handle as u64).finish()),&quiet,1);
+    assert_eq!(Reader(body(&close)).i64(),Some(0));
+    assert_eq!((flushes.get(),server.fs.sequence()),(before,sequence),"nothing changed: no commit and no flush");
+    assert_eq!(server.idle_commit(1+crate::server::COMMIT_TICKS),Ok(false),"and no idle commit is armed");
+}
+
+/// Composition audit 2026-11-20 D2 (regression): a dead lease's deferred,
+/// held effects are made durable before its fence reports it settled.
+#[test]
+fn fence_settles_a_dead_lease_only_once_its_deferred_effects_are_durable(){
+    let body=|frame:&[u8]|frame[proto::HEADER..frame.len()-proto::TRAILER].to_vec();
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();
+    let lease=lease_observation(0,100,11,12,None);
+    server.install_lease(lease,vec![Mount::new(b"/home/operator",true)]).unwrap();
+    server.prepare_lease(lease.reference()).unwrap();server.activate_lease(lease_committed(lease)).unwrap();
+    assert!(server.serve(1,1,&body(&Frame::request(op::MKDIR).bytes(b"/home/operator/x").finish()),&quiet,1).is_none(),"held");
+    server.withdraw_lease(lease.reference());assert!(!server.parked(1));
+    // The synchronous form commits them before it returns.
+    assert_eq!(server.fence_lease(lease.reference()),Ok(true));
+    assert!(Fs::mount(disk.clone(),false).unwrap().stat(b"/home/operator/x").is_ok());
+    // The deferred form returns a ticket for them instead.
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();
+    server.install_lease(lease,vec![Mount::new(b"/home/operator",true)]).unwrap();
+    server.prepare_lease(lease.reference()).unwrap();server.activate_lease(lease_committed(lease)).unwrap();
+    assert!(server.serve(1,1,&body(&Frame::request(op::MKDIR).bytes(b"/home/operator/x").finish()),&quiet,1).is_none());
+    server.withdraw_lease(lease.reference());
+    let (settled,ticket)=server.fence_lease_deferred(lease.reference());
+    assert_eq!(settled,Ok(true));let ticket=ticket.expect("pending effects take a ticket");
+    assert!(Fs::mount(disk.clone(),false).unwrap().stat(b"/home/operator/x").is_err(),"not yet durable");
+    while server.fs.cycles_completed()<ticket{server.commit_step(0).unwrap();}
+    assert!(Fs::mount(disk.clone(),false).unwrap().stat(b"/home/operator/x").is_ok());
+}
+
+/// Phase 2 (contract 7a, Kimi r2): a lease reserve's scratch preparation is
+/// deferred; the kernel calls that publish the lease (pipes, `finish`) wait
+/// for the commit that makes it durable, and nothing on the way commits
+/// synchronously: every device write is a bounded commit step.
+#[test]
+fn lease_publication_waits_for_its_durable_scratch_without_a_synchronous_commit(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();let (kernel,facts)=lease_service_kernel();
+    let view=disk.clone();facts.borrow_mut().probe=Some(Box::new(move||Fs::mount(Disk(Rc::new(RefCell::new(view.0.borrow().clone()))),false).unwrap().stat(b"/tmp/registry").is_ok()));
+    let mut registry=crate::lease_service::Registry::new(kernel);
+    let request=lease_service_request(None);let writes=device_writes();
+    let held=matches!(registry.reserve_deferred(&mut server,CONTROL,9,body(&request),1),crate::lease_service::Reserve::Held);
+    assert!(held,"the reserve waits for its scratch preparation's commit");assert!(server.parked(CONTROL));
+    assert_eq!(device_writes(),writes,"no synchronous commit at session start");
+    assert_eq!(registry.advance(&mut server),0,"no kernel call before the commit");assert_eq!(facts.borrow().pipes,0);
+    let mut steps=0;
+    while server.commit_due(1){let before=device_writes();server.commit_step(1).unwrap();
+        assert!(device_writes()-before<=16,"one bounded step");steps+=1;
+        if server.fs.cycle_in_flight().is_some(){assert_eq!(registry.advance(&mut server),0);}}
+    assert!(steps>1,"the commit was stepped");
+    assert_eq!(registry.advance(&mut server),1);
+    let f=facts.borrow();let finish=f.events.iter().position(|e|*e=="finish").unwrap();
+    assert_eq!(f.events[finish-1],"durable","the lease is published only over a durable scratch: {:?}",f.events);drop(f);
+    let released=server.take_released();assert_eq!(released.len(),1);assert_eq!(released[0].channel,CONTROL);
+    assert_eq!(Reader(body(&released[0].frame)).i64(),Some(0));assert!(!server.parked(CONTROL));
+}
+
+/// Phase 2: retirement (kernel `retire(.., effects_settled=true)`) waits for
+/// the commit of the fence's settlement, keeps its ticket across management
+/// passes, and management itself never commits synchronously.
+#[test]
+fn lease_retirement_waits_for_its_durable_settlement_without_a_synchronous_commit(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();let (kernel,facts)=lease_service_kernel();
+    let mut registry=crate::lease_service::Registry::new(kernel);
+    let ready=registry.reserve(&mut server,CONTROL,body(&lease_service_request(None))).unwrap();
+    facts.borrow_mut().observation=lease_committed(ready);manage(&mut registry,&mut server).unwrap();assert!(server.active(1));
+    let view=disk.clone();facts.borrow_mut().probe=Some(Box::new(move||Fs::mount(Disk(Rc::new(RefCell::new(view.0.borrow().clone()))),false).unwrap().stat(b"/tmp/registry").is_err()));
+    registry.mark_dead(&mut server,0);
+    let writes=device_writes();
+    // Management passes with no commit work in between: the fence takes a
+    // ticket and retirement waits, visit after visit.
+    for _ in 0..100{registry.management(&mut server).unwrap();}
+    assert_eq!(device_writes(),writes,"no synchronous commit at session end");
+    assert!(!facts.borrow().events.contains(&"retire"),"no retire before the settlement is durable");
+    // The loop's passes: a bounded commit step, then a management visit.
+    for _ in 0..100{
+        if server.commit_due(1){let before=device_writes();server.commit_step(1).unwrap();assert!(device_writes()-before<=16);}
+        registry.management(&mut server).unwrap();
+        if facts.borrow().observation.phase()==4{break;}
+    }
+    let f=facts.borrow();let retire=f.events.iter().position(|e|*e=="retire").expect("retired");
+    assert_eq!(f.events[retire-1],"durable","retired only over a durable settlement: {:?}",f.events);
+    assert_eq!(registry.pending(),0);
+}
+
+/// Kimi r2: a replay of a reservation whose reserve is still pending (here a
+/// reconnecting holder on CONTROL) is parked on the same completion; it gets
+/// no success, and the lease is not published, before the preparation is
+/// durable and the original reserve has completed.
+#[test]
+fn a_replay_of_a_pending_reserve_waits_for_the_same_completion(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();let (kernel,facts)=lease_service_kernel();
+    let mut registry=crate::lease_service::Registry::new(kernel);
+    let request=lease_service_request(None);
+    assert!(matches!(registry.reserve_deferred(&mut server,CONTROL,9,body(&request),1),crate::lease_service::Reserve::Held));
+    // The first holder is gone (a reconnect); the replay arrives.
+    server.drop_held(CONTROL);
+    let replay=registry.reserve_deferred(&mut server,CONTROL,10,body(&request),2);
+    assert!(matches!(replay,crate::lease_service::Reserve::Held),"a replay of a pending reserve is not answered early");
+    assert!(server.parked(CONTROL));assert_eq!(facts.borrow().pipes,0,"nothing published");
+    assert!(server.take_released().is_empty());
+    while server.commit_due(2){server.commit_step(2).unwrap();assert!(server.take_released().is_empty());}
+    assert_eq!(registry.advance(&mut server),2,"the reserve and its replay");
+    let released=server.take_released();assert_eq!(released.len(),1,"one live holder");
+    let frame=&released[0].frame;assert_eq!(proto::parse_header(&frame[..proto::HEADER]).map(|h|h.1),Some(10),"the replay's own sequence word");
+    let mut reader=Reader(body(frame));assert_eq!(reader.i64(),Some(0));
+    let observed=crate::lease_status::LeaseStatus::from_bytes(reader.rest()).unwrap();
+    assert!(observed.finish_digest().is_some(),"the replay sees the finished reservation");
+    assert_eq!(facts.borrow().pipes,2,"published once");
+}
+
+/// Kimi r3: when the original reserve fails during completion (its working
+/// directory check, or a pipe), a replay parked on it fails too; neither
+/// requester reports success.
+#[test]
+fn a_replay_parked_on_a_reserve_that_fails_completion_fails_too(){
+    for (cwd,fail_pipe) in [(Some(&b"/ssh"[..]),usize::MAX),(None,1),(None,2)]{
+        let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();let (kernel,facts)=lease_service_kernel();
+        facts.borrow_mut().fail_pipe=fail_pipe;
+        let mut registry=crate::lease_service::Registry::new(kernel);
+        let request=lease_service_request(cwd);
+        assert!(matches!(registry.reserve_deferred(&mut server,CONTROL,9,body(&request),1),crate::lease_service::Reserve::Held));
+        server.drop_held(CONTROL);
+        // The replay arrives on CONTROL (a reconnect) while the reserve is pending.
+        assert!(matches!(registry.reserve_deferred(&mut server,CONTROL,10,body(&request),2),crate::lease_service::Reserve::Held));
+        while server.commit_due(2){server.commit_step(2).unwrap();}
+        assert_eq!(registry.advance(&mut server),2);
+        let released=server.take_released();assert_eq!(released.len(),1);
+        let status=Reader(body(&released[0].frame)).i64().unwrap();
+        assert!(status<0,"cwd={cwd:?} fail_pipe={fail_pipe}: the replay must not report success ({status})");
+        assert!(!facts.borrow().events.contains(&"finish"),"never published");
+    }
+}
+/// Composition audit 2026-11-20 #2, D1 (regression): the effects ledger
+/// commits an op only once a cycle begun after it has completed (its
+/// ticket), never from a cycle already in flight when it was accepted,
+/// whose image was encoded without it.
+#[test]
+fn the_ledger_commits_an_op_only_from_a_cycle_begun_after_it(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();
+    server.enable_effect_records(b"boot",1);
+    for (slot,issue,pid) in [(0,100,12),(1,101,13)]{
+        let lease=lease_observation(slot,issue,11,pid,None);
+        server.install_lease(lease,vec![Mount::new(b"/home/operator",true)]).unwrap();
+        server.prepare_lease(lease.reference()).unwrap();server.activate_lease(lease_committed(lease)).unwrap();
+    }
+    let mkdir=|path:&[u8]|d3_body(&Frame::request(op::MKDIR).bytes(path).finish());
+    // Row 2's MKDIR is held and begins a cycle; row 1's MKDIR is served
+    // while that cycle is in flight.
+    assert!(server.serve(2,1,&mkdir(b"/home/operator/earlier"),&quiet,0).is_none());
+    server.commit_step(1_000_000).unwrap();assert!(server.fs.cycle_in_flight().is_some());
+    assert!(server.serve(1,1,&mkdir(b"/home/operator/x"),&quiet,1_000_001).is_none(),"held for the next cycle");
+    let row=|text:&str,state:&str|text.lines().find(|l|l.contains("authority=12 ")).unwrap().contains(state);
+    let durable=||Fs::mount(disk.clone(),false).unwrap().stat(b"/home/operator/x").is_ok();
+    // Only the cycle begun before the MKDIR completes.
+    while server.fs.cycle_in_flight().is_some(){server.commit_step(1_000_002).unwrap();}
+    server.observe_effects();
+    assert!(!durable(),"that cycle's image lacks /home/operator/x");
+    let text=settle_listing(&mut server);
+    assert!(row(&text,"state=pending"),"never committed from a cycle begun before it: {text}");
+    // Its ticket's cycle: begun after it, and committed only once completed.
+    server.commit_step(1_000_003).unwrap();assert!(server.fs.cycle_in_flight().is_some());
+    let text=settle_listing(&mut server);
+    assert!(row(&text,"state=pending"),"not while its cycle is only begun: {text}");
+    while server.commit_due(1_000_003){server.commit_step(1_000_003).unwrap();}
+    server.observe_effects();
+    assert!(durable());
+    let text=settle_listing(&mut server);
+    assert!(row(&text,"state=committed"),"committed once its ticket completed: {text}");
+}
+/// A deferred fence over a pending op that left nothing dirty (an empty
+/// write) still gets a cycle that settles it, before the idle timer: its
+/// ticket covers the ledger's pending ops and is wanted at once.
+#[test]
+fn a_deferred_fence_wants_a_cycle_for_pending_effects_even_with_nothing_dirty(){
+    let disk=image();let mut server=lease_server(&disk);server.enable_lease_mode().unwrap();
+    server.enable_effect_records(b"boot",1);
+    let lease=lease_observation(0,100,11,12,None);
+    server.install_lease(lease,vec![Mount::new(b"/home/operator",true)]).unwrap();
+    server.prepare_lease(lease.reference()).unwrap();server.activate_lease(lease_committed(lease)).unwrap();
+    let h=server.fs.open(b"/home/operator/f",OpenFlags{write:true,create:true,..Default::default()}).unwrap();
+    server.fs.close(h).unwrap();server.fs.sync().unwrap();
+    let r=server.dispatch(1,&d3_body(&Frame::request(op::OPEN).u32(2).bytes(b"/home/operator/f").finish()),&quiet,1);
+    let handle=Reader(&r[proto::HEADER..]).i64().unwrap();assert!(handle>0);
+    let r=server.dispatch(1,&d3_body(&Frame::request(op::WRITE_AT).u64(handle as u64).u64(0).finish()),&quiet,1);
+    assert_eq!(Reader(&r[proto::HEADER..]).i64(),Some(0));
+    assert!(!server.fs.pending(),"nothing dirty");
+    assert!(settle_listing(&mut server).contains("authority=12 lease=0.100 state=pending"));
+    server.withdraw_lease(lease.reference());
+    let (settled,ticket)=server.fence_lease_deferred(lease.reference());
+    assert_eq!(settled,Ok(false),"pending: not settled yet");
+    assert!(ticket.is_some(),"the ticket covers the pending op");
+    // Well before the idle timer would ask for a cycle.
+    while server.commit_due(2){server.commit_step(2).unwrap();}
+    assert_eq!(server.fence_lease_deferred(lease.reference()).0,Ok(true));
+    let text=settle_listing(&mut server);
+    assert!(text.contains("authority=12 lease=0.100 state=committed") && !text.contains("state=pending"),"{text}");
+}
+// lane fsd-release-20261120, contract I1/I2/I7: a leased client that dies is
+// released in place, in order, while the server keeps running.
+#[test]
+fn lease_client_death_releases_opens_writes_and_custody_in_order(){
+    let (_disk,mut server,mut registry,facts)=lease_service_served();
+    assert_eq!(registry.custody_rows(),vec![crate::control::CustodyRow{token:112,row:0,stage:1}]);
+    let open=Frame::request(op::OPEN).u32(2|8).bytes(b"/tmp/registry/written").finish();
+    let reply=server.dispatch(1,body(&open),&quiet,1);let handle=Reader(body(&reply)).i64().unwrap();assert!(handle>0);
+    let write=Frame::request(op::WRITE_AT).u64(handle as u64).u64(0).bytes(b"kept").finish();
+    assert_eq!(Reader(body(&server.dispatch(1,body(&write),&quiet,1))).i64(),Some(4));
+    assert_eq!(server.capacity().1,1);
+    // The kernel's process-end hook: the target process ended (status word 22).
+    {let mut f=facts.borrow_mut();let mut w=f.observation.words();w[22]=4;f.observation=crate::lease_status::LeaseStatus::from_words(w).unwrap();}
+    let commits=server.fs.write_stats().commits;
+    // Split commit: the loop's passes, a bounded commit step then a
+    // management visit; management itself never commits synchronously.
+    for _ in 0..200{if server.commit_due(1){server.commit_step(1).unwrap();}registry.management(&mut server).unwrap();}
+    assert_eq!(server.capacity().1,0,"opens closed");assert!(!server.active(1));
+    assert!(server.fs.write_stats().commits>commits,"the written file was committed before release");
+    assert_eq!(registry.custody_rows(),vec![],"custody ends only at retirement");assert_eq!(registry.pending(),0);
+    let f=facts.borrow();let at=|e:&str|f.events.iter().position(|x|*x==e).unwrap();
+    assert!(at("fence")<at("close")&&at("close")<at("retire"),"{:?}",f.events);assert_eq!(f.observation.phase(),4);
+}
+#[test]
+fn lease_retirement_never_follows_an_unknown_settlement(){
+    let fail=Rc::new(Cell::new(false));let device=LeaseFlushFailureDisk{disk:image(),fail:fail.clone()};
+    let mut server=Server::new(Fs::mount(device,true).unwrap(),48,vec![Mount::new(b"/bin",false)]);server.enable_lease_mode().unwrap();
+    let (kernel,facts)=lease_service_kernel();let mut registry=crate::lease_service::Registry::new(kernel);
+    let ready=registry.reserve(&mut server,CONTROL,body(&lease_service_request(None))).unwrap();facts.borrow_mut().observation=lease_committed(ready);
+    registry.management(&mut server).unwrap();
+    let open=Frame::request(op::OPEN).u32(2|8).bytes(b"/tmp/registry/dirty").finish();
+    let handle=Reader(body(&server.dispatch(1,body(&open),&quiet,1))).i64().unwrap();
+    let write=Frame::request(op::WRITE_AT).u64(handle as u64).u64(0).bytes(b"x").finish();server.dispatch(1,body(&write),&quiet,1);
+    registry.mark_dead(&mut server,0);fail.set(true);
+    // Split commit: the settlement's cycle runs in the loop's commit steps,
+    // and its failed flush leaves the settlement unknown for good.
+    for _ in 0..96{let _=registry.management(&mut server);while server.commit_due(u64::MAX/4){if server.commit_step(u64::MAX/4).is_err(){break;}}}
+    assert!(server.fs.poisoned(),"the settlement's commit failed");
+    assert!(!facts.borrow().events.contains(&"retire"),"Unknown effects never retire");assert_eq!(registry.pending(),1);
+    assert_eq!(registry.custody_rows()[0].stage,2);
+}
+
+// Test review I1/I2: the kernel may refuse or not yet complete retirement,
+// and namespace cleanup may fail; nothing later in the order happens.
+#[test]
+fn lease_is_never_forgotten_before_the_kernel_reports_it_retired(){
+    for noop in [false,true] {
+        let (_disk,mut server,mut registry,facts)=lease_service_served();
+        {let mut f=facts.borrow_mut();if noop{f.retire_noop=true;}else{f.retire_pending=true;}}
+        registry.mark_dead(&mut server,0);
+        let mut refused=false;
+        // Two management rotations: the fence's settlement commits between
+        // visits (split commit), so retirement is asked on a later one.
+        for _ in 0..96{
+            let result=manage(&mut registry,&mut server);
+            // Not yet retired is an ordinary wait, never an attempt to forget;
+            // a refused retire is reported (the loop retains the row).
+            if noop{assert_eq!(result,Ok(()),"waiting for phase 4 is not an error");}else{refused|=result==Err(-11);}
+        }
+        assert!(noop||refused,"the kernel's refusal is reported, not swallowed");
+        assert!(facts.borrow().events.contains(&"retire"),"retirement was asked");
+        assert_ne!(facts.borrow().observation.phase(),4);
+        assert_eq!(registry.pending(),1,"noop={noop}: custody kept until phase 4 is observed");
+        assert_eq!(registry.custody_rows().len(),1);
+        assert!(server.prepare_lease(facts.borrow().observation.reference()).is_err(),"the row is still the server's, fenced");
+        {let mut f=facts.borrow_mut();f.retire_pending=false;f.retire_noop=false;}
+        for _ in 0..96{manage(&mut registry,&mut server).unwrap();}
+        assert_eq!(registry.pending(),0);assert_eq!(facts.borrow().observation.phase(),4);
+    }
+}
+#[test]
+fn lease_scratch_removal_failure_is_unknown_and_never_retired(){
+    let disk=image();let fail_next_write=Rc::new(Cell::new(false));let failures=Rc::new(Cell::new(0));
+    let device=ReleaseWriteFailureDisk{disk,fail_next_write:fail_next_write.clone(),failures:failures.clone()};
+    let mut server=Server::new(Fs::mount(device,true).unwrap(),48,vec![Mount::new(b"/bin",false)]);server.enable_lease_mode().unwrap();
+    let (kernel,facts)=lease_service_kernel();let mut registry=crate::lease_service::Registry::new(kernel);
+    let ready=registry.reserve(&mut server,CONTROL,body(&lease_service_request(None))).unwrap();facts.borrow_mut().observation=lease_committed(ready);
+    registry.management(&mut server).unwrap();
+    // Nothing written: the only commit at release is the scratch tree's removal.
+    registry.mark_dead(&mut server,0);fail_next_write.set(true);
+    // Split commit: the removal commits in the loop's commit steps.
+    for _ in 0..48{let _=registry.management(&mut server);while server.commit_due(u64::MAX/4){if server.commit_step(u64::MAX/4).is_err(){break;}}}
+    assert!(failures.get()>=1,"the removal's commit failed");
+    assert!(!facts.borrow().events.contains(&"retire"),"Unknown effects never retire");
+    assert_eq!(registry.pending(),1);
+    // The synchronous form (split commit keeps fence_lease for the stop
+    // path) removes the scratch tree with an inline commit: its failure is
+    // Unknown, never settled.
+    let disk=image();let fail_next_write=Rc::new(Cell::new(false));let failures=Rc::new(Cell::new(0));
+    let device=ReleaseWriteFailureDisk{disk,fail_next_write:fail_next_write.clone(),failures:failures.clone()};
+    let mut server=Server::new(Fs::mount(device,true).unwrap(),48,vec![Mount::new(b"/bin",false)]);server.enable_lease_mode().unwrap();
+    let (kernel,facts)=lease_service_kernel();let mut registry=crate::lease_service::Registry::new(kernel);
+    let ready=registry.reserve(&mut server,CONTROL,body(&lease_service_request(None))).unwrap();facts.borrow_mut().observation=lease_committed(ready);
+    registry.management(&mut server).unwrap();
+    fail_next_write.set(true);
+    assert_eq!(server.fence_lease(ready.reference()),Err(status::IO),"a failed inline removal is unknown");
+    assert!(failures.get()>=1,"the inline removal's commit failed");
+    assert_eq!(server.fence_lease(ready.reference()),Err(status::IO),"and stays unknown");
+}
+
+/// `proto::op`'s constants as (name, number), parsed from proto.rs, so that
+/// an opcode added later is covered without editing a list.
+fn declared_ops(source: &str) -> Vec<(&str, u8)> {
+    let start = source.find("pub mod op {").expect("op module");
+    let end = start + source[start..].find("\n}\n").expect("op module end");
+    source[start..end]
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.trim().strip_prefix("pub const ")?.split_once(": u8 = ")?;
+            Some((name, value.strip_suffix(';')?.parse().ok()?))
+        })
+        .collect()
+}
+
+fn shared_opcode<'a>(ops: &[(&'a str, u8)]) -> Option<(&'a str, &'a str, u8)> {
+    ops.iter().enumerate().find_map(|(index, &(first, number))| {
+        ops[index + 1..].iter().find(|&&(_, other)| other == number).map(|&(second, _)| (first, second, number))
+    })
+}
+
+#[test]
+fn every_fsd_opcode_names_one_operation() {
+    // merge74: fsd-effects' EFFECTS and fsd-release's REBIND had both taken 37.
+    let source = include_str!("proto.rs");
+    let ops = declared_ops(source);
+    let module = &source[source.find("pub mod op {").unwrap()..];
+    assert_eq!(ops.len(), module[..module.find("\n}\n").unwrap()].matches("pub const ").count(), "every opcode parsed");
+    assert!(ops.contains(&("LEASE_CUSTODY", op::LEASE_CUSTODY)) && ops.contains(&("EFFECTS", op::EFFECTS)));
+    assert_eq!(shared_opcode(&ops), None);
+    // Negative control: the merge74 collision itself is refused.
+    let collided = source.replacen("pub const REBIND: u8 = 38;", "pub const REBIND: u8 = 37;", 1);
+    assert_ne!(collided, source);
+    assert_eq!(shared_opcode(&declared_ops(&collided)), Some(("EFFECTS", "REBIND", 37)));
 }

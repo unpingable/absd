@@ -1,4 +1,5 @@
 #!/bin/sh
+boot_iso_tool=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/boot_iso.py
 # ACPI consumption qualification on QEMU q35 under TCG
 # (docs/x86-acpi-20261015/RESULT.md). Boots the `acpi-test` mode, which
 # reads and reports the tables right after HEAP OK and ends the boot.
@@ -23,6 +24,10 @@
 #   - UEFI (OVMF) when present: the RSDP v2 / XSDT path.
 set -eu
 iso=$1
+# #185: the default-suite case boots the test-init suite ISO's kernel; every
+# kernel-only case keeps the production kernel of build/iso.
+suite_iso=${2:?usage: acpi-test.sh PRODUCTION-ISO SUITE-ISO}
+boot_kernel=build/iso/boot/absd-kernel
 out=build/acpi
 rm -rf "$out"; mkdir -p "$out"
 QEMU=${QEMU:-qemu-system-x86_64}
@@ -30,7 +35,7 @@ QEMU=${QEMU:-qemu-system-x86_64}
 die() { echo "acpi-test: $*" >&2; exit 1; }
 
 normalize_serial() {
-	python3 - "$1" <<'EOF'
+	python3 -I - "$1" <<'EOF'
 from pathlib import Path
 import sys
 path = Path(sys.argv[1])
@@ -56,14 +61,23 @@ stack_margin() {
 	' "$1"
 }
 
+# build_iso ISO TREE: boot_iso.py output goes to ISO.log; a refusal is printed.
+build_iso() {
+	if ! python3 -I "$boot_iso_tool" -o "$1" "$2" >"$1.log" 2>&1; then
+		cat "$1.log" >&2
+		echo "acpi-test: boot ISO step failed for $1" >&2
+		return 1
+	fi
+}
+
 # boot NAME CMDLINE EXPECTED-STATUS QEMU-ARGS...
 boot() {
 	name=$1; cmdline=$2; expect=$3; shift 3
 	dir=$out/$name-iso
 	mkdir -p "$dir/boot/grub"
-	cp build/iso/boot/absd-kernel "$dir/boot/absd-kernel"
+	cp "$boot_kernel" "$dir/boot/absd-kernel"
 	printf '%s\n' 'set timeout=0' 'menuentry "ABSD acpi" {' "  multiboot2 /boot/absd-kernel $cmdline" '  boot' '}' > "$dir/boot/grub/grub.cfg"
-	grub-mkrescue -o "$out/$name.iso" "$dir" >/dev/null 2>&1
+	build_iso "$out/$name.iso" "$dir"
 	log=$out/$name.serial.log
 	status=0
 	timeout 120s $QEMU -M q35 -accel tcg -cdrom "$out/$name.iso" -display none \
@@ -120,7 +134,10 @@ grep -q '^ACPI MADT SMP-CHECK .* bringup=kernel-only-ap assumed-cpus=2 .* madt-c
 # A whole default boot with `acpi` and the kernel-only AP: the scratch view
 # must leave the LAPIC and device mappings their slots, the AP must come up
 # after the report, and the boot must finish.
-boot full-smp2 'default acpi smp-kernel-only' 3 -smp 2 -m 2G
+[ -f "$suite_iso" ] || die "missing suite ISO $suite_iso"
+boot_kernel=build/suite-iso/boot/absd-kernel
+boot full-smp2 'suite acpi smp-kernel-only' 3 -smp 2 -m 2G
+boot_kernel=build/iso/boot/absd-kernel
 grep -q '^ACPI MADT SMP-CHECK .* result=match$' $out/full-smp2.serial.log || die "full-smp2: cross-check"
 grep -qx 'ACPI OK' $out/full-smp2.serial.log || die "full-smp2: no ACPI OK"
 grep -qx 'SMP AP KERNEL ONLY ONLINE' $out/full-smp2.serial.log || die "full-smp2: AP not online after ACPI"
@@ -149,7 +166,7 @@ if grep -q 'POWEROFF' $out/no-poweroff.serial.log; then die "no-poweroff: power-
 # repaired), so checksum, length and truncation refusals are covered by the
 # host tests (src/acpi.rs); here the extra table makes the firmware
 # ambiguous, which must refuse rather than pick one.
-python3 - "$out" <<'EOF'
+python3 -I - "$out" <<'EOF'
 import struct, sys
 out = sys.argv[1]
 def table(sig, body):
@@ -204,7 +221,7 @@ grep -q '^AMDVI MEMORY base=0xfed80000 window=0x4000 map=\(reserved\|unlisted\)$
 amdvi_unobserved $log amdvi
 grep -q '^AMDVI RESULT devid=00:[0-9a-f][0-9a-f]\.[0-7] base=0xfed80000 pci-base=unverified-enable-0 structure=valid deviations=1 validated-fields=[1-9][0-9]* unvalidated-fields=[1-9][0-9]* dma-admission=not-established preboot-dma=uncontained$' $log || die "amdvi: result line"
 if grep -q '^AMDVI REFUSED' $log; then die "amdvi: unexpected refusal"; fi
-python3 - "$out" <<'PY'
+python3 -I - "$out" <<'PY'
 import struct, sys
 out = sys.argv[1]
 def ivrs(revision, ivinfo, blocks):
@@ -233,7 +250,7 @@ ivmd = struct.pack('<BBHHHHQQQ', 0x20, 0x07, 32, 0, 0, 0, 0, 0x100000, 0x1000)
 open(f'{out}/ivrs-ivmd.aml', 'wb').write(ivrs(1, 0x2800, [ivhd(0x10, 0x0008, 0xfed80000, 0, qemu_like), ivmd]))
 # A range start without its end.
 open(f'{out}/ivrs-unpaired.aml', 'wb').write(ivrs(1, 0x2800, [ivhd(0x10, 0x0008, 0xfed80000, 0, e4(3, 0x0008) + e4(2, 0x0010))]))
-# The review's reproducer (coordination record#111 review R1): a capability offset
+# The review's reproducer (absd-coord#111 review R1): a capability offset
 # whose block runs past FFh, naming 00:00.0, which exists in q35.
 for cap in (0xf8, 0xfc):
     open(f'{out}/ivrs-cap{cap:x}.aml', 'wb').write(ivrs(1, 0x2800, [ivhd(0x10, 0x0000, 0xfed80000, 0, e4(2, 0x0000) + e4(2, 0x0008), cap=cap)]))

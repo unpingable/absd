@@ -14,8 +14,10 @@ makes the screen "not a console" and it is skipped. Successive screens are merge
 overlap into a transcript, written where a serial log would go. A screen
 that does not overlap the transcript so far is a gap: rows scrolled past
 between two polls. Gaps are counted and reported, never papered over.
-Once the screen shows `ABSD HALT code=N` and stops changing, the final
-screen is checked pixel for pixel against the transcript by the oracle
+Once the screen shows `ABSD HALT code=N` and stops changing, capture
+returns with the VM confirmed paused. The exact accepted PPM and its hash
+are retained beside LOG in LOG.capture; no resume or new dump replaces it.
+The accepted screen is checked pixel for pixel against the transcript by the oracle
 framebuffer-check.py uses.
 
     laptop-boot.py --iso ISO --log TRANSCRIPT [--screen OUT.ppm]
@@ -32,6 +34,7 @@ after each halt, writing each later boot's transcript to LOG.resetK.
 import argparse
 import hashlib
 import importlib.util
+import json
 import os
 import pathlib
 import re
@@ -116,15 +119,44 @@ class Monitor:
             client.connect(self.path)
             buffer = b""
             while b"(qemu) " not in buffer:
-                buffer += client.recv(65536)
+                chunk = client.recv(65536)
+                if not chunk:
+                    raise RuntimeError("monitor closed before prompt")
+                buffer += chunk
             client.sendall(text.encode() + b"\n")
             buffer = b""
             while b"(qemu) " not in buffer:
                 chunk = client.recv(65536)
                 if not chunk:
-                    break
+                    if text == "quit":
+                        return buffer.decode(errors="replace")
+                    raise RuntimeError(f"monitor closed during {text!r}")
                 buffer += chunk
-            return buffer.decode(errors="replace")
+            reply = buffer.decode(errors="replace")
+            if re.search(r"(?im)^(?:Error:|unknown command:|invalid parameter|Could not |failed to )", reply):
+                raise RuntimeError(f"monitor command {text!r} failed: {reply}")
+            return reply
+
+
+def stop_and_confirm(monitor):
+    monitor.command("stop")
+    status = monitor.command("info status")
+    if not re.search(r"VM status: paused(?:\s|$)", status):
+        raise RuntimeError(f"monitor did not confirm stopped VM: {status!r}")
+
+
+def run_slice(monitor, paused, pace):
+    """Explicit scheduling between observations, never exception cleanup."""
+    if paused:
+        monitor.command("cont")
+    time.sleep(pace)
+
+
+def judge_capture(path, serial, code):
+    """Judge exactly the accepted bytes; the monitor cannot replace them."""
+    digest = hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+    pathlib.Path(str(path) + ".sha256").write_text(digest + "\n")
+    return fbcheck.check(fbcheck.read_ppm(path), serial, code)
 
 
 class NotConsole(Exception):
@@ -210,13 +242,46 @@ SLICE_MIN = 0.002
 SLICE_MAX = 0.02
 
 
+# The burst rate assumed before a faster one is observed, in rows per second of guest run. merge73 deck r4
+# showed more than 59 rows in one 0.02 s slice, so bursts exceed 2950 rows/s; this allows twice that.
+PEAK_FLOOR = 6000.0
+
+
+def next_slice(peak, rows):
+    """The next run slice: half a screen at the fastest scroll rate seen so far (never assumed below
+    PEAK_FLOOR), within the bounds. The peak never decays, so a quiet stretch does not grow the slice back:
+    a burst after it would otherwise scroll a whole screen past in one slice (merge73 deck r4: 0.02 s slices
+    against ~2700 boot rows lost rows). Rows are lost only by a burst more than twice that rate, and that is
+    detected as a gap."""
+    return min(max(max(rows // 2, 1) / max(peak, PEAK_FLOOR), SLICE_MIN), SLICE_MAX)
+
+
+def capture_failure(label, gaps):
+    """A gap means rows scrolled past between two screens: the transcript is incomplete. That is a failure of
+    the capture, never a guest verdict either way."""
+    return (f"LAPTOP CAPTURE FAILED {label}: {gaps} gap(s), rows scrolled past between screens; "
+            f"the transcript is incomplete, so this is no guest verdict")
+
+
+def retain_capture(work, label, transcript, code, gaps):
+    """Checkpoint the last accepted screen and its transcript before release."""
+    accepted = work / f"{label}.accepted.ppm"
+    digest = hashlib.sha256(accepted.read_bytes()).hexdigest() if accepted.exists() else None
+    if digest is not None:
+        pathlib.Path(str(accepted) + ".sha256").write_text(digest + "\n")
+    (work / f"{label}.json").write_text(json.dumps(
+        dict(label=label, code=code, gaps=gaps, transcript_rows=transcript,
+             accepted=str(accepted), sha256=digest), sort_keys=True))
+
+
 def capture(monitor, screen, work, deadline, label, stale=None):
     """Polls screens until a halt notice holds still; returns rows, code, gaps.
 
     Once the kernel's first line is on screen the guest runs in slices: it
     is paused (HMP `stop`, which also stops its virtual clock and timers)
-    while a screen is dumped and decoded, then resumed for a slice sized so
-    that less than a screen of rows scrolls by in one. Left running, a
+    while a screen is dumped and decoded, then resumed for a slice sized from
+    the fastest scroll rate seen so far (next_slice), so that about half a
+    screen scrolls by in one, and every screen must overlap the last. Left running, a
     burst of console output outpaces the host's polling however fast it
     decodes, and the rows scrolled past are gaps.
     """
@@ -227,61 +292,70 @@ def capture(monitor, screen, work, deadline, label, stale=None):
     still = 0
     halted = re.compile(r"^ABSD HALT code=(\d+)$")
     started = False
-    run = SLICE_MAX
+    run = SLICE_MIN  # sized from the screen once one has been decoded
+    peak = 0.0  # fastest observed scroll, rows per second of guest run
     while time.monotonic() < deadline:
         paused = started
         if paused:
-            monitor.command("stop")
+            stop_and_confirm(monitor)
         pace = run if started else 0.02
+        monitor.command(f"screendump {shot}")
         try:
-            monitor.command(f"screendump {shot}")
-            try:
-                rows = screen.decode(shot)
-            except (NotConsole, ValueError, FileNotFoundError):
-                stale = None
+            rows = screen.decode(shot)
+        except (NotConsole, ValueError, FileNotFoundError):
+            stale = None
+            run_slice(monitor, paused, pace)
+            continue
+        if stale is not None:
+            # The previous boot's screen survives a warm reset until the
+            # firmware draws, and a deterministic boot can end on the very
+            # same pixels: only screens after a non-console one count.
+            pace = 0.05
+            run_slice(monitor, paused, pace)
+            continue
+        shutil.copyfile(shot, work / f"{label}.accepted.ppm")
+        candidates = orderings(rows)
+        if not started:
+            order = candidates[0]
+            if not order or order[0] != "ABSD KERNEL BOOT":
+                run_slice(monitor, paused, pace)
                 continue
-            if stale is not None:
-                # The previous boot's screen survives a warm reset until the
-                # firmware draws, and a deterministic boot can end on the very
-                # same pixels: only screens after a non-console one count.
-                pace = 0.05
-                continue
-            candidates = orderings(rows)
-            if not started:
-                order = candidates[0]
-                if not order or order[0] != "ABSD KERNEL BOOT":
-                    continue
-                started = True
-                transcript = []
-                best, k = order, 0
+            started = True
+            # The banner row is complete (the kernel ends it with a newline before anything else). It seeds
+            # the transcript so the very next screen is checked for overlap: an empty transcript would let a
+            # first slice that scrolls a whole screen go uncounted.
+            transcript = [order[0]]
+            best, k = order, 1
+            run = next_slice(peak, screen.rows)
+            pace = run  # the guest runs in sized slices from its first line on
+        else:
+            best, k = max(((c, overlap(transcript, c)) for c in candidates), key=lambda p: p[1])
+            # Rows that appeared during the last slice (`pace` seconds of guest run) set its rate.
+            scrolled = len(best) - k
+            if k == 0 and best and transcript:
+                gaps += 1
+                scrolled = max(scrolled, screen.rows + 1)  # at least a screen went past unseen
+            peak = max(peak, scrolled / pace)
+            run = next_slice(peak, screen.rows)
+            pace = run
+        # The newest row may still be growing; it is taken again next time
+        # unless the console has halted.
+        final = bool(best) and halted.match(best[-1])
+        new = best[k:] if final else best[k:-1] if len(best) > k else []
+        transcript += new
+        retain_capture(work, label, transcript, int(final.group(1)) if final else None, gaps)
+        if final:
+            if rows == last:
+                still += 1
+                if still >= 3:
+                    stop_and_confirm(monitor)
+                    return transcript, int(final.group(1)), gaps, rows
             else:
-                best, k = max(((c, overlap(transcript, c)) for c in candidates), key=lambda p: p[1])
-                if k == 0 and best and transcript:
-                    gaps += 1
-                # Rows that appeared during the last slice set the next one.
-                scrolled = len(best) - k
-                if scrolled > screen.rows // 4:
-                    run = max(run / 2, SLICE_MIN)
-                elif scrolled < screen.rows // 8:
-                    run = min(run * 2, SLICE_MAX)
-                pace = run
-            # The newest row may still be growing; it is taken again next time
-            # unless the console has halted.
-            final = bool(best) and halted.match(best[-1])
-            new = best[k:] if final else best[k:-1] if len(best) > k else []
-            transcript += new
-            if final:
-                if rows == last:
-                    still += 1
-                    if still >= 3:
-                        return transcript, int(final.group(1)), gaps, rows
-                else:
-                    still = 0
-            last = rows
-        finally:
-            if paused:
-                monitor.command("cont")
-            time.sleep(pace)
+                still = 0
+        last = rows
+        run_slice(monitor, paused, pace)
+    stop_and_confirm(monitor)
+    retain_capture(work, label, transcript, None, gaps)
     return transcript, None, gaps, last
 
 
@@ -321,6 +395,8 @@ def main():
     # path must fit a sockaddr_un (108 bytes), which deep log paths do not.
     work = pathlib.Path(tempfile.mkdtemp(prefix="laptop-boot."))
     results = []
+    captures = pathlib.Path(str(args.log) + ".capture")
+    captures.mkdir(parents=True, exist_ok=False)
     try:
         monitor_path = str(work / "monitor")
         command = [args.qemu] + profile_args(args, work) + [
@@ -356,19 +432,25 @@ def main():
             stale = None
             for boot in range(args.reset_boots + 1):
                 label = "boot" if boot == 0 else f"reset{boot}"
-                rows, code, gaps, final = capture(monitor, screen, work, deadline, label, stale)
+                rows, code, gaps, final = capture(monitor, screen, captures, deadline, label, stale)
                 if code is not None and args.screen:
                     target = args.screen if boot == 0 else f"{args.screen}.{label}.ppm"
-                    monitor.command(f"screendump {os.path.abspath(target)}")
+                    accepted = captures / f"{label}.accepted.ppm"
+                    shutil.copyfile(accepted, target)
+                    pathlib.Path(str(target) + ".sha256").write_text(
+                        hashlib.sha256(accepted.read_bytes()).hexdigest() + "\n")
                 results.append((label, rows, code, gaps))
                 if code is None:
                     if args.screen:
                         # Kept for diagnosis: what the screen showed at the end.
-                        monitor.command(f"screendump {os.path.abspath(args.screen)}.{label}-timeout.ppm")
+                        accepted = captures / f"{label}.accepted.ppm"
+                        if accepted.exists():
+                            shutil.copyfile(accepted, f"{args.screen}.{label}-timeout.ppm")
                     break
                 stale = final
                 if boot < args.reset_boots:
                     monitor.command("system_reset")
+                    monitor.command("cont")
         finally:
             if qemu.poll() is None:
                 try:
@@ -395,12 +477,14 @@ def main():
         status = 124 if code is None else 4 * code + 3
         print(f"LAPTOP BOOT {label} status={status} halt={'none' if code is None else code} "
               f"lines={len(lines)} gaps={gaps} profile={args.profile}")
-        if code is None:
+        if gaps:
+            print(capture_failure(label, gaps), file=sys.stderr)
+        if code is None or gaps:
             ok = False
             continue
         if args.screen:
             target = args.screen if label == "boot" else f"{args.screen}.{label}.ppm"
-            good, reason = fbcheck.check(fbcheck.read_ppm(target), path.read_bytes(), code)
+            good, reason = judge_capture(target, path.read_bytes(), code)
             if not good:
                 print(f"LAPTOP SCREEN FAILED {label}: {reason}", file=sys.stderr)
                 ok = False

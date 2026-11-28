@@ -5,6 +5,21 @@ The guard ties the early PCI calls to the propagated disable handshake,
 queue initialization and final enable. Independent source substitutions must
 be refused. Guest NVMe gates and physical qualification remain separate.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 from pathlib import Path
 import argparse
 import re
@@ -27,6 +42,7 @@ def check(source, block_source):
     probe, _, _ = block(source, 'pub fn probe_set(write_serial: Option<&[u8]>, set: usize) -> Result<Identity, NvmeError> {')
     patterns = [
         ('bus-master off', r'pci::disable_dma\(function\);'),
+        ('interrupt admission', r'let interrupt_mask = polled_interrupts\(function\)\?;'),
         ('memory decode', r'pci::enable_memory\(function\);'),
         ('capability read', r'found\.read64\(REG_CAP\)'),
         ('ready timeout rules', r'nvme_ready::Timeouts::from_registers\(found\.identity\.version, capabilities, crto\)'),
@@ -50,12 +66,28 @@ def check(source, block_source):
         if position <= last:
             raise ValueError(f'{name}: violates required probe ordering')
         last = position
+    adapter, adapter_start, adapter_end = block(source, 'impl ConfigSpaceWrite for Config {')
+    if not re.fullmatch(r'\s*fn write32\(&mut self, offset: u8, value: u32\) {\s*pci::write32\(self\.0, offset, value\);\s*}\s*', adapter):
+        raise ValueError('interrupt config adapter must only forward the selected function write')
+    outside_adapter = source[:adapter_start] + source[adapter_end:]
     if source.count('dma::arm(') != 1 or any(
-        token in source for token in ('COMMAND_BUS_MASTER', 'pci::write32')
+        token in outside_adapter for token in ('COMMAND_BUS_MASTER', 'pci::write32')
     ):
         raise ValueError('unreviewed bus-master token outside the one enable site')
     if source.count('write32(REG_CC, 0)') != 2:
         raise ValueError('CC clear must occur only in the guarded disable and cleanup blocks')
+    mask, _, _ = block(probe, 'if interrupt_mask == NvmePolledMask::Intms {')
+    if not re.fullmatch(r'\s*found\.write32\(REG_INTMS, u32::MAX\);\s*', mask) or source.count('write32(REG_INTMS,') != 1:
+        raise ValueError('INTMS must only be written outside MSI-X mode')
+    admission, _, _ = block(source, 'fn polled_interrupts(function: pci::Function) -> Result<NvmePolledMask, NvmeError> {')
+    for required in ('pci_interrupt::discover(&mut Config(function))',
+                     '.map_err(Refusal::InterruptCapabilities)',
+                     'caps.prepare_nvme_polled(&mut Config(function))',
+                     'NvmePolledError::Discovery(error) => Refusal::InterruptCapabilities(error)',
+                     'NvmePolledError::Mode(reason) => Refusal::InterruptMode(reason)',
+                     'decision.map_err(NvmeError::Refused)'):
+        if admission.count(required) != 1:
+            raise ValueError(f'interrupt admission must propagate discovery and policy: {required}')
     crto, _, _ = block(probe, 'let crto = if nvme_ready::uses_crto(found.identity.version, capabilities) {')
     if not re.fullmatch(r'\s*Some\(found\.read32\(REG_CRTO\)\)\s*', crto) or source.count('read32(REG_CRTO)') != 1:
         raise ValueError('CRTO read must be gated by supported version and ready mode')
@@ -113,7 +145,7 @@ def check(source, block_source):
     if not re.fullmatch(r'\s*found\.abandon_probe\(found\.ready_limit\);\s*crate::serial::write\("NVME CONTROLLER WITHDRAWN reason=first-read\\n"\);\s*', taken) or withdrawn[taken_end + 1:].strip():
         raise ValueError('taken controller must be contained without a conditional bypass')
     block_source = re.sub(r'/\*.*?\*/|//[^\n]*', '', block_source, flags=re.S)
-    block_probe, _, _ = block(block_source, 'pub fn probe(\n    nvme_write: Option<&[u8]>,\n    ahci: AhciOptions,\n    declaration: Declaration,\n    partition: Option<&[u8]>,\n) -> Result<u64, BlockError> {')
+    block_probe, _, _ = block(block_source, 'pub fn probe(\n    nvme_write: Option<&[u8]>,\n    ahci: AhciOptions,\n    virtio: VirtioOptions,\n    declaration: Declaration,\n    partition: Option<&[u8]>,\n    module: Option<ram_block::Module>,\n) -> Result<u64, BlockError> {')
     read, _, _ = block(block_probe, 'match nvme::read_sector(0, &mut sector) {')
     failed_read, _, _ = block(read, 'Err(error) => {')
     if block_probe.count('nvme::withdraw_failed_probe();') != 1 or failed_read.count('return') != 1:
@@ -136,8 +168,15 @@ def main():
         enable = 'crate::dma::arm(function, &dma_policy::NVME).map_err(dma_refused)?;'
         disable = 'pci::disable_dma(function);'
         wait = 'found.disable_before_probe(limits)?;'
-        assert source.count(enable) == source.count(disable) == source.count(wait) == 1
+        _require((source.count(enable) == source.count(disable) == source.count(wait) == 1), ('scripts/check-nvme-probe-order.py: source.count(enable) == source.count(disable) == source.count(wait) == 1'))
         mutants = {
+            'interrupt admission omitted': source.replace('let interrupt_mask = polled_interrupts(function)?;', 'let interrupt_mask = NvmePolledMask::Intms;'),
+            'interrupt admission after memory decode': source.replace('let interrupt_mask = polled_interrupts(function)?;', '').replace('pci::enable_memory(function);', 'pci::enable_memory(function);\nlet interrupt_mask = polled_interrupts(function)?;'),
+            'INTMS in MSI-X mode': source.replace('if interrupt_mask == NvmePolledMask::Intms {', 'if true {'),
+            'masking policy bypassed': source.replace('caps.prepare_nvme_polled(&mut Config(function))', 'Ok(NvmePolledMask::Intms)'),
+            'mask adapter write omitted': source.replace('pci::write32(self.0, offset, value);', ''),
+            'mask adapter changes command register': source.replace('pci::write32(self.0, offset, value);', 'pci::write32(self.0, 4, value);'),
+            'capability discovery bypassed': source.replace('pci_interrupt::discover(&mut Config(function))', 'Ok(pci_interrupt::Capabilities::default())'),
             'original early DMA': source.replace(enable, '').replace(disable, enable+'\n'+disable),
             'omitted bus-master off': source.replace(disable, ''),
             'omitted disable wait': source.replace(wait, ''),

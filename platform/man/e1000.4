@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd October 13, 2026
+.Dd November 26, 2026
 .Dt E1000 4
 .Os ABSD
 .Sh NAME
@@ -32,8 +32,19 @@ Exactly one process holds the network card's handle: in the qualified
 boot, the SSH server.
 The TCP/IP stack runs inside that process (smoltcp): static IPv4 only,
 10.0.2.15/24 with gateway 10.0.2.2, answering ARP, ICMP echo, and TCP.
-There are no kernel sockets, no IPv6, UDP, DNS, or DHCP, and no outbound
-client on the system.
+There are no kernel sockets and no IPv6 or DHCP.
+The system opens no outbound connection of its own accord.
+UDP carries only a time query enabled in
+.Xr time.conf 5
+and the name lookups made for a command that holds an application network
+grant; outbound TCP is opened only for such a command, started with the
+net prefix of
+.Xr absd-sh 1 ,
+for example
+.Xr https-fetch 1 .
+Without
+.Pa /etc/net-access.conf
+every such request is refused.
 .Pp
 Everything the device writes is treated as untrusted.
 A received frame is delivered only if its descriptor is complete, holds the

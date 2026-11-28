@@ -39,6 +39,9 @@ impl<L: Link, F: FnMut(&str)> Link for Observed<L, F> {
     fn mac(&self) -> [u8; 6] {
         self.link.mac()
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        self.link.fill_entropy(bytes)
+    }
     fn send(&mut self, bytes: &[u8]) -> Result<(), i64> {
         let start = self.link.now_ms();
         let result = self.link.send(bytes);
@@ -199,6 +202,11 @@ mod tests {
                     rx_missed: 0,
                 })
             }
+        }
+        fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+            // PREDICTABLE: this host test link has no entropy source.
+            bytes.fill(0x5a);
+            Ok(())
         }
     }
     fn fixture(
@@ -379,6 +387,11 @@ mod tests {
             } else {
                 Ok(None)
             }
+        }
+        fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+            // PREDICTABLE: this host test link has no entropy source.
+            bytes.fill(0x5a);
+            Ok(())
         }
     }
     fn assert_actual_offer_outcome(mode: &'static str) {

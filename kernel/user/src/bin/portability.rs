@@ -3,7 +3,12 @@
 #![no_main]
 use absd_abi::syscall::*;
 use absd_user::*;
+#[used]
+#[unsafe(link_section = ".absd_init_profile")]
+static INIT_PROFILE: [u8; 25] = *b"ABSD_INIT_PORTABILITY_V1\0";
 absd_user::entry!(main);
+#[path = "shared/crash_sentinel.rs"]
+mod crash_sentinel;
 static READONLY: [u64; 5] = [0x1122334455667788; 5];
 fn identity(trace: &mut absd_user::semantic_trace::Trace, child: Child) {
     let info = info(Some(child)).unwrap();
@@ -158,7 +163,8 @@ fn main(start: Start) -> i32 {
     console
         .write_str("PORTABLE FP SIMD PREEMPTION OK\n")
         .unwrap();
-    let mut children = [None; 15];
+    // Pid 1 (this init) is the only live process record here; fill every other slot.
+    let mut children = [None; MAX_PROCESS_SLOTS - 1];
     for slot in &mut children {
         *slot = Some(spawn_with(program::HELLO_A, 0, 5).unwrap());
     }
@@ -258,9 +264,200 @@ fn main(start: Start) -> i32 {
         .write_str("PORTABLE MACHINE AUTHORITY REFUSAL OK\nPORTABLE SEMANTICS OK\n")
         .unwrap();
     absd_user::fault_qualification::run(console);
+    fault_pcs(console);
+    crash_records(console);
     trace.record("terminal", [0, getpid(), abi]);
     0
 }
+/// #231 `wait_outcome_pc` over the same fault corpus (roles 10..=17), judged
+/// without pinned addresses: a non-memory fault records the instruction as its
+/// address, so the PC equals it; an execute fault on a mapped page (role 12)
+/// faults at that page; a data fault's PC is the instruction, inside the
+/// image, not the data address; a clean exit carries no PC. Kept in this
+/// binary: init's sources (and its measured headroom) are unchanged.
+fn fault_pcs(console: Console) {
+    use absd_abi::layout::{USER_IMAGE_MAX, USER_IMAGE_MIN};
+    let base = resource_census().unwrap();
+    for role in 10..=17u64 {
+        let child = spawn_with(program::HELLO_A, 0, role).unwrap();
+        let mut record = [0u64; OUTCOME_PC_BYTES / 8];
+        let raw = unsafe {
+            syscall3(
+                SYS_WAIT_OUTCOME_PC,
+                child.raw(),
+                record.as_mut_ptr() as u64,
+                0,
+            )
+        };
+        assert!(raw > 0, "wait_outcome_pc role {role}: {raw}");
+        let (outcome, pc) = Outcome::from_pc_words(record).expect("canonical PC record");
+        match outcome {
+            Outcome::Faulted {
+                vector, address, ..
+            } => {
+                let memory = if cfg!(target_arch = "aarch64") {
+                    matches!(vector, 0x20 | 0x24)
+                } else {
+                    vector == VECTOR_PAGE_FAULT
+                };
+                if !memory || role == 12 {
+                    assert_eq!(pc, address, "PC is not the fault address, role {role}");
+                } else {
+                    assert_ne!(
+                        pc, address,
+                        "data fault PC is the data address, role {role}"
+                    );
+                    assert!(
+                        (USER_IMAGE_MIN..USER_IMAGE_MAX).contains(&pc),
+                        "data fault PC {pc:#x} outside the image, role {role}"
+                    );
+                }
+            }
+            _ => assert_eq!(pc, 0, "PC on a non-fault, role {role}"),
+        }
+        assert_eq!(resource_census().unwrap(), base);
+    }
+    // Both delivery paths, both calls, with guard words past each record:
+    // blocked (the wait is made at once, before the child runs) and
+    // immediate (the child is already terminal when the wait is made).
+    const GUARD: u64 = 0xa5a5_a5a5_a5a5_a5a5;
+    for immediate in [false, true] {
+        for (number, words) in [
+            (SYS_WAIT, OUTCOME_BYTES / 8),
+            (SYS_WAIT_OUTCOME_PC, OUTCOME_PC_BYTES / 8),
+        ] {
+            let child = spawn_with(program::HELLO_A, 0, 16).unwrap();
+            if immediate {
+                while info(Some(child)).unwrap().state != INFO_STATE_TERMINAL {
+                    yield_now();
+                }
+            }
+            let mut record = [GUARD; 6];
+            let raw = unsafe { syscall3(number, child.raw(), record.as_mut_ptr() as u64, 0) };
+            assert!(raw > 0, "wait {number:#x} immediate={immediate}: {raw}");
+            assert_eq!(record[0], OUTCOME_FAULTED);
+            assert!(
+                record[words..].iter().all(|&w| w == GUARD),
+                "wrote past {words} words"
+            );
+            if words == 5 {
+                assert!((USER_IMAGE_MIN..USER_IMAGE_MAX).contains(&record[4]));
+            }
+            assert_eq!(resource_census().unwrap(), base);
+        }
+    }
+    console.write_str("PORTABLE FAULT PC OK\n").unwrap();
+}
+
+/// #231 crash records: a child spawned with SPAWN_CRASH_RECORD that faults
+/// gives its original parent every general-purpose register, on both
+/// delivery paths; one spawned without it gives none, and shorter waits
+/// never receive more than their own record.
+fn crash_records(console: Console) {
+    const GUARD: u64 = 0xa5a5_a5a5_a5a5_a5a5;
+    const WORDS: usize = CRASH_RECORD_BYTES / 8;
+    let base = resource_census().unwrap();
+    assert_eq!(
+        unsafe { syscall3(SYS_SPAWN_CONSTRUCT, 0, 0, SPAWN_CRASH_RECORD_PROBE) },
+        SPAWN_CRASH_RECORD_V1
+    );
+    let wait_long = |child: Child, immediate: bool| {
+        if immediate {
+            while info(Some(child)).unwrap().state != INFO_STATE_TERMINAL {
+                yield_now();
+            }
+        }
+        let mut record = [GUARD; WORDS + 2];
+        let raw = unsafe {
+            syscall3(
+                SYS_WAIT_CRASH_RECORD,
+                child.raw(),
+                record.as_mut_ptr() as u64,
+                0,
+            )
+        };
+        assert!(raw > 0, "wait_crash_record immediate={immediate}: {raw}");
+        assert_eq!(record[WORDS..], [GUARD; 2], "crash record overran");
+        Outcome::from_crash_words(core::array::from_fn(|i| record[i]))
+            .expect("canonical crash record")
+    };
+    for &role in crash_sentinel::ROLES {
+        for immediate in [false, true] {
+            let child = spawn_with(program::HELLO_A | SPAWN_CRASH_RECORD, 0, role).unwrap();
+            let (outcome, pc, regs) = wait_long(child, immediate);
+            if let Err(why) = crash_sentinel::check(role, outcome, pc, &regs) {
+                panic!("crash record role {role} immediate={immediate}: {why}");
+            }
+        }
+        // Without the flag the same fault captures nothing.
+        let child = spawn_with(program::HELLO_A, 0, role).unwrap();
+        let (outcome, pc, regs) = wait_long(child, false);
+        assert!(matches!(outcome, Outcome::Faulted { .. }) && pc != 0);
+        assert!(
+            regs.is_none(),
+            "registers without SPAWN_CRASH_RECORD, role {role}"
+        );
+        // An opted-in child read by the PC wait gets exactly 40 bytes.
+        let child = spawn_with(program::HELLO_A | SPAWN_CRASH_RECORD, 0, role).unwrap();
+        let mut record = [GUARD; OUTCOME_PC_BYTES / 8 + 2];
+        let raw = unsafe {
+            syscall3(
+                SYS_WAIT_OUTCOME_PC,
+                child.raw(),
+                record.as_mut_ptr() as u64,
+                0,
+            )
+        };
+        assert!(raw > 0);
+        assert_eq!(record[OUTCOME_PC_BYTES / 8..], [GUARD; 2]);
+        assert_eq!(resource_census().unwrap(), base);
+    }
+    // An exit with the flag set carries no registers.
+    let child = spawn_with(program::HELLO_A | SPAWN_CRASH_RECORD, 0, 17).unwrap();
+    let (outcome, pc, regs) = wait_long(child, false);
+    assert_eq!((outcome, pc), (Outcome::Exited(0), 0));
+    assert!(regs.is_none());
+    // INHERIT: a launcher (role 24) spawns a faulting grandchild with
+    // SPAWN_CRASH_RECORD_INHERIT and exits 1 if it got registers, 0 if not.
+    // Only a launcher that itself has the flag passes capture on.
+    assert_eq!(
+        unsafe { syscall3(SYS_SPAWN_CONSTRUCT, 0, 0, SPAWN_CRASH_RECORD_INHERIT_PROBE) },
+        SPAWN_CRASH_RECORD_INHERIT_V1
+    );
+    for (flags, expected) in [(SPAWN_CRASH_RECORD, 1), (0, 0)] {
+        let launcher = spawn_with(program::HELLO_A | flags, 0, 24).unwrap();
+        assert_eq!(
+            wait(Some(launcher)).unwrap(),
+            Outcome::Exited(expected),
+            "inherited crash record, launcher flags {flags:#x}"
+        );
+    }
+    assert_eq!(
+        spawn_with(
+            program::HELLO_A | SPAWN_CRASH_RECORD | SPAWN_CRASH_RECORD_INHERIT,
+            0,
+            17
+        ),
+        Err(Error::Invalid)
+    );
+    assert_eq!(resource_census().unwrap(), base);
+    // Every other spawn call refuses the flag explicitly.
+    let copies: [SpawnHandleCopy; 0] = [];
+    assert_eq!(
+        unsafe {
+            syscall3(
+                SYS_SPAWN_MANY_COPY,
+                program::HELLO_A | SPAWN_CRASH_RECORD,
+                copies.as_ptr() as u64,
+                0,
+            )
+        },
+        ERROR_INVALID
+    );
+    assert_eq!(resource_census().unwrap(), base);
+    console.write_str("PORTABLE CRASH RECORD OK\n").unwrap();
+}
+
 fn worker(start: Start) -> i32 {
     if start.arg > 100 {
         assert_eq!(
@@ -272,7 +469,36 @@ fn worker(start: Start) -> i32 {
     if (10..=17).contains(&start.arg) {
         return absd_user::fault_qualification::worker(start.arg);
     }
+    if crash_sentinel::ROLES.contains(&start.arg) {
+        crash_sentinel::run(start.arg);
+    }
     match start.arg {
+        24 => {
+            let role = crash_sentinel::ROLES[0];
+            let child = match spawn_with(program::HELLO_A | SPAWN_CRASH_RECORD_INHERIT, 0, role) {
+                Ok(child) => child,
+                Err(_) => return 3,
+            };
+            let mut record = [0u64; CRASH_RECORD_BYTES / 8];
+            let raw = unsafe {
+                syscall3(
+                    SYS_WAIT_CRASH_RECORD,
+                    child.raw(),
+                    record.as_mut_ptr() as u64,
+                    0,
+                )
+            };
+            match Outcome::from_crash_words(record) {
+                Some((Outcome::Faulted { .. }, _, regs)) if raw > 0 => {
+                    if regs.is_none() {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                _ => 2,
+            }
+        }
         2 => {
             let cell = Cell::from_raw(start.handle);
             for _ in 0..100 {

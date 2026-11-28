@@ -1,0 +1,6 @@
+status 0
+--- stdout
+removing pt-del.c
+--- stderr
+--- files
+removed pt-del.c

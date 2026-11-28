@@ -65,6 +65,9 @@ impl Link for Mock {
             None => Ok(None),
         }
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 struct Rx(Vec<u8>);
 impl smoltcp::phy::RxToken for Rx {

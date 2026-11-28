@@ -107,6 +107,10 @@ pub fn send(length: u64, copy: impl FnOnce(&mut [u8]) -> bool) -> Result<(), Sen
         Ok(())
     }
 }
+/// The scheduler-pass receive; this backend has nothing to throttle.
+pub fn poll_frame(copy: impl FnOnce(&[u8]) -> bool) -> Result<Option<usize>, ReceiveError> {
+    take_frame(copy)
+}
 pub fn take_frame(copy: impl FnOnce(&[u8]) -> bool) -> Result<Option<usize>, ReceiveError> {
     unsafe {
         if !present() {

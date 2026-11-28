@@ -53,6 +53,18 @@ production += '\n' + '\n'.join(item(init, 'fn ' + name + '(') for name in
                                ('external_line', 'external_chunk', 'external_split_notice', 'external_worker_chunk', 'external_worker_startup', 'external_output_end'))
 production += '\n' + init[init.index('static mut FSD_LOG_READERS:'):init.index('fn finish_fsd_logs(')]
 production += '\n' + item(init, 'fn finish_fsd_logs(')
+# Execute the unchanged terminal error arm from main. Only the served-mode
+# observation is substituted; recovery branches stay present but are not entered.
+main_source = item(init, 'fn main(')
+assert main_source.count('        Err(step) => {') == 1
+failure_arm = item(main_source, '        Err(step) => {')
+production += "\nmod program { pub use absd_abi::program::{served_failure_route, ServedFailureRoute}; }\n"
+production += "static mut SERVED_REQUEST: Option<u64> = None; static mut SERVED_END_DECIDED: bool = true;\n"
+production += "fn served() -> bool { false }\n"
+production += "fn recover_served(_:Console,_:&str) -> i32 { panic!(\"unexpected served recovery\") }\n"
+production += "fn end_served(_:Console,_:u64,_:u64,_:bool) { panic!(\"unexpected served end\") }\n"
+production += "fn actual_terminal_init_failure(console:Console, step:&str) -> i32 " + failure_arm[failure_arm.index('{'):] + "\n"
+
 prefix = (ROOT / 'scripts/fixtures/local-console-startup.rs').read_text().split('fn main() {', 1)[0]
 fixture = prefix.replace('@ROOT@', str(ROOT)).replace('@PRODUCTION@', production)
 fixture += (ROOT / 'scripts/fixtures/worker-console-lines.rs').read_text()
@@ -66,7 +78,7 @@ subprocess.run(['rustc', '--edition=2024', str(out / 'fixture.rs'), '--extern',
                 'absd_abi=' + str(out / 'libabsd_abi.rlib'), '-o', str(out / 'fixture')], check=True)
 results = []
 try:
-    for mode in ['observed', 'concurrent', 'binary', 'long', 'cap-newline', 'tail', 'abort', 'write-failure', 'read-error', 'partial-write', 'offset-overflow', 'pre-prompt', 'fsd-interleaved', 'fsd-boundary', 'fsd-eof', 'fsd-error', 'fsd-close', 'maintenance-boundary', 'maintenance-poisoned']:
+    for mode in ['observed', 'concurrent', 'binary', 'long', 'cap-newline', 'tail', 'abort', 'write-failure', 'read-error', 'partial-write', 'offset-overflow', 'pre-prompt', 'fsd-interleaved', 'fsd-boundary', 'fsd-eof', 'fsd-error', 'fsd-close', 'maintenance-boundary', 'maintenance-poisoned', 'init-failure-boundary', 'init-failure-poisoned']:
         work = out / mode
         work.mkdir()
         # Public fixture data: same 96-byte scheduling shape as baseline03.
@@ -76,7 +88,7 @@ try:
         subprocess.run([str(out / 'fixture'), mode, str(work)], check=True)
         serial = (work / 'serial.log').read_bytes()
         run = subprocess.run(['python3', str(ROOT / 'scripts/check-external-output.py'), '--print', str(work / 'serial.log')], capture_output=True)
-        complete = mode not in ['abort', 'write-failure', 'partial-write', 'offset-overflow', 'pre-prompt', 'maintenance-poisoned']
+        complete = mode not in ['abort', 'write-failure', 'partial-write', 'offset-overflow', 'pre-prompt', 'maintenance-poisoned', 'init-failure-boundary', 'init-failure-poisoned']
         if complete:
             assert run.returncode == 0, run.stderr
             decoded = run.stdout

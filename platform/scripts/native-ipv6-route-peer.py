@@ -1,5 +1,20 @@
 #!/usr/bin/env python3
 """Bounded Linux AF_INET6 DNS application; the Linux kernel performs routing/ND."""
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-ipv6-route-peer: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 import hashlib
 import json
@@ -9,8 +24,6 @@ import signal
 import time
 import types
 
-if not __debug__ or os.environ.get("PYTHONOPTIMIZE"):
-    raise SystemExit("optimized Python refused")
 SOURCE = Path(__file__).with_name("native-ipv6-peer.py")
 SOURCE_HASH = "c72d3146d9eb26850208ce5cd85744209ee41af140fa878b523da73b4d90da37"
 
@@ -20,10 +33,10 @@ def main():
     parser.add_argument("work", type=Path)
     parser.add_argument("--timeout", type=int, required=True)
     args = parser.parse_args()
-    assert 1 <= args.timeout <= 180 and args.work.is_dir()
+    _oracle_require((1 <= args.timeout <= 180 and args.work.is_dir()))
     with SOURCE.open("rb") as stream:
         data = stream.read((1 << 20) + 1)
-    assert len(data) <= 1 << 20 and hashlib.sha256(data).hexdigest() == SOURCE_HASH
+    _oracle_require((len(data) <= 1 << 20 and hashlib.sha256(data).hexdigest() == SOURCE_HASH))
     codec = types.ModuleType("route_linux_dns")
     codec.__file__ = str(SOURCE)
     exec(compile(data, str(SOURCE), "exec"), codec.__dict__)

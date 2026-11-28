@@ -4,6 +4,8 @@
 Like test_prompt_mode_ack, this compiles production source with the real wire
 decoder. Transport, child status and copy-round results are injected; this is
 not a scheduler, kernel-pipe, filesystem-durability or guest timing proof.
+The actual Pipeline is explicitly constructed without foreground endpoints;
+these cases retain the pre-existing cadence and cancellation contracts.
 """
 from pathlib import Path
 import re
@@ -13,14 +15,41 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 source = (ROOT / "src/sh_host.rs").read_text()
 control = source[source.index("struct Control {"):source.index("impl Drop for Control {")]
-supervision = source[source.index("fn exit_of("):source.index("impl Host for Absd {")]
+def braced(text, start):
+    end = text.index("{", start) + 1
+    depth = 1
+    while depth:
+        depth += (text[end] == "{") - (text[end] == "}")
+        end += 1
+    return end
+# Keep the legacy cadence and authpath capture helper. Strict cleanup has its
+# own actual-helper/runtime custody fixture and must never run through this shim.
+supervision = (source[source.index("fn exit_of("):source.index("fn strict_end_children(")]
+               + source[source.index("fn capture_child("):source.index("fn native_observation(")]
+               + source[source.index("fn supervise("):braced(source, source.index("fn supervise("))])
+shell_source = (ROOT / "sh/src/lib.rs").read_text()
+exit_start = shell_source.index("#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub enum Exit {")
+exit_enum = shell_source[exit_start:braced(shell_source, exit_start)]
+fault_source = (ROOT / "sh/src/fault.rs").read_text()
+fault_start = fault_source.index("#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub struct Fault {")
+fault_struct = fault_source[fault_start:braced(fault_source, fault_start)]
+foreground = (ROOT / "src/sh_foreground.rs").read_text().replace(
+    "use std::collections::VecDeque;", "use crate::absd_runtime;\nuse std::collections::VecDeque;", 1)
 constants = "\n".join(re.findall(r"^const [A-Z_]+: [^\n]+", source, re.M))
 harness = r'''
+extern crate alloc;
 use std::io;
+mod observation { pub fn read_with_handle(_:u64,_:u64)->Result<[u8;256],i64>{Err(-1001)} }
+fn strict_end_children(_: &mut [Option<Child>], _: &mut [Ran], _: &mut Option<()>, _: bool, _: &mut Option<Vec<absd_runtime::authority_trace::Capture>>) -> bool {
+    false
+}
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::sync::Mutex;
 #[path="CONTROL_PATH"] mod control;
+#[path="KEY_WIRE_PATH"] mod key_wire;
+#[path="KEYBOARD_PATH"] mod sh_keyboard;
+mod sh_foreground { FOREGROUND_SOURCE }
 use control::{Decoder, Frame};
 CONSTANTS
 #[derive(Default)]
@@ -42,6 +71,11 @@ fn reset() {
     STATE.clear_poison();
 }
 mod absd_runtime {
+    pub fn close(_:u64)->Result<(),i64> {panic!("this cadence fixture has no foreground endpoints")}
+    pub fn standard_stream_handles()->(u64,u64) {panic!("this cadence fixture never acquires keys")}
+    pub mod foreground {
+        pub fn give_next_child()->Result<(u64,u64),i64> {panic!("this cadence fixture never arms an endpoint")}
+    }
     pub fn ticks()->u64 { super::STATE.lock().unwrap().round as u64 }
     pub fn write_within(_:u64,b:&[u8],_:u64)->Result<usize,i64>{Ok(b.len())}
     pub fn read_within(_:u64,out:&mut[u8],ticks:u64)->Result<usize,i64> {
@@ -52,6 +86,7 @@ mod absd_runtime {
         if n>0 {out[..n].copy_from_slice(&s.input[..n]);s.input.drain(..n);return Ok(n)}
         if s.closed_at>0 && round>=s.closed_at {Ok(0)} else {Err(-110)}
     }
+    pub mod authority_trace {@AUTHORITY_BODY@}
     pub mod fsd {
         pub fn pipe_info(_:u64)->Result<[u64;4],i64> {
             let mut s=super::super::STATE.lock().unwrap();s.infos+=1;
@@ -66,7 +101,22 @@ mod absd_runtime {
     }
 }
 CONTROL_SOURCE
-#[derive(Debug,PartialEq)] enum Exit {Code(i32),Other,Interrupted}
+EXIT_ENUM
+FAULT_STRUCT
+// std::os::absd::process::ExitStatusExt on this Linux host: none of these
+// children faults (their statuses carry codes), so fault() is None; the
+// Exit::Fault mapping itself is covered by the sh host tests (#231).
+struct AbsdStdFault {vector:u64,detail:Option<(u64,u64)>}
+impl AbsdStdFault {
+    fn vector(&self)->u64 {self.vector}
+    fn address(&self)->Option<u64> {self.detail.map(|(a,_)|a)}
+    fn error_code(&self)->Option<u64> {self.detail.map(|(_,e)|e)}
+    fn pc(&self)->Option<u64> {None}
+}
+trait AbsdExitStatusExt {fn fault(&self)->Option<AbsdStdFault>;}
+impl AbsdExitStatusExt for ExitStatus {
+    fn fault(&self)->Option<AbsdStdFault> {assert!(self.code().is_some(),"a fixture child ended without a code");None}
+}
 struct Ran {exit:io::Result<Exit>,redirect:Option<io::Error>}
 struct Child;
 impl Child {
@@ -78,6 +128,7 @@ impl Child {
     }
     fn kill(&mut self)->io::Result<()> {STATE.lock().unwrap().kills+=1;Ok(())}
     fn wait(&mut self)->io::Result<ExitStatus> {STATE.lock().unwrap().reaps+=1;Ok(ExitStatus::from_raw(0))}
+    fn id(&self)->u32 {1}
 }
 struct Feed;
 struct Drain {stage:usize}
@@ -100,11 +151,19 @@ fn copy_round(feeds:&mut Vec<Feed>,drains:&mut Vec<Drain>,_:&mut[Ran],_:u64)->bo
 }
 fn copy_all(_:Vec<Feed>,_:Vec<Drain>,_:&mut[Ran]) {panic!("unexpected unmanaged path")}
 SUPERVISION_SOURCE
-fn channel()->Control {Control {events:1,requests:2,decoder:Decoder::new(control::EVENTS),prompt_cancelled:false}}
+fn channel()->Control {Control::new((1,2))}
+fn without_endpoints<'a>(n:usize,leases:&'a mut sh_keyboard::Counter,requests:&'a mut sh_keyboard::Counter)->sh_foreground::Pipeline<'a> {
+    sh_foreground::Pipeline::new((0..n).map(|_|None).collect(),
+        vec![sh_keyboard::Route{terminal_input:false,terminal_output:false};n],
+        vec![key_wire::Provenance{stdin:key_wire::InputKind::Stream,stdout_terminal:false,stderr_terminal:false};n],
+        leases,requests)
+}
 fn run_with(c:Control,n:usize)->(bool,Vec<Ran>,Control) {
     let mut c=Some(c);let mut children=(0..n).map(|_|Some(Child)).collect::<Vec<_>>();
     let mut results=(0..n).map(|_|Ran{exit:Ok(Exit::Other),redirect:None}).collect::<Vec<_>>();
-    let ended=supervise(&mut c,&mut children,vec![],vec![Drain{stage:0}],&mut results);
+    let mut leases=sh_keyboard::Counter::new();let mut requests=sh_keyboard::Counter::new();
+    let mut foreground=without_endpoints(n,&mut leases,&mut requests);
+    let ended=supervise(&mut c,&mut children,vec![],vec![Drain{stage:0}],&mut results,&mut foreground,&mut None);
     assert!(children.iter().all(Option::is_none),"child was not reaped");
     (ended,results,c.unwrap())
 }
@@ -123,7 +182,9 @@ fn run_with(c:Control,n:usize)->(bool,Vec<Ran>,Control) {
     reset();{let mut s=STATE.lock().unwrap();s.child_end=usize::MAX;s.child_polls_end=3;}
     let mut c=Some(channel());let mut children=vec![Some(Child)];
     let mut results=vec![Ran{exit:Ok(Exit::Other),redirect:None}];
-    assert!(!supervise(&mut c,&mut children,vec![],vec![],&mut results));
+    let mut leases=sh_keyboard::Counter::new();let mut requests=sh_keyboard::Counter::new();
+    let mut foreground=without_endpoints(1,&mut leases,&mut requests);
+    assert!(!supervise(&mut c,&mut children,vec![],vec![],&mut results,&mut foreground,&mut None));
     assert!(children[0].is_none());assert!(matches!(results[0].exit,Ok(Exit::Code(7))));
     let s=STATE.lock().unwrap();assert_eq!(s.reads,vec![(0,CONTROL_TICKS),(0,CONTROL_TICKS)]);
     assert_eq!(s.infos,0);assert_eq!(s.reaps,1);
@@ -169,7 +230,7 @@ fn run_with(c:Control,n:usize)->(bool,Vec<Ran>,Control) {
     assert_eq!(STATE.lock().unwrap().finishes,vec![false]);
 }
 #[test] fn malformed_event_preserves_fail_closed_behavior() {
-    reset();STATE.lock().unwrap().input=control::encode(control::MACHINE,b"shutdown");
+    reset();STATE.lock().unwrap().input=control::encode(control::MACHINE,b"shutdown").unwrap();
     assert!(run_with(channel(),1).0);assert_eq!(STATE.lock().unwrap().kills,1);
 }
 #[test] fn child_exit_does_not_abandon_buffered_payload() {
@@ -186,12 +247,31 @@ fn run_with(c:Control,n:usize)->(bool,Vec<Ran>,Control) {
     reset();{let mut s=STATE.lock().unwrap();s.input=control::interrupt();s.finish_error=true;}
     let (ended,r,_)=run_with(channel(),1);assert!(!ended);assert!(r[0].redirect.is_some());
 }
+#[test] fn supervised_cleanup_failure_marks_history_incomplete() {
+    reset();STATE.lock().unwrap().input=control::interrupt();
+    let mut c=Some(channel());let mut children=vec![Some(Child)];
+    let mut results=vec![Ran{exit:Ok(Exit::Other),redirect:None}];
+    let mut leases=sh_keyboard::Counter::new();let mut requests=sh_keyboard::Counter::new();
+    let mut foreground=without_endpoints(1,&mut leases,&mut requests);foreground.use_strict_cleanup();
+    let mut captures=Some(vec![absd_runtime::authority_trace::Capture::new(1)]);
+    assert!(supervise(&mut c,&mut children,vec![],vec![],&mut results,&mut foreground,&mut captures));
+    let observation=captures.unwrap().remove(0).finish();
+    assert!(!observation.complete,"supervised cleanup refusal returned complete-empty history");
+}
 '''.replace("CONTROL_PATH", str(ROOT / "ssh/src/control.rs")).replace(
-    "CONSTANTS", constants).replace("CONTROL_SOURCE", control).replace("SUPERVISION_SOURCE", supervision)
-with tempfile.TemporaryDirectory(prefix="absd-control-poll-") as temp:
-    src = Path(temp) / "test.rs"
-    binary = Path(temp) / "test"
-    src.write_text(harness)
-    subprocess.run(["rustc", "--edition=2024", "--test", "-Adead_code", str(src), "-o", str(binary)], check=True)
-    subprocess.run([str(binary), "--test-threads=1"], check=True)
-print("SHELL CONTROL POLL: actual control/decoder/supervision regression checks passed")
+    "KEY_WIRE_PATH", str(ROOT / "runtime/src/keyboard_wire.rs")).replace(
+    "KEYBOARD_PATH", str(ROOT / "src/sh_keyboard.rs")).replace(
+    "FOREGROUND_SOURCE", foreground).replace("CONSTANTS", constants).replace("CONTROL_SOURCE", control).replace("SUPERVISION_SOURCE", supervision).replace("EXIT_ENUM", exit_enum).replace("FAULT_STRUCT", fault_struct).replace("@AUTHORITY_BODY@", (ROOT / "runtime/src/authority_trace.rs").read_text().replace("../../target/absd-utils-source/src/authpath.rs", str(ROOT / "target/absd-utils-source/src/authpath.rs")))
+for name, content, expected in [("production", harness, 0), ("default-complete", harness.replace("self.observation.complete = self.settled && self.observed_complete;", "self.observation.complete = true;", 1), 101)]:
+    with tempfile.TemporaryDirectory(prefix="absd-control-poll-") as temp:
+        src = Path(temp) / "test.rs"
+        binary = Path(temp) / "test"
+        src.write_text(content)
+        subprocess.run(["rustc", "--edition=2024", "--test", "-Adead_code", str(src), "-o", str(binary)], check=True)
+        result = subprocess.run([str(binary), "--test-threads=1"], capture_output=True, text=True)
+        if result.returncode != expected:
+            raise RuntimeError(f"{name}: unexpected exit {result.returncode}\n{result.stdout}{result.stderr}")
+        if expected and "supervised_cleanup_failure_marks_history_incomplete" not in result.stdout + result.stderr:
+            raise RuntimeError(f"{name}: production Capture control was not exercised")
+        print(("RED " if expected else "GREEN ") + name)
+print("SHELL CONTROL POLL: actual control/decoder/supervision and production Capture regression checks passed")

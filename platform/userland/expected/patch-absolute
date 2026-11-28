@@ -1,0 +1,4 @@
+status 2
+--- stdout
+--- stderr
+/bin/patch: refusing absolute target "/tmp/absd-patch-evil.c"

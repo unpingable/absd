@@ -1,0 +1,34 @@
+status 1
+--- stdout
+--- stderr
+/bin/split: too many output files for a 1-letter suffix
+--- files
+file xa 1
+lfile xb 1
+ifile xc 1
+nfile xd 1
+efile xe 1
+ file xf 1
+1file xg 1
+.file xh 1
+1file xi 1
+
+file xj 1
+lfile xk 1
+ifile xl 1
+nfile xm 1
+efile xn 1
+ file xo 1
+2file xp 1
+.file xq 1
+2file xr 1
+
+file xs 1
+lfile xt 1
+ifile xu 1
+nfile xv 1
+efile xw 1
+ file xx 1
+3file xy 1
+.file xz 1
+3

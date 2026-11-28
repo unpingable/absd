@@ -1160,7 +1160,7 @@ struct CensusRow {
     sibling: Option<SiblingFacts>,
 }
 
-/// hardware_fixture has no UART, so a photograph of the screen is the record. The console
+/// Igner has no UART, so a photograph of the screen is the record. The console
 /// wraps, which leaves older lines below the newest: this starts the summary
 /// on a clean screen. Serial and the digest are unaffected.
 fn clean_screen() {

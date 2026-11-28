@@ -1,0 +1,9 @@
+# NOTICE text<TAB>the console line the file server prints for it (fsd/src/console_text.rs notice_line).
+# Read by fsd host tests and by scripts/tests/test_ssh_entropy_oracle.py.
+sshd: entropy: unsupported; sshd is not running	sshd: entropy: unsupported; sshd is not running
+sshd: host key ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOv4Zxj0R5nQ8pW7Ykq1Xc2Fh3Tg6Ju9Lm0Nb5Vd1Qs=	sshd: host key ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOv4Zxj0R5nQ8pW7Ykq1Xc2Fh3Tg6Ju9Lm0Nb5Vd1Qs=
+USER EXIT pid=3 status=1	sshd: USER EXIT pid\x3d3 status\x3d1
+DURABLE status=99 frames=0 processes=0	sshd: DURABLE status\x3d99 frames\x3d0 processes\x3d0
+SPAWN OK pid=3 parent=1 program=external-workload	sshd: SPAWN OK pid\x3d3 parent\x3d1 program\x3dexternal-workload
+EXTERNAL OUTPUT CHUNK offset=0000000000000000 data=7373	sshd: EXTERNAL OUTPUT CHUNK offset\x3d0000000000000000 data\x3d7373
+FSD FAILED boot identity: -38	sshd: FSD FAILED boot identity: -38

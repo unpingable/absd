@@ -20,7 +20,10 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASE = "0414342f"
-GUEST_BLOB = "c5b0621d9a7ae82bd8f41411eff429a194348121"
+# Re-pin 2026-11-13 (merge54 survival-diag): sshd's no_server refusal accepts status -5 or -32,
+# the two outcomes of its VERSION write racing the refused file server's exit; every other
+# check unchanged. Review: archived-runs/merge54-20261112/survival-diag/RESULT.md
+GUEST_BLOB = "b6d35076d0b60ceae0e11264d1ed0b95ae487921"
 # Current reviewed sources: whole-file identity preserves required lines,
 # occurrence counts, order and context. Base versions lack required controls.
 # Steward Claude git-0a, 2026-11-05 21:58Z: accepted logging build arguments
@@ -44,8 +47,28 @@ GUEST_BLOB = "c5b0621d9a7ae82bd8f41411eff429a194348121"
 # journal-oracle01/INDEPENDENT-REVIEW-claude-git0a.md SHA256
 # 7ee5ba1f3bfa6f41e28e2465e9a6f250c68973125a9fd393c663f93c9eadaa66.
 # Exact ssh_absd live blob only; historical fixtures remain unchanged.
+# Final capture apparatus live pins, steward 2026-11-14 13:30 disposition.
+# Source reviews: capture-race-apparatus-review-20261114 r2/r3/witness,
+# projection-helper-review-20261114 r2 (cf69134b + 931a9bd8).
+# Native recovery01 terminated before this update; all original cases passed.
+# Only current live blobs advance; historical fixture identities stay unchanged.
 REVIEWED_BLOBS = {
-    "scripts/run-storage-fence-matrix.sh": "c99193d372c8206cafc8661bd87db685e05bf73d",
+    # Oracle-classes isolated-interpreter successors (61dccd2e): independent
+    # Claude Opus review ACCEPT, steward Claude git-0a, 2026-11-10.
+    # merge34-206/frozen-review/VERDICT.md SHA256 7b73f30adcb08b15941f3f6a2187c1d6126193c135af8186cae52cac43999f43.
+    # Mechanical only: python3 -I; own-directory sys.path for -I; one assert
+    # converted to _oracle_require with an AST-identical condition.
+    "scripts/run-storage-fence-matrix.sh": "7fbe9b8a9658435fb09a5b22c3a51cdad1a55c3c",
+    "scripts/storage-fence-matrix.py": "2887ea421e70d8322818de8bfa6eb0d121be6191",
+    "scripts/storage-fence-updates.py": "3718ef610d5158701d9d724cf9cc44100a348fd8",
+    # Re-pin 2026-11-12 (instrument-repair): boot_parts reads each boot's serial through
+    # console_join.rejoin, so FSD records split by init's console arbiter (K e8adedc) are read
+    # whole; no fault plan, oracle or check changes. Review: archived-runs/instrument-repair-20261112/RESULT.md
+    # Steward1205-authorized shared CAPACITY reader successor; newest sample
+    # refusal is fail-closed. docs/STORAGE-FENCE-FROZEN-CAPACITY-READER.md.
+    # Live-observer PID binding successor; historical fixtures unchanged.
+    # See docs/STORAGE-FENCE-FROZEN-ACTIVE-SESSION.md.
+    "scripts/survival-recovery.py": "fdf8064b9ba69a1b9805985d5eda7fdcfe285f35",
     "scripts/storage-fence-ghost.py": "068e9d3e34a6bcb252c4f741596ce8ecdf1b9575",
     # Served-only prompt-context repair: steward Claude git-0a, 2026-11-06 01:53Z.
     # outbox/20261106T0153Z-steward-oracle02-accept-01a1aa59.md
@@ -53,22 +76,77 @@ REVIEWED_BLOBS = {
     # Combined LOGD + oracle02 blob accepted by steward git-0a, 2026-11-06 01:57Z.
     # outbox/20261106T0157Z-steward-combined-blob02-accept-01a1aa64.md
     # Combined patch SHA256 a13acea45de63e8a1b2d682ec9e22e8f57ba9ea9ceb0ae4152d20c46fe99c90c.
-    "scripts/served-matrix.py": "103107ec8f9ad713803c0dd1795a831fa3ba19e8",
+    # Re-pin 2026-11-12 (served-ram-probe): the 128M ram_below_minimum probe image uses the
+    # release feature set (sshd_iso(release=True)); 128M, marker and checks unchanged.
+    # Independent review: archived-runs/served-ram-probe-20261112/REPIN-REVIEW.md
+    "scripts/served-matrix.py": "0f040f36e4bb306a1ae47e71336a491cfa4e6a4f",
     # Same PTY oracle review; the earlier SFTP disposition stays historical.
     # Exact eight-mount oracle accepted by steward Claude git-0a, 2026-11-06 03:06Z.
     # outbox/20261106T0306Z-steward-mount-oracle-accept-01a1aa64.md
     # Acceptance record SHA256 eb847dee6010c10f19c874753ee701e5d7a2877ebe87150c860107478d5497ba.
-    "scripts/ssh_absd.py": "56bf45d31994c8836326eac28f04e8fc6a1b3e49",
+    # #176 TMPDIR matrix successor: steward Claude git-0a, 2026-11-07 10:05Z.
+    # Exact five-line addition; no frozen fixture or storage oracle changes.
+    # Content SHA256 8edc09925cad6a7f2c735fb287cb93e5929ebd3b4d47278f415cf062c46b7d1e.
+    # Scope and disposition: docs/STORAGE-FENCE-FROZEN-TMPDIR.md.
+    # #197 optional cc manual selection: steward-requested exact successor,
+    # 2026-11-08 03:53Z; no session/storage oracle or frozen fixture changes.
+    # Content SHA256 723ab36bb6ed59d7a486c4004c82f8073b8bc1398e04abe132e2525b3d81a964.
+    # Scope and disposition: docs/STORAGE-FENCE-FROZEN-NATIVE-C-MANUAL.md.
+    # Re-pin 2026-11-10 (smoke-logs): EXTRA_COMMANDS gains "logs" so the served image installs /bin/logs.
+    # Independent review: archived-runs/smoke-logs-20261110/REPIN-REVIEW.md
+    # Re-pin 2026-11-12 (instrument-repair): the live PTY oracle lists the four /etc entries of
+    # managed configuration (69addb46) and checks the login banner (e431270b) exactly; no
+    # storage oracle or frozen fixture changes. Review: archived-runs/instrument-repair-20261112/RESULT.md
+    # Then sftp coverage: the SSH matrix alone sets AbsdTarget.sftp, which installs fff019a1's
+    # /bin/absd-sftp (dropped by merge 422a9100); other targets' images are unchanged.
+    # Then the ^C step: the mode-0 pause after cancellation (5a2794a7) shows ESC[?2004l first.
+    # Exact sleeping-command handshake successor, Astra ACCEPT 2026-11-15.
+    # merge60-platform-apparatus-20261115/review-r1/VERDICT.md SHA256
+    # c8f8ce9e80f45beb75e5188dd5030b3825109fab5a32152c663ef7915453f786.
+    # Candidate common controlled-foreground contract, steward0240 admission.
+    # Exact source and both pins submitted together for independent freeze review:
+    # archived-runs/ssh-observer-contract-20261115 (acceptance pending).
+    # Steward1500 entropy-record reconstruction successor; candidate review.
+    # docs/STORAGE-FENCE-FROZEN-ENTROPY-JOIN.md.
+    # #231 diag-231-20261116: AbsdTarget.fault_report only (sshd reports a session
+    # child's fault, exit-status 128). Oracle change; independent review pending.
+    # rdrand-oracle-20261119: no-RDRAND control judged by kernel-attributed
+    # records (docs/STORAGE-FENCE-FROZEN-ENTROPY-ORACLE.md). Independent review pending.
+    # guest-wait-lines-20261121 (diag-231): AbsdTarget.live_images reads only complete serial lines; a
+    # half-written "USER EXIT pid=12" read as pid=1 ended a live pid 1 and could satisfy an all_images() wait
+    # early. Re-pin approved by the steward (outbox 20261121T0450-diag-231-guest-wait-decisions.md); oracle
+    # change, independent review pending. Regression: scripts/test-guest-wait-lines.py.
+    # 2026-11-20: profile session slot count for accounted userland storage;
+    # legacy default remains FILE_SERVER_SLOTS. Native r2 transcript control.
+    # merge74 composition: both changes above compose into blob 3b865656.
+    # 2026-11-25 #263 merge75 composition: add only private_https_fetch manual
+    # filtering to that exact base; exclude 61ec4b89's later shell-history
+    # fixtures. Source delta and both pins submitted for independent r3 review.
+    # merge76 composition: #263 blob 7bd572b7 plus the #262 shell changes.
+    # merge76 review fix: the ambiguous-Tab step uses printenv and pwd, and
+    # EXTRA_COMMANDS drops diff and dirname, which commands/ never holds.
+    # Only pty_shell_steps and that list change. Independent review pending.
+    # final-defects-20261127: the Ctrl-U step after mid-line completion expects
+    # the suffix redrawn before the erases, as tty.rs has moved the cursor since
+    # 63e88118. Only that pty_shell_steps entry changes. Independent review pending.
+    # The unquoted-Tab echo step expects an empty line: Tab only separates words.
+    # The continuation prompt step expects sshd's paste-on sequence before "> ".
+    # The ^C step under cat expects the foreground-cancel handshake of interrupt().
+    "scripts/ssh_absd.py": "bf13386a8b037e196117ab9529c5103bef21103c",
 }
 UNSUPPORTED = 'AUTOMATIC WRITABLE RECOVERY UNSUPPORTED (owner 2026-10-19; #63: operator act only)'
 
 # File -> list of regexes; every added or removed line of its diff must
 # match one of them (an empty list: no change at all).
 FROZEN = {
-    "scripts/storage_fence_guest.py": [],
-    "scripts/storage-fence-matrix.py": [],
+    "scripts/storage_fence_guest.py": [
+        # The merge54 no_server re-pin (GUEST_BLOB): exactly these lines.
+        r"^\+# sshd's VERSION write races the refused server's exit: -5 \(end of file after the write\) or -32 \(no reader\)\.$",
+        r"^\+NO_SERVER_LINE = re\.compile\(r\"\(\?m\)\^FSD PROTOCOL REFUSED reason=no_server status=\(-5\|-32\)\$\"\)$",
+        r"^-    if not re\.search\(rf\"\(\?m\)\^\{re\.escape\(NO_SERVER\)\}\$\", worker\):$",
+        r"^\+    if not NO_SERVER_LINE\.search\(worker\):$",
+    ],
     "scripts/core-fsd-recovery.py": [],
-    "scripts/storage-fence-updates.py": [],
     "scripts/served_ram.py": [],
     "scripts/absd_fs.py": [],
     "scripts/storage_fence_host.py": [],
@@ -88,14 +166,21 @@ FROZEN = {
         r"^[-+]\s+or any\(p == '/var/state\.new' or p\.startswith\('/var/state\.new/'\) for p in old_namespace\)\):$",
         r"^[-+]\s+raise ValueError\('clean evidence: existing guard(, resume slot)? or incomplete recovery staging'\)$",
     ],
-    "scripts/survival-recovery.py": [
-        r"^\+# .*$",  # the comment above the local constant
-        r"^\+UNSUPPORTED = \"" + re.escape(UNSUPPORTED) + r"\"$",
-        r"^[-+]\s+line = f\"\{(fence_guest\.)?UNSUPPORTED\} case=\{case\} \{detail\}\"$",
-    ],
     "scripts/link-matrix.py": [
         r"^-UNSUPPORTED = fence_guest\.UNSUPPORTED$",
         r"^\+UNSUPPORTED = \"" + re.escape(UNSUPPORTED) + r"\"$",
+        # guest-wait-lines-20261121 (diag-231): the SSH NET / TX polls read only complete worker lines
+        # (link_errors=/no_carrier= read early from a half-written line). Steward-approved re-pin, outbox
+        # 20261121T0450-diag-231-guest-wait-decisions.md; oracle change, independent review pending.
+        r"^\+" + re.escape('    @staticmethod') + r"$",
+        r"^\+" + re.escape('    def complete(text):') + r"$",
+        r"^\+" + re.escape('        """Only complete lines: `$` under (?m) also matches at the end of a half-written line."""') + r"$",
+        r"^\+" + re.escape('        return text[:text.rfind("\\n") + 1]') + r"$",
+        r"^\+" + re.escape('') + r"$",
+        r"^\+" + re.escape('        lines = self.until(f"SSH NET line {count}", lambda: (l := NET.findall(self.complete(self.part()[1])))[count - 1:] and l)') + r"$",
+        r"^\+" + re.escape('        lines = self.until(f"SSH NET TX line {count}", lambda: (l := TX.findall(self.complete(self.part()[1])))[count - 1:] and l,') + r"$",
+        r"^-" + re.escape('        lines = self.until(f"SSH NET line {count}", lambda: (l := NET.findall(self.part()[1]))[count - 1:] and l)') + r"$",
+        r"^-" + re.escape('        lines = self.until(f"SSH NET TX line {count}", lambda: (l := TX.findall(self.part()[1]))[count - 1:] and l,') + r"$",
     ],
     "scripts/health-json-native.py": [
         r"^-follow-on cases\) are observed; WRITABLE RECOVERY UNSUPPORTED is inherited\.$",

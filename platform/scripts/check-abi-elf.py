@@ -11,12 +11,12 @@ __bothinit_array_*) belong to check-c-elf.py and are NOT applied here.
 Rules, in the order the kernel applies them (every parser rule, for every
 program header, precedes every loader rule):
 
-  syscalls.rs:395-396  image length 1..=MAX_SPAWN_IMAGE_BYTES (32 MiB,
-                       abi/src/syscall.rs:57); spawn_image path only. On
-                       the file path (the shell spawning a file) the
-                       runtime refuses a file over 32 MiB first (c-kit
-                       runtime/src/process.rs:40,276, MAX_IMAGE;
-                       runtime/src/storage.rs:489, SPAWN_IMAGE_TOO_LARGE)
+  syscalls.rs:395-396  image length 1..=MAX_SPAWN_IMAGE_BYTES (60 MiB,
+                       abi/src/syscall.rs); also the staged spawn bound.
+                       The file path (the shell spawning a file) streams
+                       at most 60 MiB through runtime/src/staged_image.rs
+                       (MAX_IMAGE_BYTES); the runtime refuses longer
+                       files before beginning staged construction.
   elf.rs:112-114       length >= 64
   elf.rs:118-120       magic \\x7fELF
   elf.rs:121-123       EI_CLASS == 2 (ELF64)
@@ -52,7 +52,7 @@ alignment of p_vaddr, p_paddr, section headers, symbols."""
 import struct
 import sys
 
-MAX_SPAWN_IMAGE_BYTES = 32 << 20   # abi/src/syscall.rs:57
+MAX_SPAWN_IMAGE_BYTES = 60 << 20   # abi/src/syscall.rs:57
 MAX_LOADS = 8                      # elf.rs:7
 USER_IMAGE_MIN = 0x80_0040_0000    # abi/src/layout.rs:14
 USER_IMAGE_MAX = 0x80_0400_0000    # abi/src/layout.rs:15 (segment end may equal it)
@@ -62,8 +62,8 @@ PT_NULL, PT_LOAD = 0, 1
 PF_X, PF_W, PF_R = 1, 2, 4
 
 RULES = [
-    ("syscalls.rs:395-396", "image length outside 1..=32 MiB (spawn_image; from a file, the runtime refuses over "
-                            "32 MiB first: runtime/src/process.rs:40,276, storage.rs:489)"),
+    ("syscalls.rs:395-396", "image length outside 1..=60 MiB (spawn_image; from a file, the runtime refuses over "
+                            "60 MiB first: runtime/src/staged_image.rs MAX_IMAGE_BYTES)"),
     ("elf.rs:112-114", "shorter than the 64-byte ELF header"),
     ("elf.rs:118-120", "bad ELF magic"),
     ("elf.rs:121-123", "not ELF64"),
@@ -227,7 +227,7 @@ BINDINGS = [
     ("MAX_LOAD_SEGMENTS", "le", linker, "count:" + _PHDR_LOAD, 0, 1),
     ("USER_IMAGE_MIN", "eq", linker, r"\s*\. = (0x[0-9a-f]+);", 1, 1),
 )] + [
-    ("MAX_SPAWN_IMAGE_BYTES", "le", "runtime/src/process.rs", r"const MAX_IMAGE: u64 = (\d+ << \d+);", 1, 1),
+    ("MAX_SPAWN_IMAGE_BYTES", "le", "runtime/src/staged_image.rs", r"pub\(crate\) const MAX_IMAGE_BYTES: u64 = (\d+ << \d+);", 1, 1),
     ("MAX_MAP_PAGES", "le", "runtime/src/allocator.rs", r"const MAX_MAP_PAGES: usize = (\d+);", 1, 1),
     ("USER_HEAP_PAGES", "le", "runtime/src/allocator.rs", r"const MAX_GROW_PAGES: usize = (\d+);", 1, 1),
     ("USER_HEAP_PAGES", "eq", "docs/C-INTERFACE.md", _DOC_HEAP, 1, _MIB // PAGE),

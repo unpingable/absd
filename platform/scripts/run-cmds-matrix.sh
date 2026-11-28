@@ -32,8 +32,10 @@ done
 python3 -I "$root/scripts/cmds-matrix.py" --host-check
 rm -rf "${work:?}"
 mkdir -p "$work"
-python3 "$root/scripts/cmds-matrix.py" --work "$work" --kernel "$kernel" --shell "$root/commands/absd-sh" \
-    --qemu "$qemu -cpu max,vendor=GenuineIntel,+rdrand" | tee "$work.log"
+python3 -I "$root/scripts/cmds-matrix.py" --work "$work" --kernel "$kernel" --shell "$root/commands/absd-sh" \
+    --qemu "$qemu -cpu max,vendor=GenuineIntel,+rdrand" > "$work.log" || \
+    { cat "$work.log" >&2; exit 1; }
+cat "$work.log"
 grep -q '^MAN PAGES OK pages=' "$work.log" || { echo "run-cmds-matrix: no MAN PAGES OK" >&2; exit 1; }
 grep -q '^COMMAND SET OK names=' "$work.log" || { echo "run-cmds-matrix: no COMMAND SET OK" >&2; exit 1; }
 grep -q '^SHELL LISTS OK' "$work.log" || { echo "run-cmds-matrix: no SHELL LISTS OK" >&2; exit 1; }

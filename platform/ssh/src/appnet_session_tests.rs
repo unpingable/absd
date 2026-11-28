@@ -1,0 +1,1169 @@
+//! Host tests of the #225 sshd adapter: scope from channel holders (owner
+//! ruling 4), the release handshake, framing failures, administrative
+//! drain, DNS (random ids and ports, spoof filtering, entropy failure),
+//! contention between principals, and real minting over an `absd_net::Stack`.
+use super::*;
+use absd_net::{Link, Stack};
+use absd_net::appnet::{CLOSE, Client, HELLO, Header, OPEN, RESOLVE, STREAM, decode, encode};
+use absd_net::datagram::channel::Pipe as ClientPipe;
+use std::collections::VecDeque;
+
+// ------------------------------------------------------------- fakes
+
+#[derive(Default)]
+struct Pipe {
+    writers: u64,
+    requests: VecDeque<u8>,
+    replies: Vec<u8>,
+    reader_gone: bool,
+    transfer_max: Option<usize>,
+    reply_writes: Vec<usize>,
+    client_reads: Vec<usize>,
+}
+#[derive(Clone, Default)]
+struct FakeChannel(Rc<RefCell<Pipe>>);
+impl Channel for FakeChannel {
+    fn requests(&self) -> Result<(u64, u64), i64> {
+        let p = self.0.borrow();
+        Ok((p.requests.len() as u64, p.writers))
+    }
+    fn read(&mut self, bytes: &mut [u8]) -> Result<usize, i64> {
+        let mut p = self.0.borrow_mut();
+        let n = bytes.len().min(p.requests.len()).min(p.transfer_max.unwrap_or(usize::MAX));
+        for b in &mut bytes[..n] {
+            *b = p.requests.pop_front().unwrap();
+        }
+        Ok(n)
+    }
+    fn write(&mut self, bytes: &[u8]) -> Result<usize, i64> {
+        let mut p = self.0.borrow_mut();
+        if p.reader_gone {
+            return Err(-32);
+        }
+        let n = bytes.len().min(p.transfer_max.unwrap_or(usize::MAX));
+        p.replies.extend_from_slice(&bytes[..n]);
+        p.reply_writes.push(n);
+        Ok(n)
+    }
+}
+impl FakeChannel {
+    fn shell_only() -> Self {
+        let c = Self::default();
+        c.0.borrow_mut().writers = 1;
+        c
+    }
+    fn attach(&self) {
+        self.0.borrow_mut().writers = 2;
+    }
+    fn detach(&self) {
+        self.0.borrow_mut().writers = 1;
+    }
+    fn send(&self, frame: &[u8]) {
+        let mut p = self.0.borrow_mut();
+        p.requests.extend((frame.len() as u16).to_be_bytes());
+        p.requests.extend(frame.iter().copied());
+    }
+    fn raw(&self, bytes: &[u8]) {
+        self.0.borrow_mut().requests.extend(bytes.iter().copied());
+    }
+    /// Every whole reply frame written so far, without the scope HELLOs.
+    fn replies(&self) -> Vec<Vec<u8>> {
+        self.frames().into_iter().filter(|f| f[1] != absd_net::appnet::HELLO).collect()
+    }
+    fn frames(&self) -> Vec<Vec<u8>> {
+        let mut p = self.0.borrow_mut();
+        let mut out = Vec::new();
+        let mut at = 0;
+        while p.replies.len() >= at + 2 {
+            let n = u16::from_be_bytes([p.replies[at], p.replies[at + 1]]) as usize;
+            if p.replies.len() < at + 2 + n {
+                break;
+            }
+            out.push(p.replies[at + 2..at + 2 + n].to_vec());
+            at += 2 + n;
+        }
+        p.replies.drain(..at);
+        out
+    }
+}
+
+#[derive(Default)]
+struct FakeNic {
+    granted: Vec<Address>,
+    live: usize,
+    binds: Vec<(u16, Address)>,
+    sent: Vec<Vec<u8>>,
+    inbound: VecDeque<(Vec<u8>, Address)>,
+    stream_input: Option<VecDeque<u8>>,
+    stream_reads: usize,
+}
+impl Nic for FakeNic {
+    type Stream = Address;
+    type Datagram = usize;
+    fn grant(&mut self, peer: Address, _: u64) -> Result<Address, stream::Error> {
+        self.granted.push(peer);
+        self.live += 1;
+        Ok(peer)
+    }
+    fn request(&mut self, _: &mut Address, inner: &[u8], reply: &mut [u8; datagram::MAX_MESSAGE]) -> usize {
+        reply[..12].copy_from_slice(&inner[..12]);
+        if inner[1] == stream::READ && let Some(body) = &mut self.stream_input {
+            self.stream_reads += 1;
+            let count = u16::from_be_bytes(inner[10..12].try_into().unwrap()) as usize;
+            let n = count.min(body.len());
+            reply[10..12].copy_from_slice(&(n as u16).to_be_bytes());
+            if n == 0 {
+                reply[2] = stream::Error::Eof.code();
+            }
+            for byte in &mut reply[12..12 + n] {
+                *byte = body.pop_front().unwrap();
+            }
+            return 12 + n;
+        }
+        reply[10..12].copy_from_slice(&1u16.to_be_bytes());
+        reply[12] = 1;
+        13
+    }
+    fn revoke(&mut self, _: &mut Address) {
+        self.live -= 1;
+    }
+    fn bind(&mut self, port: u16, peer: Address) -> Result<usize, datagram::Error> {
+        self.binds.push((port, peer));
+        Ok(self.binds.len())
+    }
+    fn send(&mut self, _: usize, _: Address, bytes: &[u8]) -> Result<(), datagram::Error> {
+        self.sent.push(bytes.to_vec());
+        Ok(())
+    }
+    fn receive(&mut self, _: usize, bytes: &mut [u8]) -> Result<(usize, Address), datagram::Error> {
+        let (packet, from) = self.inbound.pop_front().ok_or(datagram::Error::Again)?;
+        bytes[..packet.len()].copy_from_slice(&packet);
+        Ok((packet.len(), from))
+    }
+    fn close(&mut self, _: usize) {}
+    fn local(&self) -> Option<([u8; 4], u8)> {
+        Some(([10, 0, 2, 0], 24))
+    }
+}
+
+type TestIssuer = Issuer<FakeChannel, Address, usize>;
+
+const POLICY: &[u8] = b"absd-net-access/1\nresolver 10.0.2.3\nallow fixture.example 8080 in 10.0.2.0/24\nallow 10.0.2.2 8080\nconnections 1\nlookups 4\n";
+const RESOLVER: Address = Address { ip: [10, 0, 2, 3], port: 53 };
+
+fn policy() -> (Policy, String) {
+    (Policy::parse(POLICY).unwrap(), String::new())
+}
+fn no_policy() -> (Policy, String) {
+    (Policy::deny_all(), "no policy".into())
+}
+fn counter_entropy(bytes: &mut [u8]) -> Result<(), ()> {
+    thread_local!(static N: std::cell::Cell<u16> = const { std::cell::Cell::new(0x5a5a) });
+    let v = N.with(|n| {
+        let v = n.get().wrapping_mul(25173).wrapping_add(13849);
+        n.set(v);
+        v
+    });
+    bytes.copy_from_slice(&v.to_be_bytes()[..bytes.len()]);
+    Ok(())
+}
+fn no_entropy(_: &mut [u8]) -> Result<(), ()> {
+    Err(())
+}
+fn header(op: u8, slot: u16, generation: u32) -> Header {
+    Header { op, status: 0, slot, generation }
+}
+fn open_frame(ip: [u8; 4], port: u16, name: &str) -> Vec<u8> {
+    let mut p = port.to_be_bytes().to_vec();
+    p.extend_from_slice(&ip);
+    p.push(name.len() as u8);
+    p.extend_from_slice(name.as_bytes());
+    encode(header(OPEN, 0, 0), &p)
+}
+fn status(reply: &[u8]) -> u8 {
+    reply[2]
+}
+fn setup(entropy: fn(&mut [u8]) -> Result<(), ()>) -> (Rc<RefCell<TestIssuer>>, Lease<FakeChannel, Address, usize>, FakeChannel, FakeChannel) {
+    let issuer = Rc::new(RefCell::new(Issuer::new(true, entropy)));
+    let (a, b) = (FakeChannel::shell_only(), FakeChannel::shell_only());
+    let lease = Lease::open(&issuer, Context::Remote, vec![a.clone(), b.clone()]);
+    (issuer, lease, a, b)
+}
+fn pass(issuer: &Rc<RefCell<TestIssuer>>, nic: &mut FakeNic, now: u64) {
+    issuer.borrow_mut().step(nic, true, false, now, &policy);
+}
+fn passes(issuer: &Rc<RefCell<TestIssuer>>, nic: &mut FakeNic, now: u64, count: usize) {
+    for _ in 0..count {
+        pass(issuer, nic, now);
+    }
+}
+fn dns_answer(query: &[u8], records: &[[u8; 4]], ttl: u32) -> Vec<u8> {
+    let qend = 12 + query[12..].iter().position(|&b| b == 0).unwrap() + 5;
+    let mut p = query[..2].to_vec();
+    p.extend_from_slice(&[0x81, 0x80, 0, 1]);
+    p.extend_from_slice(&(records.len() as u16).to_be_bytes());
+    p.extend_from_slice(&[0, 0, 0, 0]);
+    p.extend_from_slice(&query[12..qend]);
+    for r in records {
+        p.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
+        p.extend_from_slice(&ttl.to_be_bytes());
+        p.extend_from_slice(&[0, 4]);
+        p.extend_from_slice(r);
+    }
+    p
+}
+
+// ------------------------------------------------------------- tests
+
+#[test]
+fn scope_follows_the_channel_holders_not_anything_sent() {
+    let mut nic = FakeNic::default();
+    let (issuer, lease, chan, _) = setup(counter_entropy);
+    // No command holds the channel: whatever is in it (the shell's, or a
+    // command that came and went) is discarded, never interpreted.
+    chan.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 0, 3);
+    assert!(nic.granted.is_empty() && chan.replies().is_empty());
+    // A command attaches: its scope begins, its OPEN is served.
+    chan.attach();
+    chan.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 0, 3);
+    assert_eq!(status(&chan.replies()[0]), 0);
+    assert_eq!(nic.live, 1);
+    // The shell's release request does not end a live scope; it waits.
+    assert!(lease.submit_release(0));
+    passes(&issuer, &mut nic, 0, 3);
+    assert!(lease.take_answer().is_none());
+    assert_eq!(nic.live, 1);
+    // The command lets go (exit, kill): revoked, then the release answered.
+    chan.detach();
+    passes(&issuer, &mut nic, 0, 2);
+    assert_eq!(nic.live, 0);
+    assert_eq!(lease.take_answer().map(|a| a.0), Some(0));
+    // A new command starts a fresh scope: the old grant handle is stale.
+    chan.attach();
+    let stale = encode(header(STREAM, 1, 1), &[1, absd_net::stream::STATUS, 0, 0, 10, 0, 2, 2, 0x1f, 0x90, 0, 0]);
+    chan.send(&stale);
+    passes(&issuer, &mut nic, 0, 3);
+    assert_eq!(status(&chan.replies()[0]), Refusal::Stale as u8);
+}
+
+#[test]
+fn a_command_cannot_reset_its_own_budget() {
+    let mut nic = FakeNic::default();
+    let (issuer, _lease, chan, _) = setup(counter_entropy);
+    chan.attach();
+    // connections 1: a second OPEN is refused whatever frames come between,
+    // including ones that look like control or scope messages.
+    chan.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 0, 3);
+    for junk in [vec![0x41, 0x17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1], vec![0x41, 0x16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]] {
+        chan.send(&junk);
+        passes(&issuer, &mut nic, 0, 3);
+    }
+    chan.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 0, 3);
+    let replies = chan.replies();
+    assert_eq!(replies.iter().map(|r| status(r)).collect::<Vec<_>>(),
+        [0, Refusal::Malformed as u8, Refusal::Malformed as u8, Refusal::Connections as u8]);
+    assert_eq!(nic.granted.len(), 1);
+}
+
+#[test]
+fn framing_failures_poison_only_that_scope() {
+    let mut nic = FakeNic::default();
+    let (issuer, lease, a, b) = setup(counter_entropy);
+    a.attach();
+    b.attach();
+    a.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 0, 3);
+    assert_eq!(nic.live, 1);
+    // An impossible length: the scope ends (grant revoked), the rest is discarded.
+    a.raw(&[0xff, 0xff, 1, 2, 3]);
+    passes(&issuer, &mut nic, 0, 3);
+    assert_eq!(nic.live, 0);
+    a.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 0, 3);
+    assert!(a.replies().iter().all(|r| status(r) == 0) && nic.granted.len() == 1, "nothing after the poison is served");
+    // A partial frame that stalls past FRAME_MS poisons channel b, nothing else.
+    b.raw(&[0, 20, 0x41, 2]);
+    passes(&issuer, &mut nic, 0, 2);
+    passes(&issuer, &mut nic, FRAME_MS, 2);
+    b.raw(&[0; 18]);
+    passes(&issuer, &mut nic, FRAME_MS, 2);
+    assert!(b.replies().is_empty());
+    // Embedded delimiters are just bytes: a frame whose payload contains a
+    // length-looking prefix and a CRLF is one RESOLVE of an invalid name.
+    a.detach();
+    passes(&issuer, &mut nic, FRAME_MS, 2);
+    a.attach();
+    a.send(&encode(header(RESOLVE, 0, 0), b"\x00\x0cfixture.example\r\nHost: x"));
+    passes(&issuer, &mut nic, FRAME_MS, 3);
+    assert_eq!(status(&a.replies()[0]), Refusal::Malformed as u8);
+    // Once the poisoned command lets go, the channel is reusable.
+    b.detach();
+    assert!(lease.submit_release(1));
+    passes(&issuer, &mut nic, FRAME_MS, 2);
+    assert_eq!(lease.take_answer().map(|a| a.0), Some(0));
+}
+
+#[test]
+fn logout_revokes_and_a_dead_shell_ends_the_channel() {
+    let mut nic = FakeNic::default();
+    let (issuer, lease, a, _) = setup(counter_entropy);
+    a.attach();
+    a.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 0, 3);
+    assert_eq!(nic.live, 1);
+    drop(lease);
+    pass(&issuer, &mut nic, 0);
+    assert_eq!(nic.live, 0);
+    assert!(issuer.borrow().idle());
+    // A shell that is gone (no writers at all) ends the scope too.
+    let (issuer, _lease, a, _) = setup(counter_entropy);
+    a.attach();
+    a.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 0, 3);
+    a.0.borrow_mut().writers = 0;
+    pass(&issuer, &mut nic, 0);
+    assert_eq!(nic.live, 0);
+}
+
+#[test]
+fn administration_drains_then_fences_within_the_bound() {
+    let mut nic = FakeNic::default();
+    let (issuer, lease, a, _) = setup(counter_entropy);
+    a.attach();
+    a.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 0, 3);
+    a.replies();
+    // Shutdown or configuration: nothing new is admitted ...
+    issuer.borrow_mut().step(&mut nic, true, true, 100, &policy);
+    a.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    for _ in 0..3 {
+        issuer.borrow_mut().step(&mut nic, true, true, 100, &policy);
+    }
+    assert_eq!(status(&a.replies()[0]), Refusal::Unavailable as u8);
+    // ... the live grant drains until DRAIN_MS, then is fenced.
+    assert_eq!(nic.live, 1);
+    issuer.borrow_mut().step(&mut nic, true, true, 100 + DRAIN_MS, &policy);
+    assert_eq!(nic.live, 0);
+    // A configuration request is held only while the issuer is busy, and
+    // never longer than HOLD_MS.
+    let (issuer, lease2, b, _) = setup(counter_entropy);
+    b.attach();
+    b.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 0, 3);
+    assert!(!lease2.configuration_may_proceed(0));
+    assert!(issuer.borrow().hold_requested());
+    issuer.borrow_mut().step(&mut nic, true, false, 0, &policy);
+    issuer.borrow_mut().step(&mut nic, true, false, DRAIN_MS, &policy);
+    assert_eq!(nic.live, 0, "the hold itself drains and fences");
+    assert!(lease2.configuration_may_proceed(DRAIN_MS));
+    issuer.borrow_mut().set_engine_busy(true);
+    assert!(!lease2.configuration_may_proceed(DRAIN_MS + 1));
+    assert!(lease2.configuration_may_proceed(DRAIN_MS + 1 + HOLD_MS), "bounded even if the engine lingers");
+    drop(lease);
+}
+
+#[test]
+fn link_loss_fences_at_once_and_forgets_resolutions() {
+    let mut nic = FakeNic::default();
+    let (issuer, _lease, a, _) = setup(counter_entropy);
+    a.attach();
+    a.send(&encode(header(RESOLVE, 0, 0), b"fixture.example"));
+    passes(&issuer, &mut nic, 0, 3);
+    nic.inbound.push_back((dns_answer(&nic.sent[0], &[[10, 0, 2, 2]], 60), RESOLVER));
+    passes(&issuer, &mut nic, 1, 3);
+    assert_eq!(status(&a.replies()[0]), 0);
+    issuer.borrow_mut().step(&mut nic, false, false, 2, &policy);
+    a.send(&open_frame([10, 0, 2, 2], 8080, "fixture.example"));
+    passes(&issuer, &mut nic, 3, 3);
+    assert_eq!(status(&a.replies()[0]), Refusal::NotResolved as u8);
+}
+
+#[test]
+fn dns_uses_random_ids_and_ports_and_ignores_spoofs() {
+    let mut nic = FakeNic::default();
+    let (issuer, _lease, a, _) = setup(counter_entropy);
+    a.attach();
+    a.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 0, 3);
+    a.replies();
+    a.send(&encode(header(RESOLVE, 0, 0), b"fixture.example"));
+    passes(&issuer, &mut nic, 0, 3);
+    assert_eq!(nic.binds.len(), 1);
+    let (port, peer) = nic.binds[0];
+    assert_eq!(peer, RESOLVER);
+    assert!(port >= 1024);
+    let query = nic.sent[0].clone();
+    // Wrong id, wrong source address, wrong source port: ignored.
+    let mut wrong_id = dns_answer(&query, &[[10, 0, 2, 66]], 60);
+    wrong_id[1] ^= 0xff;
+    nic.inbound.push_back((wrong_id, RESOLVER));
+    nic.inbound.push_back((dns_answer(&query, &[[10, 0, 2, 66]], 60), Address { ip: [10, 0, 2, 9], port: 53 }));
+    nic.inbound.push_back((dns_answer(&query, &[[10, 0, 2, 66]], 60), Address { ip: RESOLVER.ip, port: 5353 }));
+    passes(&issuer, &mut nic, 1, 4);
+    assert!(a.replies().is_empty(), "no spoof was accepted");
+    // A matching answer outside the rule's range binds nothing.
+    nic.inbound.push_back((dns_answer(&query, &[[93, 184, 216, 34], [10, 0, 2, 2]], 60), RESOLVER));
+    passes(&issuer, &mut nic, 2, 3);
+    let reply = a.replies().remove(0);
+    assert_eq!((status(&reply), decode(&reply).unwrap().1), (0, &[10, 0, 2, 2][..]));
+    // A second lookup gets a fresh id and a fresh source port.
+    a.send(&encode(header(RESOLVE, 0, 0), b"fixture.example"));
+    passes(&issuer, &mut nic, 3, 3);
+    assert_eq!(nic.binds.len(), 2);
+    assert_ne!(nic.sent.last().unwrap()[..2], query[..2]);
+    assert_ne!(nic.binds[1].0, nic.binds[0].0);
+}
+
+#[test]
+fn dns_fails_closed_without_entropy() {
+    let mut nic = FakeNic::default();
+    let (issuer, _lease, a, _) = setup(no_entropy);
+    a.attach();
+    a.send(&encode(header(RESOLVE, 0, 0), b"fixture.example"));
+    passes(&issuer, &mut nic, 0, 4);
+    assert_eq!(status(&a.replies()[0]), Refusal::Unavailable as u8);
+    assert!(nic.sent.is_empty() && nic.binds.is_empty());
+}
+
+#[test]
+fn one_principal_cannot_monopolize_the_resolver() {
+    let mut nic = FakeNic::default();
+    let issuer: Rc<RefCell<TestIssuer>> = Rc::new(RefCell::new(Issuer::new(true, counter_entropy)));
+    let (a1, a2, b1) = (FakeChannel::shell_only(), FakeChannel::shell_only(), FakeChannel::shell_only());
+    let _a = Lease::open(&issuer, Context::Remote, vec![a1.clone(), a2.clone()]);
+    let _b = Lease::open(&issuer, Context::Local, vec![b1.clone()]);
+    for c in [&a1, &a2, &b1] {
+        c.attach();
+        c.send(&encode(header(RESOLVE, 0, 0), b"fixture.example"));
+    }
+    passes(&issuer, &mut nic, 0, 4);
+    // Each command has at most one lookup outstanding, so a session at most
+    // two (its two channels: `net a | net b` both resolve); the queue is FIFO
+    // and bounded, so B is served right after A's two.
+    assert!(a1.replies().is_empty() && a2.replies().is_empty() && b1.replies().is_empty());
+    for (t, c) in [(1, &a1), (2, &a2), (3, &b1)] {
+        nic.inbound.push_back((dns_answer(nic.sent.last().unwrap(), &[[10, 0, 2, 2]], 60), RESOLVER));
+        passes(&issuer, &mut nic, t, 4);
+        assert_eq!(status(&c.replies()[0]), 0, "served in order");
+    }
+    // A command cannot queue a second lookup behind its own: its channel is
+    // waiting for the first answer and reads nothing more meanwhile.
+    a1.send(&encode(header(RESOLVE, 0, 0), b"fixture.example"));
+    a1.send(&encode(header(RESOLVE, 0, 0), b"fixture.example"));
+    passes(&issuer, &mut nic, 4, 4);
+    assert_eq!(nic.binds.len(), 4, "one more lookup, not two");
+    let state = issuer.borrow();
+    assert!(state.lookup.is_some() && state.waiting.is_empty(), "the second RESOLVE is not even read until the first is answered");
+}
+
+#[test]
+fn deny_all_and_no_nic_refuse_typed() {
+    let mut nic = FakeNic::default();
+    let (issuer, _lease, a, _) = setup(counter_entropy);
+    a.attach();
+    for _ in 0..2 {
+        issuer.borrow_mut().step(&mut nic, true, false, 0, &no_policy);
+    }
+    a.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 0, 3);
+    assert_eq!(status(&a.replies()[0]), Refusal::NoPolicy as u8);
+    let issuer: Rc<RefCell<TestIssuer>> = Rc::new(RefCell::new(Issuer::new(false, counter_entropy)));
+    let c = FakeChannel::shell_only();
+    let _lease = Lease::open(&issuer, Context::Local, vec![c.clone()]);
+    c.attach();
+    c.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 0, 3);
+    assert_eq!(status(&c.replies()[0]), Refusal::Unavailable as u8);
+}
+
+#[test]
+fn a_command_that_stops_reading_stalls_only_itself() {
+    let mut nic = FakeNic::default();
+    let (issuer, _lease, a, b) = setup(counter_entropy);
+    a.attach();
+    b.attach();
+    a.0.borrow_mut().reader_gone = true;
+    a.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    b.send(&encode(header(CLOSE, 9, 9), &[]));
+    passes(&issuer, &mut nic, 0, 4);
+    assert_eq!(status(&b.replies()[0]), Refusal::Stale as u8);
+}
+
+// #263: a reply used to wait for the pass after the one that produced it,
+// so every request cost the requester two main-loop waits.
+#[test]
+fn a_reply_is_offered_in_the_pass_that_produced_it() {
+    let mut nic = FakeNic::default();
+    let (issuer, _lease, a, _b) = setup(counter_entropy);
+    a.attach();
+    pass(&issuer, &mut nic, 0);
+    assert_eq!(a.frames().len(), 1, "the scope's HELLO");
+    a.send(&encode(header(CLOSE, 9, 9), &[]));
+    pass(&issuer, &mut nic, 1);
+    let replies = a.replies();
+    assert_eq!(replies.len(), 1, "one pass answers one ready request");
+    assert_eq!(status(&replies[0]), Refusal::Stale as u8);
+    // Still one bounded transfer per offer, and nothing is written twice.
+    assert!(a.0.borrow().reply_writes.iter().all(|&n| n <= absd_net::appnet::CHANNEL_TRANSFER_BYTES));
+    pass(&issuer, &mut nic, 2);
+    assert!(a.frames().is_empty());
+}
+
+// The early offer is one transfer, not a drain: what a short pipe leaves
+// goes out on later passes, whole and before the next request is looked at.
+#[test]
+fn a_short_reply_pipe_still_orders_replies_ahead_of_the_next_request() {
+    let mut nic = FakeNic::default();
+    let (issuer, _lease, a, _b) = setup(counter_entropy);
+    a.attach();
+    pass(&issuer, &mut nic, 0);
+    a.frames();
+    a.0.borrow_mut().transfer_max = Some(4);
+    a.send(&encode(header(CLOSE, 9, 9), &[]));
+    a.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    pass(&issuer, &mut nic, 1);
+    assert_eq!(a.0.borrow().replies.len(), 4, "one bounded transfer in the producing pass");
+    assert!(nic.granted.is_empty());
+    for now in 2..5 {
+        assert!(nic.granted.is_empty(), "the next request waits for the whole reply");
+        pass(&issuer, &mut nic, now);
+    }
+    let first = a.replies();
+    assert_eq!((first.len(), first[0][1], status(&first[0])), (1, CLOSE, Refusal::Stale as u8));
+    passes(&issuer, &mut nic, 5, 8);
+    let second = a.replies();
+    assert_eq!((second.len(), second[0][1], status(&second[0])), (1, OPEN, 0));
+    assert_eq!(nic.granted.len(), 1);
+}
+
+// A requester that is gone gets nothing and holds nothing: the early offer
+// drops the reply exactly as the next pass used to.
+#[test]
+fn an_early_offer_to_a_gone_reader_drops_the_reply_and_keeps_the_scope_rules() {
+    let mut nic = FakeNic::default();
+    let (issuer, _lease, a, _b) = setup(counter_entropy);
+    a.attach();
+    pass(&issuer, &mut nic, 0);
+    a.frames();
+    a.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    a.0.borrow_mut().reader_gone = true;
+    pass(&issuer, &mut nic, 1);
+    assert!(a.0.borrow().replies.is_empty());
+    assert_eq!((nic.granted.len(), nic.live), (1, 1));
+    // The holder letting go still ends the scope and revokes its grant.
+    a.detach();
+    pass(&issuer, &mut nic, 2);
+    assert_eq!(nic.live, 0);
+}
+
+// A real Stack (frames go nowhere): grants are minted and revoked in the engine.
+struct Wire;
+impl Link for Wire {
+    fn mac(&self) -> [u8; 6] {
+        [2, 0, 0, 0, 0, 15]
+    }
+    fn send(&mut self, _: &[u8]) -> Result<(), i64> {
+        Ok(())
+    }
+    fn receive(&mut self, _: &mut [u8; absd_net::FRAME_MAX], _: u64) -> Result<Option<usize>, i64> {
+        Ok(None)
+    }
+    fn now_ms(&self) -> u64 {
+        0
+    }
+    fn pause(&self, _: u64) {}
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        // PREDICTABLE: this host test link has no entropy source.
+        bytes.fill(0x5a);
+        Ok(())
+    }
+}
+
+#[test]
+fn real_stack_grants_are_minted_and_revoked() {
+    let mut stack = Stack::open(Wire, absd_net::Config::qemu_user()).unwrap();
+    let mut cursor = 0u16;
+    let issuer: Rc<RefCell<Issuer<FakeChannel, stream::Session, datagram::Endpoint>>> =
+        Rc::new(RefCell::new(Issuer::new(true, counter_entropy)));
+    let a = FakeChannel::shell_only();
+    let lease = Lease::open(&issuer, Context::Remote, vec![a.clone()]);
+    a.attach();
+    a.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    for _ in 0..3 {
+        issuer.borrow_mut().step(&mut StackNic { stack: &mut stack, cursor: &mut cursor }, true, false, 0, &policy);
+    }
+    let reply = a.replies().remove(0);
+    let (h, _) = decode(&reply).unwrap();
+    assert_eq!(h.status, 0);
+    assert!(stack.configuration_busy());
+    let inner = [1, absd_net::stream::STATUS, 0, 0, 10, 0, 2, 2, 0x1f, 0x90, 0, 0];
+    a.send(&encode(header(STREAM, h.slot, h.generation), &inner));
+    for _ in 0..3 {
+        issuer.borrow_mut().step(&mut StackNic { stack: &mut stack, cursor: &mut cursor }, true, false, 1, &policy);
+    }
+    let body = a.replies().remove(0);
+    assert_eq!(decode(&body).unwrap().1[2], 0);
+    assert_eq!(StackNic { stack: &mut stack, cursor: &mut cursor }.local(), Some(([10, 0, 2, 0], 24)));
+    drop(lease);
+    issuer.borrow_mut().step(&mut StackNic { stack: &mut stack, cursor: &mut cursor }, true, false, 2, &policy);
+    assert!(!stack.configuration_busy());
+}
+
+/// The requester side of a fake channel: a real `Client` whose reads step
+/// the issuer when nothing is waiting.
+struct ClientSide {
+    chan: FakeChannel,
+    issuer: Rc<RefCell<TestIssuer>>,
+    nic: Rc<RefCell<FakeNic>>,
+    now: std::cell::Cell<u64>,
+}
+impl ClientPipe for ClientSide {
+    fn read(&mut self, buffer: &mut [u8]) -> Result<Option<usize>, i64> {
+        if self.chan.0.borrow().replies.is_empty() {
+            self.now.set(self.now.get() + 1);
+            self.issuer.borrow_mut().step(&mut *self.nic.borrow_mut(), true, false, 10 + self.now.get(), &policy);
+        }
+        let mut p = self.chan.0.borrow_mut();
+        let n = buffer.len().min(p.replies.len()).min(p.transfer_max.unwrap_or(usize::MAX));
+        if n == 0 {
+            return Ok(None);
+        }
+        buffer[..n].copy_from_slice(&p.replies[..n]);
+        p.replies.drain(..n);
+        p.client_reads.push(n);
+        Ok(Some(n))
+    }
+    fn write(&mut self, buffer: &[u8]) -> Result<Option<usize>, i64> {
+        let max = self.chan.0.borrow().transfer_max.unwrap_or(usize::MAX);
+        let n = buffer.len().min(max);
+        self.chan.raw(&buffer[..n]);
+        Ok(Some(n))
+    }
+    fn now_ms(&self) -> u64 {
+        self.now.get()
+    }
+}
+
+#[test]
+fn bounded_appnet_transfer_preserves_body_and_refuses_late_reads() {
+    let body: Vec<_> = (0..stream::MAX_IO + 113).map(|n| (n % 251) as u8).collect();
+    for fragment in [1024, 7] {
+        let nic = Rc::new(RefCell::new(FakeNic {
+            stream_input: Some(body.iter().copied().collect()),
+            ..FakeNic::default()
+        }));
+        let (issuer, _lease, channel, _) = setup(counter_entropy);
+        channel.0.borrow_mut().transfer_max = Some(fragment);
+        channel.attach();
+        let side = ClientSide {
+            chan: channel.clone(), issuer: issuer.clone(), nic: nic.clone(), now: std::cell::Cell::new(0),
+        };
+        let mut client = Client::attach(side, |_| {}, 1_000).unwrap();
+        let peer = Address { ip: [10, 0, 2, 2], port: 8080 };
+        let connection = client.open(None, peer).unwrap();
+        {
+            let mut pipe = channel.0.borrow_mut();
+            pipe.reply_writes.clear();
+            pipe.client_reads.clear();
+        }
+        let mut out = [0; stream::MAX_IO];
+        let mut observed = Vec::new();
+        let first = client.read(&connection, &mut out).unwrap();
+        assert_eq!(first, stream::MAX_IO);
+        observed.extend_from_slice(&out[..first]);
+        if fragment == 1024 {
+            let pipe = channel.0.borrow();
+            assert_eq!(pipe.reply_writes.as_slice(), [1024, 26]);
+            assert_eq!(pipe.client_reads.as_slice(), [1024, 26]);
+        }
+        let last = client.read(&connection, &mut out).unwrap();
+        assert_eq!(last, 113);
+        observed.extend_from_slice(&out[..last]);
+        assert_eq!(client.read(&connection, &mut out), Err(appnet::Error::Stream(stream::Error::Eof)));
+        let reads = nic.borrow().stream_reads;
+
+        let fenced_at = 10 + client.now_ms();
+        issuer.borrow_mut().step(&mut *nic.borrow_mut(), false, false, fenced_at, &policy);
+        assert_eq!(nic.borrow().live, 0);
+        assert_eq!(client.read(&connection, &mut out), Err(appnet::Error::Refused(Refusal::Stale, 0)));
+        assert_eq!(nic.borrow().stream_reads, reads);
+        assert_eq!(observed, body);
+    }
+}
+
+#[test]
+fn fetch_read_budget_preserves_http_body_with_fewer_pipe_transfers() {
+    use absd_net::appnet::http::Response;
+
+    fn exchange(body: &[u8], read_bytes: usize, transfer: usize) -> (usize, Vec<usize>, Vec<usize>) {
+        let mut http = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        http.extend_from_slice(body);
+        let nic = Rc::new(RefCell::new(FakeNic {
+            stream_input: Some(http.into()),
+            ..FakeNic::default()
+        }));
+        let (issuer, _lease, channel, _) = setup(counter_entropy);
+        channel.0.borrow_mut().transfer_max = Some(transfer);
+        channel.attach();
+        let side = ClientSide {
+            chan: channel.clone(), issuer, nic: nic.clone(), now: std::cell::Cell::new(0),
+        };
+        let mut client = Client::attach(side, |_| {}, 1_000).unwrap();
+        let connection = client.open(None, Address { ip: [10, 0, 2, 2], port: 8080 }).unwrap();
+        {
+            let mut pipe = channel.0.borrow_mut();
+            pipe.reply_writes.clear();
+            pipe.client_reads.clear();
+        }
+        let mut response = Response::new();
+        let mut chunk = vec![0; read_bytes];
+        let mut actual = Vec::new();
+        while !response.done() {
+            let n = client.read(&connection, &mut chunk).unwrap();
+            response.feed(&chunk[..n], &mut actual).unwrap();
+        }
+        assert_eq!(actual, body);
+        let operations = nic.borrow().stream_reads;
+        let pipe = channel.0.borrow();
+        (operations, pipe.reply_writes.clone(), pipe.client_reads.clone())
+    }
+
+    let budget = appnet::STREAM_READ_SINGLE_TRANSFER_BYTES;
+    let transfer = appnet::CHANNEL_TRANSFER_BYTES;
+    let body: Vec<_> = (0..200_000).map(|n| (n % 251) as u8).collect();
+    let (old_ops, old_writes, old_reads) = exchange(&body, stream::MAX_IO, transfer);
+    let (new_ops, new_writes, new_reads) = exchange(&body, budget, transfer);
+    eprintln!("200000 HTTP body bytes: stream reads {old_ops}->{new_ops}, reply transfers {}->{}, client reads {}->{}",
+              old_writes.len(), new_writes.len(), old_reads.len(), new_reads.len());
+    assert_eq!((old_ops, new_ops), (196, 201));
+    assert_eq!(new_writes.len(), new_ops, "each response fits one issuer transfer");
+    assert_eq!(new_writes[0], transfer);
+    assert!(new_writes.len() < old_writes.len() && new_reads.len() < old_reads.len(),
+            "reply writes {} -> {}, client reads {} -> {}",
+            old_writes.len(), new_writes.len(), old_reads.len(), new_reads.len());
+    let (_, above_writes, _) = exchange(&body[..2_500], budget + 1, transfer);
+    assert_eq!(above_writes[..2], [transfer, 1]);
+    exchange(&body[..2_500], budget, 7);
+}
+
+#[test]
+fn review_r2_stale_replies_never_reach_the_next_command() {
+    let nic = Rc::new(RefCell::new(FakeNic::default()));
+    let issuer: Rc<RefCell<TestIssuer>> = Rc::new(RefCell::new(Issuer::new(true, counter_entropy)));
+    let chan = FakeChannel::shell_only();
+    let lease = Lease::open(&issuer, Context::Remote, vec![chan.clone()]);
+    // Command 1 (hostile) queues requests and exits without reading replies.
+    chan.attach();
+    chan.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic.borrow_mut(), 0, 3);
+    let first = chan.replies();
+    let g1 = decode(&first[0]).unwrap().0;
+    let inner = |op| vec![1, op, 0, 0, 10, 0, 2, 2, 0x1f, 0x90, 0, if op == absd_net::stream::READ { 16 } else { 0 }];
+    chan.send(&encode(header(STREAM, g1.slot, g1.generation), &inner(absd_net::stream::CONNECT)));
+    chan.send(&encode(header(STREAM, g1.slot, g1.generation), &inner(absd_net::stream::READ)));
+    passes(&issuer, &mut nic.borrow_mut(), 1, 8);
+    assert!(!chan.0.borrow().replies.is_empty(), "stale replies are in the pipe");
+    chan.detach();
+    assert!(lease.submit_release(0));
+    passes(&issuer, &mut nic.borrow_mut(), 2, 2);
+    assert_eq!(lease.take_answer().map(|a| a.0), Some(0));
+    // Command 2 attaches: its client skips everything before its scope's HELLO.
+    chan.attach();
+    let side = ClientSide { chan: chan.clone(), issuer: issuer.clone(), nic: nic.clone(), now: std::cell::Cell::new(0) };
+    let mut client = Client::attach(side, |_| {}, 1_000).expect("the scope's HELLO arrives");
+    let c = client.open(None, Address { ip: [10, 0, 2, 2], port: 8080 }).unwrap();
+    assert_eq!(c.slot, 1, "a fresh scope's first grant, not command 1's handle");
+    assert_ne!(c.generation, g1.generation);
+    assert_eq!(nic.borrow().live, 1, "command 1's grant was revoked at its end");
+}
+
+#[test]
+fn every_scope_opens_with_hello_and_release_waits_for_an_empty_pipe() {
+    let mut nic = FakeNic::default();
+    let (issuer, lease, chan, _) = setup(counter_entropy);
+    chan.attach();
+    passes(&issuer, &mut nic, 0, 2);
+    let frames = chan.frames();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(decode(&frames[0]).unwrap().0.op, HELLO);
+    // More than one pass's discard of request bytes, then the command ends:
+    // the release is answered only once the request pipe is empty, and the
+    // trailing OPEN is never served in any scope.
+    chan.raw(&[0u8; 3000]);
+    chan.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    chan.detach();
+    assert!(lease.submit_release(0));
+    pass(&issuer, &mut nic, 1);
+    assert!(lease.take_answer().is_none(), "bytes remain");
+    passes(&issuer, &mut nic, 1, 4);
+    assert_eq!(lease.take_answer().map(|a| a.0), Some(0));
+    chan.attach();
+    passes(&issuer, &mut nic, 2, 4);
+    assert!(nic.granted.is_empty() && chan.replies().is_empty());
+}
+
+#[test]
+fn a_lookup_ends_with_its_scope() {
+    let mut nic = FakeNic::default();
+    let issuer: Rc<RefCell<TestIssuer>> = Rc::new(RefCell::new(Issuer::new(true, counter_entropy)));
+    let (a, b) = (FakeChannel::shell_only(), FakeChannel::shell_only());
+    let _la = Lease::open(&issuer, Context::Remote, vec![a.clone()]);
+    let _lb = Lease::open(&issuer, Context::Remote, vec![b.clone()]);
+    a.attach();
+    b.attach();
+    a.send(&encode(header(RESOLVE, 0, 0), b"fixture.example"));
+    passes(&issuer, &mut nic, 0, 3);
+    b.send(&encode(header(RESOLVE, 0, 0), b"fixture.example"));
+    passes(&issuer, &mut nic, 0, 3);
+    assert_eq!(nic.binds.len(), 1, "A's lookup is in flight, B's waits");
+    // A's command ends: its lookup is dropped at once and B's runs.
+    a.detach();
+    passes(&issuer, &mut nic, 1, 3);
+    assert_eq!(nic.binds.len(), 2);
+    let sent = nic.sent.len();
+    passes(&issuer, &mut nic, 800, 3);
+    assert!(nic.sent.len() <= sent + 1, "only B's retry, never A's");
+}
+
+#[test]
+fn only_one_holder_finishing_never_reopens_admission_for_the_other() {
+    let mut nic = FakeNic::default();
+    let issuer: Rc<RefCell<TestIssuer>> = Rc::new(RefCell::new(Issuer::new(true, counter_entropy)));
+    let (a, b) = (FakeChannel::shell_only(), FakeChannel::shell_only());
+    let la = Lease::open(&issuer, Context::Remote, vec![a.clone()]);
+    let lb = Lease::open(&issuer, Context::Remote, vec![b.clone()]);
+    a.attach();
+    a.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 0, 3);
+    assert!(!la.configuration_may_proceed(0));
+    assert!(!lb.configuration_may_proceed(0));
+    // A's hold times out and goes on; B still holds: admission stays withdrawn.
+    assert!(la.configuration_may_proceed(HOLD_MS));
+    assert!(issuer.borrow().hold_requested());
+    drop(lb);
+    assert!(!issuer.borrow().hold_requested());
+}
+
+#[test]
+fn the_drain_deadline_is_one_global_deadline_hostile_churn_included() {
+    let mut nic = FakeNic::default();
+    let issuer: Rc<RefCell<TestIssuer>> = Rc::new(RefCell::new(Issuer::new(true, counter_entropy)));
+    let chans: Vec<FakeChannel> = (0..3).map(|_| FakeChannel::shell_only()).collect();
+    let _leases: Vec<_> = chans.iter().map(|c| Lease::open(&issuer, Context::Remote, vec![c.clone()])).collect();
+    // Grants minted at different times before the drain.
+    for (i, c) in chans.iter().enumerate() {
+        c.attach();
+        c.send(&open_frame([10, 0, 2, 2], 8080, ""));
+        passes(&issuer, &mut nic, 300 * i as u64, 3);
+    }
+    assert_eq!(nic.live, 3);
+    // Shutdown or configuration begins at t=1000. Hostile clients keep
+    // closing, reopening and asking for more throughout: nothing new is
+    // minted, and the deadline does not move.
+    let start = 1_000;
+    let mut t = start;
+    while t < start + DRAIN_MS {
+        for c in &chans {
+            c.send(&open_frame([10, 0, 2, 2], 8080, ""));
+        }
+        issuer.borrow_mut().step(&mut nic, true, true, t, &policy);
+        assert_eq!(nic.granted.len(), 3, "no grant minted while draining (t={t})");
+        assert_eq!(nic.live, 3, "grants drain until the single deadline");
+        t += 250;
+    }
+    issuer.borrow_mut().step(&mut nic, true, true, start + DRAIN_MS, &policy);
+    assert_eq!(nic.live, 0, "every grant fenced at start + DRAIN_MS, not per grant");
+    // A later configuration hold during the same drain does not restart it.
+    let (issuer2, lease2, d, _) = setup(counter_entropy);
+    d.attach();
+    d.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    let mut nic2 = FakeNic::default();
+    passes(&issuer2, &mut nic2, 0, 3);
+    assert!(!lease2.configuration_may_proceed(100));
+    issuer2.borrow_mut().step(&mut nic2, true, false, 100, &policy);
+    assert!(!lease2.configuration_may_proceed(1_500));
+    issuer2.borrow_mut().step(&mut nic2, true, false, 1_500, &policy);
+    assert_eq!(nic2.live, 1);
+    issuer2.borrow_mut().step(&mut nic2, true, false, 100 + DRAIN_MS, &policy);
+    assert_eq!(nic2.live, 0, "the deadline set at the first hold");
+}
+
+// These controls exercise the real issuer and Broker with deterministic channel
+// holders and an engine that does not expire endpoints on its own. Removing
+// Broker quota admission or Broker expiry must fail the respective assertions.
+fn capacity_control(second_at: u64, probe_at: u64, expire_at: Option<u64>) {
+    let issuer = Rc::new(RefCell::new(TestIssuer::new(true, counter_entropy)));
+    let wide = || (Policy::parse(b"absd-net-access/1\nallow 10.0.2.2 8080\nconnections 4\nopens 64\n").unwrap(), String::new());
+    let mut nic = FakeNic::default();
+    let mut leases = Vec::new();
+    for (now, count) in [(0, 3), (second_at, 3)] {
+        let channel = FakeChannel::shell_only();
+        leases.push(Lease::open(&issuer, Context::Remote, vec![channel.clone()]));
+        channel.attach();
+        for _ in 0..count {
+            channel.send(&open_frame([10, 0, 2, 2], 8080, ""));
+        }
+        for _ in 0..12 {
+            issuer.borrow_mut().step(&mut nic, true, false, now, &wide);
+        }
+        let replies = channel.replies();
+        assert_eq!(replies.len(), count);
+        assert!(replies.iter().all(|reply| status(reply) == 0));
+    }
+    assert_eq!(issuer.borrow().grants(), 6);
+    assert_eq!(nic.live, 6);
+    let probe = FakeChannel::shell_only();
+    leases.push(Lease::open(&issuer, Context::Remote, vec![probe.clone()]));
+    probe.attach();
+    probe.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    // Every pass uses exactly the same time: prompt refusal cannot depend on
+    // allowing any existing grant to reach its thirty-second expiry.
+    for _ in 0..12 {
+        issuer.borrow_mut().step(&mut nic, true, false, probe_at, &wide);
+    }
+    let replies = probe.replies();
+    assert_eq!(replies.len(), 1, "the further principal receives an immediate answer");
+    assert_eq!(status(&replies[0]), Refusal::Quota as u8);
+    assert_eq!(issuer.borrow().grants(), 6);
+    assert_eq!(nic.live, 6);
+    assert_eq!(nic.granted.len(), 6, "quota refusal never reaches the engine");
+
+    if let Some(now) = expire_at {
+        // External drip connections are not Broker grants. Keeping six such
+        // fixture connections alive cannot keep A's expired authority alive.
+        issuer.borrow_mut().step(&mut nic, true, false, now, &wide);
+        assert_eq!(issuer.borrow().grants(), 3, "A expires while B is still live");
+        assert_eq!(nic.live, 3);
+        probe.send(&open_frame([10, 0, 2, 2], 8080, ""));
+        for _ in 0..12 {
+            issuer.borrow_mut().step(&mut nic, true, false, now, &wide);
+        }
+        let replies = probe.replies();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(status(&replies[0]), 0, "C can mint after A's grant lifetime");
+        assert_eq!(issuer.borrow().grants(), 4);
+        assert_eq!(nic.live, 4);
+        assert_eq!(nic.granted.len(), 7);
+    }
+}
+
+#[test]
+fn further_principal_gets_typed_quota_without_clock_advance() {
+    capacity_control(1, 2, None);
+}
+
+#[test]
+fn trace_aged_grants_expire_even_while_external_drips_remain() {
+    capacity_control(27_700, 29_000, Some(31_340));
+}
+
+#[test]
+fn application_grants_never_take_the_management_reserve() {
+    let mut stack = Stack::open(Wire, absd_net::Config::qemu_user()).unwrap();
+    let mut cursor = 0u16;
+    let issuer: Rc<RefCell<Issuer<FakeChannel, stream::Session, datagram::Endpoint>>> =
+        Rc::new(RefCell::new(Issuer::new(true, counter_entropy)));
+    let wide = || (Policy::parse(b"absd-net-access/1\nallow 10.0.2.2 8080\nconnections 4\nopens 64\n").unwrap(), String::new());
+    // Four sessions each try to hold their full quota (2 channels x 4).
+    let mut keep = Vec::new();
+    for _ in 0..4 {
+        let (a, b) = (FakeChannel::shell_only(), FakeChannel::shell_only());
+        keep.push(Lease::open(&issuer, Context::Remote, vec![a.clone(), b.clone()]));
+        for c in [&a, &b] {
+            c.attach();
+            for _ in 0..4 {
+                c.send(&open_frame([10, 0, 2, 2], 8080, ""));
+            }
+        }
+        for _ in 0..12 {
+            issuer.borrow_mut().step(&mut StackNic { stack: &mut stack, cursor: &mut cursor }, true, false, 0, &wide);
+        }
+    }
+    // Application capacity is 6 of the 8 engine endpoints, whatever the demand.
+    for _ in 0..40 {
+        issuer.borrow_mut().step(&mut StackNic { stack: &mut stack, cursor: &mut cursor }, true, false, 1, &wide);
+    }
+    assert_eq!(issuer.borrow().grants(), absd_net::appnet::Limits::default().capacity);
+    // The reserve stays usable by the system (document issuer, management),
+    // and the SSH listener is outside the endpoint pool altogether.
+    for port in [50_000, 50_001] {
+        let grant = stream::Grant { local_port: port, peer: Address { ip: [10, 0, 2, 2], port: 443 }, connect_timeout_ms: 1000, lifetime_ms: 1000 };
+        assert!(stack.stream_grant(grant).is_ok(), "reserved endpoint {port}");
+    }
+    // Proof the pool was otherwise full: one more is Exhausted.
+    let grant = stream::Grant { local_port: 50_002, peer: Address { ip: [10, 0, 2, 2], port: 443 }, connect_timeout_ms: 1000, lifetime_ms: 1000 };
+    assert_eq!(stack.stream_grant(grant).err(), Some(stream::Error::Exhausted));
+    assert!(stack.listen(22, 4).is_ok());
+}
+
+
+// Adopted from the r3 review's probes: a second session's hold, and reattaching churn.
+#[test]
+fn review_r3_a_second_sessions_later_hold_does_not_extend_the_drain() {
+    let mut nic = FakeNic::default();
+    let issuer: Rc<RefCell<TestIssuer>> = Rc::new(RefCell::new(Issuer::new(true, counter_entropy)));
+    let (a, b) = (FakeChannel::shell_only(), FakeChannel::shell_only());
+    let la = Lease::open(&issuer, Context::Remote, vec![a.clone()]);
+    let lb = Lease::open(&issuer, Context::Remote, vec![b.clone()]);
+    for c in [&a, &b] {
+        c.attach();
+        c.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    }
+    passes(&issuer, &mut nic, 0, 4);
+    assert_eq!(nic.live, 2);
+    assert!(!la.configuration_may_proceed(100));
+    issuer.borrow_mut().step(&mut nic, true, false, 100, &policy);
+    assert!(!lb.configuration_may_proceed(1_500));
+    issuer.borrow_mut().step(&mut nic, true, false, 1_500, &policy);
+    assert_eq!(nic.live, 2);
+    issuer.borrow_mut().step(&mut nic, true, false, 100 + DRAIN_MS - 1, &policy);
+    assert_eq!(nic.live, 2);
+    issuer.borrow_mut().step(&mut nic, true, false, 100 + DRAIN_MS, &policy);
+    assert_eq!(nic.live, 0, "fenced at the first hold's deadline, not the second's");
+    // A link flap during the drain does not restart it either.
+    drop((la, lb));
+}
+
+#[test]
+fn review_r3_reattach_during_drain_mints_nothing_and_keeps_the_deadline() {
+    let mut nic = FakeNic::default();
+    let (issuer, _lease, a, b) = setup(counter_entropy);
+    a.attach();
+    a.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 0, 3);
+    assert_eq!(nic.live, 1);
+    let mut t = 1_000;
+    issuer.borrow_mut().step(&mut nic, true, true, t, &policy);
+    // b churns: attach (new scope), open, detach, again.
+    while t < 1_000 + DRAIN_MS {
+        b.attach();
+        b.send(&open_frame([10, 0, 2, 2], 8080, ""));
+        issuer.borrow_mut().step(&mut nic, true, true, t, &policy);
+        issuer.borrow_mut().step(&mut nic, true, true, t, &policy);
+        b.detach();
+        issuer.borrow_mut().step(&mut nic, true, true, t, &policy);
+        assert_eq!(nic.granted.len(), 1);
+        assert_eq!(nic.live, 1);
+        t += 100;
+    }
+    issuer.borrow_mut().step(&mut nic, true, true, 1_000 + DRAIN_MS, &policy);
+    assert_eq!(nic.live, 0);
+}
+
+#[test]
+fn first_open_audit_follows_holder_scopes_and_the_actual_decision() {
+    let (issuer, _lease, channel, _) = setup(counter_entropy);
+    let mut nic = FakeNic::default();
+    channel.attach();
+    channel.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 123, 12);
+    assert_eq!(status(&channel.replies()[0]), 0);
+    assert_eq!(issuer.borrow().leases[0].channels[0].scope_serial, Some(1));
+    assert!(issuer.borrow().leases[0].channels[0].open_audited);
+    // A repeated OPEN is a real Connections refusal, but emits no second
+    // audit record and does not create a new holder-derived scope.
+    channel.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 124, 12);
+    assert_eq!(status(&channel.replies()[0]), Refusal::Connections as u8);
+    assert_eq!(issuer.borrow().leases[0].channels[0].scope_serial, Some(1));
+    channel.detach();
+    passes(&issuer, &mut nic, 125, 2);
+    channel.attach();
+    channel.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 126, 12);
+    assert_eq!(status(&channel.replies()[0]), 0);
+    assert_eq!(issuer.borrow().leases[0].channels[0].scope_serial, Some(2));
+    assert!(issuer.borrow().leases[0].channels[0].open_audited);
+}
+
+#[test]
+fn first_open_audit_uses_expiry_time_and_does_not_refresh_authority() {
+    let (issuer, _lease, channel, _) = setup(counter_entropy);
+    let mut nic = FakeNic::default();
+    channel.attach();
+    channel.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 777, 12);
+    assert_eq!(status(&channel.replies()[0]), 0);
+    let another = FakeChannel::shell_only();
+    let _another_lease = Lease::open(&issuer, Context::Remote, vec![another.clone()]);
+    another.attach();
+    another.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 30_777, 12);
+    assert_eq!(status(&another.replies()[0]), 0);
+    assert_eq!(nic.live, 1, "old grant expired before decision observation");
+    assert_eq!(nic.granted.len(), 2);
+    assert!(issuer.borrow().leases[1].channels[0].open_audited);
+}
+
+#[test]
+fn first_open_audit_serial_exhaustion_does_not_reuse_a_scope_or_change_admission() {
+    let (issuer, lease, channel, _) = setup(counter_entropy);
+    assert_eq!(lease.id(), issuer.borrow().leases[0].id);
+    issuer.borrow_mut().leases[0].channels[0].scope_serial = Some(u64::MAX);
+    let mut nic = FakeNic::default();
+    for now in [200, 201] {
+        channel.attach();
+        channel.send(&open_frame([10, 0, 2, 2], 8080, ""));
+        passes(&issuer, &mut nic, now, 12);
+        assert_eq!(status(&channel.replies()[0]), 0);
+        assert_eq!(issuer.borrow().leases[0].channels[0].scope_serial, None);
+        channel.detach();
+        passes(&issuer, &mut nic, now, 2);
+    }
+    assert_eq!(nic.granted.len(), 2);
+    assert_eq!(nic.live, 0);
+}
+
+#[test]
+fn a_complete_queued_request_is_not_split_across_sibling_work() {
+    let mut nic = FakeNic::default();
+    let (issuer, _lease, channel, _) = setup(counter_entropy);
+    channel.attach();
+    channel.send(&open_frame([10, 0, 2, 2], 8080, ""));
+    passes(&issuer, &mut nic, 0, 3);
+    let grant = decode(&channel.replies()[0]).unwrap().0;
+    let read = [1, absd_net::stream::READ, 0, 0, 10, 0, 2, 2, 0x1f, 0x90, 0, 16];
+    channel.send(&encode(header(STREAM, grant.slot, grant.generation), &read));
+    pass(&issuer, &mut nic, 100);
+    assert!(channel.0.borrow().requests.is_empty(), "complete queued frame must be consumed before unrelated work");
+    pass(&issuer, &mut nic, 100 + FRAME_MS + 863);
+    assert_ne!(issuer.borrow().leases[0].channels[0].state, State::Poisoned);
+    assert_eq!(nic.live, 1);
+}
+
+#[test]
+fn an_incomplete_request_keeps_its_original_deadline_even_if_the_body_arrives_late() {
+    let mut nic = FakeNic::default();
+    let (issuer, _lease, channel, _) = setup(counter_entropy);
+    channel.attach();
+    passes(&issuer, &mut nic, 0, 2);
+    let frame = encode(header(RESOLVE, 0, 0), b"fixture.example");
+    channel.raw(&(frame.len() as u16).to_be_bytes());
+    pass(&issuer, &mut nic, 100);
+    channel.raw(&frame);
+    pass(&issuer, &mut nic, 100 + FRAME_MS);
+    assert_eq!(issuer.borrow().leases[0].channels[0].state, State::Poisoned);
+}
+
+#[test]
+fn a_pass_consumes_one_maximum_frame_and_leaves_the_next_frame_queued() {
+    let mut nic = FakeNic::default();
+    let (issuer, _lease, channel, _) = setup(counter_entropy);
+    channel.attach();
+    passes(&issuer, &mut nic, 0, 2);
+    let maximum = encode(header(RESOLVE, 0, 0), &vec![b'x'; appnet::MAX_FRAME - appnet::HEADER]);
+    channel.send(&maximum);
+    let next = encode(header(CLOSE, 9, 9), &[]);
+    channel.send(&next);
+    pass(&issuer, &mut nic, 100);
+    assert_eq!(channel.0.borrow().requests.len(), next.len() + 2);
+    assert_ne!(issuer.borrow().leases[0].channels[0].state, State::Poisoned);
+    passes(&issuer, &mut nic, 100, 2);
+    let replies = channel.replies();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(status(&replies[1]), Refusal::Stale as u8);
+}

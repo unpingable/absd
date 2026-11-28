@@ -1,0 +1,4 @@
+status 7
+--- stdout
+status-child
+--- stderr

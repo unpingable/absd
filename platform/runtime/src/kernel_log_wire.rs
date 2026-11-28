@@ -1,10 +1,22 @@
 //! Experimental log frame v1, matched by kernel src/kernel_log.rs.
+// Shared module included by several harnesses; this one does not use the item.
+#[allow(dead_code)]
 pub const FRAME_BYTES: usize = 576;
 pub const MAX_MESSAGE: usize = 480;
+// Shared module included by several harnesses; this one does not use the item.
+#[allow(dead_code)]
 pub const TRUNCATED: u32 = 1;
+// Shared module included by several harnesses; this one does not use the item.
+#[allow(dead_code)]
 pub const PARTIAL: u32 = 2;
+// Shared module included by several harnesses; this one does not use the item.
+#[allow(dead_code)]
 pub const EMERGENCY: u32 = 4;
+// Shared module included by several harnesses; this one does not use the item.
+#[allow(dead_code)]
 pub const INFERRED: u32 = 8;
+// Shared module included by several harnesses; this one does not use the item.
+#[allow(dead_code)]
 pub const LOSS: u32 = 16;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Cursor(pub u64);
@@ -17,9 +29,13 @@ impl Cursor {
     pub const fn new() -> Self {
         Self(0)
     }
+    // Shared module included by several harnesses; this one does not use the item.
+    #[allow(dead_code)]
     pub const fn at(sequence: u64) -> Self {
         Self(sequence)
     }
+    // Shared module included by several harnesses; this one does not use the item.
+    #[allow(dead_code)]
     pub fn next(&self) -> u64 {
         self.0
     }
@@ -52,12 +68,16 @@ pub struct Read {
     pub lost: u64,
     pub producer_dropped: u64,
 }
+// Shared module included by several harnesses; this one does not use the item.
+#[allow(dead_code)]
 pub fn request(cursor: Cursor) -> [u8; FRAME_BYTES] {
     let mut b = [0; FRAME_BYTES];
     b[..4].copy_from_slice(&1u32.to_le_bytes());
     b[8..16].copy_from_slice(&cursor.0.to_le_bytes());
     b
 }
+// Shared module included by several harnesses; this one does not use the item.
+#[allow(dead_code)]
 pub fn decode(b: &[u8; FRAME_BYTES]) -> Result<Read, i64> {
     let u64_at = |at| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
     let u32_at = |at| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());

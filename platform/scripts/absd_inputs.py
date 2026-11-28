@@ -6,12 +6,12 @@ import pathlib
 import subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-NAMES = ("KERNEL", "PULSE", "AG", "NIGHTSHIFT", "NQ")
+NAMES = ("KERNEL", "PULSE", "AG", "NIGHTSHIFT", "NQ", "UTILS")
 
 
 @functools.cache
 def _resolved():
-    script = 'root=$1; . "$root/scripts/inputs.sh"; ' + "; ".join(
+    script = 'set -eu; root=$1; . "$root/scripts/inputs.sh"; ' + "; ".join(
         f'printf "%s\\n" "$ABSD_{name}_SOURCE"' for name in NAMES) + '; printf "%s\\n" "$ABSD_KERNEL_PROTECTED"'
     lines = subprocess.run(["sh", "-c", script, "sh", str(ROOT)], check=True, capture_output=True,
                            text=True).stdout.split("\n")

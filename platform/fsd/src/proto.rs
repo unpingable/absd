@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 pub const MAX_BODY: usize = 72 * 1024;
 /// The first four bytes of every frame. Its digit is the protocol
 /// generation, `absd_release::FSD_PROTOCOL`.
-pub const MAGIC: [u8; 4] = *b"FSD2";
+pub const MAGIC: [u8; 4] = *b"FSD3";
 const _: () = assert!(MAGIC[3] == b'0' + absd_release::FSD_PROTOCOL as u8);
 /// Header bytes: the magic, the `u32` body length, the `u64` sequence.
 pub const HEADER: usize = 16;
@@ -90,6 +90,8 @@ pub mod op {
     /// Private logger channel only: retire opens from its previous process
     /// incarnation before this sequential holder resumes persisted history.
     pub const LOGGER_BEGIN: u8 = 24;
+    /// Private configuration owner operations, control channel only.
+    pub const CONFIG: u8 = 25;
     /// Control only: bind a slot to a session (`u8 slot`, `u8 spare
     /// count`, spares, mounts).
     pub const BIND: u8 = 32;
@@ -100,6 +102,24 @@ pub mod op {
     /// [`super::MAX_NOTICE`] bytes; the server prints it as `sshd: TEXT`
     /// with bytes outside printable ASCII shown as `?`.
     pub const NOTICE: u8 = 34;
+    /// Versioned private-child reservation. Source is the actual channel's
+    /// committed lease registration, never caller-provided authority bytes.
+    pub const LEASE_CHILD: u8 = 35;
+    /// Versioned root reservation, accepted only on enrolled CONTROL.
+    pub const LEASE_ROOT: u8 = 36;
+    /// The file server's effect obligations (`crate::effects`), on any
+    /// served channel; no fields. The payload is the listing text. `-95`
+    /// when this server does not record effects.
+    pub const EFFECTS: u8 = 37;
+    /// Standby control pair only, as its first frame: replace CONTROL's
+    /// transport (`u64 old_gen`); the reply is a [`crate::control::RebindReply`].
+    pub const REBIND: u8 = 38;
+    /// CONTROL only: make the retiring pair the standby again (`u64 gen`);
+    /// the reply payload is the new standby generation (u64).
+    pub const RECYCLE: u8 = 39;
+    /// CONTROL only, lease profile: root-sourced reservations still in fsd
+    /// custody ([`crate::control::encode_rows`]). Read-only.
+    pub const LEASE_CUSTODY: u8 = 40;
 }
 
 pub mod derive {
@@ -275,7 +295,7 @@ pub fn parse_header(header: &[u8]) -> Option<(usize, u64)> {
 }
 
 /// 64-bit FNV-1a over `bytes`.
-fn fnv1a(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
     })
@@ -326,6 +346,25 @@ pub fn normalize(path: &[u8]) -> Option<Vec<u8>> {
         out.push(b'/');
     }
     Some(out)
+}
+
+/// The longest of `mounts` covering `path` (both normalized).
+pub fn covering<'a>(mounts: &'a [Mount], path: &[u8]) -> Option<&'a Mount> {
+    mounts.iter().filter(|m| within(path, &m.path)).max_by_key(|m| m.path.len())
+}
+
+/// `path` is a strict ancestor of one of `mounts` and not hidden: a
+/// directory a channel bound to them sees only as the way down.
+pub fn mount_ancestor(mounts: &[Mount], path: &[u8]) -> bool {
+    !crate::release::hidden(path) && mounts.iter().any(|m| m.path != path && within(&m.path, path))
+}
+
+/// Whether a channel bound to exactly `mounts` can STAT `path`: a mount
+/// covers it or it leads down to one, and it is not hidden. The server's
+/// rule for every ordinary channel; a spawning client applies it to a
+/// child's mount list before deriving the child's channel.
+pub fn visible_under(mounts: &[Mount], path: &[u8]) -> bool {
+    (!crate::release::hidden(path) && covering(mounts, path).is_some()) || mount_ancestor(mounts, path)
 }
 
 /// Whether `path` is `prefix` or lies below it (both normalized).

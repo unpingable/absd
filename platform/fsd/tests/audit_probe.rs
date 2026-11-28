@@ -171,6 +171,7 @@ fn killed_mid_frame_released_slot_settles_and_rebinds() {
     assert_eq!(s.capacity(), (1, 0, 0));
     // The dead holder's write never ran: the file it opened is empty.
     assert_eq!(s.fs.stat(b"/home/operator/f").unwrap().size, 0);
+    verified_next_operation(&mut s, &mut l, b"/home/operator/after-partial");
 }
 
 /// Audit D5, the other ordering: bytes that are no frame, then a release.
@@ -297,4 +298,70 @@ fn one_session_can_exhaust_the_object_budget() {
     assert!(made > 0);
     let rel = Frame::request(op::RELEASE).u8(1).finish();
     assert_eq!(status(&s.dispatch(CONTROL, body(&rel), &q, 1)), 0);
+}
+
+/// Start from an explicitly fresh directory, use the real request parser and
+/// dispatcher, observe the matching SYNC reply, then inspect committed bytes.
+fn verified_next_operation(s: &mut Server<Disk>, l: &mut L, directory: &[u8]) {
+    assert!(matches!(s.fs.stat(directory), Err(absd_fs::Error::NotFound)));
+    l.pipe[1] = Frame::request(op::MKDIR).bytes(directory).finish_seq(PARENT + 1);
+    assert_eq!(l.serve(s, 1), Step::Replied(0, PARENT + 1));
+    let mut path = directory.to_vec();
+    path.extend_from_slice(b"/result");
+    l.pipe[1] = Frame::request(op::OPEN).u32(2 | 8).bytes(&path).finish_seq(PARENT + 2);
+    let handle = match l.serve(s, 1) {
+        Step::Replied(handle, seq) if handle > 0 && seq == PARENT + 2 => handle as u64,
+        other => panic!("fresh next-operation open: {other:?}"),
+    };
+    l.pipe[1] = Frame::request(op::WRITE_AT).u64(handle).u64(0).bytes(b"known-next-state").finish_seq(PARENT + 3);
+    assert_eq!(l.serve(s, 1), Step::Replied(16, PARENT + 3));
+    l.pipe[1] = Frame::request(op::SYNC).u64(handle).finish_seq(PARENT + 4);
+    assert_eq!(l.serve(s, 1), Step::Replied(0, PARENT + 4));
+    let mut client = Inbox::new();
+    client.push(&l.reply[1]);
+    match client.take() {
+        Taken::Frame { seq, body } => {
+            assert_eq!(seq, PARENT + 4);
+            assert_eq!(Reader(&body).i64(), Some(0));
+        }
+        other => panic!("missing correlated SYNC reply: {other:?}"),
+    }
+    let mut committed = Fs::mount(s.fs.device().clone(), false).unwrap();
+    let file = committed.open(&path, absd_fs::OpenFlags { read: true, ..Default::default() }).unwrap();
+    let mut bytes = [0; 32];
+    let count = committed.read_at(file, 0, &mut bytes).unwrap();
+    assert_eq!(&bytes[..count], b"known-next-state");
+}
+
+#[test]
+fn a_lost_reply_does_not_undo_an_accepted_write_and_next_operation_has_defined_state() {
+    let mut s = setup();
+    let mut l = L::new(5);
+    l.pipe[CONTROL] = bind(1, &[]);
+    assert_eq!(l.serve(&mut s, CONTROL), Step::Replied(0, 0x9));
+    l.pipe[1] = Frame::request(op::OPEN).u32(2 | 8).bytes(b"/home/operator/old-accepted").finish_seq(CHILD);
+    assert_eq!(l.serve(&mut s, 1), Step::Replied(1, CHILD));
+    l.pipe[1] = Frame::request(op::WRITE_AT).u64(1).u64(0).bytes(b"accepted-before-death").finish_seq(CHILD + 1);
+    assert_eq!(l.serve(&mut s, 1), Step::Replied(21, CHILD + 1));
+    // The client never consumes this valid reply. Its view remains unknown;
+    // process cleanup must not be reported as rollback of the accepted write.
+    let mut client = Inbox::new();
+    assert_eq!(client.take(), Taken::Nothing);
+    assert!(!l.reply[1].is_empty());
+    // Keeper drain and RELEASE are explicit protocol recovery observations.
+    // L substitutes quiet, exclusive pipe endpoints, not CPU departure.
+    l.reply[1].clear();
+    l.pipe[CONTROL] = Frame::request(op::RELEASE).u8(1).finish_seq(0x9);
+    assert_eq!(l.serve(&mut s, CONTROL), Step::Replied(1, 0x9));
+    assert!(s.draining(1));
+    assert_eq!(l.serve(&mut s, 1), Step::Nothing);
+    assert!(!s.draining(1));
+    l.pipe[CONTROL] = bind(1, &[]);
+    assert_eq!(l.serve(&mut s, CONTROL), Step::Replied(0, 0x9));
+    verified_next_operation(&mut s, &mut l, b"/home/operator/after-lost-reply");
+    let mut committed = Fs::mount(s.fs.device().clone(), false).unwrap();
+    let file = committed.open(b"/home/operator/old-accepted", absd_fs::OpenFlags { read: true, ..Default::default() }).unwrap();
+    let mut bytes = [0; 32];
+    let count = committed.read_at(file, 0, &mut bytes).unwrap();
+    assert_eq!(&bytes[..count], b"accepted-before-death");
 }

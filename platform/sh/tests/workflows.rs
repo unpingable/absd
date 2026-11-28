@@ -8,11 +8,19 @@ use std::{
     process::{Command, Stdio},
 };
 
-struct Native;
+#[derive(Default)]
+struct Native {
+    installed_cc: Option<std::path::PathBuf>,
+}
 impl Host for Native {
     type Source = File;
     type Sink = File;
     fn open_read(&mut self, path: &str) -> io::Result<File> {
+        // Only the filesystem boundary is translated; the evaluator still
+        // resolves bare cc through production program_path's /bin lookup.
+        if path == "/bin/cc" && let Some(script) = &self.installed_cc {
+            return File::open(script);
+        }
         File::open(path)
     }
     fn open_write(&mut self, path: &str, append: bool) -> io::Result<File> {
@@ -69,6 +77,8 @@ impl Host for Native {
         let mut drains = Vec::new();
         let mut feeds = Vec::new();
         for (index, stage) in stages.into_iter().enumerate() {
+            assert!(self.installed_cc.is_none() || stage.program != "/bin/cc",
+                "installed script reached native loader (must not run Linux cc)");
             let mut cmd = Command::new(stage.program);
             cmd.args(stage.args).current_dir(stage.cwd).env_clear().envs(stage.env);
             let feed: Option<Box<dyn Read + Send>> = match stage.stdin {
@@ -121,7 +131,7 @@ impl Workspace {
         Self(path)
     }
     fn shell(&self) -> Shell<Native> {
-        Shell::new(Native, self.0.to_str().unwrap().into())
+        Shell::new(Native::default(), self.0.to_str().unwrap().into())
     }
     fn put(&self, name: &str, text: &str) {
         fs::write(self.0.join(name), text).unwrap();
@@ -389,7 +399,7 @@ fn interrupt_inside_builtin_substitution_stops_outer_list() {
     let mut shell = Shell::new(
         Interrupting {
             calls: 0,
-            native: Native,
+            native: Native::default(),
         },
         ws.0.to_str().unwrap().into(),
     );
@@ -422,6 +432,24 @@ fn cd_defaults_to_home_and_tracks_exported_pwd() {
     let (status, out, err) = run(&mut ws.shell(), &script);
     assert_eq!(status, 0, "{err}");
     assert_eq!(out, format!("{}:/\n{}\n", ws.0.display(), ws.0.display()));
+}
+
+#[test]
+fn startup_home_drives_cd_tilde_and_child_environment() {
+    let ws = Workspace::new();
+    let home = ws.0.to_str().unwrap().to_string();
+    let mut shell = ws.shell();
+    shell.set_environment([("HOME".into(), home.clone())]);
+    let (status, out, err) = run(
+        &mut shell,
+        "cd /; cd; pwd; echo ~; /bin/printenv HOME PWD > environment",
+    );
+    assert_eq!((status, err.as_str()), (0, ""));
+    assert_eq!(out, format!("{home}\n{home}\n"));
+    assert_eq!(fs::read_to_string(ws.0.join("environment")).unwrap(), format!("{home}\n{home}\n"));
+
+    // Startup policy supplies a value; ordinary explicit exports still work.
+    assert_eq!(run(&mut shell, "export HOME=/; cd; pwd"), (0, "/\n".into(), "".into()));
 }
 
 #[test]
@@ -662,7 +690,7 @@ fn heredoc_manual_recipe_uses_an_explicit_writable_directory() {
     let initial = ws.0.join("initial-read-only");
     fs::create_dir(&initial).unwrap();
     fs::set_permissions(&initial, fs::Permissions::from_mode(0o500)).unwrap();
-    let mut shell = Shell::new(Native, initial.to_str().unwrap().into());
+    let mut shell = Shell::new(Native::default(), initial.to_str().unwrap().into());
     let (status, _, err) = run(&mut shell, &format!("HOME='{}'", initial.display()));
     assert_eq!(status, 0, "{err}");
     let block = block.replace("cd /home/operator\n", &format!("cd '{}'\n", ws.0.display()));
@@ -928,4 +956,821 @@ fn loop_control_182_restores_function_context_on_error_and_exit() {
         assert_eq!(run(&mut shell, "break; echo AFTER"),
             (0, "AFTER\n".into(), "absd-sh: break: outside a loop\n".into()));
     }
+}
+
+#[test]
+fn native_cc_script_preserves_outputs_on_stage_failure_and_handles_spaces() {
+    let ws = Workspace::new();
+    ws.put("installed-cc", include_str!("../../operator/cc"));
+    ws.put("cc", "#!/bin/absd-sh\necho WRONG >&2; exit 99\n");
+    let kit = ws.0.join("compiler kit");
+    fs::create_dir_all(kit.join("bin")).unwrap();
+    fs::write(kit.join("cc1.rsp"), "-O0\n").unwrap();
+    for (tool, stage) in [("cc1-fe-o0", "front"), ("llc", "object"), ("lld", "link")] {
+        // Native tools cannot execute on this host. These controlled stage
+        // processes exercise the real shell's sequencing and file effects.
+        fs::write(kit.join("bin").join(tool), format!(
+            "#!/bin/sh\necho {stage} >> stages\nif test \"${{FAIL_STAGE:-}}\" = {stage}; then echo diagnostic >&2; exit 7; fi\nwhile test \"$#\" -gt 0; do if test \"$1\" = -o; then shift; echo {stage} > \"$1\"; exit 0; fi; shift; done\nexit 2\n"
+        )).unwrap();
+    }
+    ws.put("source file.c", "int main(void) { return 0; }\n");
+    let mut shell = ws.shell();
+    shell.host.installed_cc = Some(ws.0.join("installed-cc"));
+    assert_eq!(run(&mut shell, &format!("export ABSD_CC_ROOT='{}'", kit.display())).0, 0);
+    for invocation in ["sh installed-cc", "./installed-cc", "cc"] {
+        for (failure, stages) in [("front", "front\n"), ("object", "front\nobject\n"), ("link", "front\nobject\nlink\n")] {
+            ws.put("output file", "previous program\n");
+            ws.put("stages", "");
+            run(&mut shell, &format!("export FAIL_STAGE={failure}"));
+            let (status, _, error) = run(&mut shell, &format!("{invocation} 'source file.c' -o 'output file'"));
+            assert_eq!(status, 7, "{error}");
+            assert!(error.contains("diagnostic"), "{error}");
+            assert_eq!(fs::read_to_string(ws.0.join("output file")).unwrap(), "previous program\n");
+            assert_eq!(fs::read_to_string(ws.0.join("stages")).unwrap(), stages);
+        }
+        run(&mut shell, "unset FAIL_STAGE");
+        let (status, _, error) = run(&mut shell, &format!("{invocation} 'source file.c' -o 'output file'"));
+        assert_eq!(status, 0, "{error}");
+        assert_eq!(fs::read_to_string(ws.0.join("output file")).unwrap(), "link\n");
+        assert!(!fs::read_dir(&ws.0).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains(".cc-")));
+    }
+    fs::create_dir(ws.0.join("existing-directory")).unwrap();
+    let (status, _, _) = run(&mut shell, "cc 'source file.c' -o existing-directory");
+    assert_eq!(status, 2);
+    assert_eq!(fs::read_dir(ws.0.join("existing-directory")).unwrap().count(), 0);
+    let (status, _, _) = run(&mut shell, "cc");
+    assert_eq!(status, 2);
+    let (status, _, _) = run(&mut shell, "cc 'source file.c' -o 'source file.c'");
+    assert_eq!(status, 2);
+    let (status, _, _) = run(&mut shell, "cc 'source file.c' -o '././source file.c'");
+    assert_eq!(status, 2);
+    assert_eq!(fs::read_to_string(ws.0.join("source file.c")).unwrap(), "int main(void) { return 0; }\n");
+}
+
+// Keep separate from #200's installed-name/SSH routing fixture.
+fn multifile_cc() -> (Workspace, Shell<Native>) {
+    let ws = Workspace::new();
+    ws.put("cc", include_str!("../../operator/cc"));
+    let kit = ws.0.join("compiler kit");
+    fs::create_dir_all(kit.join("bin")).unwrap();
+    for tool in ["cc1-fe-o0", "llc", "lld"] {
+        fs::write(
+            kit.join("bin").join(tool),
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' '{tool}' >> stages
+for arg do printf '<%s>\n' "$arg" >> stages; done
+for arg do
+    if test "$arg" = "${{FAIL_INPUT:-}}"; then echo 'fixture compile error' >&2; exit 7; fi
+done
+while test "$#" -gt 0; do
+    if test "$1" = -o; then shift; echo '{tool}' > "$1"; exit 0; fi
+    shift
+done
+exit 8
+"#
+            ),
+        )
+        .unwrap();
+    }
+    ws.put("a.c", "int a(void);\n");
+    ws.put("b.c", "int b(void);\n");
+    ws.put("a.o", "old a object\n");
+    ws.put("b.o", "old b object\n");
+    let mut shell = ws.shell();
+    assert_eq!(
+        run(
+            &mut shell,
+            &format!("export ABSD_CC_ROOT='{}'", kit.display())
+        )
+        .0,
+        0
+    );
+    (ws, shell)
+}
+
+#[test]
+fn native_cc_compile_only_default_and_explicit_output() {
+    let (ws, mut shell) = multifile_cc();
+    for (command, output) in [
+        ("./cc -c a.c", "a.o"),
+        ("./cc a.c -o 'other object.o' -c", "other object.o"),
+    ] {
+        ws.put("stages", "");
+        let (status, _, error) = run(&mut shell, command);
+        assert_eq!(status, 0, "{command}: {error}");
+        assert_eq!(fs::read_to_string(ws.0.join(output)).unwrap(), "llc\n");
+        let stages = fs::read_to_string(ws.0.join("stages")).unwrap();
+        assert!(stages.starts_with("cc1-fe-o0\n"));
+        assert!(stages.contains("\nllc\n"));
+        assert!(!stages.contains("\nlld\n"));
+    }
+    fs::create_dir(ws.0.join("sub")).unwrap();
+    ws.put("sub/nested.c", "int nested;\n");
+    assert_eq!(run(&mut shell, "./cc -c sub/nested.c").0, 0);
+    assert!(ws.0.join("nested.o").exists());
+}
+
+#[test]
+fn native_cc_links_sources_objects_and_mixed_inputs_in_order() {
+    let (ws, mut shell) = multifile_cc();
+    for (inputs, fronts, objects) in [
+        ("a.o b.o", 0, vec!["<./a.o>", "<./b.o>"]),
+        ("a.c b.c", 2, vec!["/1.o>", "/2.o>"]),
+        ("b.o a.c", 1, vec!["<./b.o>", "/1.o>"]),
+    ] {
+        ws.put("stages", "");
+        let (status, _, error) = run(&mut shell, &format!("./cc {inputs} -o prog"));
+        assert_eq!(status, 0, "{inputs}: {error}");
+        assert_eq!(fs::read_to_string(ws.0.join("prog")).unwrap(), "lld\n");
+        let stages = fs::read_to_string(ws.0.join("stages")).unwrap();
+        assert_eq!(stages.matches("cc1-fe-o0\n").count(), fronts);
+        let link = stages.split("lld\n").nth(1).unwrap();
+        assert!(
+            link.find(objects[0]).unwrap() < link.find(objects[1]).unwrap(),
+            "{link}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(ws.0.join("a.o")).unwrap(),
+        "old a object\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.0.join("b.o")).unwrap(),
+        "old b object\n"
+    );
+}
+
+#[test]
+fn native_cc_passes_include_and_definitions_as_literal_arguments_to_each_frontend() {
+    let (ws, mut shell) = multifile_cc();
+    let (status, _, error) = run(
+        &mut shell,
+        "./cc -I 'include dir' a.c -D 'VALUE=$(touch BAD); *' b.c -I ./inc -D ENABLED -I '@include' -o prog",
+    );
+    assert_eq!(status, 0, "{error}");
+    let stages = fs::read_to_string(ws.0.join("stages")).unwrap();
+    assert_eq!(
+        stages
+            .matches(
+                "<-I>\n<include dir>\n<-D>\n<VALUE=$(touch BAD); *>\n<-I>\n<./inc>\n<-D>\n<ENABLED>"
+            )
+            .count(),
+        2,
+        "{stages}"
+    );
+    assert_eq!(stages.matches("<-I>\n<./@include>").count(), 2);
+    assert!(!stages.split("lld\n").nth(1).unwrap().contains("<-I>"));
+    assert!(!ws.0.join("BAD").exists());
+}
+
+#[test]
+fn native_cc_accepts_both_option_spellings_with_literal_operands() {
+    let (ws, mut shell) = multifile_cc();
+    let mut previous = None;
+    for options in [
+        "-I 'include dir.c' -D 'VALUE=$(touch BAD); *' -I ./inc.o -D ENABLED -I '@include' -D EMPTY=",
+        "'-Iinclude dir.c' '-DVALUE=$(touch BAD); *' -I./inc.o -DENABLED -I@include -DEMPTY=",
+    ] {
+        ws.put("stages", "");
+        let (status, _, error) = run(&mut shell, &format!("./cc a.c {options} b.c -o prog"));
+        assert_eq!(status, 0, "{options}: {error}");
+        let stages = fs::read_to_string(ws.0.join("stages")).unwrap();
+        let expected = "<-I>\n<include dir.c>\n<-D>\n<VALUE=$(touch BAD); *>\n<-I>\n<./inc.o>\n<-D>\n<ENABLED>\n<-I>\n<./@include>\n<-D>\n<EMPTY=>";
+        assert_eq!(stages.matches(expected).count(), 2, "{stages}");
+        let link = stages.split("lld\n").nth(1).unwrap();
+        assert!(!link.contains("<-I>"), "{link}");
+        assert!(!link.contains("<-D>"), "{link}");
+        assert!(!ws.0.join("BAD").exists());
+        // Scratch names include the invocation pid; compare the option block.
+        let operands = stages.split("<-x>").next().unwrap();
+        if let Some(previous) = &previous {
+            assert_eq!(operands, previous);
+        }
+        previous = Some(operands.to_owned());
+    }
+    // Object-only links also discard attached options, including .c/.o suffixes.
+    ws.put("stages", "");
+    assert_eq!(
+        run(
+            &mut shell,
+            "./cc -Iinclude.c a.o -Iinclude.o -DDEBUG b.o -o prog"
+        )
+        .0,
+        0
+    );
+    let stages = fs::read_to_string(ws.0.join("stages")).unwrap();
+    assert!(stages.starts_with("lld\n"), "{stages}");
+    assert!(!stages.contains("include"), "{stages}");
+    assert!(!stages.contains("DEBUG"), "{stages}");
+}
+
+#[test]
+fn native_cc_literal_attached_option_acceptance_scenario() {
+    let (ws, mut shell) = multifile_cc();
+    ws.put(
+        "main.c",
+        "#include <pair.h>\nint main(void) { return helper(); }\n",
+    );
+    ws.put(
+        "helper.c",
+        "#include <pair.h>\nint helper(void) { return 0; }\n",
+    );
+    fs::create_dir(ws.0.join("include")).unwrap();
+    ws.put("include/pair.h", "int helper(void);\n");
+    // Installed /bin/cc lookup belongs to #200. Bind the literal command name
+    // to this workspace's script so this host fixture cannot invoke host cc.
+    assert_eq!(run(&mut shell, "cc() { ./cc \"$@\"; }").0, 0);
+    let (status, _, error) = run(
+        &mut shell,
+        "cc -Iinclude -DDEBUG -c main.c -o main.o; cc -Iinclude -c helper.c -o helper.o; cc main.o helper.o -o program",
+    );
+    assert_eq!(status, 0, "{error}");
+    assert_eq!(error, "");
+    for object in ["main.o", "helper.o"] {
+        assert_eq!(fs::read_to_string(ws.0.join(object)).unwrap(), "llc\n");
+    }
+    assert_eq!(fs::read_to_string(ws.0.join("program")).unwrap(), "lld\n");
+    let stages = fs::read_to_string(ws.0.join("stages")).unwrap();
+    assert_eq!(stages.matches("cc1-fe-o0\n").count(), 2);
+    assert_eq!(stages.matches("llc\n").count(), 2);
+    assert_eq!(stages.matches("lld\n").count(), 1);
+    assert_eq!(stages.matches("<-I>\n<include>").count(), 2);
+    assert_eq!(stages.matches("<-D>\n<DEBUG>").count(), 1);
+    let link = stages.split("lld\n").nth(1).unwrap();
+    assert!(link.find("<./main.o>").unwrap() < link.find("<./helper.o>").unwrap());
+}
+
+#[test]
+fn native_cc_second_source_failure_preserves_program_and_compile_failure_preserves_object() {
+    let (ws, mut shell) = multifile_cc();
+    for (command, failure, output, previous) in [
+        (
+            "./cc a.c b.c -o prog",
+            "./b.c",
+            "prog",
+            "previous program\n",
+        ),
+        ("./cc -c a.c", "./a.c", "a.o", "old a object\n"),
+    ] {
+        ws.put(output, previous);
+        ws.put("stages", "");
+        run(&mut shell, &format!("export FAIL_INPUT='{failure}'"));
+        let (status, _, error) = run(&mut shell, command);
+        assert_eq!(status, 7, "{error}");
+        assert!(error.contains("fixture compile error"));
+        assert_eq!(fs::read_to_string(ws.0.join(output)).unwrap(), previous);
+        let stages = fs::read_to_string(ws.0.join("stages")).unwrap();
+        assert!(!stages.contains("\nlld\n"));
+        assert!(
+            !fs::read_dir(&ws.0).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".cc-"))
+        );
+    }
+}
+
+#[test]
+fn native_cc_refuses_unsupported_forms_and_aliases_before_starting_tools() {
+    use std::os::unix::fs::symlink;
+    let (ws, mut shell) = multifile_cc();
+    fs::hard_link(ws.0.join("b.o"), ws.0.join("hard.o")).unwrap();
+    symlink("b.o", ws.0.join("sym.o")).unwrap();
+    for args in [
+        "a.c -O2 -o prog",
+        "a.c -o prog extra.txt",
+        "-c a.c b.c",
+        "-c a.o",
+        "a.o b.o",
+        "a.c -o",
+        "a.c -I",
+        "a.c -D",
+        "a.c -D BAD-NAME -o prog",
+        "a.c -D 'F(x)=x' -o prog",
+        "a.c -DBAD-NAME -o prog",
+        "a.c '-DF(x)=x' -o prog",
+        "a.c -D@response -o prog",
+        "a.c -D9NAME=1 -o prog",
+        "a.c -D=VALUE -o prog",
+        "a.c -o prog -o other",
+        "a.c -o ''",
+        "a.c -I '' -o prog",
+        "a.c -D '' -o prog",
+        "a.c b.o -o ././b.o",
+        "a.c b.o -o hard.o",
+        "a.c b.o -o sym.o",
+    ] {
+        ws.put("stages", "");
+        let (status, _, error) = run(&mut shell, &format!("./cc {args}"));
+        assert_eq!(status, 2, "{args}: {error}");
+        assert!(
+            error.contains("cc:") && error.contains("usage: cc"),
+            "{args}: {error}"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.0.join("stages")).unwrap(),
+            "",
+            "{args}"
+        );
+    }
+}
+
+// Workspace names are OUTPUT.cc-PID. A name already taken under this shell's pid
+// cannot belong to a running cc (absd-sh interprets one script at a time), so
+// it is residue: reclaimed when it holds only cc intermediates, otherwise left
+// alone and the next suffix used. Other pids' workspaces are never touched.
+fn scratch_dirs(ws: &Workspace) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(&ws.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("prog.cc-"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn native_cc_keeps_foreign_content_under_its_pid_and_builds_beside_it() {
+    let (ws, mut shell) = multifile_cc();
+    let pid = std::process::id();
+    ws.put("stages", "");
+    // Foreign content beside an intermediate: the directory is not cc's alone, so not even
+    // the intermediate may be removed.
+    assert_eq!(run(&mut shell, "mkdir prog.cc-$$; echo sentinel > prog.cc-$$/keep; echo mine > prog.cc-$$/1.o").0, 0);
+    let (status, _, error) = run(&mut shell, "./cc a.c b.c -o prog");
+    assert_eq!(status, 0, "{error}");
+    assert_eq!(fs::read_to_string(ws.0.join("prog")).unwrap(), "lld\n");
+    // The foreign directory is untouched; the suffixed workspace was removed.
+    assert_eq!(scratch_dirs(&ws), vec![format!("prog.cc-{pid}")]);
+    assert_eq!(fs::read_to_string(ws.0.join(format!("prog.cc-{pid}/keep"))).unwrap(), "sentinel\n");
+    assert_eq!(fs::read_to_string(ws.0.join(format!("prog.cc-{pid}/1.o"))).unwrap(), "mine\n");
+    assert!(fs::read_to_string(ws.0.join("stages")).unwrap().contains(&format!("prog.cc-{pid}-1/1.bc")));
+}
+
+#[test]
+fn native_cc_reclaims_its_own_stale_intermediates_and_leaves_other_pids_alone() {
+    let (ws, mut shell) = multifile_cc();
+    let pid = std::process::id();
+    ws.put("stages", "");
+    // Residue under this pid (an earlier holder, e.g. before a reboot), with every
+    // intermediate kind cc writes; and residue under another pid with the same kinds.
+    for dir in [format!("prog.cc-{pid}"), "prog.cc-1".to_string()] {
+        fs::create_dir(ws.0.join(&dir)).unwrap();
+        for file in ["1.bc", "1.o", "2.o", "program"] {
+            fs::write(ws.0.join(&dir).join(file), "stale\n").unwrap();
+        }
+    }
+    let (status, _, error) = run(&mut shell, "./cc a.c b.c -o prog");
+    assert_eq!(status, 0, "{error}");
+    assert!(error.is_empty(), "{error}");
+    assert_eq!(fs::read_to_string(ws.0.join("prog")).unwrap(), "lld\n");
+    // Own residue reclaimed (same name reused, then removed); the other pid's kept whole.
+    assert_eq!(scratch_dirs(&ws), vec!["prog.cc-1".to_string()]);
+    for file in ["1.bc", "1.o", "2.o", "program"] {
+        assert_eq!(fs::read_to_string(ws.0.join("prog.cc-1").join(file)).unwrap(), "stale\n");
+    }
+    assert!(fs::read_to_string(ws.0.join("stages")).unwrap().contains(&format!("prog.cc-{pid}/1.bc")));
+    // An empty directory under this pid is reclaimed the same way.
+    fs::create_dir(ws.0.join(format!("prog.cc-{pid}"))).unwrap();
+    let (status, _, error) = run(&mut shell, "./cc a.c b.c -o prog");
+    assert_eq!(status, 0, "{error}");
+    assert_eq!(scratch_dirs(&ws), vec!["prog.cc-1".to_string()]);
+}
+
+#[test]
+fn native_cc_never_follows_a_link_at_its_workspace_name() {
+    let (ws, mut shell) = multifile_cc();
+    let pid = std::process::id();
+    ws.put("stages", "");
+    fs::create_dir(ws.0.join("elsewhere")).unwrap();
+    fs::write(ws.0.join("elsewhere/1.o"), "kept\n").unwrap();
+    std::os::unix::fs::symlink("elsewhere", ws.0.join(format!("prog.cc-{pid}"))).unwrap();
+    let (status, _, error) = run(&mut shell, "./cc a.c b.c -o prog");
+    assert_eq!(status, 0, "{error}");
+    assert_eq!(fs::read_to_string(ws.0.join("elsewhere/1.o")).unwrap(), "kept\n");
+    assert!(fs::symlink_metadata(ws.0.join(format!("prog.cc-{pid}"))).unwrap().file_type().is_symlink());
+    assert_eq!(scratch_dirs(&ws), vec![format!("prog.cc-{pid}")]);
+}
+
+// Directories under this pid that are not cc's alone are left whole, so the build
+// moves to a suffix: a removable-looking foreign name, a hidden entry, a link that
+// leads nowhere, and a plain file at the workspace name.
+/// Creates a non-cc shape at a workspace name.
+type MakeShape = fn(&std::path::Path);
+
+#[test]
+fn native_cc_leaves_every_non_cc_shape_under_its_pid_whole() {
+    let pid = std::process::id();
+    let cases: [(&str, MakeShape); 4] = [
+        ("foreign name beside an intermediate", |d: &std::path::Path| {
+            fs::create_dir(d).unwrap();
+            for f in ["1notes.o", "2.backup.bc", "1.o"] { fs::write(d.join(f), "kept\n").unwrap(); }
+        }),
+        ("hidden entry beside an intermediate", |d: &std::path::Path| {
+            fs::create_dir(d).unwrap();
+            for f in [".keep", "1.o"] { fs::write(d.join(f), "kept\n").unwrap(); }
+        }),
+        ("dangling link", |d: &std::path::Path| {
+            std::os::unix::fs::symlink("nowhere", d).unwrap();
+        }),
+        ("plain file", |d: &std::path::Path| {
+            fs::write(d, "kept\n").unwrap();
+        }),
+    ];
+    for (name, make) in cases {
+        let (ws, mut shell) = multifile_cc();
+        ws.put("stages", "");
+        let dir = ws.0.join(format!("prog.cc-{pid}"));
+        make(&dir);
+        let before: Vec<(String, String)> = if dir.is_dir() && !dir.is_symlink() {
+            let mut v: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| {
+                let e = e.unwrap();
+                (e.file_name().to_string_lossy().into_owned(), fs::read_to_string(e.path()).unwrap())
+            }).collect();
+            v.sort();
+            v
+        } else { vec![] };
+        let (status, _, error) = run(&mut shell, "./cc a.c b.c -o prog");
+        assert_eq!(status, 0, "{name}: {error}");
+        assert_eq!(fs::read_to_string(ws.0.join("prog")).unwrap(), "lld\n", "{name}");
+        assert!(fs::read_to_string(ws.0.join("stages")).unwrap().contains(&format!("prog.cc-{pid}-1/1.bc")), "{name}");
+        assert!(fs::symlink_metadata(&dir).is_ok(), "{name}: removed");
+        if !before.is_empty() {
+            let mut after: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| {
+                let e = e.unwrap();
+                (e.file_name().to_string_lossy().into_owned(), fs::read_to_string(e.path()).unwrap())
+            }).collect();
+            after.sort();
+            assert_eq!(after, before, "{name}: contents changed");
+        } else if fs::symlink_metadata(&dir).unwrap().file_type().is_symlink() {
+            assert_eq!(fs::read_link(&dir).unwrap(), std::path::PathBuf::from("nowhere"), "{name}");
+        } else {
+            assert_eq!(fs::read_to_string(&dir).unwrap(), "kept\n", "{name}");
+        }
+        assert_eq!(scratch_dirs(&ws), vec![format!("prog.cc-{pid}")], "{name}");
+    }
+}
+
+#[test]
+fn native_cc_reclaims_multi_digit_indices() {
+    let (ws, mut shell) = multifile_cc();
+    let pid = std::process::id();
+    ws.put("stages", "");
+    let dir = ws.0.join(format!("prog.cc-{pid}"));
+    fs::create_dir(&dir).unwrap();
+    for f in ["12.o", "12.bc", "3.o", "program"] { fs::write(dir.join(f), "stale\n").unwrap(); }
+    let (status, _, error) = run(&mut shell, "./cc a.c b.c -o prog");
+    assert_eq!(status, 0, "{error}");
+    assert!(fs::read_to_string(ws.0.join("stages")).unwrap().contains(&format!("prog.cc-{pid}/1.bc")));
+    assert_eq!(scratch_dirs(&ws), Vec::<String>::new());
+}
+
+#[test]
+fn native_cc_uses_its_last_suffix_before_giving_up() {
+    let (ws, mut shell) = multifile_cc();
+    let pid = std::process::id();
+    ws.put("stages", "");
+    // Base and 1..=15 taken: -16 is the last name tried, and it is used.
+    let mut names = vec![format!("prog.cc-{pid}")];
+    names.extend((1..=15).map(|n| format!("prog.cc-{pid}-{n}")));
+    for name in &names {
+        fs::create_dir(ws.0.join(name)).unwrap();
+        fs::write(ws.0.join(name).join("keep"), "sentinel\n").unwrap();
+    }
+    let (status, _, error) = run(&mut shell, "./cc a.c b.c -o prog");
+    assert_eq!(status, 0, "{error}");
+    assert!(fs::read_to_string(ws.0.join("stages")).unwrap().contains(&format!("prog.cc-{pid}-16/1.bc")));
+    let mut expected = names.clone();
+    expected.sort();
+    assert_eq!(scratch_dirs(&ws), expected);
+}
+
+#[test]
+fn native_cc_gives_up_after_its_suffix_limit_without_touching_anything() {
+    let (ws, mut shell) = multifile_cc();
+    let pid = std::process::id();
+    ws.put("stages", "");
+    // The base name and suffixes 1..=16 all hold foreign content: cc stops there.
+    let mut names = vec![format!("prog.cc-{pid}")];
+    names.extend((1..=16).map(|n| format!("prog.cc-{pid}-{n}")));
+    for name in &names {
+        fs::create_dir(ws.0.join(name)).unwrap();
+        fs::write(ws.0.join(name).join("keep"), "sentinel\n").unwrap();
+    }
+    let (status, _, error) = run(&mut shell, "./cc a.c b.c -o prog");
+    assert_eq!(status, 1);
+    assert!(error.contains("cc: no free workspace name for ./prog"), "{error}");
+    assert_eq!(fs::read_to_string(ws.0.join("stages")).unwrap(), "");
+    assert!(!ws.0.join("prog").exists());
+    let mut expected = names.clone();
+    expected.sort();
+    assert_eq!(scratch_dirs(&ws), expected);
+    for name in &names {
+        assert_eq!(fs::read_to_string(ws.0.join(name).join("keep")).unwrap(), "sentinel\n");
+    }
+}
+
+#[test]
+fn native_cc_reports_a_workspace_it_cannot_create() {
+    let (ws, mut shell) = multifile_cc();
+    ws.put("stages", "");
+    // The output's directory does not exist, so no workspace name can be created:
+    // not a collision. mkdir runs once more unsilenced to report it (its own
+    // stderr is not captured by this host), cc exits 1 rather than walking the
+    // suffixes, and no stage runs.
+    let (status, _, error) = run(&mut shell, "./cc a.c b.c -o missing/prog");
+    assert_eq!(status, 1);
+    assert!(!error.contains("no free workspace name"), "{error}");
+    assert_eq!(fs::read_to_string(ws.0.join("stages")).unwrap(), "");
+    assert!(!ws.0.join("missing").exists());
+}
+
+// Linux /bin/sh is the POSIX oracle. Native intentionally adds diagnostics for
+// ordinary failed external commands, so compare status/stdout, not stderr text.
+#[cfg(target_os = "linux")]
+fn errexit_differential(cases: &[&str]) {
+    let mut failures = Vec::new();
+    for script in cases {
+        let ws = Workspace::new();
+        ws.put("child", "false; echo CHILD\n");
+        ws.put("disable", "set +e; false; echo SOURCE\n");
+        ws.put("enable", "set -e; false; echo WRONG\n");
+        ws.put("ignored", "false && echo WRONG\n");
+        let expected = Command::new("/bin/sh")
+            .args(["-c", script])
+            .current_dir(&ws.0)
+            .env_clear()
+            .output()
+            .unwrap();
+        assert!(expected.stderr.is_empty(), "oracle error for {script:?}: {:?}", expected);
+        let (status, out, err) = run(&mut ws.shell(), script);
+        let want = (expected.status.code().unwrap(), String::from_utf8(expected.stdout).unwrap());
+        if (status, &out) != (want.0, &want.1) || err.contains("unsupported") {
+            failures.push(format!("{script}\nexpected {want:?}, got {:?}, stderr {err:?}", (status, out)));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn errexit_ordinary_toggle_and_nonunit_status_differential() {
+    errexit_differential(&[
+        "false; echo CONTINUED",
+        "set -e; false; echo WRONG",
+        "set -e; true; echo OK",
+        "set -e; set +e; false; echo CONTINUED",
+        "set +e; false; set -e; false; echo WRONG",
+        "set -e; /bin/sh -c 'exit 7'; echo WRONG",
+        "set -e; false\necho WRONG",
+        "set -- one two; set -e; echo $1:$2; false; echo WRONG",
+        "set -e -- one two; echo $1:$2; false; echo WRONG",
+        "set -e +e; false; echo CONTINUED",
+        "set -e; set +e -- one two; false; echo $1:$2",
+    ]);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn errexit_guards_and_short_circuit_differential() {
+    errexit_differential(&[
+        "set -e; if false; then echo WRONG; else echo ELSE; fi; echo AFTER",
+        "set -e; if false; then :; elif false; then :; fi; echo AFTER",
+        "set -e; while false; do echo WRONG; done; echo AFTER",
+        "set -e; i=0; until /bin/test $i -eq 1; do i=1; echo BODY; done; echo AFTER",
+        "set -e; false && echo WRONG; echo AFTER",
+        "set -e; true || false; echo AFTER",
+        "set -e; false && true && false; echo AFTER",
+        "set -e; false || false || echo RECOVERED; echo AFTER",
+        "set -e; true && false; echo WRONG",
+        "set -e; false || false; echo WRONG",
+        "set -e; ! false; echo AFTER",
+        "set -e; ! true; echo AFTER",
+        "set -e; ! { false; echo INNER; }; echo AFTER",
+    ]);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn errexit_ignored_context_propagation_and_compound_status_differential() {
+    errexit_differential(&[
+        "set -e; f() { false; echo INNER; }; if f; then echo THEN; fi; echo AFTER",
+        "set -e; f() { false; echo INNER; }; f && echo RIGHT; echo AFTER",
+        "set -e; f() { false; echo INNER; }; f || echo WRONG; echo AFTER",
+        "set -e; f() { false; echo INNER; }; ! f; echo AFTER",
+        "set -e; if { false; echo INNER; }; then echo THEN; fi; echo AFTER",
+        "set -e; if (false; echo INNER); then echo THEN; fi; echo AFTER",
+        "set -e; f() { set -e; false; echo INNER; }; if f; then echo THEN; fi; false; echo WRONG",
+        "set -e; f() { false && echo WRONG; }; f; echo AFTER",
+        "set -e; { false && echo WRONG; }; echo AFTER",
+        "set -e; { ! true; }; echo AFTER",
+        "set -e; { true || false; }; echo AFTER",
+        "set -e; if { false && echo WRONG; }; then :; else echo ELSE; fi; echo AFTER",
+        "set -e; { false || false; }; echo WRONG",
+        // POSIX's ignored-failure compound exception explicitly excludes subshells.
+        "set -e; (false && echo WRONG); echo WRONG",
+        "set -e; (! true); echo WRONG",
+        "set -e; f() { false; echo WRONG; }; f; echo WRONG",
+        "set -e; { false; echo WRONG; }; echo WRONG",
+    ]);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn errexit_subshell_and_substitution_option_scope_differential() {
+    errexit_differential(&[
+        "set -e; (false; echo WRONG); echo WRONG",
+        "set -e; (set +e; false; echo INNER); false; echo WRONG",
+        "set +e; (set -e; false; echo WRONG); echo OUTER",
+        "set -e; x=$(false; echo WRONG); echo WRONG",
+        "set -e; x=$(set +e; false; echo INNER); echo $x; false; echo WRONG",
+        "set +e; x=$(set -e; false; echo WRONG); echo OUTER:$?",
+        "set -e; echo \"$(false; echo WRONG)\"; echo AFTER",
+        "set -e; x=$(false) || echo RECOVERED:$?; echo AFTER",
+        "set -e; (set +e); x=$(false; echo WRONG); echo WRONG",
+    ]);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn errexit_nested_sh_and_source_option_scope_differential() {
+    errexit_differential(&[
+        "set -e; sh child; echo AFTER",
+        "set -e; sh -c 'false; echo CHILD'; echo AFTER",
+        "set -e; . ./disable; false; echo AFTER",
+        "set +e; . ./enable; echo WRONG",
+        "set -e; sh -e child; echo WRONG",
+        "set -e; sh -ec 'false; echo WRONG'; echo WRONG",
+        "set +e; sh -ec 'false; echo WRONG'; echo OUTER:$?",
+        "set -e; . ./child; echo WRONG",
+        "set -e; . ./ignored; echo WRONG",
+    ]);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn errexit_loop_body_and_pipeline_last_status_differential() {
+    errexit_differential(&[
+        "set -e; for i in one two; do echo $i; false; echo WRONG; done; echo WRONG",
+        "set -e; while true; do false; echo WRONG; done; echo WRONG",
+        "set -e; until false; do false; echo WRONG; done; echo WRONG",
+        "set -e; for i in one; do false && echo WRONG; done; echo AFTER",
+        "set -e; for i in one; do false || echo RECOVERED; done; echo AFTER",
+        "set -e; /bin/false | /bin/true; echo AFTER",
+        "set -e; /bin/true | /bin/false; echo WRONG",
+        "set -e; /bin/false | /bin/false || echo RECOVERED; echo AFTER",
+        "set -e; ! /bin/true | /bin/true; echo AFTER",
+    ]);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn errexit_cli_session_modes_differential() {
+    for (args, input) in [
+        (vec!["-e", "-c", "false; echo WRONG"], ""),
+        (vec!["-ec", "false; echo WRONG"], ""),
+        (vec!["-ce", "false; echo WRONG"], ""),
+        (vec!["-ec", "echo $0:$1; false; echo WRONG", "name", "arg"], ""),
+        (vec!["-e", "-c", "set +e; false; echo AFTER"], ""),
+        (vec!["-e", "child"], ""),
+        (vec!["-e", "-s"], "false\necho WRONG\n"),
+        (vec!["-es"], "false\necho WRONG\n"),
+        (vec!["-se"], "false\necho WRONG\n"),
+        (vec!["-e", "-s"], "set +e\nfalse\necho AFTER\n"),
+    ] {
+        let ws = Workspace::new();
+        ws.put("child", "false; echo WRONG\n");
+        let mut oracle = Command::new("/bin/sh")
+            .args(&args).current_dir(&ws.0).env_clear()
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().unwrap();
+        oracle.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let expected = oracle.wait_with_output().unwrap();
+        assert!(expected.stderr.is_empty(), "{args:?}: {expected:?}");
+        let owned = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mode = parse_args(&owned).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let status = session(&mut ws.shell(), mode, &mut io::Cursor::new(input), &mut out, &mut err);
+        assert_eq!((status, out), (expected.status.code().unwrap(), expected.stdout), "{args:?}: {}", String::from_utf8_lossy(&err));
+    }
+}
+
+#[test]
+fn errexit_preserves_preflight_refusal_boundary() {
+    for script in [
+        "set -e; echo WRONG > touched; trap 'echo WRONG' EXIT",
+        "set -e; echo WRONG > touched; echo $(echo WRONG &)",
+        "set -e; echo WRONG > touched; /bin/true 2>&3",
+    ] {
+        let ws = Workspace::new();
+        let (status, out, err) = run(&mut ws.shell(), script);
+        assert_eq!(status, 2, "{script}: {err}");
+        assert!(out.is_empty(), "{script}: {out}");
+        assert!(!err.is_empty(), "{script}");
+        assert!(!ws.0.join("touched").exists(), "{script}");
+    }
+}
+
+#[test]
+fn errexit_cli_classification_and_invalid_flags() {
+    for args in [vec![], vec!["-e"], vec!["-e", "-e"]] {
+        let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+        assert!(parse_args(&args).unwrap().is_interactive(), "{args:?}");
+    }
+    for args in [
+        vec!["-e", "-c", "true"], vec!["-ec", "true"],
+        vec!["-e", "child"], vec!["-es"], vec!["-se", "arg"],
+    ] {
+        let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+        assert!(!parse_args(&args).unwrap().is_interactive(), "{args:?}");
+    }
+    assert!(Mode::Errexit(Box::new(Mode::Errexit(Box::new(Mode::Interactive)))).is_interactive());
+    for args in [
+        vec!["-x"], vec!["-ex"], vec!["-e", "-x"],
+        vec!["-ec"], vec!["-ce"], vec!["-e", "-c"], vec!["-e", "--unknown"],
+    ] {
+        let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+        assert!(parse_args(&args).is_err(), "accepted {args:?}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn errexit_tested_dot_bash_posix_matches_and_dash_diverges() {
+    // Observed on crow: /bin/sh -> /usr/bin/dash (0.5.12-6ubuntu5),
+    // /bin/bash -> /usr/bin/bash (5.2.21-2ubuntu4). This deliberately records
+    // the disagreement rather than treating dash and Bash POSIX as equivalent.
+    let ws = Workspace::new();
+    ws.put("child", "false; echo CHILD\n");
+    let script = "set -e; if . ./child; then echo THEN; fi; echo AFTER";
+    let bash = Command::new("/bin/bash").args(["--posix", "-c", script])
+        .current_dir(&ws.0).env_clear().output().unwrap();
+    let dash = Command::new("/bin/dash").args(["-c", script])
+        .current_dir(&ws.0).env_clear().output().unwrap();
+    eprintln!("tested-dot oracle identities: sh={}, bash={}, dash={}",
+        fs::canonicalize("/bin/sh").unwrap().display(),
+        fs::canonicalize("/bin/bash").unwrap().display(),
+        fs::canonicalize("/bin/dash").unwrap().display());
+    assert_eq!(bash.status.code(), Some(0));
+    assert_eq!(bash.stdout, b"CHILD\nTHEN\nAFTER\n");
+    assert!(bash.stderr.is_empty());
+    assert_eq!(dash.status.code(), Some(1));
+    assert!(dash.stdout.is_empty());
+    assert!(dash.stderr.is_empty());
+    let (status, out, err) = run(&mut ws.shell(), script);
+    assert_eq!((status, out.as_bytes()), (bash.status.code().unwrap(), bash.stdout.as_slice()));
+    assert_eq!(err, "");
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn errexit_compound_redirection_failure_is_a_fresh_failure() {
+    // Every supported compound AST form; function invocation is checked below.
+    let forms = [
+        "{ echo BODY; }", "(echo BODY)",
+        "if true; then echo BODY; fi", "for i in one; do echo BODY; done",
+        "while false; do echo BODY; done", "until true; do echo BODY; done",
+        "case x in x) echo BODY;; esac",
+    ];
+    let mut failures = Vec::new();
+    for prior in ["false && true", "! true"] {
+        for form in forms {
+            let ws = Workspace::new();
+            assert!(!ws.0.join("absent").exists());
+            let script = format!("set -e; {prior}; {form} > ./absent/output; echo WRONG");
+            // Dash uses status2 and Bash1 for this redirection; both must stop.
+            for (shell, flags) in [("/bin/sh", vec!["-c"]), ("/bin/bash", vec!["--posix", "-c"])] {
+                let oracle = Command::new(shell).args(flags).arg(&script)
+                    .current_dir(&ws.0).env_clear().output().unwrap();
+                assert!(!oracle.status.success() && oracle.stdout.is_empty(), "{shell}: {script}: {oracle:?}");
+            }
+            let (status, out, err) = run(&mut ws.shell(), &script);
+            if status != 1 || !out.is_empty() || !err.contains("absent/output") {
+                failures.push(format!("{script}: status={status} out={out:?} err={err:?}"));
+            }
+        }
+    }
+    for prior in ["false && true", "! true"] {
+        let ws = Workspace::new();
+        let script = format!("set -e; f() {{ echo BODY; }} > ./absent/output; {prior}; f; echo WRONG");
+        let (status, out, err) = run(&mut ws.shell(), &script);
+        assert_eq!((status, out.as_str()), (1, ""), "{script}: {err}");
+    }
+    for form in forms {
+        let ws = Workspace::new();
+        let script = format!("set -e; false && true; if {form} > ./absent/output; then echo WRONG; else echo CAUGHT; fi; echo AFTER");
+        let (status, out, err) = run(&mut ws.shell(), &script);
+        assert_eq!((status, out.as_str()), (0, "CAUGHT\nAFTER\n"), "{script}: {err}");
+        let script = format!("set +e; ! true; {form} > ./absent/output; echo AFTER");
+        let (status, out, err) = run(&mut ws.shell(), &script);
+        assert_eq!((status, out.as_str()), (0, "AFTER\n"), "{script}: {err}");
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    errexit_differential(&[
+        "set -e; { false && true; }; echo AFTER",
+        "set -e; case x in x) false && true;; esac; echo AFTER",
+        "set -e; for i in one; do false && true; done; echo AFTER",
+    ]);
 }

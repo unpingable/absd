@@ -5,8 +5,8 @@ IDENTIFY serial **and model and exact sector count**, with one AHCI controller
 and exactly one possibly occupied implemented AHCI port (DET != 0, regardless
 of readiness or signature). The base is accepted kernel `82e470de` / platform
 `2eb2240e`; the candidate adds the native block writer and a native filesystem boot fixture.
-Physical hardware_fixture remains dependent on independently accepted AMD-Vi/named-disk
-AHCI containment from `lane/hardware_fixture-served-20261104` (`52cae2a`). That branch is
+Physical Igner remains dependent on independently accepted AMD-Vi/named-disk
+AHCI containment from `lane/igner-served-20261104` (`52cae2a`). That branch is
 read for context, not merged or required for this QEMU candidate.
 
 Use [FreeBSD's install sequence](https://docs.freebsd.org/en/books/handbook/bsdinstall/)
@@ -70,7 +70,7 @@ the digest must be supplied independently from the reviewed artifact. It creates
 observed exit, unfinished cases, and host GPT, boot payload, ESP and persisted
 file verdicts, including failures and timeouts. Only after independent apparatus
 review and host admission, add `--execute` with a fresh work directory. It
-requires explicit ABSD_PROTECTED_HOST and refuses that host; QEMU 8.2.2 is required. Use an admitted bare-metal KVM host through
+refuses crow and requires QEMU 8.2.2. Use bare-metal KVM on bob through
 `vm-admit --profile absd-noble`; nested KVM is unsuitable for the filesystem
 worker's 120,000-tick deadline. The sequence uses one 1-vCPU guest at a time,
 with 512 MiB by default. The shared RAM policy permits `ABSD_GUEST_RAM` to

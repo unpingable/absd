@@ -15,6 +15,9 @@ impl<L: Link> Link for Observed<L> {
     fn mac(&self) -> [u8; 6] {
         self.inner.mac()
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        self.inner.fill_entropy(bytes)
+    }
     fn now_ms(&self) -> u64 {
         self.inner.now_ms()
     }

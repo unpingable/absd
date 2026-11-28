@@ -37,7 +37,8 @@ cleanup() {
             *) printf '%s\n' "refusing unexpected cleanup path: $run" >&2; status=1 ;;
         esac
     fi
-    if ps -eo args= | awk -v w="$work" '$1 ~ /qemu-system/ && index($0, w) {found=1} END {exit !found}'; then
+    processes=$(ps -eo args=) || { printf '%s\n' "$processes" >&2; exit 1; }
+    if printf '%s\n' "$processes" | awk -v w="$work" '$1 ~ /qemu-system/ && index($0, w) {found=1} END {exit !found}'; then
         printf '%s\n' 'CONTAIN CLEANUP qemu=present' >&2
         status=1
     fi
@@ -89,7 +90,7 @@ case "${ABSD_CONTAIN_ACCEL:-tcg}" in
 esac
 rm -rf "${work:?}"
 mkdir -p "$work"
-python3 "$root/scripts/contain-matrix.py" --work "$work" --kernel "$kernel" --platform "$root" \
+python3 -I "$root/scripts/contain-matrix.py" --work "$work" --kernel "$kernel" --platform "$root" \
     --qemu "$qemu" --shell "$root/commands/absd-sh" --keep-spawn-shell "$out/absd-sh-keep-spawn" \
     --sshd "$root/sshd.elf" --controls-sshd "$out/sshd-controls.elf" --results "$work/results.json" "$@"
 printf '%s\n' "ABSD RUST CONTAIN OK accel=${ABSD_CONTAIN_ACCEL:-tcg}"

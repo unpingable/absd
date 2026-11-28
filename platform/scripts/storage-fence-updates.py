@@ -12,6 +12,9 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import storage_fence_guest as guest
 import storage_fence_host as host
 import storage_fence_state as guard

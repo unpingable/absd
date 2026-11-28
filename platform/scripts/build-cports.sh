@@ -32,17 +32,25 @@ cmp -s "$out/repro/round1.sha256" "$out/repro/round2.sha256" || { diff "$out/rep
 rm -rf "$out/obj/linux" "$out/linux"; mkdir -p "$out/obj/linux" "$out/linux"
 mk linux
 for p in $products; do test -x "$out/linux/$p" || { echo "build-cports: linux/$p missing" >&2; exit 1; }; done
+# Host judging controls use the Linux products just built above.
+# BEGIN cports_host_preflight
+selftest_work=$(mktemp -d "$out/cports-selftest.XXXXXX")
+python3 -B -I "$root/scripts/cports-matrix-selftest.py" --linux "$out/linux" --work "$selftest_work"
+# END cports_host_preflight
 # Every name Picolibc (libc.a, libm.a), the kit (libabs.a, libabs_builtins.a,
 # the clang builtins) and the adapter archive define.
 resolvers="$kit/lib/libc.a $kit/lib/libm.a $kit/lib/libabs.a $kit/lib/libabs_builtins.a $("${ABSD_CLANG:-clang-18}" -print-resource-dir)/lib/linux/libclang_rt.builtins-x86_64.a $out/lib/libabsd-posix.a"
-llvm-nm-18 --defined-only --extern-only $resolvers 2>/dev/null | awk 'NF==3 {print $3}' | sort -u > "$out/obj/resolvers.txt"
+llvm-nm-18 --defined-only --extern-only $resolvers > "$out/obj/resolvers.txt.raw" || { cat "$out/obj/resolvers.txt.raw" >&2; exit 1; }
+awk 'NF==3 {print $3}' "$out/obj/resolvers.txt.raw" | sort -u > "$out/obj/resolvers.txt"
 : > "$out/sizes.txt"
 for name in $products; do
     elf=$out/absd/$name
     python3 -I "$root/scripts/check-c-elf.py" "$elf" --map "$elf.map" || { echo "build-cports: $name refused by the ELF/map check" >&2; exit 1; }
     if [ -f "$out/obj/absd/$name.objs" ]; then objs=$(cat "$out/obj/absd/$name.objs"); else objs=$out/obj/absd/$name.o; fi
-    llvm-nm-18 -u $objs | awk 'NF==2 && $1=="U" {print $2}' | sort -u > "$out/obj/absd/$name.u"
-    llvm-nm-18 --defined-only $objs | awk 'NF==3 {print $3}' | sort -u > "$out/obj/absd/$name.d"
+    llvm-nm-18 -u $objs > "$out/obj/absd/$name.u.raw" || { cat "$out/obj/absd/$name.u.raw" >&2; exit 1; }
+    awk 'NF==2 && $1=="U" {print $2}' "$out/obj/absd/$name.u.raw" | sort -u > "$out/obj/absd/$name.u"
+    llvm-nm-18 --defined-only $objs > "$out/obj/absd/$name.d.raw" || { cat "$out/obj/absd/$name.d.raw" >&2; exit 1; }
+    awk 'NF==3 {print $3}' "$out/obj/absd/$name.d.raw" | sort -u > "$out/obj/absd/$name.d"
     comm -23 "$out/obj/absd/$name.u" "$out/obj/absd/$name.d" > "$elf.demand"
     unresolved=$(comm -23 "$elf.demand" "$out/obj/resolvers.txt")
     [ -z "$unresolved" ] || { echo "build-cports: $name demands names nothing defines:" >&2; printf '  %s\n' $unresolved >&2; exit 1; }

@@ -19,6 +19,7 @@ absd_stage_input AG "$ag" "$commit" "$tree" "$stage"
     GIT_CEILING_DIRECTORIES=$(dirname "$stage") git apply --check "$patch" &&
     GIT_CEILING_DIRECTORIES=$(dirname "$stage") git apply "$patch" &&
     GIT_CEILING_DIRECTORIES=$(dirname "$stage") git apply --reverse --check "$patch")
-test -z "$(find "$stage" \( -name '*.rej' -o -name '*.orig' \) -print -quit)"
+rejected=$(find "$stage" \( -name '*.rej' -o -name '*.orig' \) -print -quit) || exit 1
+test -z "$rejected"
 test -f "$stage/crates/ag-store/src/platform.rs"
 printf '%s\n' 'ABSD AG PATCH APPLY OK'

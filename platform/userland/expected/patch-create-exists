@@ -1,0 +1,5 @@
+status 1
+--- stdout
+creating pt-old.c
+--- stderr
+/bin/patch: "pt-old.c" already exists; not creating it

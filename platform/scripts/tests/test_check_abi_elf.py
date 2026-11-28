@@ -105,8 +105,13 @@ def accept_ei_version_and_unread_fields_ignored():
 
 
 @test
-def accept_image_of_exactly_32_mib():
-    accepts(elf([ph()], size=32 << 20))
+def accept_image_of_exactly_60_mib():
+    accepts(elf([ph()], size=60 << 20))
+
+
+@test
+def accept_image_over_the_former_cap():
+    accepts(elf([ph()], size=(32 << 20) + 1))
 
 
 # -- refusals, in kernel order -------------------------------------------
@@ -117,8 +122,8 @@ def refuse_zero_length_image():
 
 
 @test
-def refuse_image_over_32_mib():
-    refuses(elf([ph()], size=(32 << 20) + 1), "syscalls.rs:395-396")
+def refuse_image_over_60_mib():
+    refuses(elf([ph()], size=(60 << 20) + 1), "syscalls.rs:395-396")
 
 
 @test
@@ -500,7 +505,7 @@ def control_1_loader_lowered_to_two_segments():
     assert facts(lines, "MISMATCH") == {
         "scripts/check-abi-elf.py:56": ["MAX_LOAD_SEGMENTS"],
         "scripts/check-c-elf.py:64": ["MAX_LOAD_SEGMENTS"],
-        "docs/C-INTERFACE.md:138": ["MAX_LOAD_SEGMENTS"]}, lines
+        "docs/C-INTERFACE.md:153": ["MAX_LOAD_SEGMENTS"]}, lines
     # The kit's two-segment form stays OK: kit contract, not kernel fact.
     ok = facts(lines, "OK")
     assert "MAX_LOAD_SEGMENTS" in ok["c/absd-c.ld:12-13"], lines
@@ -513,7 +518,7 @@ def control_2_doc_only_edit():
     code, lines = control([("platform", "docs/C-INTERFACE.md", "PT_LOAD only (PT_NULL skipped), at most 8,",
                             "PT_LOAD only (PT_NULL skipped), at most 2,")])
     assert code == 1, lines
-    assert facts(lines, "MISMATCH") == {"docs/C-INTERFACE.md:138": ["MAX_LOAD_SEGMENTS"]}, lines
+    assert facts(lines, "MISMATCH") == {"docs/C-INTERFACE.md:153": ["MAX_LOAD_SEGMENTS"]}, lines
     return lines
 
 
@@ -522,8 +527,8 @@ def control_3_heap_window_pages_changed():
     code, lines = control([("kernel", "abi/src/layout.rs", "pub const USER_HEAP_PAGES: u64 = 8192;",
                             "pub const USER_HEAP_PAGES: u64 = 4096;")])
     assert code == 1, lines
-    assert facts(lines, "MISMATCH") == {"runtime/src/allocator.rs:23": ["USER_HEAP_PAGES"],
-                                        "docs/C-INTERFACE.md:130": ["USER_HEAP_PAGES"]}, lines
+    assert facts(lines, "MISMATCH") == {"runtime/src/allocator.rs:25": ["USER_HEAP_PAGES"],
+                                        "docs/C-INTERFACE.md:145": ["USER_HEAP_PAGES"]}, lines
     return lines
 
 
@@ -534,7 +539,7 @@ def control_4_renamed_kernel_constant_is_unknown():
     assert code == 2, lines
     assert lines[-1] == UNKNOWN_COMPILER, lines[-1]
     assert not any(line.startswith("ABI FACTS OK") for line in lines)
-    assert "MAX_MAP_PAGES" in facts(lines, "UNKNOWN")["runtime/src/allocator.rs:20"], lines
+    assert "MAX_MAP_PAGES" in facts(lines, "UNKNOWN")["runtime/src/allocator.rs:22"], lines
     assert "compiler facts unavailable" in kernel_line(lines, "MAX_MAP_PAGES"), lines
     return lines
 
@@ -545,8 +550,24 @@ def control_5_narrower_runtime_copy():
                             "const MAX_MAP_PAGES: usize = 32;")])
     assert code == 0, lines
     assert lines[-1] == f"ABI FACTS OK checked={CHECKED} narrower={NARROWER + 1}", lines[-1]
-    assert "MAX_MAP_PAGES" in facts(lines, "NARROWER")["runtime/src/allocator.rs:20"], lines
+    assert "MAX_MAP_PAGES" in facts(lines, "NARROWER")["runtime/src/allocator.rs:22"], lines
     return lines
+
+
+@kernel_test
+def runtime_image_bound_anchor_is_checked():
+    code, lines = control([("platform", "runtime/src/staged_image.rs",
+                            "pub(crate) const MAX_IMAGE_BYTES: u64 = 60 << 20;",
+                            "pub(crate) const MAX_IMAGE_BYTES: u64 = 61 << 20;")])
+    assert code == 1, lines
+    assert facts(lines, "MISMATCH") == {
+        "runtime/src/staged_image.rs:5": ["MAX_SPAWN_IMAGE_BYTES"]}, lines
+    code, lines = control([("platform", "runtime/src/staged_image.rs",
+                            "pub(crate) const MAX_IMAGE_BYTES: u64 = 60 << 20;",
+                            "pub(crate) const RENAMED_IMAGE_BYTES: u64 = 60 << 20;")])
+    assert code == 2, lines
+    assert not any(line.startswith("ABI FACTS OK") for line in lines)
+    assert "MAX_SPAWN_IMAGE_BYTES" in facts(lines, "UNKNOWN")["runtime/src/staged_image.rs"], lines
 
 
 @kernel_test
@@ -774,7 +795,7 @@ def platform_rust_copy_in_a_comment_is_not_evidence():
     code, lines = control([("platform", "runtime/src/allocator.rs", "const MAX_MAP_PAGES: usize = 64;",
                             "/*\nconst MAX_MAP_PAGES: usize = 64;\n*/\nconst MAX_MAP_PAGES: usize = 128; // widened")])
     assert code == 1, lines
-    assert facts(lines, "MISMATCH") == {"runtime/src/allocator.rs:23": ["MAX_MAP_PAGES"]}, lines
+    assert facts(lines, "MISMATCH") == {"runtime/src/allocator.rs:25": ["MAX_MAP_PAGES"]}, lines
 
 
 @kernel_test

@@ -11,8 +11,8 @@ This script recomputes the digest over the raw log bytes before each such
 line and checks the count and digest. Every line that starts with
 `EVIDENCE DIGEST` must be the whole current form above, all three fields
 and its newline: an older or truncated line fails. It also fails when there
-is no line, when `tx-dropped` is not 0 (the kernel's transmit wait ran out
-for that many bytes, which were then never written to the UART, so the log
+is no line, when `tx-dropped` is not 0 (the kernel never handed that many
+bytes to the UART, because its consumer was stalled or too slow, so the log
 cannot match), or when either value differs. The log is read as raw bytes: no newline or encoding
 translation, so a capture that rewrote line endings fails, as it should.
 
@@ -22,6 +22,21 @@ Usage:
                                                   a screen photograph)
   evidence-digest.py --self-test
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 import re
 import sys
 
@@ -71,20 +86,20 @@ def check(log, want_digest=None):
 
 def self_test():
     # FNV-1a-64 reference vectors.
-    assert fnv1a(b"") == 0xCBF29CE484222325
-    assert fnv1a(b"a") == 0xAF63DC4C8601EC8C
-    assert fnv1a(b"foobar") == 0x85944171F73967E8
+    _require((fnv1a(b"") == 0xCBF29CE484222325), ("scripts/evidence-digest.py: fnv1a(b'') == 14695981039346656037"))
+    _require((fnv1a(b"a") == 0xAF63DC4C8601EC8C), ("scripts/evidence-digest.py: fnv1a(b'a') == 12638187200555641996"))
+    _require((fnv1a(b"foobar") == 0x85944171F73967E8), ("scripts/evidence-digest.py: fnv1a(b'foobar') == 9625390261332436968"))
 
     def boot(body):
         return body + b"EVIDENCE DIGEST bytes=%d fnv1a=%016x tx-dropped=0\n" % (len(body), fnv1a(body))
 
     body = b"ABSD KERNEL BOOT\nAMDVI AHCI permitted lba=0 read=done\nAMDVI ENFORCE OK\n"
     good = boot(body)
-    assert all(ok for ok, _ in check(good)), check(good)
+    _require((all(ok for ok, _ in check(good))), (check(good)))
     # Bytes after the line (e.g. a trailing summary) do not matter.
-    assert all(ok for ok, _ in check(good + b"after\n"))
+    _require((all(ok for ok, _ in check(good + b"after\n"))), ("scripts/evidence-digest.py: all((ok for ok, _ in check(good + b'after\\n')))"))
     # An expected digest (from a photograph) must match too.
-    assert all(ok for ok, _ in check(good, fnv1a(body)))
+    _require((all(ok for ok, _ in check(good, fnv1a(body)))), ('scripts/evidence-digest.py: all((ok for ok, _ in check(good, fnv1a(body))))'))
     # Negative controls: each must fail.
     negatives = {
         "no line": body,
@@ -103,11 +118,11 @@ def self_test():
         "good line then an omitted one": good + boot(good + b"more\n")[len(good):].replace(b" tx-dropped=0", b""),
     }
     for name, log in negatives.items():
-        assert not all(ok for ok, _ in check(log)), f"negative control passed: {name}"
-    assert not all(ok for ok, _ in check(good, fnv1a(body) ^ 2)), "wrong photographed digest passed"
+        _require((not all(ok for ok, _ in check(log))), (f"negative control passed: {name}"))
+    _require((not all(ok for ok, _ in check(good, fnv1a(body) ^ 2))), ("wrong photographed digest passed"))
     # Two lines: each covers everything before it.
     second = boot(good + b"more\n")
-    assert all(ok for ok, _ in check(second)) and len(check(second)) == 2
+    _require((all(ok for ok, _ in check(second)) and len(check(second)) == 2), ('scripts/evidence-digest.py: all((ok for ok, _ in check(second))) and len(check(second)) == 2'))
     print("evidence-digest: self-test ok (%d negative controls)" % (len(negatives) + 1))
 
 

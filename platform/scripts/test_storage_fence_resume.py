@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host tests of operator-authorized writable recovery (coordination record #63;
+"""Host tests of operator-authorized writable recovery (absd-coord #63;
 scripts/storage_fence_resume.py, release.py recover, boot-operator.sh).
 
 Every case runs on a real format-2 operator image built here: the v3
@@ -89,14 +89,15 @@ def encode_superblock(slot, fs_id, seq, image, geo):
     return bytes(sector)
 
 
-def build_image(path, files, *, fs_id=7, seq=11, mtimes=None):
+def build_image(path, files, *, fs_id=7, seq=11, mtimes=None, directories=()):
     """Writes `files` ({path: bytes}, directories implied) as a committed
     format-2 filesystem in the v3 layout's region, both superblocks
-    consecutive (seq-1 in the other slot), to a sparse 64 MiB file."""
+    consecutive (seq-1 in the other slot), to a sparse 64 MiB file.
+    `directories` optionally adds explicit empty directories."""
     mtimes = mtimes or {}
     geo = absd_fs.geometry(FS_SECTORS)
-    names = set()
-    for name in files:
+    names = set(directories)
+    for name in [*files, *directories]:
         parent = pathlib.PurePosixPath(name).parent
         while str(parent) != "/":
             names.add(str(parent))

@@ -593,14 +593,28 @@ class OperatorRefusals(unittest.TestCase):
             (repo / "SOURCE").write_text(repo.name)
             for argv in (["init", "-q"], ["add", "SOURCE"], ["commit", "-q", "-m", "x"]):
                 subprocess.run(["git", "-C", str(repo), *argv], check=True, env=env, capture_output=True)
-        self.elf = b"\x7fELF kernel"
+        import kernel_artifacts
         tree = self.kernel / "build/durable/iso-0"
         (tree / "boot/grub").mkdir(parents=True)
-        (tree / "boot/absd-kernel").write_bytes(self.elf)
-        (tree / "boot/grub/grub.cfg").write_text("menuentry x {\n  " + self.profile["expect"]["grub_entry"] + "\n}\n")
         output = self.kernel / media_operator.KERNEL_OUTPUT
         output.parent.mkdir(parents=True)
-        output.write_bytes(self.elf)
+        output.write_bytes(pathlib.Path("/bin/true").read_bytes())
+        boot = tree / "boot/absd-kernel"
+        subprocess.run(["objcopy", "--strip-debug", str(output), str(boot)], check=True)
+        self.elf = boot.read_bytes()
+        (tree / "boot/grub/grub.cfg").write_text("menuentry x {\n  " + self.profile["expect"]["grub_entry"] + "\n}\n")
+        debug, manifest = kernel_artifacts.sidecars(self.kernel / "build/durable/absd-durable-0.iso")
+        shutil.copyfile(output, debug)
+        record = dict(schema=kernel_artifacts.SCHEMA, transformation=["objcopy", "--strip-debug"],
+                      original=kernel_artifacts.identity(output), debug=kernel_artifacts.identity(debug),
+                      boot=kernel_artifacts.identity(boot))
+        manifest.write_text(json.dumps(record))
+        # This unit fixture models the external kernel's metadata admission.
+        # Real portable bytes/transform checks remain active; the combined
+        # pinned-kernel producer/consumer path is exercised by media qualification.
+        metadata = mock.patch.object(media_operator, "kernel_metadata", side_effect=lambda k,b,d,m: json.loads(m.read_text()))
+        metadata.start()
+        self.addCleanup(metadata.stop)
         for name in media_operator.PLATFORM_ELFS:
             (self.platform / name).write_bytes(name.encode())
         head = lambda repo: media.git(repo, "rev-parse", "HEAD").decode().strip()
@@ -624,12 +638,12 @@ class OperatorRefusals(unittest.TestCase):
 
     def test_a_checkout_output_other_than_the_iso_kernel_is_refused(self):
         (self.kernel / media_operator.KERNEL_OUTPUT).write_bytes(b"other")
-        self.unbound("not the served-boot kernel")
+        self.unbound("original full ELF")
 
     def test_a_rebuilt_kernel_is_refused(self):
         for path in (self.kernel / "build/durable/iso-0/boot/absd-kernel", self.kernel / media_operator.KERNEL_OUTPUT):
             path.write_bytes(b"rebuilt")
-        self.unbound("iso_tree")
+        self.unbound("kernel artifacts")
 
     def test_a_changed_platform_elf_is_refused(self):
         (self.platform / "sshd.elf").write_bytes(b"other sshd")
@@ -935,6 +949,10 @@ class Profiles(unittest.TestCase):
         self.assertIn("profile_kind vm-operator is built with `media.py operator-image`", str(caught.exception))
         profile = media_operator.load_operator_profile("vm-operator")
         self.assertIn("durable=0 net fsd served", profile["expect"]["grub_entry"])
+        # The profile names the operator recipe's own boot words (acpi-poweroff default).
+        import operator_image
+        self.assertEqual(profile["expect"]["grub_entry"],
+                         f"multiboot2 /boot/absd-kernel durable=0 {operator_image.OPERATOR_OPTIONS} nvme-write=absd")
         self.assertEqual(profile["iso"]["locales"], "")
         for package in ("grub-pc-bin", "grub-efi-amd64-bin", "xorriso", "mtools", "faketime", "util-linux"):
             self.assertIn(package, profile["pins"]["packages"])

@@ -1,6 +1,6 @@
 //! The operator-authorized resume slot (schema v1, 512 bytes, one fixed
 //! block): path (e) of the writable-entry contract (docs/WRITABLE-ENTRY.md,
-//! "Operator-authorized resume"; coordination record #63).
+//! "Operator-authorized resume"; absd-coord #63).
 //!
 //! The fresh-image constructor seeds `none`. The host's `release.py
 //! recover` writes one record naming exactly one logical committed state:

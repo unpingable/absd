@@ -15,18 +15,52 @@ original recovery test failure remains evidence. The bounded read-only tests
 and their limits are described in [Writable entry](docs/WRITABLE-ENTRY.md).
 Platform 15 adds the one supported way back to writable service on the same
 image: the explicit, recorded operator act `release.py recover`
-(coordination record #63; WRITABLE-ENTRY.md "Operator-authorized resume",
+(absd-coord #63; WRITABLE-ENTRY.md "Operator-authorized resume",
 OPERATOR-RUNBOOK.md 9a), bound to one committed state of one file, consumed
 once by the next serving boot, with its limits disclosed there. Nothing is
 automatic.
 
 
-## What this is now (2026-10-10)
+## Source pair and where to start
+
+The **accepted pair** names the exact kernel and platform commits accepted
+together; qualification and release status belong to their acceptance record. For a release tree, read `source.kernel_commit` and
+`source.platform_commit` in its `release-manifest.toml`; those identify that
+artifact's source, including historical releases. For current internal development,
+use the integration steward's current accepted-pair record, reached through
+`absd-coord`'s `campaign/START.md` and its current handoff/integration checkpoint.
+Internal development and coordination records referenced here are not publicly accessible. Published source and release documentation are authoritative for this distribution.
+An authorized developer without those records obtains the exact pair from the
+steward before building. Two branch tips or an old README example do not establish
+an accepted pair. This tree does not declare a public release or publish the
+private native C image (#121 HOLD).
+
+The **ABI generation** (currently 2) is compatibility only: the kernel must
+declare the same `pub const KERNEL_ABI` in `abi/src/lib.rs` as
+`release/src/lib.rs` does here, and every platform program refuses another
+generation with status 103. The `kernel_commit=` default in `scripts/check-all.sh`
+is an ABI-compatible build default, updated when the ABI changes; it is not the
+current accepted-pair locator. For qualification or reproduction set
+`ABSD_KERNEL_COMMIT` to the exact full kernel commit from your pair.
+
+A newcomer starts at "Building from a fresh clone" below, then afterboot(8)
+([man/afterboot.8](man/afterboot.8)) for the operator image, and
+[docs/OPERATOR-RUNBOOK.md](docs/OPERATOR-RUNBOOK.md) for releases. The
+private native C development image (resident `cc`) is described in the
+runbook's section 2 and [cc(1)](man/cc.1); it is not published (absd-coord
+#121 HOLD).
+
+## Historical summary (2026-10-10)
+
+This summary is a dated snapshot and is not current: its kernel pin, counts
+and the served-AP statement have been superseded (the operator image now
+installs 35 native commands, `absd-sh` and 26 ports, `served` can carry a
+candidate `smp-operator=N` boot word, and the pair is the one named above).
 
 This repository is the ABSD platform: the `x86_64-unknown-absd` Rust `std`
 target and everything built on it, pinned to one kernel commit by
-`scripts/check-all.sh` (currently kernel `5a29fba`, the integration-steward
-lane; the pair has not passed the gate yet). The sections below
+`scripts/check-all.sh` (at that time kernel `5a29fba`, the integration-steward
+lane; the pair had not passed the gate yet). The sections below
 are a lab notebook in the order the work was done; this summary states what
 exists and how far each part is qualified (classes as in the kernel's
 `docs/QUALIFICATION.md`).
@@ -115,16 +149,34 @@ input/output, process exit, and `System` allocator hooks. Threads,
 implementations. The filesystem, the working directory, process spawn (from
 a file, or through init's broker), and TCP through `absd-net` came later,
 each with the workload that needed it (below). Signals have no API because this
-target is not Unix.
+target is not Unix. `std::env::split_paths` uses Unix colon splitting,
+preserving empty entries as empty paths and preserving each entry's bytes.
+`join_paths` remains unsupported. This parsing API does not change the shell's
+`/bin`-only command lookup. `temp_dir` honors TMPDIR (including an empty
+value), falling back to `/tmp` when unset. SSH and local-console children
+inherit their session scratch directory in TMPDIR; this does not grant access
+outside their existing mounts. The fallback outside a normal session need
+not be writable. See `absd-sh(1)` for cleanup and atomic file creation.
 
-The next-workload experiment adds one narrower randomness contract for ordinary
-dependencies that use `getrandom` 0.3: the target opts into that crate's
-upstream RDRAND backend. It is not a kernel syscall, a persistent entropy pool,
-or a claim about physical media. The QEMU runner therefore pins an Intel vendor
-identity and exposes emulated RDRAND; QEMU's default CPU has no acceptable
-source, while its default old-family AMD identity is deliberately rejected by
-the upstream backend's safety check. Rust `std`'s internal unsupported random
-backend is unchanged.
+The runtime's std random adapter reuses the source-pinned `getrandom 0.4.3`
+RDRAND mechanism in `vendor/getrandom-rdrand`, preserving consumer lock pins. The backend checks CPU support before executing
+RDRAND, rejects known unsupported CPU families, and performs its initialization
+self-test. Each output word permits at most ten instruction attempts. Missing
+support (or a failed initialization check) and exhausted output retries have
+distinct backend errors. A partial fill remains failure. Only the infallible
+std adapter reports the error and exits the calling process; fallible TLS/SSH
+callers keep their existing policy. No fallback bytes are synthesized, and no
+random bytes are logged. A successful zero word is valid. HashMap retains its
+separate upstream address-salted fallback.
+
+This is not a kernel entropy pool or a claim about CPU entropy quality. The
+QEMU runner pins an Intel vendor identity and exposes emulated RDRAND; its
+default CPU lacks an acceptable source. Broader source policy belongs to
+absd-coord #194. `scripts/test-std-random.py` exercises the actual pinned backend
+and std adapter with a test-only CPU facade, including failure after partial
+fill and a deliberately broken success control. Those are host controls, not
+native guest failure evidence. The native std probe exercises an empty and a
+17-byte request through Rust 1.95's `DefaultRandomSource`.
 
 The CRT adapts ABSD's multi-start ABI to Rust's language-start ABI. It validates
 the initial stack alignment, direction/interrupt flags, and exact two-handle
@@ -201,7 +253,7 @@ cd work
 git clone <platform repository> absd-platform
 git clone <kernel repository> kernel     # or set ABSD_KERNEL_SOURCE
 cd absd-platform
-export ABSD_PROFILE=core                 # a Git clone defaults to `full`
+export ABSD_PROFILE=core                 # repeat in every new build shell, including another host
 scripts/fetch-crates.sh                  # the only step that needs network (besides Picolibc and sbase)
 scripts/prepare-and-build.sh             # the std target, commands, sshd, absd-fsd, manual
 sh scripts/build-picolibc.sh             # ../picolibc/install, pinned digests checked
@@ -252,13 +304,21 @@ A C program of your own ([c/README.md](c/README.md),
 python3 -I scripts/check-c-elf.py prog --map prog.map   # must print C ELF OK
 ```
 
+`ABSD_PROFILE` is shell state: export `ABSD_PROFILE=core` again in every new
+shell and on a second build/QEMU host. A fresh clone defaults to `full`.
+
 The operator image (afterboot(8), "The operator image" below) needs a
-disposable kernel clone at the commit `kernel_commit=` in
-`scripts/check-all.sh` names, and runs QEMU for its importer boots:
+disposable kernel clone at the paired kernel commit ("Source pair and where
+to start" above; `check-all.sh`'s default is ABI-compatible, not necessarily
+the exact pair), and runs
+QEMU for its importer boots:
 
 ```sh
+kernel_commit=${ABSD_KERNEL_COMMIT:?set the exact full kernel commit from your accepted pair}
 git clone --shared ../kernel ../absd-kernel-std-run
-git -C ../absd-kernel-std-run checkout --detach "$(sed -n 's/^kernel_commit=\${ABSD_KERNEL_COMMIT:-\([0-9a-f]*\)}$/\1/p' scripts/check-all.sh)"
+git -C ../absd-kernel-std-run checkout --detach "$kernel_commit"
+grep -x "pub const KERNEL_ABI: u64 = $(sed -n 's/^pub const KERNEL_ABI: u32 = \([0-9]*\);$/\1/p' release/src/lib.rs);" \
+    ../absd-kernel-std-run/abi/src/lib.rs     # must print one line
 ssh-keygen -t ed25519 -N '' -f ../operator-key
 ABSD_KERNEL_RUN=../absd-kernel-std-run ABSD_SKIP_BUILD=1 \
     scripts/build-operator-image.sh --authorized-keys ../operator-key.pub ../operator
@@ -280,7 +340,19 @@ its Makefile (`make iso` for the default boot; the kernel README).
 `scripts/check-all.sh` is the whole gate: it rebuilds everything twice and
 boots every matrix under QEMU.
 
+The full profile first runs `python3 -B -I scripts/check-cargo-locks.py` on
+disposable source stages. It discovers maintained lock contexts, including
+workload, compatibility and native application pins, and runs Cargo metadata
+with `--offline --locked` for each. Supply the full profile's external source
+inputs and cached registry archives (including TLS/QUIC and Markdown fixtures).
+Missing inputs or unmapped pins refuse. The imported tempfile test lock and
+the std build-std pin are named separately, outside the metadata pass count;
+their consumers are integration and the locked platform build respectively.
+Core runs name this extended check as `NOT_RUN`.
+
 ## Terminology
+
+[Known responsibility seams](docs/SEAMS.md) records coupling for future design and review.
 
 Shared ABSD terms (process, task, handle, rights, cell, pipe, generation,
 activation record, commit, recovery, and the layering rule) are defined in
@@ -358,6 +430,12 @@ Set `ABSD_KERNEL_RUN` when using a different disposable clone path. The run
 scripts reject the kernel source itself (`ABSD_KERNEL_SOURCE`, as resolved
 below).
 
+The std probe exercises RDRAND. `run-probe.sh` defaults to QEMU's TCG CPU
+`max,vendor=GenuineIntel,+rdrand`. For KVM on a host with RDRAND, pass
+`ABSD_QEMU="qemu-system-x86_64 -accel kvm -cpu host"`. A CPU without RDRAND
+exercises the negative path: a clear diagnostic and process exit 101, rather
+than the successful probe output.
+
 **Profiles and inputs.** `scripts/inputs.sh`, which every script sources,
 sets `ABSD_PROFILE`. `core` is ABSD alone: the kernel, this tree and
 crates.io; it builds everything installed on an image and runs every matrix
@@ -386,14 +464,16 @@ this tree (`scripts/stage-pulse-source.sh`, `scripts/stage-ag.sh`).
 The complete clean reconstruction is:
 
 ```sh
-scripts/check-all.sh
+ABSD_KERNEL_COMMIT=<paired kernel commit> scripts/check-all.sh
 ```
 
 It enforces a storage gate, builds twice from clean output and compares all
-57 output hashes (`ABSD RUST REPRODUCIBLE OK ... commands=24`), creates a
-disposable shared clone at the pinned kernel commit (`kernel_commit=` in the
-script; `aee59ea40a0a062dc1c45a30055a8a3b3cf98ffd` at this
-writing), runs every
+57 output hashes (`ABSD RUST REPRODUCIBLE OK ... commands=24`; both counts
+are from this section's original writing), creates a
+disposable shared clone at the kernel commit (`ABSD_KERNEL_COMMIT`, else the
+script's `kernel_commit=` default, which is ABI-compatible but not necessarily
+the exact pair; see "Source pair
+and where to start"), runs every
 QEMU workload, and
 removes its staging, targets, ELFs, host oracle build, and kernel clone on both
 success and failure.
@@ -681,6 +761,16 @@ Cargo checks each archive against these checksums:
 The lock also names `defmt` 1.1.1, `defmt-macros` 1.1.1, and
 `defmt-parser` 1.0.0: optional smoltcp/heapless dependencies Cargo locks
 but never builds here (the `defmt` feature is off).
+
+smoltcp itself is not taken from the registry directly: `scripts/stage-smoltcp.sh`
+(run by `stage-utils.sh` and `stage-ssh.sh`) checks the archive above and
+applies `patches/smoltcp-0.14-absd-isn.patch` into `.staged-smoltcp/`, which
+the root, `ssh/`, `tls/` and `quic/` workspaces reach by `[patch.crates-io]`
+(so their locks carry no smoltcp checksum). The patch makes every TCP initial
+sequence number RFC 6528's 4-microsecond clock plus SipHash-2-4 of the
+connection tuple under a per-stack 128-bit key that `absd-net` draws from
+`Link::fill_entropy` (RDRAND); without entropy a stack refuses to open, and a
+socket without a key refuses to listen or connect (PATCH_AUDIT.md).
 
 ## Real Nightshift on ABSD
 
@@ -1159,8 +1249,10 @@ Use `/bin/sh FILE [ARG...]`, `sh -c COMMAND [NAME [ARG...]]`, or `sh -s`.
 SSH login shells start in writable `/home/operator`; SSH command requests
 retain `/` as their initial directory, including command requests interpreted
 by the shell. Use an explicit `cd` for scripted editing or other relative writes.
-Interactive commands continue unfinished syntax at a `> ` prompt. Explicit
-script paths support exact `#!/bin/sh` and `#!/bin/absd-sh` shebangs.
+Interactive commands continue unfinished syntax at a `> ` prompt. Bare commands
+looked up in `/bin` and explicit script paths support exact `#!/bin/sh` and
+`#!/bin/absd-sh` shebangs. Thus an installed `/bin/cc` script runs as `cc`.
+`PATH` remains a child environment value, not a configurable shell search path.
 Scripts, functions and substitutions execute inside the original shell with
 isolated variable/argument/cwd contexts where appropriate: they do not
 spawn a child interpreter that would lack the spawn right. Native commands
@@ -1172,7 +1264,10 @@ overflow fails expansion before running the outer command.
 The shell supports source-ordered output aliases for literal descriptors
 1 and 2 using existing native endpoints; this does not add a kernel
 POSIX descriptor table. The runtime still supplies neither fork nor
-background jobs, Unix job control or raw terminal mode. Native consuming
+background jobs, Unix job control or POSIX termios. Native programs can use
+the restricted [foreground keyboard endpoint](docs/FOREGROUND-KEYBOARD.md)
+for immediate keys beside file/pipeline input; its supervisor owns terminal
+restoration. This primitive does not itself provide a pager. Native consuming
 commands accept `<<WORD` and `<<-WORD` heredocs through the existing input
 feeder. Delimiter quoting preserves literal text; unquoted bodies expand
 parameters, commands and arithmetic without field splitting, globbing or
@@ -1300,7 +1395,14 @@ builds from its own workspace and lock (`scripts/build-ssh.sh`, part of
 `prepare-and-build.sh`) as `sshd.elf`, the file server `absd-fsd.elf`
 and `absd-fsd-regenerate.elf` (the same server started with
 `--regenerate-host-key`), and the matrix's helper `sshtest.elf`. The same sources build for Linux, where the matrix first
-qualifies them as a reference.
+qualifies them as a reference. The sftp subsystem's worker
+`absd-sftp.elf` is its own package (`sftp/`, in the root workspace): it
+shares no code with sshd, needs no sunset, and `build-ssh.sh` packages it
+beside the server. Within `ssh/`, the enrollment worker (`ssh/enroll`) and the
+key rules it shares with sshd (`ssh/keys`) are their own packages in the
+same workspace; the terminal components (`ssh/terminal`: the line
+discipline, paste, plain input and the keyboard producer) are their own
+workspace and lock, tested without staging anything.
 
 sunset is the registry archive plus `patches/sunset-server-channel.patch`
 (PATCH_AUDIT.md): upstream has no server call to end a session (EOF,
@@ -1336,17 +1438,21 @@ connection is refused at the transport boundary at once — reset with no
 banner and no session slot, `SSH GLOBAL REFUSED` on the console — so stock
 `ssh` reports the reset and exits 255 rather than waiting out a
 `ConnectTimeout`.
-A source address holds at most two unauthenticated connections at once
-(`SSH PREAUTH REFUSED ... reason=source-limit` past that), so whoever can
-reach the port (QEMU's forward binds 127.0.0.1, so that is a host user)
-cannot hold every slot without authenticating; authenticated sessions do
-not consume the per-source allowance but still count against the four.
+A source address holds at most two unauthenticated connections at once.
+While global slots remain, a further connection receives SSH identification
+followed by the client-visible disconnect reason
+`Too many unauthenticated connections from this source (limit 2)`.
+The console records `SSH PREAUTH REFUSED ... reason=source-limit`, so
+whoever can reach the port (QEMU's forward binds 127.0.0.1, so that is a
+host user) cannot hold every slot without authenticating; authenticated
+sessions do not consume the per-source allowance but still count against
+the four.
 
 **Entropy.** `getrandom` 0.4 with the target's existing
 `getrandom_backend="rdrand"`: its upstream RDRAND backend refuses unless
 CPUID reports RDRAND and the instruction passes its self-test. sunset draws
-every ephemeral key from it and sshd the host key seed; nothing is seeded,
-mixed, or generated here. sshd refuses to start without it
+every ephemeral key from it and the file server draws the host key seed;
+nothing is seeded, mixed, or generated here. sshd refuses to start without it
 (`SSH ENTROPY OK source=rdrand`). The qualified source is RDRAND of QEMU's
 pinned `-cpu max,vendor=GenuineIntel,+rdrand` model; on QEMU's default CPU
 the backend refuses and so does sshd.
@@ -1393,10 +1499,10 @@ with its own filesystem authority, which holds `/bin` but none of the
 session's mounts, so any other program path (an uploaded
 `/home/operator/prog`) runs as `absd-sh -c COMMAND`, where the session's
 authority reads it (#119); that also keeps sshd's own mounts (`/ssh`)
-from being read for a session. The other exception is
-a command using shell syntax (operators, single/double quotes, escapes,
-expansions, filename patterns, assignments, script builtins or newlines): it
-runs as
+from being read for a session. Commands using shell syntax (operators,
+single/double quotes, escapes, expansions, filename patterns, assignments,
+script builtins or newlines), and the installed `cc` or `/bin/cc` script,
+run as
 `absd-sh -c COMMAND` with a shell's authority (the spawn right and spares),
 so `ssh host 'cat > FILE' < local` works; that is an exec file transfer path
 (below). Such a shell gets the session control channel like an
@@ -1408,11 +1514,17 @@ and X11 requests are refused.
 A session child gets exactly: its three pipes (stdin, stdout, stderr), one
 file server slot bound to the session's mounts (`/home/operator` and
 `/tmp/session-N` read-write, `/bin`, `/etc`, and `/share` read-only; a shell also
-gets up to two spare slots for its commands, fewer when sessions are
-many: sshd keeps a slot and a spare free for every further connection it
-may accept, so each of four simultaneous shells has at least one), the working directory `/`,
-sshd's (empty) environment, and the spawn right and a session control
-channel only when it is the shell. The shell starts its own commands
+gets exactly two spare slots for its commands, with admission refused if
+the primary slot and both spares cannot be bound), and the
+spawn right and a session control channel only when it is the shell.
+SSH and authenticated local login shells start with working directory and
+`HOME` both `/home/operator`; SFTP uses the same policy. SSH exec requests
+start with working directory and `HOME` both `/`, including commands
+interpreted by the shell. The environment also carries the session's
+`TMPDIR=/tmp/session-N` and observed terminal metadata (`TERM`, `COLUMNS`
+and `LINES` when available); these values grant no additional filesystem
+or terminal authority. The shell's generic `HOME=/` fallback is unchanged.
+The shell starts its own commands
 without the spawn right (`deny_spawn_to_children`, `src/bin/absd_sh.rs`):
 a command cannot start programs, so a session is its shell and the shell's
 children, and a kill right covers every edge.
@@ -1453,7 +1565,7 @@ its falsifying experiment are `scripts/contain-matrix.py` (below).
 
 **Terminal (PTY).** Stock `ssh host` asks for a PTY and puts its own
 terminal in raw mode, so something must echo and edit lines. That is a
-line discipline inside sshd (`ssh/src/tty.rs`), between the channel and
+line discipline inside sshd (`ssh/terminal/src/tty.rs`), between the channel and
 the child's pipes; the kernel has no terminal object and none was added
 (the session needs no isolation or lifecycle the pipes do not give). The
 child is started as without a PTY, except that its stdout and stderr are
@@ -1577,7 +1689,11 @@ stops listening; the stack answers a SYN with a reset). The serial log:
 `SSH SHUTDOWN REQUESTED`, `SSH SHUTDOWN GRACE OVER` (only if something
 had to be ended), `SSH SHUTDOWN COMPLETE`, `FSD STOPPED`, `FILE SERVER
 OUTCOME ... status=0`, `SERVED SHUTDOWN action=halt ... drained=true`,
-`DURABLE WORKLOAD OK`, `ABSD BOOT OK`; under QEMU status 3. A restart adds
+`DURABLE WORKLOAD OK`, `ABSD BOOT OK`; under QEMU status 3. With
+`acpi-poweroff` on the boot line (the operator image's default,
+scripts/operator_image.py `OPERATOR_OPTIONS`) the orderly end instead prints
+`ACPI POWEROFF ARMED` at boot and `ACPI S5 POWEROFF ...` last, and QEMU exits
+0 without the debug-exit device; a non-zero end still halts. A restart adds
 `MACHINE RESTART ARMED pid=1` and `MACHINE RESTART`, and the same image
 boots again when QEMU may reboot (`ABSD_QEMU_REBOOT=allow` to the
 kernel's `durable-boot.sh`); with `ABSD_QEMU_REBOOT=exit` QEMU exits 0
@@ -1694,7 +1810,8 @@ observation on the named machine.
 
 Halt under QEMU is the debug-exit device; on hardware the CPU halts
 (`cli; hlt`, `ABSD HALT code=0` on the screen) and the machine stays
-powered: there is no ACPI power-off. Restart is the 0xcf9 reset register,
+powered: the default hardware boot lines (scripts/install_disk.py) carry no
+`acpi-poweroff`, and ACPI S5 is not tested on physical hardware. Restart is the 0xcf9 reset register,
 then the keyboard controller, then a triple fault; none is tested on
 physical hardware.
 
@@ -1827,12 +1944,14 @@ sections 2 to 4; the record and the compiled identity are the
 `absd-release` crate, `release/`). After it has mounted, prepared its
 directories and the host key, and swept scratch, and before `FSD READY`,
 the server reads `/absd/selected` (one id, `[a-z0-9.-]+`, at most 64
-bytes, and at most one newline) and the record `/releases/<id>/release`,
+bytes, and at most one newline; managed configuration uses the strict
+required-reader marker described in [RELEASE.md](docs/RELEASE.md#managed-configuration-reader-requirement))
+and the record `/releases/<id>/release`,
 parses the record strictly (the header `absd-release 1`, `release`,
 `kernel_abi`, `fsd_protocol`, `fs_format`, `app_abi` in that order, then
 `check=`, the lowercase SHA-256 of every byte before that line; each line
 ends in one `\n`), and compares every field to what it was built as
-(`ABSD_RELEASE_ID` at build time, `dev` without it; generations 1, 2, 2,
+(`ABSD_RELEASE_ID` at build time, `dev` without it; generations 1, 3, 2,
 1). It prints `RELEASE OK release=<id>`, or `RELEASE REFUSED
 reason=<reason>` and exits 3, so init's pre-ready refusal ends the boot;
 the reasons are `no_selected_release`, `malformed_selected`,
@@ -1897,7 +2016,7 @@ really provide. Two kinds are installed:
   3.2 s depending on host load (the figures were 2 to 4 s, 22 s, and 65 s
   before the kernel's opt-level and transfer work). They are
   installed because they are the real utilities; the bound is the file
-  server's transfer path (1 KiB pipes, 256-byte transfers), not the
+  server's transfer path (1 KiB pipes, 1,024-byte transfers), not the
   programs. `rg` keeps ripgrep's two target-specific differences from the
   ledger: a piped standard input must be named as `-` (ripgrep's test for
   a readable stdin exists only for Unix and Windows, so a bare `rg
@@ -2021,7 +2140,7 @@ no screen editor. A screen editor of the vi family (nvi, levee, busybox vi, or a
 blocked by the session, not by the filesystem:
 
 - A program's only keyboard is its standard input pipe, and on a PTY
-  session sshd's line discipline (`ssh/src/tty.rs`) sits in front of it:
+  session sshd's line discipline (`ssh/terminal/src/tty.rs`) sits in front of it:
   it delivers whole lines on CR or LF, echoes and edits them itself,
   turns ^C into a control-channel event and ^D into end of input for the
   whole session. There is no raw, cbreak, or no-echo mode in any form.
@@ -2169,8 +2288,9 @@ preparation failures also identify the boot and step before image mutation.
 - `OUT/absd-operator.iso`: the kernel at the pinned commit
   (`ABSD_KERNEL_RUN`), init, `absd-fsd`, and `sshd` as a `net fsd served`
   durable boot.
-- `OUT/absd-operator.img`, 128 MiB (room to stage a successor release of the same composition; `scripts/operator_image.py` `IMAGE_BYTES`): `/bin` (every native command, `absd-sh`,
-  the eight ports: seven from uutils and ripgrep), `/share/man`, `/etc/network.conf` and
+- `OUT/absd-operator.img`, 128 MiB by default, or 512 MiB / 2 GiB with `--disk-profile 512m|2g` (each with room to stage a successor release of the same composition; `scripts/operator_image.py` `IMAGE_BYTES`): `/bin` (every native command, `absd-sh`,
+  and the ports: seven from uutils, ripgrep, and the sbase and Toybox C ports
+  in `operator_image.py` `PORTS`), `/share/man`, `/etc/network.conf` and
   `/etc/sshd.conf` (`operator/etc/`, or the files of `--etc DIR`), and
   `/ssh/authorized_keys` (`--authorized-keys`, ssh-ed25519 lines only). It
   is written by importer boots (`fixture-import.elf` steps 1 and 2; the
@@ -2180,6 +2300,11 @@ preparation failures also identify the boot and step before image mutation.
   "Host key custody").
 - `OUT/MANIFEST`: platform and kernel commits, the ISO's and every file's
   SHA-256.
+- With `ABSD_NATIVE_C_TOOLCHAIN` set at build time, the private native C
+  development composition adds `/bin/cc`, `/share/absd-clang` and cc(1); it
+  needs `--disk-profile 512m` or `2g` and more guest RAM than the launcher
+  default. OPERATOR-RUNBOOK.md section 2 ("Private native C development
+  image") is the procedure; it is not publishable (#121 HOLD).
 - `--reconfigure --etc DIR [--authorized-keys KEYS] OUT` replaces those files
   on the halted machine's image whole, one commit each (importer step 4:
   `PATH.new` written, synced, checked, renamed over `PATH`), keeping
@@ -2190,7 +2315,8 @@ preparation failures also identify the boot and step before image mutation.
 IDE, e1000 on user networking with 127.0.0.1:PORT forwarded to the address
 and port the image's `/etc` files name, which the host reads from the
 image), the serial console in `OUT/console.log`, and exits 0 when the
-machine halts; a reboot boots the same image again. It is also the launcher
+machine powers off (ACPI S5, the default build) or halts (a
+`--no-acpi-poweroff` build); a reboot boots the same image again. It is also the launcher
 of the recovery protocol: it holds `OUT/recovery/lock` for the run, rotates
 the previous console to `OUT/console-<time>.log`, runs the precheck
 (`scripts/storage_fence_resume.py`, the decision table of
@@ -2218,9 +2344,11 @@ qualification matrix (`scripts/storage-fence-resume-matrix.py`,
 the built-in defaults (QEMU user networking; 22, 4, 30 s, 1800 s, 6). A
 malformed file (unknown keyword, duplicate, missing or extra value, out of
 range, an address that is not a host of its network or a gateway outside
-it, non-printable bytes, over 4 KiB) refuses the start: sshd prints the
-file, line, and reason on the console and exits 1, and the served boot
-fails (QEMU status 7). No default ever replaces a value the operator wrote.
+it, non-printable bytes, over 4 KiB) refuses remote service: sshd prints
+`SSH UNAVAILABLE` with the file, line, and reason and does not listen. When
+a local terminal exists the local console remains available for recovery
+(sshd.conf(5)); otherwise sshd exits 1 and the served boot fails (QEMU
+status 7). No default ever replaces a value the operator wrote.
 At every start sshd prints what it uses and where it came from. There is no
 general configuration framework: two files, one reader, one process.
 
@@ -2282,13 +2410,16 @@ refusals, the host reads the files after shutdown), `DATE UPTIME OK` (inside
 the host's clock window; the boot identity changes on reboot), `LOGS OK`
 (stamped lines, read-only to sessions, survive reboot, `tail`, rotation to
 `sshd.0` at the bound), `OPERATOR IMAGE OK` (exact contents, boots, serves
-the command set and manual, halts with status 0), and
+the command set and manual, powers off through ACPI S5 with status 0), and
 `ETC CONFIG MALFORMED REFUSED OK` (a malformed `sshd.conf` and
-`network.conf`, each put in place with `--reconfigure`, stop the boot with
-the file, line, and reason in plain text; reconfiguring that failed image
-refuses without changing it or its manifest. Correcting a separate clean
-pre-boot copy serves successfully; this is clean offline configuration repair,
-not writable recovery of the failed image).
+`network.conf`, each put in place with `--reconfigure`, refuse remote
+service: sshd's `SSH UNAVAILABLE` line names the file, line, and reason,
+nothing listens on SSH, and the local console remains available
+(`LOCAL READY`, the login prompt), as sshd.conf(5) and network.conf(5)
+say. The matrix then cuts the boot off; reconfiguring that uncleanly stopped
+image refuses without changing it or its manifest. Correcting a separate
+clean pre-boot copy serves successfully; this is clean offline configuration
+repair, not writable recovery of the failed image).
 
 ## C application kit
 
@@ -2343,3 +2474,7 @@ That line proves two builds at the same path only. That the kit's archives
 are also the same from two checkout paths is the N10 result recorded in
 [c/README.md](c/README.md) (lane/sdk-reproducibility-20261012 at 18d257ae):
 the runtime archive's source paths are remapped to `/absd`.
+
+The native [`alibi` / `why` pilot](docs/ALIBI.md) answers two scoped questions
+from current kernel NIC and FSD SPACE reports. It performs no active probe
+or remediation; unavailable evidence is UNKNOWN. See `man alibi`.

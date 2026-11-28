@@ -27,7 +27,7 @@ FAULT = "SERVED SERVICE FAULT component=sshd reason=nic_disabled"
 BEGIN = re.compile(r"(?m)^SERVED RECOVERY BEGIN reason=served worker fault file_server_status=(running|0)$")
 CASES = ("link-down-at-boot", "loss-after-ready", "flaps", "persistent-outage", "absent-nic",
          "disabled-nic", "disabled-nic-budget", "tx-hold", "tx-hold-stuck")
-# Owner storage-fence contract (coordination record #63, #54): an unclean end, here
+# Owner storage-fence contract (absd-coord #63, #54): an unclean end, here
 # init's served recovery reset after a device fault (never finalized), is
 # refused on the next boot before readiness with zero writes. Nothing
 # bypasses the fence; read-only recovery still works.
@@ -138,6 +138,11 @@ class LinkMatrix(sm.Matrix):
     def part(self, index=0):
         return recovery.boot_parts(self.t)[index]  # (serial, worker)
 
+    @staticmethod
+    def complete(text):
+        """Only complete lines: `$` under (?m) also matches at the end of a half-written line."""
+        return text[:text.rfind("\n") + 1]
+
     def until(self, what, probe, timeout=60):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -148,11 +153,11 @@ class LinkMatrix(sm.Matrix):
         raise sm.Failed(f"{what}: not within {timeout} s")
 
     def await_net(self, count, link):
-        lines = self.until(f"SSH NET line {count}", lambda: (l := NET.findall(self.part()[1]))[count - 1:] and l)
+        lines = self.until(f"SSH NET line {count}", lambda: (l := NET.findall(self.complete(self.part()[1])))[count - 1:] and l)
         self.check(f"SSH NET line {count} says link={link}", lines[count - 1][0] == link, repr(lines))
 
     def await_tx(self, count, held, timeout=60):
-        lines = self.until(f"SSH NET TX line {count}", lambda: (l := TX.findall(self.part()[1]))[count - 1:] and l,
+        lines = self.until(f"SSH NET TX line {count}", lambda: (l := TX.findall(self.complete(self.part()[1])))[count - 1:] and l,
                            timeout)
         self.check(f"SSH NET TX line {count} says held={held}", lines[count - 1][0] == held, repr(lines))
         return lines

@@ -15,8 +15,13 @@ owns the machine's one network card
 and its IPv4 stack.
 It reads
 .Nm
-once, when it starts, through the file server; changing the file takes
-effect at the next boot.
+at startup through the file server. On a generation-managed image, the
+authenticated
+.Nm config
+builtin validates and trials a complete selected profile; see
+.Xr config 8 .
+Editing a legacy physical file does not replace the selected generation.
+Use generation-aware halted reconfiguration for offline changes.
 .Pp
 Each line is a keyword and one value, separated by spaces or tabs.
 Blank lines and lines whose first word begins with
@@ -47,6 +52,63 @@ Without the file
 uses QEMU's user network: address 10.0.2.15, netmask 255.255.255.0,
 gateway 10.0.2.2, and says so on the console.
 The operator image installs the file with these same values.
+.Sh PRIVATE QEMU FILTER
+On an isolated QEMU network, add
+.Pa network-filter.conf
+containing the single line
+.Li qemu-private-v1
+to the site directory passed to
+.Fl Fl etc
+when building or reconfiguring a halted operator image.
+Use
+.Li off
+there to deactivate it at the next boot. A missing file also selects
+pass-through. Invalid contents refuse remote startup and leave the
+existing local recovery path available.
+.Pp
+This profile requires 10.0.2.15/24 via 10.0.2.2 and SSH port 22.
+The configuration owner refuses changes to that address, gateway or
+port while the profile is active. Other valid configuration changes
+continue through
+.Xr config 8 .
+Profile changes take effect at startup, with fresh return state.
+.Pp
+The SSH owner's NIC link admits new inbound TCP on port 22 from the
+private subnet, outbound TCP within that subnet, and UDP DNS to 10.0.2.3
+with matching returns. It admits local ARP, matched QEMU DHCP exchanges
+when used by an engine, IPv4 feedback for tracked outbound traffic and
+link-local IPv6 neighbor discovery and Packet Too Big control.
+The profile does not enable DHCP, DNS or IPv6 services.
+Other frames are discarded, including IPv4 fragments, IPv6 extension
+headers and traffic to off-subnet application endpoints.
+.Pp
+Return state has 16 inbound SSH and 32 outbound entries. Pending
+handshakes expire after 10 seconds, unused outbound TCP state after
+120 seconds and UDP returns after 15 seconds. For an inbound SSH
+transport, the owner keeps its existing admission while the engine
+holds the matching socket, including an orderly close in progress.
+The next observation after transport retirement releases the entry.
+Loss of carrier, a refused send or a refused link reading discards
+pending handshakes and all outbound and DHCP return state, but not that
+admission, so an established session continues when the link returns.
+An engine-queued final reset can complete before that release.
+An engine retaining TIME-WAIT can acknowledge a repeated FIN.
+A new eligible SSH handshake can reuse that terminal entry when the
+table is full.
+Without a further owner observation or send, the entry expires after
+120 seconds. SSH's configured idle deadline still applies.
+Outbound traffic refreshes entries only after the NIC
+accepts the send. Source addresses and
+return state convey no authentication. The engine still validates TCP
+sequence windows and the SSH service still checks credentials.
+.Pp
+The
+.Li SSH FILTER
+service records show the selected profile and its default, then changed
+ingress, egress and capacity counters at most twice a minute.
+Those counts refer to the SSH owner's Link boundary. Other boots or
+programs with raw NIC authority can bypass it. Use this profile only
+on the declared private QEMU network.
 .Sh DIAGNOSTICS
 At every start
 .Nm sshd
@@ -62,7 +124,9 @@ keyword twice, a missing or extra value, a value that is not an address of
 the right kind, a gateway outside the network, a byte that is not
 printable ASCII (a carriage return included), or more than 4096 bytes.
 .Nm sshd
-then does not start, the boot fails, and the console says why:
+does not start remote service, and the console says why.
+If a local terminal is available, the local console remains available for
+recovery; otherwise startup fails:
 .Bd -literal -offset indent
 sshd: /etc/network.conf: line 3: gateway 10.0.3.1 is not another
 host of 10.0.2.20/24; fix the file (network.conf(5), sshd.conf(5),

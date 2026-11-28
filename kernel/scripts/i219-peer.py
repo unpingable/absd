@@ -9,6 +9,21 @@ Peer success does not establish kernel completion: separately capture the
 target's NIC PROBE OK and terminal boot record. Oversize/error receive controls
 remain unqualified here; physical hardware may discard them before the driver.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 import argparse
 from collections import deque
 import random
@@ -96,12 +111,12 @@ def self_test():
                 self.queue[0] = hello[:6] + local + hello[12:]
 
         def send(self, frame):
-            assert frame[:14] == target + local + ETHERTYPE
+            _require((frame[:14] == target + local + ETHERTYPE), ('scripts/i219-peer.py: frame[:14] == target + local + ETHERTYPE'))
             if frame[14:15] == b"Q":
-                assert len(frame) == 60
+                _require((len(frame) == 60), ('scripts/i219-peer.py: len(frame) == 60'))
                 self.quit = True
                 return
-            assert frame[14:15] == b"E" and 15 <= len(frame) <= 1514
+            _require((frame[14:15] == b"E" and 15 <= len(frame) <= 1514), ("scripts/i219-peer.py: frame[14:15] == b'E' and 15 <= len(frame) <= 1514"))
             self.echoes.append(frame)
             # Independent in-memory reflector, including Ethernet padding.
             reply = local + target + frame[12:]
@@ -113,14 +128,14 @@ def self_test():
             self.queue.append(reply)
 
         def receive(self, wait):
-            assert 0 < wait <= 120
+            _require((0 < wait <= 120), ('scripts/i219-peer.py: 0 < wait <= 120'))
             return self.queue.popleft() if self.queue else None
 
     peer = MemoryPeer()
     peer.queue.appendleft(b"unrelated frame")
-    assert exchange(peer.send, peer.receive, local, target) == 37
-    assert peer.quit and len(peer.echoes) == 37
-    assert [len(f) for f in peer.echoes[:len(SIZES)]] == list(SIZES)
+    _require((exchange(peer.send, peer.receive, local, target) == 37), ('scripts/i219-peer.py: exchange(peer.send, peer.receive, local, target) == 37'))
+    _require((peer.quit and len(peer.echoes) == 37), ('scripts/i219-peer.py: peer.quit and len(peer.echoes) == 37'))
+    _require(([len(f) for f in peer.echoes[:len(SIZES)]] == list(SIZES)), ('scripts/i219-peer.py: [len(f) for f in peer.echoes[:len(SIZES)]] == list(SIZES)'))
     for mode, error in (("hello", ValueError), ("corrupt", ValueError),
                         ("silent", TimeoutError), ("timeout", TimeoutError),
                         ("wrong-mac", TimeoutError)):
@@ -128,7 +143,7 @@ def self_test():
         try:
             exchange(peer.send, peer.receive, local, target)
         except error:
-            assert not peer.quit
+            _require((not peer.quit), ('scripts/i219-peer.py: not peer.quit'))
         else:
             raise AssertionError(f"negative control {mode} was accepted")
     for text in ("", "02:11:22:33:44", "zz:11:22:33:44:55", "021122334455",

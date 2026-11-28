@@ -79,6 +79,8 @@ impl StackGrowthAudit {
     /// The dedicated probes retain their exact claims. Other programs may
     /// also grow stacks, but every committed page and real terminal must be
     /// accounted for; ordinary growth cannot compensate for a short probe.
+    // The suite verdict's predicate: test-init and host tests only (#188 slice 0).
+    #[cfg(any(test, feature = "test-init"))]
     pub fn passes(&self, successful_pages: u64, terminals: u64, overflow_pages: u64) -> bool {
         let categories = self
             .ordinary_pages

@@ -1,5 +1,5 @@
 # The VM operator deployment (afterboot(8), scripts/operator_image.py): a
-# boot ISO (GRUB, the kernel, `net fsd served`) plus a separate, writable
+# boot ISO (GRUB, the kernel, `net fsd served acpi-poweroff`) plus a separate, writable
 # 128 MiB ABSD filesystem disk and MANIFEST, as U1-b ran them. Built by
 # `media.py operator-image` from an already-built platform tree and a
 # disposable kernel checkout of the frozen pair.
@@ -39,8 +39,10 @@ not_copied = [
 
 [expect]
 # The ISO's GRUB entry, as the kernel's durable-iso target writes it for the
-# served boot (DURABLE_STEP=0, DURABLE_OPTIONS="net fsd served").
-grub_entry = "multiboot2 /boot/absd-kernel durable=0 net fsd served nvme-write=absd"
+# served boot (DURABLE_STEP=0, DURABLE_OPTIONS="net fsd served acpi-poweroff",
+# operator_image.OPERATOR_OPTIONS). A platform commit before that default
+# builds the halt-only entry: use that commit's own profile for it.
+grub_entry = "multiboot2 /boot/absd-kernel durable=0 net fsd served acpi-poweroff nvme-write=absd"
 iso_files = ["boot/absd-kernel", "boot/grub/grub.cfg"]
 
 [kernel]

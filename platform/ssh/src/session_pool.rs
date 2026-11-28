@@ -75,6 +75,11 @@ impl Pool {
     pub fn sessions(&self) -> usize {
         self.sessions.iter().sum()
     }
+    /// Change future remote admission without releasing existing bindings or
+    /// changing the independently reserved local partition.
+    pub fn set_remote_limit(&mut self, limit: usize) {
+        self.remote_limit = limit.min(REMOTE_SESSIONS);
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -133,5 +138,25 @@ mod tests {
         let mut old = Pool::new(10, true, 4);
         assert!(shell(&mut old, Origin::Remote).is_some());
         assert!(shell(&mut old, Origin::Remote).is_none());
+    }
+
+    #[test]
+    fn live_remote_limit_changes_preserve_claimed_channels_and_local_access() {
+        let mut pool = Pool::new(SESSION_SLOTS, true, 4);
+        let remote: Vec<_> = (0..4).map(|_| shell(&mut pool, Origin::Remote).unwrap()).collect();
+        pool.set_remote_limit(1);
+        let local = shell(&mut pool, Origin::Local).unwrap();
+        assert!(shell(&mut pool, Origin::Remote).is_none());
+        for slots in &remote[..3] { pool.release(Origin::Remote, slots); }
+        assert!(shell(&mut pool, Origin::Remote).is_none());
+        pool.release(Origin::Remote, &remote[3]);
+        let first = shell(&mut pool, Origin::Remote).unwrap();
+        assert!(shell(&mut pool, Origin::Remote).is_none());
+        pool.set_remote_limit(usize::MAX);
+        for _ in 0..3 { assert!(shell(&mut pool, Origin::Remote).is_some()); }
+        assert!(shell(&mut pool, Origin::Remote).is_none());
+        assert!(shell(&mut pool, Origin::Local).is_some());
+        pool.release(Origin::Local, &local);
+        pool.release(Origin::Remote, &first);
     }
 }

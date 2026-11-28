@@ -89,6 +89,9 @@ struct LinuxSpawner<'c> {
 
 impl Spawner for LinuxSpawner<'_> {
     type Child = LinuxChild;
+    fn program(&self, command: &conn::Command) -> String {
+        self.config.program(command)
+    }
     /// The Linux reference serves sessions on someone else's machine: it
     /// never acts on a machine request.
     fn machine_request(&mut self, request: conn::MachineRequest) -> Result<String, String> {
@@ -296,7 +299,7 @@ fn service(
             slot.closing = Some(now);
             return;
         }
-        if !progressed && !wrote && !(conn.wants_input() && has_input(&slot.sock)) {
+        if !(progressed || wrote || (conn.wants_input() && has_input(&slot.sock))) {
             return;
         }
     }

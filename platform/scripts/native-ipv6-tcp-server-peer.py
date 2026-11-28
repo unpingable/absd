@@ -5,6 +5,21 @@ Run inside its fresh isolated namespace; this creates no namespace or QEMU.
 The ABSD owner must already be running. Retain capture separately. No negative
 case or native PASS is inferred merely from this client's local result.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-ipv6-tcp-server-peer: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 import hashlib
 import json
@@ -13,15 +28,13 @@ from pathlib import Path
 import socket
 import time
 
-if not __debug__ or os.environ.get("PYTHONOPTIMIZE"):
-    raise SystemExit("native-ipv6-tcp-server-peer: optimized Python is refused")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("result", type=Path)
     args = parser.parse_args()
-    assert not args.result.exists(), "fresh result path required"
+    _oracle_require((not args.result.exists()), lambda: ("fresh result path required"))
     deadline = time.monotonic() + 8
     data = bytes((i * 131 ^ (i >> 7)) & 255 for i in range(3072))
     sock = None
@@ -42,14 +55,14 @@ def main():
         sock.shutdown(socket.SHUT_WR)
         result = bytearray()
         while True:
-            assert time.monotonic() < deadline, "echo deadline"
+            _oracle_require((time.monotonic() < deadline), lambda: ("echo deadline"))
             sock.settimeout(deadline - time.monotonic())
             block = sock.recv(4097 - len(result))
             if not block:
                 break
             result.extend(block)
-            assert len(result) <= 4096, "echo byte bound"
-        assert bytes(result) == data, "echo mismatch"
+            _oracle_require((len(result) <= 4096), lambda: ("echo byte bound"))
+        _oracle_require((bytes(result) == data), lambda: ("echo mismatch"))
         verdict = {"disposition": "PASS", "scope": "independent Linux socket client only",
                    "local": local, "peer": peer, "bytes": len(result),
                    "sha256": hashlib.sha256(result).hexdigest(), "write_half_closed": True, "read_EOF": True}

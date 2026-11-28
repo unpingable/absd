@@ -69,7 +69,10 @@ ADAPT = [f"-I{ROOT / 'userland' / 'include'}"]
 # Lane plan (scout-userland.md 7) and the image's inventory (scripts/operator_image.py).
 T2 = ["printf", "test", "grep", "sort", "sed", "od", "cmp"]
 T3 = ["ed", "find"]
-T6 = ["tar", "tr", "dirname", "tee", "sleep", "rmdir", "paste"]
+T6 = ["tar", "tr", "dirname", "tee", "sleep", "rmdir", "paste",
+      # native developer tranche (lane dev-userland-20261116)
+      "comm", "cksum", "expr", "split", "strings", "expand", "unexpand",
+      "join", "xargs", "env", "sponge"]
 # The installed command categories come from the operator image. Preserve the
 # historical uutils-present result label for the Rust-port category.
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -316,7 +319,7 @@ def disposition(u, portable):
         return "T3"
     if u in T6:
         return "T6"
-    if u in NATIVE:
+    if u in NATIVE or u in oi.ALIASES:
         return "native-present"
     if u in UUTILS:
         return "uutils-present"

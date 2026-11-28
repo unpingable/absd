@@ -773,12 +773,14 @@ fn run(console: absd_user::Console, input: u64) -> Result<(u32, u32), &'static s
         run.img(name, &img, NOEXEC)?;
     }
 
-    // Image size: exactly the limit (the data segment's file bytes are the
-    // last 16 bytes of 32 MiB), then one byte over.
+    // Legacy ABI: a whole heap-window image, then a declared size above the
+    // file cap. The 60 MiB cap itself is exercised by staged-spawn tests;
+    // this caller still has the ordinary 32 MiB heap.
+    const HEAP_IMAGE_BYTES: u64 = 32 << 20;
     unmap(base, BUFFER_PAGES).map_err(|_| "unmap")?;
     // `map` takes at most MAX_MAP_PAGES at a time; first fit in the now
     // empty heap window makes the chunks contiguous.
-    let pages = MAX_SPAWN_IMAGE_BYTES / 4096;
+    let pages = HEAP_IMAGE_BYTES / 4096;
     let big = map(MAX_MAP_PAGES).map_err(|_| "map 32 MiB")?;
     for chunk in 1..pages / MAX_MAP_PAGES {
         let next = map(MAX_MAP_PAGES).map_err(|_| "map 32 MiB")?;
@@ -788,10 +790,10 @@ fn run(console: absd_user::Console, input: u64) -> Result<(u32, u32), &'static s
     }
     let mut img = Img {
         base: big,
-        capacity: MAX_SPAWN_IMAGE_BYTES as usize,
+        capacity: HEAP_IMAGE_BYTES as usize,
         len: 0,
     };
-    let tail = MAX_SPAWN_IMAGE_BYTES as usize - 0x10;
+    let tail = HEAP_IMAGE_BYTES as usize - 0x10;
     img.template(&[
         Op::Check(DATA_VA + 0xff0, DATA_WORD),
         Op::Check(DATA_VA + 0x1000, 0),
@@ -810,8 +812,8 @@ fn run(console: absd_user::Console, input: u64) -> Result<(u32, u32), &'static s
     img.bytes()[DATA_OFFSET..TEMPLATE_BYTES].fill(0);
     img.put32(tail, DATA_WORD);
     img.bytes()[tail + 4..tail + 0x10].fill(0x55);
-    img.len = MAX_SPAWN_IMAGE_BYTES as usize;
-    run.img("image-exactly-max", &img, OK)?;
+    img.len = HEAP_IMAGE_BYTES as usize;
+    run.img("image-heap-window", &img, OK)?;
     run.case(
         "image-max-plus-1",
         big as u64,

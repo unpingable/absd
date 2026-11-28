@@ -336,7 +336,7 @@ fn book_poisons_on_contradiction() {
         }
         assert!(book.is_poisoned());
         assert_eq!(book.take_spawn(0), Err(BookError::Protocol));
-        assert_eq!(book.next_unspent().is_some(), true);
+        assert!(book.next_unspent().is_some());
         assert_eq!(book.mark_requested(1), Err(BookError::Protocol));
     }
 }
@@ -663,7 +663,7 @@ fn terminal_metadata_role_is_single_and_optional() {
     let duplicate = [(role::STDIN, 1), (role::TERMINAL, 2), (role::TERMINAL, 3)];
     assert_eq!(parse_startup(&record(&duplicate, &[]), 5), Err(Malformed));
     let mut encoded = [0; MAX_STARTUP];
-    let len = encode_startup(&roles, [].into_iter(), [].into_iter(), b"/", b"terminal-size", 6, &mut encoded).unwrap();
+    let len = encode_startup(&roles, [], [], b"/", b"terminal-size", 6, &mut encoded).unwrap();
     assert_eq!(parse_startup(&encoded[..len], 6).unwrap().terminal, Some(4));
 }
 
@@ -676,7 +676,7 @@ fn terminal_startup_shared_golden() {
     assert_eq!(startup.name, b"terminal-size");
     let roles = [(1,1), (2,2), (3,3), (21,4)];
     let mut encoded = [0; MAX_STARTUP];
-    let len = encode_startup(&roles, [].into_iter(), [].into_iter(), b"/", b"terminal-size", 6, &mut encoded).unwrap();
+    let len = encode_startup(&roles, [], [], b"/", b"terminal-size", 6, &mut encoded).unwrap();
     assert_eq!(&encoded[..len], bytes);
 }
 
@@ -690,6 +690,20 @@ fn diagnostics_is_an_explicit_single_role_independent_of_stdout_console() {
     assert_eq!(parsed.stdout,Some(2));
     let duplicated=[(role::STDIN,1),(role::STDOUT,2),(role::DIAGNOSTICS,3),(role::DIAGNOSTICS,4)];
     assert!(parse_startup(&record(&duplicated,&[]),6).is_err());
+}
+
+#[test]
+fn maintenance_target_is_its_own_single_role_and_not_the_block_device() {
+    // Init's inspector shape: stdin, the target, one file server channel, console.
+    let roles = [(role::STDIN, 1), (role::MAINTENANCE_TARGET, 2), (role::FS_REQUEST, 3), (role::FS_REPLY, 4)];
+    let bytes = record(&roles, &[]);
+    let parsed = parse_startup(&bytes, 6).unwrap();
+    assert_eq!(parsed.maintenance, Some(2));
+    assert_eq!(parsed.block, None);
+    assert_eq!(parsed.channel_count, 1);
+    assert_eq!((parsed.channels[0].request, parsed.channels[0].reply), (3, 4));
+    let duplicated = [(role::STDIN, 1), (role::MAINTENANCE_TARGET, 2), (role::MAINTENANCE_TARGET, 3)];
+    assert!(parse_startup(&record(&duplicated, &[]), 5).is_err());
 }
 
 #[test]
@@ -747,4 +761,164 @@ fn twenty_fsd_channels_fit_the_unchanged_sixty_four_handle_startup_vector() {
     let parsed=parse_startup(&encoded,42).unwrap();
     assert_eq!(parsed.channel_count,20);assert_eq!(parsed.channels.get(19).unwrap().reply,40);
     assert!(parse_startup(&record(&roles,&[]),65).is_err());
+}
+
+#[test]
+fn keyboard_startup_pair_is_complete_distinct_and_restricted() {
+    let good = [(1,1),(2,2),(3,3),(23,4),(24,5)];
+    assert!(parse_startup(&record(&good, &[]), 7).is_ok());
+    for bad in [std::vec![(1,1),(2,2),(3,3),(23,4)],
+                std::vec![(1,1),(2,2),(3,3),(24,4)],
+                std::vec![(1,1),(2,2),(3,3),(23,4),(23,5)],
+                std::vec![(1,1),(2,2),(3,3),(23,4),(24,4)],
+                std::vec![(1,1),(2,2),(3,3),(23,4),(25,5)]] {
+        let count = if bad.len()==4 { 6 } else { 7 };
+        assert!(parse_startup(&record(&bad,&[]),count).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn keyboard_startup_shared_golden() {
+    let expected=include_bytes!("../../tests/fixtures/keyboard-startup.bin");
+    let startup=parse_startup(expected,7).unwrap();
+    assert_eq!(startup.foreground_events,Some(4));
+    assert_eq!(startup.foreground_requests,Some(5));
+    assert_eq!(startup.session_events,None);
+    assert_eq!(startup.clock_owner,None);
+    let mut encoded=[0;MAX_STARTUP];
+    let n=encode_startup(&[(1,1),(2,2),(3,3),(role::FOREGROUND_EVENTS,4),(role::FOREGROUND_REQUESTS,5)],[],[],b"",b"",7,&mut encoded).unwrap();
+    assert_eq!(&encoded[..n],expected);
+}
+
+#[test]
+fn outcome_value_keeps_status_vector_and_killed() {
+    use crate::outcome::{EXITED, FAULTED, KILLED, record, value};
+    assert_eq!(value(&[EXITED, 0, 0, 0]), 0);
+    assert_eq!(value(&[EXITED, 3, 0, 0]), 3);
+    assert_eq!(value(&[EXITED, (-5i64) as u64, 0, 0]), -5);
+    // A fault keeps its vector only: address and error are not in the value.
+    assert_eq!(value(&[FAULTED, 14, 0x1000, 6]), -1014);
+    assert_eq!(value(&[FAULTED, 0, 0x40_1000, 0]), -1000);
+    assert_eq!(value(&[FAULTED, 0x24, 0x10, 0x9200_0046]), -1036);
+    assert_eq!(value(&[KILLED, 0, 0, 0]), OUTCOME_KILLED);
+    assert_eq!(value(&[9, 1, 2, 3]), OUTCOME_KILLED);
+    assert_eq!(OUTCOME_FAULT_BASE - 6, -1006);
+    // The broker's EXITED value back to a record: the vector survives, the
+    // address and error read as zero.
+    assert_eq!(record(-1006), [FAULTED, 6, 0, 0]);
+    assert_eq!(record(-1000), [FAULTED, 0, 0, 0]);
+    assert_eq!(record(-1), [KILLED, 0, 0, 0]);
+    assert_eq!(record(0), [EXITED, 0, 0, 0]);
+    assert_eq!(record(7), [EXITED, 7, 0, 0]);
+    assert_eq!(record(-5), [EXITED, (-5i64) as u64, 0, 0]);
+    let values = [0, 1, 7, 255, -5, -999, -1, -1000, -1014, -1036];
+    for v in values.into_iter().chain([i32::MAX as i64]) {
+        assert_eq!(value(&record(v)), v, "{v}");
+    }
+}
+
+#[test]
+fn network_request_channels_come_in_bounded_pairs() {
+    let mut encoded = [0; MAX_STARTUP];
+    let roles = [(1, 1), (2, 2), (3, 3), (role::NET_REQUESTS, 4), (role::NET_REPLIES, 5), (role::NET_REQUESTS, 6), (role::NET_REPLIES, 7)];
+    let n = encode_startup(&roles, [], [], b"", b"", 9, &mut encoded).unwrap();
+    let startup = parse_startup(&encoded[..n], 9).unwrap();
+    assert_eq!(startup.net_count, 2);
+    assert_eq!(startup.nets[0], NetIndexes { requests: 4, replies: 5 });
+    assert_eq!(startup.nets[1], NetIndexes { requests: 6, replies: 7 });
+    // An unpaired end, or a third pair, is refused.
+    assert!(encode_startup(&[(1, 1), (2, 2), (3, 3), (role::NET_REQUESTS, 4)], [], [], b"", b"", 6, &mut encoded).is_err());
+    let mut three = roles.to_vec();
+    three.extend([(role::NET_REQUESTS, 8), (role::NET_REPLIES, 9)]);
+    // The encoder refuses it too (it validates by parsing).
+    assert!(encode_startup(&three, [], [], b"", b"", 11, &mut encoded).is_err());
+    // None is the ordinary case.
+    let n = encode_startup(&[(1, 1), (2, 2), (3, 3)], [], [], b"", b"", 5, &mut encoded).unwrap();
+    assert_eq!(parse_startup(&encoded[..n], 5).unwrap().net_count, 0);
+}
+
+#[test]
+fn service_control_channel_is_a_complete_unique_pair() {
+    // Kernel user/src/broker.rs ROLE_SERVICE_REQUESTS/REPLIES (absd-coord #134).
+    assert_eq!((role::SERVICE_REQUESTS, role::SERVICE_REPLIES), (28, 29));
+    let roles = [(role::STDIN, 1), (role::SERVICE_REQUESTS, 2), (role::SERVICE_REPLIES, 3)];
+    let bytes = record(&roles, &[]);
+    let startup = parse_startup(&bytes, 5).unwrap();
+    assert_eq!((startup.service_requests, startup.service_replies), (Some(2), Some(3)));
+    let bytes = record(&[(role::STDIN, 1), (role::STDOUT, 2), (role::STDERR, 3)], &[]);
+    let plain = parse_startup(&bytes, 5).unwrap();
+    assert_eq!((plain.service_requests, plain.service_replies), (None, None));
+    for roles in [
+        [(role::STDIN, 1), (role::SERVICE_REQUESTS, 2), (role::STDOUT, 3)],
+        [(role::STDIN, 1), (role::SERVICE_REPLIES, 2), (role::STDOUT, 3)],
+        [(role::SERVICE_REQUESTS, 1), (role::SERVICE_REQUESTS, 2), (role::SERVICE_REPLIES, 3)],
+        [(role::SERVICE_REQUESTS, 1), (role::SERVICE_REPLIES, 2), (role::SERVICE_REPLIES, 3)],
+    ] {
+        assert_eq!(parse_startup(&record(&roles, &[]), 5), Err(Malformed), "{roles:?}");
+    }
+}
+
+#[test]
+fn standby_control_pair_is_a_client_role_beside_its_own_channel() {
+    // Kernel user/src/broker.rs ROLE_FS_STANDBY_REQUEST/REPLY.
+    assert_eq!((role::FS_STANDBY_REQUEST, role::FS_STANDBY_REPLY), (30, 31));
+    // sshd: [startup, stdin, fs_request, fs_reply, standby_request, standby_reply, console].
+    let roles = [(role::STDIN, 1), (role::FS_REQUEST, 2), (role::FS_REPLY, 3), (role::FS_STANDBY_REQUEST, 4), (role::FS_STANDBY_REPLY, 5)];
+    let bytes = record(&roles, &[]);
+    let startup = parse_startup(&bytes, 7).unwrap();
+    assert_eq!((startup.channel_count, startup.standby_request, startup.standby_reply), (1, Some(4), Some(5)));
+    // Half a pair, a pair without an own channel, or beside a block device: refused.
+    let half = [(role::STDIN, 1), (role::FS_REQUEST, 2), (role::FS_REPLY, 3), (role::FS_STANDBY_REQUEST, 4)];
+    assert_eq!(parse_startup(&record(&half, &[]), 6), Err(Malformed));
+    let alone = [(role::STDIN, 1), (role::FS_STANDBY_REQUEST, 2), (role::FS_STANDBY_REPLY, 3)];
+    assert_eq!(parse_startup(&record(&alone, &[]), 5), Err(Malformed));
+    let server = [(role::BLOCK, 1), (role::FS_REQUEST, 2), (role::FS_REPLY, 3), (role::FS_STANDBY_REQUEST, 4), (role::FS_STANDBY_REPLY, 5)];
+    assert_eq!(parse_startup(&record(&server, &[]), 7), Err(Malformed));
+    let twice = [(role::STDIN, 1), (role::FS_REQUEST, 2), (role::FS_REPLY, 3), (role::FS_STANDBY_REQUEST, 4), (role::FS_STANDBY_REPLY, 5), (role::FS_STANDBY_REPLY, 6)];
+    assert_eq!(parse_startup(&record(&twice, &[]), 8), Err(Malformed));
+}
+
+/// The `role` module's constants as (name, number), parsed from this crate's
+/// source, so that a role added later is covered without editing a list.
+fn declared_roles(source: &str) -> Vec<(&str, u8)> {
+    let start = source.find("pub mod role {").expect("role module");
+    let end = start + source[start..].find("\n}\n").expect("role module end");
+    source[start..end]
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.trim().strip_prefix("pub const ")?.split_once(": u8 = ")?;
+            let value = value.strip_suffix(';')?;
+            let number = match value.strip_prefix("0x") {
+                Some(hex) => u8::from_str_radix(hex, 16).ok()?,
+                None => value.parse().ok()?,
+            };
+            Some((name, number))
+        })
+        .collect()
+}
+
+fn shared_role_number<'a>(roles: &[(&'a str, u8)]) -> Option<(&'a str, &'a str, u8)> {
+    roles.iter().enumerate().find_map(|(index, &(first, number))| {
+        roles[index + 1..].iter().find(|&&(_, other)| other == number).map(|&(second, _)| (first, second, number))
+    })
+}
+
+#[test]
+fn every_startup_role_number_names_one_role() {
+    // merge74: operator service control and the fsd standby pair had both
+    // taken 28 and 29. The kernel's mirror, with parity against this
+    // module, is its scripts/test-broker-roles.py.
+    let source = include_str!("lib.rs");
+    let roles = declared_roles(source);
+    let module = &source[source.find("pub mod role {").unwrap()..];
+    assert_eq!(roles.len(), module[..module.find("\n}\n").unwrap()].matches("pub const ").count(), "every role parsed");
+    assert!(roles.contains(&("FS_STANDBY_REQUEST", role::FS_STANDBY_REQUEST)));
+    // Feature-gated, but declared and so numbered all the same.
+    assert!(roles.contains(&("PLAYBACK", 0xf0)));
+    assert_eq!(shared_role_number(&roles), None);
+    // Negative control: the merge74 collision itself is refused.
+    let collided =
+        source.replacen("pub const FS_STANDBY_REQUEST: u8 = 30;", "pub const FS_STANDBY_REQUEST: u8 = 28;", 1);
+    assert_ne!(collided, source);
+    assert_eq!(shared_role_number(&declared_roles(&collided)), Some(("SERVICE_REQUESTS", "FS_STANDBY_REQUEST", 28)));
 }

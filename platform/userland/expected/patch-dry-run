@@ -1,0 +1,4 @@
+status 0
+--- stdout
+patching pt-old.c
+--- stderr

@@ -1,5 +1,20 @@
 #!/usr/bin/env python3
 """Bounded KVM producer child; pin each vCPU before releasing guest execution."""
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 import json
 import os
 import re
@@ -18,11 +33,11 @@ for cpu in allowed:
     topology[cpu] = (int((base / 'physical_package_id').read_text()),
                      int((base / 'core_id').read_text()))
 count = int(os.environ.get('SMP_BENCH_VCPUS', '2'))
-assert count in (1, 2, 4, 6)
+_require((count in (1, 2, 4, 6)), ('scripts/smp-user-qemu.py: count in (1, 2, 4, 6)'))
 if not allowed:
     raise RuntimeError('empty host CPU affinity set')
 study = os.environ.get('SMP_TOPOLOGY', 'separate')
-assert study in ('separate', 'smt')
+_require((study in ('separate', 'smt')), ("scripts/smp-user-qemu.py: study in ('separate', 'smt')"))
 first = allowed[0]
 placement = [first]
 if count > 1:
@@ -104,10 +119,10 @@ with (out / 'qemu.log').open('w') as log:
                     raise RuntimeError(answer)
         request('qmp_capabilities')
         kvm = request('query-kvm')
-        assert kvm == {'enabled': True, 'present': True}, kvm
+        _require((kvm == {'enabled': True, 'present': True}), (kvm))
         vcpus = request('query-cpus-fast')
-        assert len(vcpus) == count
-        assert sorted(entry['cpu-index'] for entry in vcpus) == list(range(count))
+        _require((len(vcpus) == count), ('scripts/smp-user-qemu.py: len(vcpus) == count'))
+        _require((sorted(entry['cpu-index'] for entry in vcpus) == list(range(count))), ("scripts/smp-user-qemu.py: sorted((entry['cpu-index'] for entry in vcpus)) == list(range(count))"))
         for entry in vcpus:
             assigned = placement[entry['cpu-index']]
             os.sched_setaffinity(entry['thread-id'], {assigned})
@@ -115,7 +130,7 @@ with (out / 'qemu.log').open('w') as log:
             entry['host-package'] = topology[assigned][0]
             entry['host-core'] = topology[assigned][1]
             entry['affinity'] = sorted(os.sched_getaffinity(entry['thread-id']))
-            assert entry['affinity'] == [assigned]
+            _require((entry['affinity'] == [assigned]), ("scripts/smp-user-qemu.py: entry['affinity'] == [assigned]"))
         (out / 'vcpu-placement.json').write_text(json.dumps(
             {'qemu_pid': process.pid, 'qmp': greeting, 'kvm': kvm, 'vcpus': vcpus,
              'host_topology': study, 'guest_topology': guest_topology,

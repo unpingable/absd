@@ -32,6 +32,13 @@ unsafe impl Sync for Global {}
 static OWN: Global = Global(Cell::new([0, 0]));
 /// The next child's ends (events reader, requests writer), once armed.
 static NEXT: Global = Global(Cell::new([0, 0]));
+static DEFERRED:crate::child_endpoints::Slot<1>=crate::child_endpoints::Slot::new();
+/// Arm intent only; finish the ticket after spawn to take the server's ends.
+pub fn arm_next_child()->Result<crate::child_endpoints::Ticket<1>,i64>{
+    if NEXT.0.get()!=[0,0]{return Err(-11);}
+    DEFERRED.arm(1,3,crate::child_endpoints::Direction::Receiver)
+}
+
 
 pub(crate) fn install(events: u64, requests: u64) {
     OWN.0.set([events, requests]);
@@ -77,6 +84,7 @@ fn pipe() -> Result<(u64, u64), i64> {
 /// requests reader)`, which the caller owns and closes. A channel armed
 /// earlier and not yet spent is closed first.
 pub fn give_next_child() -> Result<(u64, u64), i64> {
+    if DEFERRED.occupied(){return Err(-11);}
     drop(take_next());
     let (events_reader, events_writer) = pipe()?;
     let (requests_reader, requests_writer) = match pipe() {
@@ -96,19 +104,27 @@ pub fn give_next_child() -> Result<(u64, u64), i64> {
 pub(crate) struct ChildEnds {
     pub(crate) events: u64,
     pub(crate) requests: u64,
+    deferred:Option<crate::child_endpoints::Captured<1>>,
+}
+impl ChildEnds {
+    pub(crate) fn is_deferred(&self)->bool{self.deferred.is_some()}
+    pub(crate) fn materialize(&mut self,token:u64)->Result<(),i64>{
+        let deferred=self.deferred.as_mut().ok_or(-38)?;deferred.materialize(token)?;
+        (self.events,self.requests)=deferred.pairs()[0];Ok(())
+    }
 }
 
 impl Drop for ChildEnds {
     fn drop(&mut self) {
-        close(self.events);
-        close(self.requests);
+        if self.deferred.is_none(){close(self.events);close(self.requests);}
     }
 }
 
 pub(crate) fn take_next() -> Option<ChildEnds> {
+    if let Some(deferred)=DEFERRED.capture(){return Some(ChildEnds{events:0,requests:0,deferred:Some(deferred)});}
     match NEXT.0.replace([0, 0]) {
         [0, 0] => None,
-        [events, requests] => Some(ChildEnds { events, requests }),
+        [events, requests] => Some(ChildEnds { events, requests, deferred:None }),
     }
 }
 

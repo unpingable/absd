@@ -1,11 +1,11 @@
-//! Read-only interrupt discovery for the native xHCI controller lane.
+//! PCI interrupt discovery and NVMe polled-mode admission.
 //!
 //! This is the conventional 256-byte PCI configuration space of a type-0
 //! function, not PCIe extended capabilities or xHCI MMIO capabilities.
-//! Discover the entire list before returning a usable result. No register
-//! writes, mappings, allocations, interrupt delivery or ownership changes
-//! happen here. The caller must separately acquire the device and validate
-//! its BARs before configuring either interrupt transport.
+//! Discovery is read-only and walks the entire list before returning a usable
+//! result. NVMe admission can set the MSI-X Function Mask through a separate
+//! writable interface. Neither path maps tables or changes routing. The caller
+//! must acquire the device and clear BME before masking inherited MSI-X.
 
 const CAP_MSI: u8 = 0x05;
 const CAP_MSIX: u8 = 0x11;
@@ -14,6 +14,10 @@ const CONFIG_BYTES: u16 = 256;
 /// Implementations must read the selected function at an aligned offset.
 pub trait ConfigSpace {
     fn read32(&mut self, offset: u8) -> u32;
+}
+
+pub trait ConfigSpaceWrite: ConfigSpace {
+    fn write32(&mut self, offset: u8, value: u32);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,6 +94,69 @@ impl Msix {
 pub struct Capabilities {
     pub msi: Option<Msi>,
     pub msix: Option<Msix>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NvmePolledMask {
+    /// MSI-X is absent/disabled: mask INTx/MSI with NVMe INTMS.
+    Intms,
+    /// MSI-X is enabled and already function-masked: do not access INTMS.
+    MsixFunction,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NvmePolledRefusal {
+    MsixUnmasked,
+    ConflictingModes,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NvmePolledError {
+    Discovery(Error),
+    Mode(NvmePolledRefusal),
+}
+
+impl Capabilities {
+    /// With BME off and before controller MMIO, mask inherited MSI-X without
+    /// changing Enable, the table or any route. Require a complete fresh walk
+    /// and the same enabled, function-masked capability before admitting it.
+    pub fn prepare_nvme_polled(
+        &self,
+        config: &mut impl ConfigSpaceWrite,
+    ) -> Result<NvmePolledMask, NvmePolledError> {
+        match (self.nvme_polled_mask(), self.msix) {
+            (Err(NvmePolledRefusal::MsixUnmasked), Some(msix)) => {
+                let header = config.read32(msix.capability);
+                config.write32(msix.capability, header | (1 << 30));
+                let checked = discover(config).map_err(NvmePolledError::Discovery)?;
+                if !checked.msix.is_some_and(|after| {
+                    after.capability == msix.capability && after.enabled && after.function_masked
+                }) {
+                    return Err(NvmePolledError::Mode(NvmePolledRefusal::MsixUnmasked));
+                }
+                checked.nvme_polled_mask().map_err(NvmePolledError::Mode)
+            }
+            (decision, _) => decision.map_err(NvmePolledError::Mode),
+        }
+    }
+
+    /// NVMe controller reset preserves PCI MSI-X configuration. INTMS is
+    /// undefined in MSI-X mode (NVMe 1.2a §3.1.3), so admit only a function
+    /// mask that covers every vector, including admin CQ vector 0. Do not
+    /// map tables or change inherited routing. Both transports enabled is
+    /// not a defined mode in which either masking rule can be relied on.
+    pub fn nvme_polled_mask(&self) -> Result<NvmePolledMask, NvmePolledRefusal> {
+        let Some(msix) = self.msix.filter(|msix| msix.enabled) else {
+            return Ok(NvmePolledMask::Intms);
+        };
+        if self.msi.is_some_and(|msi| msi.enabled) {
+            return Err(NvmePolledRefusal::ConflictingModes);
+        }
+        if !msix.function_masked {
+            return Err(NvmePolledRefusal::MsixUnmasked);
+        }
+        Ok(NvmePolledMask::MsixFunction)
+    }
 }
 
 fn region(register: u32, bytes: u64) -> Result<BarRegion, Error> {
@@ -198,9 +265,135 @@ pub fn discover(config: &mut impl ConfigSpace) -> Result<Capabilities, Error> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn nvme_qemu_layout_masks_inherited_msix_and_proceeds() {
+        // Conventional NVMe layout: PM, MSI-X on BAR4, MSI64, PCIe.
+        let mut config = Config::new();
+        config.cap(0x40, 0x01, 0x50, 3);
+        config.cap(0x50, CAP_MSIX, 0x60, 64);
+        config.words[0x54 / 4] = 4;
+        config.words[0x58 / 4] = 0x1004;
+        config.cap(0x60, CAP_MSI, 0x80, 0x80);
+        config.cap(0x80, 0x10, 0, 2);
+        let caps = discover(&mut config).unwrap();
+        let msix = caps.msix.unwrap();
+        assert!(!msix.enabled && !msix.function_masked);
+        assert_eq!(msix.table.bar, 4);
+        assert_eq!(msix.pending.bar, 4);
+        assert!(caps.msi.unwrap().address64);
+        assert_eq!(
+            caps.prepare_nvme_polled(&mut config),
+            Ok(NvmePolledMask::Intms)
+        );
+        assert_eq!(config.writes, None);
+
+        // Warm handoff: preserve Enable, size, reserved bits and list header.
+        config.words[0x50 / 4] = 0x9123_6011;
+        let before = config.words;
+        let caps = discover(&mut config).unwrap();
+        assert_eq!(
+            caps.prepare_nvme_polled(&mut config),
+            Ok(NvmePolledMask::MsixFunction)
+        );
+        assert_eq!(config.writes, Some((0x50, 0xd123_6011)));
+        let mut expected = before;
+        expected[0x50 / 4] = 0xd123_6011;
+        assert_eq!(config.words, expected);
+    }
+
+    #[test]
+    fn nvme_refuses_if_inherited_msix_mask_cannot_be_verified() {
+        let mut config = Config::new();
+        config.msix(1, 0x1000, 0x2000);
+        config.words[0x40 / 4] |= 0x8000_0000;
+        config.ignore_writes = true;
+        let caps = discover(&mut config).unwrap();
+        assert_eq!(
+            caps.prepare_nvme_polled(&mut config),
+            Err(NvmePolledError::Mode(NvmePolledRefusal::MsixUnmasked))
+        );
+        assert_eq!(config.writes, Some((0x40, 0xc000_0011)));
+
+        // A readable mask alone is insufficient if the fresh walk is invalid.
+        let mut config = Config::new();
+        config.msix(1, 0x1000, 0x2000);
+        config.words[0x40 / 4] |= 0x8000_0000;
+        config.malformed_after_write = true;
+        let caps = discover(&mut config).unwrap();
+        assert_eq!(
+            caps.prepare_nvme_polled(&mut config),
+            Err(NvmePolledError::Discovery(Error::Pointer(0xff)))
+        );
+        assert_eq!(config.writes, Some((0x40, 0xc000_0011)));
+    }
+
+    #[test]
+    fn nvme_refuses_enabled_msix_without_function_mask() {
+        let mut config = Config::new();
+        config.msix(1, 0x1000, 0x2000);
+        config.words[0x40 / 4] |= 0x8000_0000;
+        assert_eq!(
+            discover(&mut config).unwrap().nvme_polled_mask(),
+            Err(NvmePolledRefusal::MsixUnmasked)
+        );
+    }
+
+    #[test]
+    fn nvme_uses_function_mask_instead_of_intms_in_msix_mode() {
+        let mut config = Config::new();
+        config.msix(1, 0x1000, 0x2000);
+        config.words[0x40 / 4] |= 0xc000_0000;
+        assert_eq!(
+            discover(&mut config).unwrap().nvme_polled_mask(),
+            Ok(NvmePolledMask::MsixFunction)
+        );
+        let caps = discover(&mut config).unwrap();
+        assert_eq!(
+            caps.prepare_nvme_polled(&mut config),
+            Ok(NvmePolledMask::MsixFunction)
+        );
+        assert_eq!(config.writes, None);
+        // With MSI-X disabled, INTMS is defined, including MSI-only mode.
+        for control in [0, 0x4000] {
+            config.cap(0x40, CAP_MSIX, 0x70, control);
+            config.cap(0x70, CAP_MSI, 0, 1);
+            assert_eq!(
+                discover(&mut config).unwrap().nvme_polled_mask(),
+                Ok(NvmePolledMask::Intms)
+            );
+        }
+        assert_eq!(
+            Capabilities::default().nvme_polled_mask(),
+            Ok(NvmePolledMask::Intms)
+        );
+    }
+
+    #[test]
+    fn nvme_refuses_simultaneously_enabled_msi_and_msix() {
+        for mask in [0, 0x4000] {
+            let mut config = Config::new();
+            config.msix(1, 0x1000, 0x2000);
+            config.cap(0x40, CAP_MSIX, 0x70, 0x8000 | mask);
+            config.cap(0x70, CAP_MSI, 0, 1);
+            assert_eq!(
+                discover(&mut config).unwrap().nvme_polled_mask(),
+                Err(NvmePolledRefusal::ConflictingModes)
+            );
+            let caps = discover(&mut config).unwrap();
+            assert_eq!(
+                caps.prepare_nvme_polled(&mut config),
+                Err(NvmePolledError::Mode(NvmePolledRefusal::ConflictingModes))
+            );
+            assert_eq!(config.writes, None);
+        }
+    }
+
     struct Config {
         words: [u32; 64],
         reads: usize,
+        writes: Option<(u8, u32)>,
+        ignore_writes: bool,
+        malformed_after_write: bool,
     }
 
     impl Config {
@@ -208,6 +401,9 @@ mod tests {
             let mut config = Self {
                 words: [0; 64],
                 reads: 0,
+                writes: None,
+                ignore_writes: false,
+                malformed_after_write: false,
             };
             config.words[0] = 0x000d_1b36;
             config.words[1] = 1 << 20;
@@ -233,6 +429,22 @@ mod tests {
             self.reads += 1;
             assert!(self.reads <= 64, "configuration walk did not terminate");
             self.words[usize::from(offset / 4)]
+        }
+    }
+
+    impl ConfigSpaceWrite for Config {
+        fn write32(&mut self, offset: u8, value: u32) {
+            assert_eq!(offset & 3, 0);
+            assert!(
+                self.writes.replace((offset, value)).is_none(),
+                "extra config write"
+            );
+            if !self.ignore_writes {
+                self.words[usize::from(offset / 4)] = value;
+            }
+            if self.malformed_after_write {
+                self.words[usize::from(offset / 4)] |= 0xff00;
+            }
         }
     }
 

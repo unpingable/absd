@@ -9,9 +9,9 @@
 //! nothing is read. A listed table that fails its own length or checksum
 //! check is refused alone and disclosed; MADT, FADT and DSDT are consumed
 //! only when they validate, and only when exactly one MADT and one FADT are
-//! listed. The \_S5 sleep type comes from a bounded byte scan of the DSDT
-//! for a single `Name (_S5_, Package () {...})` with plain integer
-//! elements; anything else refuses power-off.
+//! listed. The \_S5 sleep type comes only from a root Name package reached
+//! through bounded DSDT terms and explicit root scopes, with no other
+//! occurrence of its name and plain integer sleep values.
 
 /// The largest table read, the DSDT included.
 pub const MAX_TABLE_BYTES: usize = 2 << 20;
@@ -495,6 +495,11 @@ pub struct Fadt {
     pub sci: u16,
     pub smi_cmd: u32,
     pub acpi_enable: u8,
+    pub pm1a_evt: u32,
+    pub pm1b_evt: u32,
+    pub pm1_evt_len: u8,
+    pub x_pm1a_evt: Option<Gas>,
+    pub x_pm1b_evt: Option<Gas>,
     pub pm1a_cnt: u32,
     pub pm1b_cnt: u32,
     pub pm1_cnt_len: u8,
@@ -534,6 +539,11 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, Error> {
         sci: u16_at(bytes, 46).ok_or(Error::FadtLength)?,
         smi_cmd: field32(48)?,
         acpi_enable: bytes[52],
+        pm1a_evt: field32(56)?,
+        pm1b_evt: field32(60)?,
+        pm1_evt_len: bytes[88],
+        x_pm1a_evt: nonzero(gas_at(bytes, 148)),
+        x_pm1b_evt: nonzero(gas_at(bytes, 160)),
         pm1a_cnt: field32(64)?,
         pm1b_cnt: field32(68)?,
         pm1_cnt_len: bytes[89],
@@ -708,35 +718,215 @@ pub enum S5Error {
     NotFound,
     Ambiguous,
     NotNamePackage,
+    /// Unsupported encoding; offset includes the DSDT header.
+    RootIdentity {
+        opcode: u16,
+        offset: usize,
+    },
     PackageLength,
     Elements,
     ElementEncoding,
     Value,
 }
 
-/// SLP_TYPa and SLP_TYPb from `Name (_S5_, Package (n) {a, b, ...})` in a
-/// validated DSDT, by a byte scan bounded by the table. The name must occur
-/// exactly once in the AML body, as a NameOp (optionally root-prefixed)
-/// whose object is a package of at least two plain integers that fit the
-/// three-bit field. Anything else refuses; no AML is interpreted.
+/// SLP_TYPa and SLP_TYPb from a literal root Name(_S5_, Package(...)).
+/// Walk the DSDT's root TermLists, entering only explicit Scope (\) bodies,
+/// without evaluating AML (ACPI 6.5 chapter 20). Only known, bounded encodings can
+/// establish the next term boundary. Unsupported terms anywhere refuse.
+/// At most 64 root scopes may nest; deeper input refuses without recursion.
+/// The conservative byte uniqueness check also refuses hidden occurrences;
+/// it never establishes identity. The caller supplies a validated DSDT.
 pub fn s5_sleep_types(dsdt: &[u8]) -> Result<(u8, u8), S5Error> {
     let body = dsdt.get(HEADER_BYTES..).ok_or(S5Error::NotFound)?;
+    if body.windows(4).filter(|w| *w == b"_S5_").count() > 1 {
+        return Err(S5Error::Ambiguous);
+    }
     let mut found = None;
-    for (index, window) in body.windows(4).enumerate() {
-        if window == b"_S5_" && found.replace(index).is_some() {
-            return Err(S5Error::Ambiguous);
+    let mut cursor = 0;
+    let mut ends = [0; 64];
+    let mut depth = 0;
+    let mut end = body.len();
+    while cursor < body.len() {
+        if cursor == end {
+            depth -= 1;
+            end = ends[depth];
+            continue;
+        }
+        // Keep indices relative to the DSDT body, but no operand may read
+        // past this TermList. Pop restores the enclosing bound next time.
+        let body = &body[..end];
+        let (opcode, after_opcode) = aml_opcode(body, cursor)?;
+        cursor = match opcode {
+            0x08 => {
+                let (value, root_s5) = aml_name(body, after_opcode)?;
+                if root_s5 {
+                    if body.get(value) != Some(&0x12) {
+                        return Err(S5Error::NotNamePackage);
+                    }
+                    found = Some(s5_package(body, value + 1)?);
+                }
+                aml_data_end(body, value)?
+            }
+            0x06 => {
+                let (second, _) = aml_name(body, after_opcode)?;
+                aml_name(body, second)?.0
+            }
+            0x10 => {
+                let (name, scope_end) = aml_package(body, after_opcode)?;
+                let (terms, _) = aml_name(&body[..scope_end], name)?;
+                if &body[name..terms] == b"\\\0" {
+                    if depth == ends.len() {
+                        return Err(S5Error::PackageLength);
+                    }
+                    ends[depth] = end;
+                    depth += 1;
+                    end = scope_end;
+                    terms
+                } else {
+                    scope_end
+                }
+            }
+            // Buffer, Package, VarPackage, Method, If, Else, While;
+            // Field, Device, Processor, PowerResource, ThermalZone,
+            // IndexField, BankField. Do not inspect their opaque bodies.
+            0x11..=0x14 | 0xa0..=0xa2 | 0x5b81..=0x5b87 => aml_package(body, after_opcode)?.1,
+            0x5b80 => {
+                // OperationRegion has no PkgLength. Skip only integer
+                // constants or NameStrings, without resolving references
+                // or consuming method arguments. Expressions still refuse.
+                let (space, _) = aml_name(body, after_opcode)?;
+                let offset = aml_fixed_end(body, space, 1)?;
+                let length = aml_integer_or_name_end(body, offset)?;
+                aml_integer_or_name_end(body, length)?
+            }
+            0x15 | 0x5b01 | 0x5b02 => {
+                // External (type, argument count), Mutex (flags), Event.
+                let (end, _) = aml_name(body, after_opcode)?;
+                let bytes = match opcode {
+                    0x15 => 2,
+                    0x5b01 => 1,
+                    _ => 0,
+                };
+                aml_fixed_end(body, end, bytes)?
+            }
+            0xa3 => after_opcode, // Noop
+            _ => return Err(aml_identity_error(body, cursor)),
+        };
+    }
+    found.ok_or(S5Error::NotFound)
+}
+
+fn aml_opcode(body: &[u8], at: usize) -> Result<(u16, usize), S5Error> {
+    let first = *body.get(at).ok_or(S5Error::PackageLength)?;
+    if first == 0x5b {
+        let second = *body
+            .get(at + 1)
+            .ok_or_else(|| aml_identity_error(body, at))?;
+        Ok((0x5b00 | u16::from(second), at + 2))
+    } else {
+        Ok((u16::from(first), at + 1))
+    }
+}
+
+fn aml_identity_error(body: &[u8], at: usize) -> S5Error {
+    let first = body.get(at).copied().unwrap_or(0);
+    let opcode = if first == 0x5b {
+        body.get(at + 1).map_or(0x5b, |&b| 0x5b00 | u16::from(b))
+    } else {
+        u16::from(first)
+    };
+    S5Error::RootIdentity {
+        opcode,
+        offset: HEADER_BYTES + at,
+    }
+}
+
+fn aml_fixed_end(body: &[u8], start: usize, length: usize) -> Result<usize, S5Error> {
+    start
+        .checked_add(length)
+        .filter(|&end| end <= body.len())
+        .ok_or(S5Error::PackageLength)
+}
+
+/// Skip a NameString, recognizing only a single root segment as _S5_.
+/// Parent prefixes and multi-segment paths do not establish that identity.
+fn aml_name(body: &[u8], start: usize) -> Result<(usize, bool), S5Error> {
+    let mut at = start;
+    let mut parent = false;
+    if body.get(at) == Some(&0x5c) {
+        at += 1;
+    } else {
+        while body.get(at) == Some(&0x5e) {
+            parent = true;
+            at += 1;
         }
     }
-    let at = found.ok_or(S5Error::NotFound)?;
-    let named = match at {
-        0 => false,
-        1 => body[0] == 0x08,
-        _ => body[at - 1] == 0x08 || (body[at - 1] == 0x5c && body[at - 2] == 0x08),
+    let count = match body.get(at).ok_or(S5Error::PackageLength)? {
+        0x00 => return Ok((at + 1, false)),
+        0x2e => {
+            at += 1;
+            2
+        }
+        0x2f => {
+            let count = usize::from(*body.get(at + 1).ok_or(S5Error::PackageLength)?);
+            if count == 0 {
+                return Err(aml_identity_error(body, at));
+            }
+            at += 2;
+            count
+        }
+        _ => 1,
     };
-    if !named || body.get(at + 4) != Some(&0x12) {
-        return Err(S5Error::NotNamePackage);
+    let end = aml_fixed_end(body, at, count * 4)?;
+    for (i, &byte) in body[at..end].iter().enumerate() {
+        if !(byte == b'_' || byte.is_ascii_uppercase() || (i % 4 != 0 && byte.is_ascii_digit())) {
+            return Err(aml_identity_error(body, at + i));
+        }
     }
-    let start = at + 5;
+    Ok((end, !parent && count == 1 && &body[at..end] == b"_S5_"))
+}
+
+fn aml_integer_end(body: &[u8], at: usize) -> Result<usize, S5Error> {
+    let size = match body.get(at).ok_or(S5Error::PackageLength)? {
+        0x00 | 0x01 | 0xff => 1,
+        0x0a => 2,
+        0x0b => 3,
+        0x0c => 5,
+        0x0e => 9,
+        _ => return Err(aml_identity_error(body, at)),
+    };
+    aml_fixed_end(body, at, size)
+}
+
+fn aml_integer_or_name_end(body: &[u8], at: usize) -> Result<usize, S5Error> {
+    match body.get(at).ok_or(S5Error::PackageLength)? {
+        b'A'..=b'Z' | b'_' | 0x2e | 0x2f | 0x5c | 0x5e => Ok(aml_name(body, at)?.0),
+        _ => aml_integer_end(body, at),
+    }
+}
+
+fn aml_data_end(body: &[u8], at: usize) -> Result<usize, S5Error> {
+    match body.get(at).ok_or(S5Error::PackageLength)? {
+        // Revision is a two-byte data object; never evaluate its value.
+        0x5b if body.get(at + 1) == Some(&0x30) => aml_fixed_end(body, at, 2),
+        0x11..=0x13 => Ok(aml_package(body, at + 1)?.1),
+        0x0d => {
+            for (i, &byte) in body[at + 1..].iter().enumerate() {
+                if byte == 0 {
+                    return Ok(at + 2 + i);
+                }
+                if !byte.is_ascii() {
+                    return Err(aml_identity_error(body, at));
+                }
+            }
+            Err(S5Error::PackageLength)
+        }
+        _ => aml_integer_or_name_end(body, at),
+    }
+}
+
+/// Return (payload start, package end); PkgLength includes its own bytes.
+fn aml_package(body: &[u8], start: usize) -> Result<(usize, usize), S5Error> {
     let lead = *body.get(start).ok_or(S5Error::PackageLength)?;
     let follow = usize::from(lead >> 6);
     let length = if follow == 0 {
@@ -752,11 +942,17 @@ pub fn s5_sleep_types(dsdt: &[u8]) -> Result<(u8, u8), S5Error> {
         }
         length
     };
-    // The package length counts itself and everything after it.
-    let package = body
-        .get(start..start.checked_add(length).ok_or(S5Error::PackageLength)?)
-        .ok_or(S5Error::PackageLength)?;
-    let mut cursor = 1 + follow;
+    if length < 1 + follow {
+        return Err(S5Error::PackageLength);
+    }
+    let end = aml_fixed_end(body, start, length)?;
+    Ok((start + 1 + follow, end))
+}
+
+fn s5_package(body: &[u8], start: usize) -> Result<(u8, u8), S5Error> {
+    let (payload, end) = aml_package(body, start)?;
+    let package = &body[payload..end];
+    let mut cursor = 0;
     let elements = *package.get(cursor).ok_or(S5Error::PackageLength)?;
     if elements < 2 {
         return Err(S5Error::Elements);
@@ -1044,9 +1240,7 @@ mod tests {
             0x3000,
             &table(b"FACP", 5, &fadt_body(0x4000, 0x604, 0, 244)),
         );
-        let mut aml = vec![0x10, 0x05, b'\\', b'_', b'S', b'B', b'_'];
-        aml.extend_from_slice(S5_QEMU);
-        image.put(0x4000, &s5_dsdt(&aml));
+        image.put(0x4000, &s5_dsdt(S5_QEMU));
         let mut xsdt_body = Vec::new();
         for address in [0x3000u64, 0x2000] {
             xsdt_body.extend_from_slice(&address.to_le_bytes());
@@ -1458,7 +1652,359 @@ mod tests {
     }
 
     #[test]
-    fn s5_scan() {
+    fn s5_refuses_buffer_bytes_as_root_identity() {
+        // Name (BUF0, Buffer (11) { the finding's apparent Name(\\_S5_) }).
+        // Buffer PkgLength = length byte + ByteConst size + 11 data bytes.
+        let dsdt = s5_dsdt(&[
+            0x08, b'B', b'U', b'F', b'0', 0x11, 0x0e, 0x0a, 0x0b, 0x08, 0x5c, b'_', b'S', b'5',
+            b'_', 0x12, 0x04, 0x02, 0x00, 0x01,
+        ]);
+        assert!(s5_sleep_types(&dsdt).is_err());
+    }
+
+    #[test]
+    fn s5_refuses_nonroot_scope_identity() {
+        // Scope (\\_SB_) { Name (_S5_, Package (2) { Zero, One }) }.
+        let dsdt = s5_dsdt(&[
+            0x10, 0x10, 0x5c, b'_', b'S', b'B', b'_', 0x08, b'_', b'S', b'5', b'_', 0x12, 0x04,
+            0x02, 0x00, 0x01,
+        ]);
+        assert!(s5_sleep_types(&dsdt).is_err());
+    }
+
+    #[test]
+    fn s5_refuses_method_body_identity_even_with_root_prefix() {
+        // Method (MTH0, 0) { Name (\\_S5_, Package (2) { Zero, One }) }.
+        let dsdt = s5_dsdt(&[
+            0x14, 0x11, b'M', b'T', b'H', b'0', 0x00, 0x08, 0x5c, b'_', b'S', b'5', b'_', 0x12,
+            0x04, 0x02, 0x00, 0x01,
+        ]);
+        assert!(s5_sleep_types(&dsdt).is_err());
+    }
+
+    #[test]
+    fn s5_accepts_later_root_name() {
+        // A real root object reached by skipping a complete preceding Name.
+        let mut aml = vec![0x08, b'N', b'U', b'M', b'0', 0x00];
+        aml.extend_from_slice(S5_QEMU);
+        assert_eq!(s5_sleep_types(&s5_dsdt(&aml)), Ok((0, 0)));
+    }
+
+    #[test]
+    fn s5_walks_known_root_terms() {
+        let mut terms: Vec<Vec<u8>> = vec![
+            b"\x08STR0\x0dhello\0".to_vec(),
+            b"\x08NUM0\x0effffffff".to_vec(),
+            b"\x06\\NUM0\\ALS0".to_vec(),
+            b"\x08\x2e_SB_NUM0\x01".to_vec(),
+            b"\x08\x2f\x03_SB_PCI0NUM0\xff".to_vec(),
+            b"\x08^NUM0\x0b\x00\x00".to_vec(),
+            b"\x5b\x80REG0\x01\x0b\x00\x06\x0a\x02".to_vec(),
+            b"\x5b\x01MTX0\x00".to_vec(),
+            b"\x5b\x02EVT0".to_vec(),
+            b"\x15EXT0\x08\x00".to_vec(),
+            scope(b"\\_SB_", &[0xfe]),
+        ];
+        // Opaque package bodies need no evaluation. The embedded unknown byte
+        // must never be treated as a root term. Exercise all length widths.
+        for opcode in [
+            0x11u16, 0x12, 0x13, 0x14, 0xa0, 0xa1, 0xa2, 0x5b81, 0x5b82, 0x5b83, 0x5b84, 0x5b85,
+            0x5b86, 0x5b87,
+        ] {
+            for length in [
+                &[2][..],
+                &[0x43, 0][..],
+                &[0x84, 0, 0][..],
+                &[0xc5, 0, 0, 0][..],
+            ] {
+                let mut term = if opcode > 255 {
+                    opcode.to_be_bytes().to_vec()
+                } else {
+                    vec![opcode as u8]
+                };
+                term.extend_from_slice(length);
+                term.push(0xfe);
+                terms.push(term);
+            }
+        }
+        for value in [
+            b"\x11\x03\x00\xfe".as_slice(),
+            b"\x12\x02\x00",
+            b"\x13\x02\x00",
+        ] {
+            let mut term = b"\x08OBJ0".to_vec();
+            term.extend_from_slice(value);
+            terms.push(term);
+        }
+        for term in terms {
+            let mut aml = term.clone();
+            aml.extend_from_slice(S5_QEMU);
+            assert_eq!(s5_sleep_types(&s5_dsdt(&aml)), Ok((0, 0)), "{term:x?}");
+            // Also prove that the whole TermList, after the candidate, is walked.
+            let mut aml = S5_QEMU.to_vec();
+            aml.extend_from_slice(&term);
+            assert_eq!(s5_sleep_types(&s5_dsdt(&aml)), Ok((0, 0)), "{term:x?}");
+        }
+    }
+
+    #[test]
+    fn s5_operation_region_name_operands() {
+        // Intel-style NVS region. Both operands are references, not evaluated.
+        let mut aml = b"\x08PNVB\x0c\x00\x00\x10\x00\x08PNVL\x0b\x00\x10".to_vec();
+        aml.extend_from_slice(b"\x5b\x80PNVA\x00PNVBPNVL");
+        aml.extend_from_slice(S5_QEMU);
+        assert_eq!(s5_sleep_types(&s5_dsdt(&aml)), Ok((0, 0)));
+        for operands in [
+            b"\\PNVB\x01".as_slice(),
+            b"\x00^PNVL",
+            b"\x2e_SB_PNVB\x2f\x02_SB_PNVL",
+        ] {
+            let mut term = b"\x5b\x80PNVA\x00".to_vec();
+            term.extend_from_slice(operands);
+            assert_s5_skips_exact_term(&term);
+        }
+        for truncated in [b"PNV".as_slice(), b"PNVBPNV", b"\\\x2e_SB_PNV"] {
+            let mut term = b"\x5b\x80PNVA\x00".to_vec();
+            term.extend_from_slice(truncated);
+            let mut aml = scope(b"\\\0", &term);
+            aml.extend_from_slice(S5_QEMU);
+            assert_eq!(s5_sleep_types(&s5_dsdt(&aml)), Err(S5Error::PackageLength));
+        }
+        // Expressions (and Revision here) remain outside the operand subset.
+        for operand in [b"\x72\x00\x01\x00".as_slice(), b"\x5b\x30", b"\x5b\xfe"] {
+            for prefix in [b"\x5b\x80PNVA\x00".as_slice(), b"\x5b\x80PNVA\x00PNVB"] {
+                let mut aml = S5_QEMU.to_vec();
+                aml.extend_from_slice(prefix);
+                let offset = HEADER_BYTES + aml.len();
+                aml.extend_from_slice(operand);
+                aml.push(1);
+                let opcode = if operand[0] == 0x5b {
+                    0x5b00 | u16::from(operand[1])
+                } else {
+                    u16::from(operand[0])
+                };
+                assert_eq!(
+                    s5_sleep_types(&s5_dsdt(&aml)),
+                    Err(S5Error::RootIdentity { opcode, offset })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn s5_name_reference_values() {
+        for reference in [
+            b"PNVB".as_slice(),
+            b"\\PNVB",
+            b"^^PNVB",
+            b"\x2e_SB_PNVB",
+            b"\\\x2f\x03_SB_PCI0PNVB",
+        ] {
+            let mut term = b"\x08REF0".to_vec();
+            term.extend_from_slice(reference);
+            assert_s5_skips_exact_term(&term);
+            // The following parent bytes must not complete a truncated name.
+            let mut aml = scope(b"\\\0", &term[..term.len() - 1]);
+            aml.extend_from_slice(S5_QEMU);
+            assert_eq!(s5_sleep_types(&s5_dsdt(&aml)), Err(S5Error::PackageLength));
+        }
+        assert_eq!(
+            s5_sleep_types(&s5_dsdt(b"\x08_S5_PNVB")),
+            Err(S5Error::NotNamePackage)
+        );
+    }
+
+    #[test]
+    fn s5_name_revision_value() {
+        assert_s5_skips_exact_term(b"\x08REV0\x5b\x30");
+        for (value, opcode) in [
+            (b"\x5b".as_slice(), 0x5b),
+            (b"\x5b\x31", 0x5b31),
+            (b"\x5b\xfe", 0x5bfe),
+        ] {
+            let mut term = b"\x08REV0".to_vec();
+            term.extend_from_slice(value);
+            let mut aml = scope(b"\\\0", &term);
+            aml.extend_from_slice(S5_QEMU);
+            assert_eq!(
+                s5_sleep_types(&s5_dsdt(&aml)),
+                Err(S5Error::RootIdentity {
+                    opcode,
+                    offset: HEADER_BYTES + 9
+                })
+            );
+        }
+        assert_eq!(
+            s5_sleep_types(&s5_dsdt(b"\x08_S5_\x5b\x30")),
+            Err(S5Error::NotNamePackage)
+        );
+    }
+
+    fn assert_s5_skips_exact_term(term: &[u8]) {
+        for after in [false, true] {
+            let mut aml = if after { S5_QEMU.to_vec() } else { vec![] };
+            aml.extend_from_slice(term);
+            if !after {
+                aml.extend_from_slice(S5_QEMU);
+            }
+            assert_eq!(s5_sleep_types(&s5_dsdt(&aml)), Ok((0, 0)), "{term:x?}");
+            let offset = HEADER_BYTES + aml.len();
+            aml.extend_from_slice(b"\x5b\xfe");
+            assert_eq!(
+                s5_sleep_types(&s5_dsdt(&aml)),
+                Err(S5Error::RootIdentity {
+                    opcode: 0x5bfe,
+                    offset
+                })
+            );
+        }
+    }
+
+    // First-party encoding from ACPI grammar, not captured firmware bytes.
+    fn scope(name: &[u8], terms: &[u8]) -> Vec<u8> {
+        let payload = name.len() + terms.len();
+        let mut aml = vec![0x10];
+        if payload + 1 < 64 {
+            aml.push((payload + 1) as u8);
+        } else {
+            let length = payload + 2;
+            assert!(length < 4096);
+            aml.extend_from_slice(&[0x40 | (length & 0xf) as u8, (length >> 4) as u8]);
+        }
+        aml.extend_from_slice(name);
+        aml.extend_from_slice(terms);
+        aml
+    }
+
+    #[test]
+    fn s5_accepts_qemu_root_scope_layout() {
+        // QEMU v8.2.2 hw/i386/acpi-build.c:1611-1636 places all three
+        // literal sleep packages together inside Scope (\).
+        let mut sleeps = b"\x08_S3_\x12\x06\x04\x01\x01\x00\x00".to_vec();
+        sleeps.extend_from_slice(b"\x08_S4_\x12\x08\x04\x0a\x02\x0a\x02\x00\x00");
+        sleeps.extend_from_slice(S5_QEMU);
+        // build_dbg_aml's root-scope shape: SystemIO DBG region at 0x402,
+        // a byte field and a method. Opaque method bodies are minimized.
+        let mut debug = b"\x5b\x80DBG_\x01\x0b\x02\x04\x01".to_vec();
+        debug.extend_from_slice(b"\x5b\x81\x0bDBG_\x01DBGB\x08");
+        debug.extend_from_slice(b"\x14\x06DBUG\x01");
+        let mut aml = scope(b"\\\0", &debug);
+        // Q35 also emits root PICF and _PIC (one argument).
+        aml.extend_from_slice(b"\x08PICF\x00\x14\x0c_PIC\x01\x70\x68PICF");
+        aml.extend_from_slice(&scope(b"\\\0", &sleeps));
+        aml.extend_from_slice(b"\x08NUM1\x01");
+        assert_eq!(s5_sleep_types(&s5_dsdt(&aml)), Ok((0, 0)));
+    }
+
+    #[test]
+    fn s5_root_scope_nesting_and_resumption() {
+        let mut nested = S5_QEMU.to_vec();
+        for _ in 0..64 {
+            nested = scope(b"\\\0", &nested);
+        }
+        assert_eq!(s5_sleep_types(&s5_dsdt(&nested)), Ok((0, 0)));
+        assert_eq!(
+            s5_sleep_types(&s5_dsdt(&scope(b"\\\0", &nested))),
+            Err(S5Error::PackageLength)
+        );
+        // Returning from empty/nested/sibling scopes must resume the parent.
+        let mut siblings = scope(b"\\\0", &scope(b"\\\0", &[]));
+        siblings.extend_from_slice(&scope(b"\\\0", S5_QEMU));
+        siblings.extend_from_slice(&scope(b"\\\0", &[]));
+        assert_eq!(s5_sleep_types(&s5_dsdt(&siblings)), Ok((0, 0)));
+        for name in [b"\\_SB_".as_slice(), b"DEV0", b"\\\x2e_SB_PCI0"] {
+            let hidden = scope(name, &scope(b"\\\0", S5_QEMU));
+            assert_eq!(s5_sleep_types(&s5_dsdt(&hidden)), Err(S5Error::NotFound));
+        }
+    }
+
+    #[test]
+    fn s5_root_scope_unknown_location() {
+        for unknown in [vec![0x70], vec![0x5b, 0xfe], vec![0x5b]] {
+            for after in [false, true] {
+                let mut terms = if after { S5_QEMU.to_vec() } else { vec![] };
+                let offset = HEADER_BYTES + 8 + terms.len();
+                terms.extend_from_slice(&unknown);
+                // Keep the one-byte extended opcode truncated at scope end.
+                let mut aml = scope(b"\\\0", &scope(b"\\\0", &terms));
+                if !after {
+                    aml.extend_from_slice(S5_QEMU);
+                }
+                let opcode = match unknown.as_slice() {
+                    [0x70] => 0x70,
+                    [0x5b, 0xfe] => 0x5bfe,
+                    _ => 0x5b,
+                };
+                assert_eq!(
+                    s5_sleep_types(&s5_dsdt(&aml)),
+                    Err(S5Error::RootIdentity { opcode, offset })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn s5_root_scope_enforces_parent_bounds() {
+        for truncated in [
+            b"\x08NUM0\x0a".as_slice(), // integer byte lies outside scope
+            b"\x08STR0\x0dtext",        // string terminator lies outside scope
+            b"\x11\x04\x00",            // opaque package crosses scope end
+            b"\x10\x06\\\0",            // child scope crosses parent end
+            b"\x10\x02\\",              // root name crosses child end
+        ] {
+            let mut aml = scope(b"\\\0", truncated);
+            aml.push(0); // tempting out-of-scope data; never consumed
+            aml.extend_from_slice(S5_QEMU);
+            assert_eq!(s5_sleep_types(&s5_dsdt(&aml)), Err(S5Error::PackageLength));
+        }
+    }
+
+    #[test]
+    fn s5_unknown_opcode_records_location() {
+        for unknown in [vec![0x70], vec![0x5b, 0xfe]] {
+            for prefix in [vec![], S5_QEMU.to_vec(), b"\x08NUM0\x00".to_vec()] {
+                let offset = HEADER_BYTES + prefix.len();
+                let opcode = if unknown.len() == 1 { 0x70 } else { 0x5bfe };
+                let mut aml = prefix;
+                aml.extend_from_slice(&unknown);
+                if !aml.windows(4).any(|w| w == b"_S5_") {
+                    aml.extend_from_slice(S5_QEMU);
+                }
+                assert_eq!(
+                    format!("{:?}", s5_sleep_types(&s5_dsdt(&aml))),
+                    format!("Err(RootIdentity {{ opcode: {opcode}, offset: {offset} }})")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn s5_walk_bounds_and_root_names() {
+        let mut valid = b"\x08\\\x2f\x01_S5_".to_vec();
+        valid.extend_from_slice(&S5_QEMU[5..]);
+        assert_eq!(s5_sleep_types(&s5_dsdt(&valid)), Ok((0, 0)));
+        for name in [b"\x08^_S5_".as_slice(), b"\x08\x2e_SB__S5_"] {
+            let mut aml = name.to_vec();
+            aml.extend_from_slice(&S5_QEMU[5..]);
+            assert!(s5_sleep_types(&s5_dsdt(&aml)).is_err());
+        }
+        for bad in [
+            b"\x10\x00".as_slice(),
+            b"\x10\x41\x00",
+            b"\x10\x50\x00",
+            b"\x10\x3f",
+            b"\x08STR0\x0dunterminated",
+            b"\x08\x2f\x00",
+            b"\x5b\x80REG0\x00\x70",
+        ] {
+            let mut aml = bad.to_vec();
+            aml.extend_from_slice(S5_QEMU);
+            assert!(s5_sleep_types(&s5_dsdt(&aml)).is_err(), "{bad:x?}");
+        }
+    }
+
+    #[test]
+    fn s5_initial_root_package() {
         let with = |aml: &[u8]| s5_sleep_types(&s5_dsdt(aml));
         assert_eq!(with(S5_QEMU), Ok((0, 0)));
         // Root-prefixed, byte-prefixed values, two-byte package length.
@@ -1477,13 +2023,14 @@ mod tests {
         );
         // Absent, twice, a method, too few elements, a non-integer element,
         // a value wider than SLP_TYP, and truncated packages.
-        assert_eq!(with(&[0x5b, 0x80]), Err(S5Error::NotFound));
+        assert_eq!(with(&[]), Err(S5Error::NotFound));
+        assert_eq!(with(&[0x5b, 0x80]), Err(S5Error::PackageLength));
         let mut twice = S5_QEMU.to_vec();
         twice.extend_from_slice(S5_QEMU);
         assert_eq!(with(&twice), Err(S5Error::Ambiguous));
         assert_eq!(
-            with(&[0x14, 0x09, b'_', b'S', b'5', b'_', 0x00, 0xa4, 0x00]),
-            Err(S5Error::NotNamePackage)
+            with(&[0x14, 0x08, b'_', b'S', b'5', b'_', 0x00, 0xa4, 0x00]),
+            Err(S5Error::NotFound)
         );
         assert_eq!(
             with(&[0x08, b'_', b'S', b'5', b'_', 0x12, 0x04, 0x01, 0x0a, 0x05]),
@@ -1513,7 +2060,13 @@ mod tests {
             with(&[0x08, b'_', b'S', b'5', b'_', 0x12]),
             Err(S5Error::PackageLength)
         );
-        assert_eq!(with(b"_S5_"), Err(S5Error::NotNamePackage));
+        assert_eq!(
+            with(b"_S5_"),
+            Err(S5Error::RootIdentity {
+                opcode: 0x5f,
+                offset: HEADER_BYTES
+            })
+        );
         assert_eq!(s5_sleep_types(&[0; 10]), Err(S5Error::NotFound));
     }
 

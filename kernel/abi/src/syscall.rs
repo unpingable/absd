@@ -26,6 +26,32 @@ pub const SYS_CONSOLE_PRESENTATION: u64 = 0x7fc4;
 pub const SYS_RT_NEXT: u64 = 39;
 pub const SYS_INFO: u64 = 19;
 pub const SYS_KILL: u64 = 20;
+/// kill(0, KILL_MODE_QUERY, 0) returns KILL_END_INTENT_V1 exactly.
+/// Old kernels reject handle zero and cannot falsely negotiate this mode.
+pub const KILL_MODE_SYNC: u64 = 0;
+pub const KILL_MODE_END_INTENT: u64 = 1;
+pub const KILL_MODE_QUERY: u64 = 2;
+pub const KILL_END_INTENT_V1: i64 = 0x4b494c4c0001;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KillMode {
+    Synchronous,
+    EndIntent,
+    Query,
+}
+impl KillMode {
+    pub fn decode(mode: u64, reserved: u64) -> Result<Self, i64> {
+        if reserved != 0 {
+            return Err(ERROR_INVALID);
+        }
+        match mode {
+            KILL_MODE_SYNC => Ok(Self::Synchronous),
+            KILL_MODE_END_INTENT => Ok(Self::EndIntent),
+            KILL_MODE_QUERY => Ok(Self::Query),
+            _ => Err(ERROR_INVALID),
+        }
+    }
+}
 pub const SYS_TRANSFER: u64 = 21;
 pub const SYS_SPAWN_MANY_COPY: u64 = 22;
 /// Block storage: fixed 512-byte sectors on the one probed device.
@@ -55,9 +81,201 @@ pub const SYS_WALL_CLOCK: u64 = 30;
 pub const SYS_SPAWN_IMAGE: u64 = 31;
 /// Size of the [`SpawnImageRequest`] record in userspace memory.
 pub const SPAWN_IMAGE_REQUEST_BYTES: usize = 32;
-/// Largest image `spawn_image` accepts: the size of the anonymous heap
-/// window, where a caller that read the image from a file holds it.
-pub const MAX_SPAWN_IMAGE_BYTES: u64 = 32 << 20;
+/// File-size policy bound matching the 60 MiB user image window. Placement,
+/// leaf tables and physical memory remain separately checked by the loader.
+pub const MAX_SPAWN_IMAGE_BYTES: u64 = 60 << 20;
+/// Staged image construction; see docs/PROCESS-STARTUP.md. ABI generation 2.
+/// begin(request, flags, 0): five LE words [prefix, prefix_bytes, file_bytes,
+/// copies, copy_count]. Returns a caller-owned staging token, not a handle.
+pub const SYS_SPAWN_BEGIN: u64 = 48;
+/// load(token, request, 0): three LE words [file_offset, source, bytes].
+/// Strictly sequential nonempty chunks; any refusal aborts own staging.
+pub const SYS_SPAWN_LOAD: u64 = 49;
+/// commit(token, 0, 0): publish only after every file byte has been supplied.
+pub const SYS_SPAWN_COMMIT: u64 = 50;
+/// abort(token, 0, 0): discard the unpublished child and all its resources.
+pub const SYS_SPAWN_ABORT: u64 = 51;
+/// Reserve actual target before constructing its ordinary pipe handles.
+/// construct(0,0,0) queries this path and returns SPAWN_CONSTRUCT_V1 exactly.
+pub const SYS_SPAWN_CONSTRUCT: u64 = 52;
+/// attach(token, request, 0): two LE words [copies, count], single use.
+pub const SYS_SPAWN_ATTACH: u64 = 53;
+/// Init-only installation in its exact owned FILE_SERVER child.
+/// (Console WRITE, Process KILL, reserved=0); returns child-local capability.
+pub const SYS_FSD_ISSUER_MINT: u64 = 54;
+/// Authenticate the current FSD issuer capability, reserved arguments zero.
+pub const SYS_FSD_ISSUER_HELLO: u64 = 55;
+/// Init enrolls its exact owned spawn-capable workload child as sshd.
+/// (Console WRITE, Process KILL, reserved=0); no capability is copied.
+pub const SYS_FSD_CONSTRUCTOR_ENROLL: u64 = 56;
+/// Issuer-only read-only stage query: (issuer, [constructor, token, output], 0).
+/// Output is six LE words [constructor, child, token, account slot, issue, root].
+/// Refuses partial LOAD and never consumes or replaces the constructor's stage.
+pub const SYS_FSD_TARGET: u64 = 57;
+pub const FSD_TARGET_V1: i64 = 0x465344540001;
+pub const FSD_TARGET_REQUEST_BYTES: usize = 24;
+pub const FSD_TARGET_BYTES: usize = 48;
+/// Current-process association status, all arguments zero. Returns zero
+/// without an association, exact FSD_ACCOUNT_V1 for a live full generation,
+/// or an error for a closing/stale association. No lease or resource is granted.
+pub const SYS_FSD_ACCOUNT_MODE: u64 = 58;
+/// Allocate an ordinary pipe for the caller-owned unattached Created target.
+pub const SYS_CONSTRUCTION_PIPE: u64 = 59;
+/// Issuer-only charged preparation: (issuer handle, request pointer, zero).
+pub const SYS_FSD_PREPARE: u64 = 60;
+/// Eight LE words [constructor, token, source kind, source row, source issue,
+/// serial, digest pointer, output pointer]. Root kind0 requires zero row/issue;
+/// lease kind1 uses its full reference. Digest is 32 bytes. Output is four words
+/// [R row,R issue,original deadline,phase | fresh<<63], phase0..4 is
+/// PREPARING,READY,COMMITTED,CANCELLED,RETIRED. Identity alone grants no rights.
+pub const FSD_PREPARE_REQUEST_BYTES: usize = 64;
+pub const FSD_PREPARED_BYTES: usize = 32;
+pub const FSD_PREPARED_V1: i64 = 0x465344500001;
+
+/// Issuer-only combined pipe allocation: (issuer handle, R slot, R issue).
+pub const SYS_FSD_PIPE: u64 = 61;
+/// Issuer-only pair finish: (issuer handle, eight-word request pointer, zero).
+pub const SYS_FSD_FINISH: u64 = 62;
+/// Constructor-owned publication: (own staging token, R row, R issue).
+/// Returns its original process handle, or zero on committed replay after close.
+pub const SYS_SPAWN_COMMIT_R: u64 = 63;
+/// Issuer indexed observation: (issuer handle,row,256byte output). Empty=>0.
+pub const SYS_FSD_STATUS: u64 = 64;
+pub const SYS_FSD_CANCEL: u64 = 65;
+pub const SYS_FSD_FENCE: u64 = 66;
+pub const SYS_FSD_RETIRE: u64 = 67;
+pub const FSD_STATUS_BYTES: usize = 256;
+pub const FSD_STATUS_V1: i64 = 0x465344530001;
+
+/// [R row, R issue, constructor, token, request server-read, request child-write,
+/// reply child-read, reply server-write], all LE u64. No caller digest is trusted.
+pub const FSD_FINISH_REQUEST_BYTES: usize = 64;
+pub const FSD_FINISHED_V1: i64 = 0x465344460001;
+
+/// Two LE words [row, issue]; identifiers require scoped issuer/constructor checks.
+pub const FSD_RESERVATION_BYTES: usize = 16;
+pub const FSD_RESERVATION_V1: i64 = 0x465344520001;
+pub const FSD_ACCOUNT_V1: i64 = 0x465344410001;
+
+pub const FSD_CONSTRUCTOR_V1: i64 = 0x465344430001;
+pub const FSD_ISSUER_V1: i64 = 0x465344490001;
+pub const SPAWN_CONSTRUCT_V1: i64 = 0x535047330001;
+/// Four LE words [prefix, prefix_bytes, image_bytes, ordinary_count].
+pub const SPAWN_CONSTRUCT_REQUEST_BYTES: usize = 32;
+pub const SPAWN_ATTACH_REQUEST_BYTES: usize = 16;
+pub const SPAWN_BEGIN_REQUEST_BYTES: usize = 40;
+pub const SPAWN_LOAD_REQUEST_BYTES: usize = 24;
+pub const SPAWN_CHUNK_BYTES: usize = 65536;
+/// Optional display label for a staged child: `construct` and `begin` take a
+/// pointer to this record in arg2 (zero: no label). Two parts, [len: LE u64]
+/// then 32 bytes: 1..=32 bytes from [A-Za-z0-9._+-], the rest zero. The label
+/// is what the parent declares for the operator to read (like argv[0]); the
+/// kernel bounds its bytes but never verifies it, so nothing may treat it as
+/// the executable's identity or key policy on it.
+pub const SPAWN_DISPLAY_LABEL_RECORD_BYTES: usize = 40;
+pub const SPAWN_DISPLAY_LABEL_MAX: usize = 32;
+/// construct(0, 0, SPAWN_DISPLAY_LABEL_PROBE) returns SPAWN_DISPLAY_LABEL_V1
+/// on a kernel that accepts labels. An older kernel refuses any nonzero arg2
+/// with ERROR_INVALID, so a runtime probes once and sends no label there.
+pub const SPAWN_DISPLAY_LABEL_PROBE: u64 = 0x4c41_424c;
+pub const SPAWN_DISPLAY_LABEL_V1: i64 = 0x4c41_424c_0001;
+/// construct(0, 0, SPAWN_CRASH_RECORD_PROBE) returns SPAWN_CRASH_RECORD_V1 on
+/// a kernel that takes `SPAWN_CRASH_RECORD`. Any other answer means it does
+/// not (an older kernel refuses or misreads the nonzero arg2), so a runtime
+/// probes once and never sends the flag there.
+pub const SPAWN_CRASH_RECORD_PROBE: u64 = 0x4352_5348;
+pub const SPAWN_CRASH_RECORD_V1: i64 = 0x4352_5348_0001;
+/// construct(0, 0, SPAWN_CRASH_RECORD_INHERIT_PROBE) returns
+/// SPAWN_CRASH_RECORD_INHERIT_V1 on a kernel that takes
+/// `SPAWN_CRASH_RECORD_INHERIT`; any other answer means it does not.
+pub const SPAWN_CRASH_RECORD_INHERIT_PROBE: u64 = 0x4352_5349;
+pub const SPAWN_CRASH_RECORD_INHERIT_V1: i64 = 0x4352_5349_0001;
+
+/// A spawn's crash-record request (#231), split off its flags.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CrashRequest {
+    Off,
+    On,
+    /// Resolved at publication from the caller's live flag.
+    Inherit,
+}
+
+impl CrashRequest {
+    /// Strips `SPAWN_CRASH_RECORD` and `SPAWN_CRASH_RECORD_INHERIT` from
+    /// `flags` for the strict parsers. Both at once is ERROR_INVALID.
+    pub fn split(flags: u64) -> Result<(u64, Self), i64> {
+        let rest = flags & !(SPAWN_CRASH_RECORD | SPAWN_CRASH_RECORD_INHERIT);
+        match (
+            flags & SPAWN_CRASH_RECORD != 0,
+            flags & SPAWN_CRASH_RECORD_INHERIT != 0,
+        ) {
+            (false, false) => Ok((rest, Self::Off)),
+            (true, false) => Ok((rest, Self::On)),
+            (false, true) => Ok((rest, Self::Inherit)),
+            (true, true) => Err(ERROR_INVALID),
+        }
+    }
+    /// The child's flag at publication, given the caller's live flag then.
+    pub fn resolve(self, caller_live: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::On => true,
+            Self::Inherit => caller_live,
+        }
+    }
+}
+
+/// A validated, zero-padded display label (see SPAWN_DISPLAY_LABEL_RECORD_BYTES).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DisplayLabel {
+    len: u8,
+    bytes: [u8; SPAWN_DISPLAY_LABEL_MAX],
+}
+
+impl DisplayLabel {
+    pub const NONE: Self = Self {
+        len: 0,
+        bytes: [0; SPAWN_DISPLAY_LABEL_MAX],
+    };
+
+    pub const fn byte_allowed(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-')
+    }
+
+    /// The canonical record only: length 1..=32, allowed bytes, zero padding.
+    pub fn parse(raw: &[u8; SPAWN_DISPLAY_LABEL_RECORD_BYTES]) -> Option<Self> {
+        let len = u64::from_le_bytes(raw[..8].try_into().unwrap());
+        if len == 0 || len > SPAWN_DISPLAY_LABEL_MAX as u64 {
+            return None;
+        }
+        let len = len as usize;
+        let body = &raw[8..];
+        if !body[..len].iter().all(|&byte| Self::byte_allowed(byte))
+            || body[len..].iter().any(|&byte| byte != 0)
+        {
+            return None;
+        }
+        let mut bytes = [0; SPAWN_DISPLAY_LABEL_MAX];
+        bytes.copy_from_slice(body);
+        Some(Self {
+            len: len as u8,
+            bytes,
+        })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+
+    /// Five LE words: length, then the zero-padded bytes.
+    pub fn words(&self) -> [u64; 5] {
+        let mut words = [self.len as u64, 0, 0, 0, 0];
+        for (index, word) in words[1..].iter_mut().enumerate() {
+            *word = u64::from_le_bytes(self.bytes[index * 8..index * 8 + 8].try_into().unwrap());
+        }
+        words
+    }
+}
 /// `frame_stats(address)`: stores the physical frame allocator's counts as
 /// a [`FrameStats`] record. The handler runs with interrupts disabled on
 /// the one CPU, so the counts are one consistent state of the allocator at
@@ -130,19 +348,48 @@ impl FrameStats {
 /// every other holder of an end is gone even while it, or a keeper of
 /// spare ends, still holds a copy (docs/PROCESS-STARTUP.md, "File server").
 pub const SYS_PIPE_INFO: u64 = 36;
-/// Additive ABI 1 call; older kernels return -38.
+/// Introduced as an additive ABI 1 call; kernels predating it return -38.
 /// `wait_readable(handles_ptr, count, timeout_ticks)` consumes no bytes and
 /// returns positional readiness bits for 1..11 readable Pipe/Console handles.
 /// Pipe data or EOF is level-ready. All members are revalidated, including
 /// full handle and object generations. Readiness is notification, not a
 /// promise that a subsequent read cannot block or fail. Timeout 0 waits
 /// indefinitely; u64::MAX polls (zero mask when idle); finite expiry is -110.
-/// See docs/WAIT-READABLE.md. The ABI generation remains 1.
+/// See docs/WAIT-READABLE.md. The current ABI generation is 2.
 pub const SYS_WAIT_READABLE: u64 = 0x7fa8;
+/// Introduced as an additive ABI 2 call; kernels predating it return -38.
+/// `wait_outcome_pc(handle, record, timeout)` is `wait` writing the
+/// `OUTCOME_PC_BYTES` record: the unchanged 32-byte outcome, then the
+/// faulting instruction's address (zero unless the child faulted). The PC
+/// goes only to the holder of the child's wait right, as the fault address
+/// does; it is never part of the observation record. `wait` itself is
+/// unchanged and never writes more than `OUTCOME_BYTES`.
+pub const SYS_WAIT_OUTCOME_PC: u64 = 0x7faa;
+/// Introduced as an additive ABI 2 call; kernels predating it return -38.
+/// `wait_crash_record(handle, record, timeout)` is `wait` writing the
+/// `CRASH_RECORD_BYTES` record: the `OUTCOME_PC_BYTES` record, then a
+/// [`CrashRegs`] header word and the faulted child's general-purpose
+/// registers at the fault. Registers are present only for a fault of a child
+/// its original parent spawned with `SPAWN_CRASH_RECORD`; otherwise the
+/// header and every register word are zero. Never floating-point or vector
+/// state, never on serial or in the observation record.
+pub const SYS_WAIT_CRASH_RECORD: u64 = 0x7fab;
+/// `keyboard_control(handle, op, arg)`, introduced in ABI 1 and retained in ABI 2.
+/// See docs/KEYBOARD.md.
+/// All keyboard handles reject interprocess copies, including rights 0.
+pub const SYS_KEYBOARD_CONTROL: u64 = 0x7fa9;
+pub const KEYBOARD_OPEN_ADMIN: u64 = 0;
+pub const KEYBOARD_DESIGNATE_SELF: u64 = 1;
+// Operation 2 is unused and rejected.
+pub const KEYBOARD_CLAIM: u64 = 3;
+pub const KEYBOARD_REVOKE: u64 = 4;
 pub const WAIT_READABLE_MAX: usize = 11;
 pub const WAIT_READABLE_POLL: u64 = u64::MAX;
 /// Size of the [`PipeInfo`] record in userspace memory.
 pub const PIPE_INFO_BYTES: usize = 32;
+/// Issuer-mint query `(0,0,FSD_BOOTSTRAP_V1)` negotiates both bootstrap
+/// classified pipe creation and atomic physical-profile activation.
+pub const FSD_BOOTSTRAP_V1: i64 = 0x465342310001;
 
 /// `machine_stop(handle, code)`: abrupt machine stop at a named
 /// application point. `handle` must name the machine object with
@@ -205,6 +452,9 @@ pub const SYS_ABI_VERSION: u64 = 42;
 /// barrier, and the rights are those of `block_read`/`block_write`.
 pub const SYS_BLOCK_READ_MANY: u64 = 43;
 pub const SYS_BLOCK_WRITE_MANY: u64 = 44;
+/// Read-only device identity and effect counts for a maintenance block handle.
+pub const SYS_BLOCK_MAINTENANCE_INFO: u64 = 47;
+pub const MAINTENANCE_INFO_BYTES: usize = 256;
 /// Largest `block_*_many` request: one 4 KiB page of sectors.
 pub const BLOCK_MAX_TRANSFER_SECTORS: u64 = 8;
 /// Size of the [`BlockTransfer`] record in userspace memory.
@@ -346,12 +596,44 @@ pub const STOP_CODE_MAX: u64 = 63;
 pub const TRANSFER_BYTES: usize = 24;
 pub const TRANSFER_READ: u64 = 0;
 pub const TRANSFER_WRITE: u64 = 1;
+/// Pipe-only ready transfers; timeout must be zero. Empty/full returns
+/// ERROR_AGAIN without a Waiting transition; EOF/EPIPE retain their meanings.
+pub const TRANSFER_READ_POLL: u64 = 2;
+pub const TRANSFER_WRITE_POLL: u64 = 3;
+/// transfer(0, 0, TRANSFER_POLL_QUERY) negotiates pipe polling exactly.
+pub const TRANSFER_POLL_QUERY: u64 = 4;
+pub const TRANSFER_POLL_V1: i64 = 0x504f4c4c0001;
+
 /// `spawn` flag (OR-ed into the program word above the index): the handed
 /// over handle becomes the child's console instead of a separate handle.
 pub const SPAWN_CONSOLE: u64 = 1 << 32;
 /// `spawn` and `spawn_many_copy` flag: the child, and everything it could
 /// start, has no spawn right. The right only narrows (docs/BROKER.md).
 pub const SPAWN_NO_SPAWN: u64 = 1 << 33;
+/// Opt-in parent-bound lifetime v1 with the initial eight-record account
+/// envelope. A bound caller cannot reset its account with this flag; all
+/// of its later children inherit even when the flag is absent.
+pub const SPAWN_PARENT_BOUND_V1: u64 = 1 << 34;
+/// Explicit origin for the registered constructor's account-aware root.
+/// Only the new construction path accepts these; legacy spawn stays strict.
+pub const SPAWN_FSD_ROOT_LOCAL: u64 = 1 << 35;
+pub const SPAWN_FSD_ROOT_REMOTE: u64 = 1 << 36;
+/// Construct-only policy: zero FSD receiver slots and no escrow lease.
+pub const SPAWN_NO_FSD: u64 = 1 << 37;
+/// Opt-in crash record (#231): if this child faults, the kernel keeps its
+/// general-purpose registers for its original parent's `wait_crash_record`.
+/// Accepted by `spawn`, `spawn_begin` and `spawn_construct`; every other
+/// spawn call, and any kernel predating it, refuses it with ERROR_INVALID.
+/// It protects nothing from the parent that sets it: it is narrow crash
+/// diagnostics, not a debug right.
+pub const SPAWN_CRASH_RECORD: u64 = 1 << 38;
+/// Inherited crash record (#231): the child gets `SPAWN_CRASH_RECORD` iff
+/// the caller's own flag is still set when the child is published. The
+/// kernel reads the live flag under the same lock that adoption by init
+/// clears it under, so capture never passes beyond a lost original parent
+/// and never starts at a caller that lacks it. Accepted by the same calls as
+/// `SPAWN_CRASH_RECORD`; asking for both is refused with ERROR_INVALID.
+pub const SPAWN_CRASH_RECORD_INHERIT: u64 = 1 << 39;
 pub const SPAWN_PROGRAM_MASK: u64 = (1 << 32) - 1;
 /// Maximum number of handles copied by one `spawn_many_copy` operation.
 /// This wire-vector bound is independent of per-process handle occupancy.
@@ -359,7 +641,7 @@ pub const MAX_SPAWN_HANDLES: usize = 64;
 /// Per-process occupancy bound. Independent of the unchanged spawn vector.
 pub const MAX_PROCESS_HANDLES: usize = 128;
 /// Occupied process records, including retained terminal outcomes.
-pub const MAX_PROCESS_SLOTS: usize = 32;
+pub const MAX_PROCESS_SLOTS: usize = 64;
 /// Size of one [`SpawnHandleCopy`] record in userspace memory.
 pub const SPAWN_HANDLE_COPY_BYTES: usize = 24;
 /// The copied handle replaces the child's default console. At most one
@@ -461,8 +743,9 @@ impl ProcessInfo {
         }
     }
 }
-/// Largest single `read` or `write` transfer, in bytes.
-pub const MAX_TRANSFER: u64 = 256;
+/// Largest pipe read/write or console-input transfer, in bytes.
+/// Console output has a separate 256-byte limit in the kernel.
+pub const MAX_TRANSFER: u64 = 1_024;
 
 /// Handle rights, as passed to `duplicate` and checked on every use.
 pub const RIGHT_WRITE: u64 = 1;
@@ -510,6 +793,88 @@ pub const FRAME_RIP: usize = 15;
 
 /// `wait` stores this 32-byte record at the caller's supplied address.
 pub const OUTCOME_BYTES: usize = 32;
+/// `wait_outcome_pc` stores this 40-byte record: the `wait` record, then
+/// the PC (RIP / ELR_EL1 at the exception; for x86 traps 1, 3 and 4 the
+/// instruction after the trap). Distinct from other 40-byte records.
+pub const OUTCOME_PC_BYTES: usize = 40;
+/// x86-64 crash registers: the saved user context in its existing order
+/// (`FRAME_*`: the 15 GPRs, then RIP, CS, RFLAGS, RSP, SS).
+pub const CRASH_REGS_X86_64_WORDS: usize = 20;
+/// AArch64 crash registers: x0..x30, SP_EL0, ELR_EL1 (the PC), SPSR_EL1.
+pub const CRASH_REGS_AARCH64_WORDS: usize = 34;
+pub const CRASH_REGS_MAX_WORDS: usize = 34;
+pub const CRASH_ARCH_X86_64: u64 = 1;
+pub const CRASH_ARCH_AARCH64: u64 = 2;
+pub const CRASH_RECORD_VERSION: u64 = 1;
+/// `wait_crash_record` stores this 320-byte record: the 40-byte
+/// `OUTCOME_PC_BYTES` record, the `CrashRegs` header, then
+/// `CRASH_REGS_MAX_WORDS` register words (unused words zero).
+pub const CRASH_RECORD_BYTES: usize = OUTCOME_PC_BYTES + 8 + CRASH_REGS_MAX_WORDS * 8;
+
+/// A faulted child's general-purpose registers. Header: architecture in
+/// bits 0..8, `CRASH_RECORD_VERSION` in 8..16, word count in 16..24. The
+/// all-zero value is "no registers".
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CrashRegs {
+    header: u64,
+    words: [u64; CRASH_REGS_MAX_WORDS],
+}
+
+impl CrashRegs {
+    pub const NONE: Self = Self {
+        header: 0,
+        words: [0; CRASH_REGS_MAX_WORDS],
+    };
+    const fn arch_words(arch: u64) -> Option<usize> {
+        match arch {
+            CRASH_ARCH_X86_64 => Some(CRASH_REGS_X86_64_WORDS),
+            CRASH_ARCH_AARCH64 => Some(CRASH_REGS_AARCH64_WORDS),
+            _ => None,
+        }
+    }
+    /// Registers for `arch`, exactly its word count.
+    pub fn new(arch: u64, registers: &[u64]) -> Option<Self> {
+        if Self::arch_words(arch)? != registers.len() {
+            return None;
+        }
+        let mut words = [0; CRASH_REGS_MAX_WORDS];
+        words[..registers.len()].copy_from_slice(registers);
+        Some(Self {
+            header: arch | CRASH_RECORD_VERSION << 8 | (registers.len() as u64) << 16,
+            words,
+        })
+    }
+    /// The canonical value for a header and its words: `None` for an unknown
+    /// architecture or version, a count that is not the architecture's, a
+    /// nonzero word past the count, or words without a header.
+    pub fn from_words(header: u64, words: [u64; CRASH_REGS_MAX_WORDS]) -> Option<Self> {
+        if header == 0 {
+            return words.iter().all(|&word| word == 0).then_some(Self::NONE);
+        }
+        let count = (header >> 16) as usize;
+        if header >> 24 != 0
+            || (header >> 8) & 0xff != CRASH_RECORD_VERSION
+            || Self::arch_words(header & 0xff) != Some(count)
+            || words[count..].iter().any(|&word| word != 0)
+        {
+            return None;
+        }
+        Some(Self { header, words })
+    }
+    pub const fn header(&self) -> u64 {
+        self.header
+    }
+    pub const fn is_none(&self) -> bool {
+        self.header == 0
+    }
+    pub fn arch(&self) -> u64 {
+        self.header & 0xff
+    }
+    /// The registers, in the architecture's order; empty for `NONE`.
+    pub fn registers(&self) -> &[u64] {
+        &self.words[..(self.header >> 16) as usize & 0xff]
+    }
+}
 pub const OUTCOME_EXITED: u64 = 1;
 pub const OUTCOME_FAULTED: u64 = 2;
 pub const OUTCOME_KILLED: u64 = 3;
@@ -569,11 +934,112 @@ impl Outcome {
         }
         bytes
     }
+    /// The `wait_outcome_pc` record: `to_bytes`, then `pc` for a fault and
+    /// zero otherwise.
+    pub fn to_pc_bytes(self, pc: u64) -> [u8; OUTCOME_PC_BYTES] {
+        let mut bytes = [0u8; OUTCOME_PC_BYTES];
+        bytes[..OUTCOME_BYTES].copy_from_slice(&self.to_bytes());
+        if matches!(self, Self::Faulted { .. }) {
+            bytes[OUTCOME_BYTES..].copy_from_slice(&pc.to_le_bytes());
+        }
+        bytes
+    }
+    /// The `wait_crash_record` record: `to_pc_bytes`, then `regs` for a fault
+    /// and zeros otherwise. The register section follows the outcome, not
+    /// the caller: a record that is not a fault carries none.
+    pub fn to_crash_bytes(self, pc: u64, regs: &CrashRegs) -> [u8; CRASH_RECORD_BYTES] {
+        let mut bytes = [0u8; CRASH_RECORD_BYTES];
+        bytes[..OUTCOME_PC_BYTES].copy_from_slice(&self.to_pc_bytes(pc));
+        if matches!(self, Self::Faulted { .. }) {
+            let words = core::iter::once(regs.header).chain(regs.words);
+            for (index, word) in words.enumerate() {
+                let at = OUTCOME_PC_BYTES + index * 8;
+                bytes[at..at + 8].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        bytes
+    }
+    /// Decodes the record `wait_crash_record` wrote. `None` for an unknown
+    /// kind, a PC or registers on an outcome that is not a fault, or a
+    /// register section that is not canonical.
+    pub fn from_crash_words(
+        words: [u64; CRASH_RECORD_BYTES / 8],
+    ) -> Option<(Self, u64, CrashRegs)> {
+        let (outcome, pc) =
+            Self::from_pc_words([words[0], words[1], words[2], words[3], words[4]])?;
+        let regs = CrashRegs::from_words(words[5], core::array::from_fn(|i| words[6 + i]))?;
+        if !matches!(outcome, Self::Faulted { .. }) && !regs.is_none() {
+            return None;
+        }
+        Some((outcome, pc, regs))
+    }
+    /// Decodes the record `wait_outcome_pc` wrote: the outcome and its PC.
+    /// `None` for an unknown kind, or a PC on an outcome that is not a fault.
+    pub fn from_pc_words(words: [u64; 5]) -> Option<(Self, u64)> {
+        let outcome = Self::from_words([words[0], words[1], words[2], words[3]])?;
+        match outcome {
+            Self::Faulted { .. } => Some((outcome, words[4])),
+            _ if words[4] == 0 => Some((outcome, 0)),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn label_record(len: u64, body: &[u8]) -> [u8; SPAWN_DISPLAY_LABEL_RECORD_BYTES] {
+        let mut raw = [0; SPAWN_DISPLAY_LABEL_RECORD_BYTES];
+        raw[..8].copy_from_slice(&len.to_le_bytes());
+        raw[8..8 + body.len()].copy_from_slice(body);
+        raw
+    }
+
+    #[test]
+    fn display_label_accepts_only_the_canonical_record() {
+        let ok = DisplayLabel::parse(&label_record(9, b"cc1-fe-o0")).unwrap();
+        assert_eq!(ok.as_bytes(), b"cc1-fe-o0");
+        assert_eq!(ok.words()[0], 9);
+        assert_eq!(&ok.words()[1].to_le_bytes(), b"cc1-fe-o");
+        assert_eq!(ok.words()[2], u64::from(b'0'));
+        let full = [b'a'; 32];
+        assert_eq!(
+            DisplayLabel::parse(&label_record(32, &full))
+                .unwrap()
+                .as_bytes(),
+            &full
+        );
+        for name in [b"A.z_9+-".as_slice(), b"make", b"test"] {
+            assert!(DisplayLabel::parse(&label_record(name.len() as u64, name)).is_some());
+        }
+        // Length 0, 33 and a huge length.
+        assert_eq!(DisplayLabel::parse(&label_record(0, b"")), None);
+        assert_eq!(DisplayLabel::parse(&label_record(33, &full)), None);
+        assert_eq!(DisplayLabel::parse(&label_record(u64::MAX, &full)), None);
+        // Each disallowed byte class: NUL, control, space, '=', '/', high bit.
+        for bad in [0u8, b'\n', 0x1b, b' ', b'=', b'/', 0x7f, 0x80, 0xff] {
+            assert_eq!(
+                DisplayLabel::parse(&label_record(3, &[b'a', bad, b'b'])),
+                None,
+                "byte {bad:#x}"
+            );
+        }
+        // Nonzero padding after the length.
+        let mut padded = label_record(4, b"make");
+        padded[8 + 4] = b'x';
+        assert_eq!(DisplayLabel::parse(&padded), None);
+        padded[8 + 4] = 0;
+        padded[39] = 1;
+        assert_eq!(DisplayLabel::parse(&padded), None);
+        assert_eq!(DisplayLabel::NONE.as_bytes(), b"");
+        assert_eq!(DisplayLabel::NONE.words(), [0; 5]);
+    }
+
+    #[test]
+    fn pipe_transfer_limit_matches_existing_ring_capacity() {
+        assert_eq!(MAX_TRANSFER, 1_024);
+    }
 
     #[test]
     fn resource_census_matches_cross_repository_vector() {
@@ -600,12 +1066,35 @@ mod tests {
     }
 
     #[test]
-    fn kernel_abi_generation_is_one() {
+    fn kernel_abi_generation_requires_staged_spawn() {
         // The platform's `absd-release` crate carries the same value and its
         // runtime refuses to start (status 103) when the kernel answers
         // anything else; change both together or not at all.
-        assert_eq!(crate::KERNEL_ABI, 1);
+        assert_eq!(crate::KERNEL_ABI, 2);
         assert_eq!(SYS_WAIT_READABLE, 0x7fa8);
+        assert_eq!(SYS_KEYBOARD_CONTROL, 0x7fa9);
+        assert_eq!(SYS_WAIT_OUTCOME_PC, 0x7faa);
+        assert_eq!((OUTCOME_BYTES, OUTCOME_PC_BYTES), (32, 40));
+        assert_eq!(SYS_WAIT_CRASH_RECORD, 0x7fab);
+        assert_eq!(CRASH_RECORD_BYTES, 320);
+        assert_eq!(
+            (CRASH_REGS_X86_64_WORDS, CRASH_REGS_AARCH64_WORDS),
+            (20, 34)
+        );
+        assert_eq!(SPAWN_CRASH_RECORD, 1 << 38);
+        assert_eq!(SPAWN_CRASH_RECORD_V1, 0x4352_5348_0001);
+        assert_eq!(SPAWN_CRASH_RECORD_INHERIT, 1 << 39);
+        assert_eq!(SPAWN_CRASH_RECORD_INHERIT_V1, 0x4352_5349_0001);
+        assert_eq!(SPAWN_CRASH_RECORD_INHERIT & SPAWN_PROGRAM_MASK, 0);
+        assert_eq!(
+            [
+                KEYBOARD_OPEN_ADMIN,
+                KEYBOARD_DESIGNATE_SELF,
+                KEYBOARD_CLAIM,
+                KEYBOARD_REVOKE
+            ],
+            [0, 1, 3, 4]
+        );
         assert_eq!(WAIT_READABLE_MAX, 11);
         assert_eq!(WAIT_READABLE_POLL, u64::MAX);
     }
@@ -653,11 +1142,17 @@ mod tests {
                 SYS_BLOCK_READ_MANY,
                 SYS_BLOCK_WRITE_MANY,
                 SYS_FRAME_ADMIT_SELF,
-                SYS_SPAWN_RESERVED_COPY
+                SYS_SPAWN_RESERVED_COPY,
+                SYS_BLOCK_MAINTENANCE_INFO,
+                SYS_SPAWN_BEGIN,
+                SYS_SPAWN_LOAD,
+                SYS_SPAWN_COMMIT,
+                SYS_SPAWN_ABORT
             ],
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 29, 30, 31, 35, 36, 37, 38, 40, 41, 42, 43, 44, 45, 46
+                25, 26, 27, 29, 30, 31, 35, 36, 37, 38, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
+                51
             ]
         );
         assert_eq!(
@@ -684,6 +1179,132 @@ mod tests {
                 -1, -2, -5, -8, -9, -10, -11, -12, -14, -22, -24, -32, -38, -75, -100, -110, -116
             ]
         );
+    }
+
+    #[test]
+    fn pc_records_extend_the_wait_record_by_one_word() {
+        let fault = Outcome::Faulted {
+            vector: 14,
+            address: 0x100_0000_0010,
+            error: 6,
+        };
+        let bytes = fault.to_pc_bytes(0x40_1a2b);
+        assert_eq!(&bytes[..OUTCOME_BYTES], &fault.to_bytes());
+        assert_eq!(&bytes[OUTCOME_BYTES..], &0x40_1a2bu64.to_le_bytes());
+        let words: [u64; 5] = core::array::from_fn(|i| {
+            u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap())
+        });
+        assert_eq!(Outcome::from_pc_words(words), Some((fault, 0x40_1a2b)));
+        // A PC exists only for a fault; anything else carries zero.
+        for other in [Outcome::Exited(3), Outcome::Killed] {
+            let bytes = other.to_pc_bytes(0x40_1a2b);
+            assert_eq!(&bytes[..OUTCOME_BYTES], &other.to_bytes());
+            assert_eq!(&bytes[OUTCOME_BYTES..], &[0u8; 8]);
+            assert_eq!(
+                Outcome::from_pc_words([3, 0, 0, 0, 0]),
+                Some((Outcome::Killed, 0))
+            );
+        }
+        assert_eq!(Outcome::from_pc_words([1, 3, 0, 0, 0x40_1a2b]), None);
+        assert_eq!(Outcome::from_pc_words([9, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn crash_request_splits_both_flags_and_refuses_both_at_once() {
+        let other = SPAWN_NO_SPAWN | 7;
+        assert_eq!(CrashRequest::split(other), Ok((other, CrashRequest::Off)));
+        assert_eq!(
+            CrashRequest::split(other | SPAWN_CRASH_RECORD),
+            Ok((other, CrashRequest::On))
+        );
+        assert_eq!(
+            CrashRequest::split(other | SPAWN_CRASH_RECORD_INHERIT),
+            Ok((other, CrashRequest::Inherit))
+        );
+        assert_eq!(
+            CrashRequest::split(SPAWN_CRASH_RECORD | SPAWN_CRASH_RECORD_INHERIT),
+            Err(ERROR_INVALID)
+        );
+        // Inherit never sets capture on its own; Off never inherits it.
+        for live in [false, true] {
+            assert_eq!(CrashRequest::Inherit.resolve(live), live);
+            assert!(!CrashRequest::Off.resolve(live));
+            assert!(CrashRequest::On.resolve(live));
+        }
+    }
+
+    #[test]
+    fn crash_records_carry_registers_only_for_a_fault() {
+        let fault = Outcome::Faulted {
+            vector: 6,
+            address: 0x40_1000,
+            error: 0,
+        };
+        let x86: [u64; CRASH_REGS_X86_64_WORDS] = core::array::from_fn(|i| 0x1100 + i as u64);
+        let regs = CrashRegs::new(CRASH_ARCH_X86_64, &x86).unwrap();
+        assert_eq!(regs.header(), 1 | 1 << 8 | 20 << 16);
+        assert_eq!(regs.registers(), &x86);
+        let bytes = fault.to_crash_bytes(0x40_1000, &regs);
+        assert_eq!(&bytes[..OUTCOME_PC_BYTES], &fault.to_pc_bytes(0x40_1000));
+        let words: [u64; CRASH_RECORD_BYTES / 8] = core::array::from_fn(|i| {
+            u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap())
+        });
+        assert_eq!(words[5], regs.header());
+        assert_eq!(&words[6..26], &x86);
+        assert!(words[26..].iter().all(|&word| word == 0));
+        assert_eq!(
+            Outcome::from_crash_words(words),
+            Some((fault, 0x40_1000, regs))
+        );
+        let arm: [u64; CRASH_REGS_AARCH64_WORDS] = core::array::from_fn(|i| 0xa000 + i as u64);
+        let arm = CrashRegs::new(CRASH_ARCH_AARCH64, &arm).unwrap();
+        let words: [u64; CRASH_RECORD_BYTES / 8] = {
+            let b = fault.to_crash_bytes(1, &arm);
+            core::array::from_fn(|i| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap()))
+        };
+        assert_eq!(Outcome::from_crash_words(words), Some((fault, 1, arm)));
+        // The encoder gate: whatever the slot holds, a non-fault has none.
+        for other in [Outcome::Exited(0), Outcome::Killed] {
+            let bytes = other.to_crash_bytes(0x40_1000, &regs);
+            assert_eq!(&bytes[..OUTCOME_BYTES], &other.to_bytes());
+            assert!(bytes[OUTCOME_BYTES..].iter().all(|&byte| byte == 0));
+        }
+        // A fault without a crash record: header and registers zero.
+        let none = fault.to_crash_bytes(7, &CrashRegs::NONE);
+        assert!(none[OUTCOME_PC_BYTES..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn crash_registers_are_canonical_or_refused() {
+        assert_eq!(CrashRegs::new(CRASH_ARCH_X86_64, &[0; 19]), None);
+        assert_eq!(CrashRegs::new(CRASH_ARCH_AARCH64, &[0; 20]), None);
+        assert_eq!(CrashRegs::new(3, &[0; 20]), None);
+        let mut words = [0u64; CRASH_REGS_MAX_WORDS];
+        assert_eq!(CrashRegs::from_words(0, words), Some(CrashRegs::NONE));
+        words[0] = 1;
+        assert_eq!(CrashRegs::from_words(0, words), None);
+        let x86 = 1 | 1 << 8 | 20 << 16;
+        assert!(CrashRegs::from_words(x86, words).is_some());
+        words[20] = 1;
+        assert_eq!(CrashRegs::from_words(x86, words), None);
+        words[20] = 0;
+        for bad in [
+            1 | 2 << 8 | 20 << 16,
+            1 | 1 << 8 | 34 << 16,
+            2 | 1 << 8 | 20 << 16,
+            x86 | 1 << 24,
+        ] {
+            assert_eq!(CrashRegs::from_words(bad, words), None, "{bad:#x}");
+        }
+        // Registers on a record that is not a fault are refused.
+        let mut record = [0u64; CRASH_RECORD_BYTES / 8];
+        record[0] = OUTCOME_KILLED;
+        assert_eq!(
+            Outcome::from_crash_words(record),
+            Some((Outcome::Killed, 0, CrashRegs::NONE))
+        );
+        record[5] = x86;
+        assert_eq!(Outcome::from_crash_words(record), None);
     }
 
     #[test]
@@ -857,5 +1478,24 @@ mod frame_wire_tests {
                 }
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod kill_mode_tests {
+    use super::*;
+    #[test]
+    fn end_intent_requires_exact_negotiated_mode() {
+        assert_eq!(KillMode::decode(0, 0), Ok(KillMode::Synchronous));
+        assert_eq!(KillMode::decode(1, 0), Ok(KillMode::EndIntent));
+        assert_eq!(KillMode::decode(2, 0), Ok(KillMode::Query));
+        for mode in [3, u64::MAX] {
+            assert_eq!(KillMode::decode(mode, 0), Err(ERROR_INVALID));
+        }
+        for mode in [0, 1, 2] {
+            assert_eq!(KillMode::decode(mode, 1), Err(ERROR_INVALID));
+        }
+        const { assert!(KILL_END_INTENT_V1 > 0) };
+        assert_eq!(KILL_END_INTENT_V1, 0x4b494c4c0001);
     }
 }

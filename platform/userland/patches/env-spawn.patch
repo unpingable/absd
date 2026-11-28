@@ -1,0 +1,95 @@
+ABSD per-port patch for sbase 0.1 env (userland/README.md, "Patches").
+
+Failure: env replaces itself with execvp; the kit refuses exec at link time
+(C-INTERFACE.md 10; userland/DEMAND.tsv: env, unresolved execve).
+
+Change, on both builds: with a command, env runs it through the shared spawn
+unit (cports/spawn) with the environ its options built (-i, -u, NAME=value;
+the unit always passes environ verbatim) and stdin, stdout and stderr
+inherited and crash record INHERIT (the child gets crash capture iff env
+itself has it, as the kernel decides at publication; #231; a kernel
+without INHERIT refuses it, 126; the Linux REFERENCE asks for none), waits, and
+exits with the child's status. There
+is one spawn and no retry. The child's argv[0] is the path found, the only
+argv[0] the runtime delivers; the name as given stays in env's messages.
+Not found is 127 ("not found"); any other search failure (a name too long
+for the search buffer) is 126, named; any spawn or runtime error is 126
+(the unit's reason, with "child cleanup pending" when the unit holds a
+child), including an environment past the runtime's bounds and no accounted
+spawn here ("cannot run commands here: process accounting is not enabled
+..."); a faulted or killed child is 125 ("terminated (fault N)" or
+"(killed N)"). A name with '/' is used as given; otherwise PATH (unset
+meaning /bin) gives the first regular file.
+
+Preserved: option parsing, -i, -u, NAME=value assignment through putenv, and
+printing the environment when no command is given.
+
+--- a/env.c
++++ b/env.c
+@@ -5,6 +5,7 @@
+ #include <string.h>
+ #include <unistd.h>
+ 
++#include "absd_spawn.h"
+ #include "util.h"
+ 
+ extern char **environ;
+@@ -18,7 +19,11 @@
+ int
+ main(int argc, char *argv[])
+ {
+-	int savederrno;
++	struct absd_spawn_request q = { 0 };
++	struct absd_spawn_result r;
++	char path[4096];
++	const char *name;
++	int e;
+ 
+ 	ARGBEGIN {
+ 	case 'i':
+@@ -35,11 +40,41 @@
+ 	for (; *argv && strchr(*argv, '='); argc--, argv++)
+ 		putenv(*argv);
+ 
++	/* One spawn with the edited environ (absd_spawn.h: the child's
++	   environment is environ, verbatim), then env exits with the child's
++	   status. There is no exec to replace env, so it waits. The child's
++	   argv[0] is the path it runs; the name as given is for messages. */
+ 	if (*argv) {
+-		execvp(*argv, argv);
+-		savederrno = errno;
+-		weprintf("execvp %s:", *argv);
+-		_exit(126 + (savederrno == ENOENT));
++		name = *argv;
++		if ((e = absd_spawn_search(name, path, sizeof(path)))) {
++			weprintf("%s: %s\n", name,
++			         e == ENOENT ? "not found" : strerror(e));
++			return e == ENOENT ? 127 : 126;
++		}
++		argv[0] = path;
++		q.path = path;
++		q.argv = (const char *const *)argv;
++		q.argc = argc;
++		q.crash_record = absd_spawn_crash_follow;
++		r = absd_spawn_run(&q);
++		e = r.error_number ? r.error_number : r.cleanup_error;
++		if (r.unaccounted) {
++			weprintf("%s: cannot run commands here: %s\n", name,
++			         absd_spawn_reason(&r));
++			return 126;
++		}
++		if (e || r.cleanup_pending || r.state == ABSD_SPAWN_RUNTIME_ERROR) {
++			weprintf("%s: %s%s\n", name, absd_spawn_reason(&r),
++			         r.cleanup_pending ? "; child cleanup pending" : "");
++			return e == ENOENT ? 127 : 126;
++		}
++		if (r.state != ABSD_SPAWN_EXITED) {
++			weprintf("%s: terminated (%s %llu)\n", name,
++			         r.state == ABSD_SPAWN_FAULTED ? "fault" : "killed",
++			         (unsigned long long)r.detail);
++			return 125;
++		}
++		return (int)r.detail;
+ 	}
+ 
+ 	for (; *environ; environ++)

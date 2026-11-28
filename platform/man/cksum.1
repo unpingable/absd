@@ -1,0 +1,30 @@
+.Dd November 16, 2026
+.Dt CKSUM 1
+.Os ABSD
+.Sh NAME
+.Nm cksum
+.Nd print the POSIX CRC checksum and size of files
+.Sh SYNOPSIS
+.Nm
+.Op Ar file ...
+.Sh DESCRIPTION
+For each file, or standard input when none is named, print the
+POSIX 1003.2 CRC-32 checksum, the size in bytes and the name.
+The value equals that printed by
+.Nm
+on other POSIX systems, so it can compare a file copied onto or off ABSD.
+It is not a cryptographic digest; use
+.Xr sha256sum 1
+to detect deliberate change.
+A file that cannot be opened or read is reported and the others are
+still processed.
+.Sh EXIT STATUS
+Zero when every file was read, nonzero otherwise.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+cksum hello.c main.o
+.Ed
+.Sh SEE ALSO
+.Xr cmp 1 ,
+.Xr sha256sum 1 ,
+.Xr sbase 7

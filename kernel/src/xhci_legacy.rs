@@ -77,6 +77,9 @@ pub enum WalkError {
     /// Two USB Legacy Support capabilities: which one firmware honours is
     /// unknown.
     DuplicateLegacy { first: u64, second: u64 },
+    /// A capability whose registers reach a reserved range (the event-ring
+    /// registers, which only the event-ring module may access).
+    Reserved { offset: u64, end: u64 },
 }
 
 /// Problems with a capability's contents (not with the list's structure),
@@ -110,12 +113,29 @@ pub fn walk(
     bar_bytes: u64,
     max_ports: u8,
 ) -> Result<Capabilities, WalkError> {
+    walk_avoiding(space, first, bar_bytes, max_ports, (0, 0))
+}
+
+/// `walk`, refusing (before reading it) any capability dword inside the
+/// half-open BAR range `reserved`.
+pub fn walk_avoiding(
+    space: &mut impl CapabilitySpace,
+    first: u64,
+    bar_bytes: u64,
+    max_ports: u8,
+    reserved: (u64, u64),
+) -> Result<Capabilities, WalkError> {
     let mut found = Capabilities::default();
     let mut offset = first;
     let inside = |offset: u64, bytes: u64| {
         let end = offset + bytes;
         if end > bar_bytes {
             Err(WalkError::OutsideBar { offset, end })
+        } else if offset < reserved.1
+            && reserved.0 < end
+            && !cfg!(absd_mutant_xhci_walk_reserved_unchecked)
+        {
+            Err(WalkError::Reserved { offset, end })
         } else {
             Ok(())
         }
@@ -190,8 +210,8 @@ pub trait LegacyAccess {
     fn write_control(&mut self, value: u32);
     /// Monotonic ticks.
     fn now(&mut self) -> u64;
-    /// Waits for the next tick.
-    fn pause(&mut self);
+    /// Waits for the next tick; false refuses a stalled clock.
+    fn pause(&mut self) -> bool;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -210,6 +230,8 @@ pub struct Confirmed {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HandoffError {
+    /// No tick progress within the independent cycle bound.
+    ClockStalled,
     /// The BIOS semaphore was still set when the bound expired.
     FirmwareRetained { legsup: u32, waited: u64 },
     /// The OS semaphore read clear after ABSD set it, before firmware let
@@ -323,7 +345,9 @@ fn negotiate(
         if waited > limit {
             return Err(HandoffError::FirmwareRetained { legsup, waited });
         }
-        access.pause();
+        if !access.pause() {
+            return Err(HandoffError::ClockStalled);
+        }
     }
     let waited = access.now().wrapping_sub(start);
     // A second, independent read must agree before ownership is acted on.
@@ -609,6 +633,23 @@ mod tests {
     }
 
     #[test]
+    fn walk_refuses_a_capability_on_the_event_ring_registers() {
+        // A chain that continues from 0x30 to 0x230, inside ERSTSZ..ERDP
+        // of a runtime block at 0x200: refused before the header is read.
+        let mut space = qemu_like();
+        space.0[0x30 / 4] = header(EXT_PROTOCOL, 0x200 / 4, 0x0300);
+        assert_eq!(
+            walk_avoiding(&mut space, 0x20, 0x1000, 8, (0x228, 0x240)),
+            Err(WalkError::Reserved {
+                offset: 0x230,
+                end: 0x234
+            })
+        );
+        // The unmodified list walks on with the same reserved range.
+        assert!(walk_avoiding(&mut qemu_like(), 0x20, 0x1000, 8, (0x228, 0x240)).is_ok());
+    }
+
+    #[test]
     fn walk_reads_protocols_and_legacy() {
         let mut space = qemu_like();
         let found = walk(&mut space, 0x20, 0x1000, 8).unwrap();
@@ -713,6 +754,8 @@ mod tests {
         /// Simulates a driver that changes the controller before the
         /// handoff returns (the premature-manipulation negative control).
         premature: bool,
+        stalled: bool,
+        pauses: u32,
     }
 
     impl LegacyAccess for Bench {
@@ -737,8 +780,14 @@ mod tests {
         fn now(&mut self) -> u64 {
             self.now
         }
-        fn pause(&mut self) {
+        fn pause(&mut self) -> bool {
+            self.pauses += 1;
+            assert!(!self.stalled || self.pauses == 1, "ignored clock refusal");
+            if self.stalled {
+                return false;
+            }
             self.now += 1;
+            true
         }
     }
 
@@ -747,10 +796,23 @@ mod tests {
             firmware: Firmware::new(behaviour),
             now: 1000,
             premature: false,
+            stalled: false,
+            pauses: 0,
         }
     }
 
     const LIMIT: u64 = 1000;
+
+    #[test]
+    fn stalled_clock_withdraws_request_without_changing_smis() {
+        let mut b = bench(Behaviour::Delayed(LIMIT + 5));
+        b.stalled = true;
+        assert_eq!(handoff(&mut b, LIMIT), Err(HandoffError::ClockStalled));
+        assert_eq!(b.now, 1000);
+        assert_eq!(b.firmware.read_legsup(b.now) & LEGSUP_OS_OWNED, 0);
+        assert_eq!(b.firmware.read_control(b.now), FIRMWARE_SMIS);
+        assert_eq!(b.firmware.violations, 0);
+    }
 
     #[test]
     fn immediate_release_is_confirmed_then_smis_disabled() {
@@ -877,7 +939,9 @@ mod tests {
             fn now(&mut self) -> u64 {
                 0
             }
-            fn pause(&mut self) {}
+            fn pause(&mut self) -> bool {
+                false
+            }
         }
         assert_eq!(handoff(&mut Gone, LIMIT), Err(HandoffError::NotResponding));
         assert_eq!(holds(&mut Gone), Err(HandoffError::NotResponding));
@@ -916,8 +980,8 @@ mod tests {
             fn now(&mut self) -> u64 {
                 self.bench.now()
             }
-            fn pause(&mut self) {
-                self.bench.pause();
+            fn pause(&mut self) -> bool {
+                self.bench.pause()
             }
         }
         let start = 1000;

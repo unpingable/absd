@@ -1,0 +1,76 @@
+.Dd November 16, 2026
+.Dt OWE 1
+.Os ABSD
+.Sh NAME
+.Nm owe
+.Nd inspect evidenced obligations and their settlement
+.Sh SYNOPSIS
+.Nm Cm logd
+.Nm Fl Fl help
+.Sh DESCRIPTION
+.Nm Cm logd
+is an ordinary executable that reports journal durability obligations from one
+bounded retained logd collector-health sample. It answers whether records
+accepted by the sampled collector generation awaited an FSD write or sync at
+that sample, identifies the collector boot and PID incarnation, and shows the
+aggregate custody and evidence limits.
+.Pp
+The sample is historical, not a liveness heartbeat or a statement about the
+current state after the sample. Written and flushed values are journal sequence
+watermarks, not counts of this generation's work. Pending records are in logd
+collector custody; written-but-unflushed records are in FSD journal-sink
+custody. Creditors are journal producers as an aggregate; per-record creditors
+are unavailable.
+.Pp
+Settlement is a component-reported FSD sync outcome. It is not an independently
+witnessed block-device effect. Authpath lineage is not custody evidence for
+this query. The census covers only the sampled collector generation's journal
+durability counters, not every filesystem or device obligation, previous
+collector generations, or individual records.
+.Sh STATES
+.Bl -tag -width OUTSTANDING
+.It SETTLED
+No retained accepted record awaited write or sync at the sample: pending is
+zero, flushed equals written, persistence is written, and no error or loss is
+reported.
+.It OUTSTANDING
+Pending records remain in collector memory with buffered persistence, or
+written records await sync in the FSD journal sink with written persistence.
+This is a successful observation of work still owed.
+.It UNKNOWN
+The provider or boot identity is unavailable, the sample is malformed,
+oversized, partial, stale, or inconsistent, collector identity is missing, an
+error is reported, or acquisition/settlement loss makes the census incomplete.
+Unconfirmed or volatile persistence never proves settlement. Missing evidence
+is never converted to SETTLED.
+.El
+.Pp
+A healthy sample retained before a later logd fault can therefore be SETTLED at
+its sample time without claiming the current collector is healthy. Output is
+judged from the actual sample, not from the later fault alone.
+.Sh OUTPUT AND BOUNDS
+Output is bounded readable text naming state, scope, boot and collector
+incarnation, creditor and custody, counters, evidence path, sample ticks,
+measured acquisition ticks, and acquisition bounds. It explicitly discloses
+the historical sample, limited census, component-reported settlement, and
+independent_effect_witness=not-established.
+.Pp
+Input is limited to 2048 bytes. The reader obtains at most 2049 bytes to detect
+overflow and rejects rather than parsing a truncation. FSD VERSION admission,
+open, reads, and close share one absolute 1000-tick deadline. Output is at most
+4096 bytes. Diagnostic text is escaped and bounded.
+.Sh EXIT STATUS
+Exit 0 means SETTLED, 1 means OUTSTANDING, 2 means UNKNOWN, 64 means invalid
+arguments, and 74 means output failure.
+.Sh ACCEPTANCE LEVELS
+Level 1 is a demonstrated health-parser and bounded-acquisition mechanism.
+Level 2 is this landing: a useful ordinary-shell tool for sampled logd
+collector-generation durability. Level 3 is reasonably feature-complete
+obligation diagnostics across additional real service, filesystem, and device
+lifecycles, operation or subject queries, custody across exit, cancellation,
+and revocation, and independent effect witnesses where available. Level 2 does
+not claim that broader destination or complete issue #4 as a whole.
+.Sh SEE ALSO
+.Xr logs 1 ,
+.Xr authpath 1 ,
+.Xr absd-sh 1

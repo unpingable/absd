@@ -2,9 +2,11 @@
 use std::{cell::RefCell,collections::VecDeque,fs::{File,OpenOptions},io::{self,Read,Write},path::PathBuf,rc::Rc,sync::{Arc,Mutex,OnceLock,atomic::{AtomicBool,AtomicU8,AtomicUsize,Ordering}},time::{Duration,Instant}};
 #[path="@SOURCE@/sh/src/lib.rs"]mod shell;
 #[path="@SOURCE@/src/sh_input.rs"]mod sh_input;
-#[path="@SOURCE@/ssh/src/tty.rs"]mod tty;
-#[path="@SOURCE@/ssh/src/plain_input.rs"]mod plain_input;
+#[path="@SOURCE@/ssh/terminal/src/tty.rs"]mod tty;
+#[path="@SOURCE@/ssh/terminal/src/plain_input.rs"]mod plain_input;
 #[path="@SOURCE@/ssh/src/control.rs"]mod control;
+#[path="@SOURCE@/ssh/src/config_request.rs"]mod config_request;
+mod config_owner{@CONFIG_ORIGIN@}
 #[path="@SOURCE@/ssh/src/local_console.rs"]mod local_console;
 mod oplog{pub fn line(_:String){}}
 mod conn{use std::{io,time::Instant};use crate::tty::Terminal;@CONN_TRAITS@}
@@ -31,6 +33,8 @@ thread_local!{static CONFIG:RefCell<(u64,u64,u64,PathBuf)>=RefCell::new((0,0,0,P
 fn root_path(path:&str)->PathBuf{CONFIG.with(|c|c.borrow().3.join(path.trim_start_matches('/')))}
 mod absd_runtime{
  use super::*;
+ // This local-console host has no application network channels.
+ pub mod netchan{pub const MAX:usize=0;pub fn count()->usize{0}}
  pub fn ticks()->u64{static START:OnceLock<Instant>=OnceLock::new();START.get_or_init(Instant::now).elapsed().as_millis()as u64}
  pub fn close(fd:u64)->Result<(),i64>{posix::close_fd(fd);Ok(())}
  pub fn standard_stream_handles()->(u64,u64){CONFIG.with(|c|(c.borrow().0,0))}
@@ -51,8 +55,14 @@ mod absd_runtime{
  let fd=CONFIG.with(|c|c.borrow().0);let b=unsafe{std::slice::from_raw_parts_mut(ptr,len)};
  loop{match posix::read_fd(fd,b,1){Ok(n)=>return n as isize,Err(-110)=>{},Err(n)=>return n as isize}}
 }
+// The platform's getrandom 0.2 (RDRAND on ABSD) replaced by the host's
+// /dev/urandom; nonpty-noentropy makes it fail as a refused RDRAND would.
+static NO_ENTROPY:AtomicBool=AtomicBool::new(false);
+mod getrandom_0_2{pub fn getrandom(b:&mut[u8])->Result<(),std::io::Error>{use std::io::Read;
+ if super::NO_ENTROPY.load(super::Ordering::SeqCst){return Err(std::io::Error::other("entropy refused"));}
+ super::audit("entropy-drawn");std::fs::File::open("/dev/urandom")?.read_exact(b)}}
 mod native{
- use super::{absd_runtime,root_path};use std::{fs::{File,OpenOptions},io::{self,Read,Write}};
+ use super::{absd_runtime,root_path,getrandom_0_2};use std::{fs::{File,OpenOptions},io::{self,Read,Write}};
  use crate::control::{self,Decoder,Frame};use crate::shell::{Authority,Exit,Host,Input,Output,Ran,SessionRequest,Stage};
  const KERNEL_TIMEOUT:i64=-110;const ANSWER_TICKS:u64=60000;
  @NATIVE_STRUCTS@
@@ -88,7 +98,7 @@ impl conn::SessionChild for Child{
  fn control_request(&mut self,_:Instant)->Result<Option<conn::ControlRequest>,String>{
   let mut b=[0;256];let mut board=self.board.borrow_mut();if board.disconnect&&self.events!=0{posix::close_fd(self.events);self.events=0;}let decoder=board.decoder.get_or_insert_with(||control::Decoder::new(control::REQUESTS));
   match posix::read_fd(self.requests,&mut b,0){Ok(0)=>return Err("closed".into()),Ok(n)=>decoder.push(&b[..n]),Err(-110)=>{},Err(_)=>return Err("read".into())}
-  match decoder.next(){Ok(Some(control::Frame::InputMode(mode)))=>{board.pending_mode=Some(mode);audit(format!("request:{mode}"));Ok(Some(conn::ControlRequest::InputMode(mode)))},Ok(None)=>Ok(None),other=>Err(format!("unexpected control {other:?}"))}
+  match decoder.next(){Ok(Some(control::Frame::InputMode(mode, _)))=>{board.pending_mode=Some(mode);audit(format!("request:{mode}"));Ok(Some(conn::ControlRequest::InputMode(mode, Vec::new())))},Ok(None)=>Ok(None),other=>Err(format!("unexpected control {other:?}"))}
  }
  fn control_reply(&mut self,status:u8,text:&str){self.mode_reply(status,text)}
 }
@@ -105,8 +115,57 @@ impl Producer for Local{
  fn queued_cancel(&mut self){assert!(posix::capacity(self.writer,131072)>=131072);let mut bytes=vec![3];bytes.resize(4096,b'\n');let mut line=b"echo bad > /upstream-effect".to_vec();line.resize(255,b' ');line.push(b'\n');for _ in 0..256{bytes.extend_from_slice(&line);}let total=bytes.len();let mut left=bytes.as_slice();while !left.is_empty(){let n=posix::write_fd(self.writer,left,0).expect("local upstream bounded queue");assert!(n>0);left=&left[n..];}assert_eq!(posix::available(self.reader).unwrap()[0],total as u64);audit(format!("upstream-queued-before-cancel:{total}"));self.tick();for _ in 0..2{assert!(posix::ready(self.requests,false,1000),"native local control request absent");self.tick();audit(format!("queued-after-local-control:{}",posix::available(self.reader).unwrap()[0]));}}
 }
 
+// #179 non-PTY: sshd's non-PTY session answers every INPUT_MODE with status
+// 0 and an empty capability (ssh/src/conn.rs InputMode arm, tty None), so the
+// shell has no quarantine and owns the discard. The producer reads the code
+// from the shell's actual stderr, as a client would.
+struct SharedErr(Arc<Mutex<Vec<u8>>>);
+impl Write for SharedErr{fn write(&mut self,b:&[u8])->io::Result<usize>{self.0.lock().unwrap().extend_from_slice(b);Ok(b.len())}fn flush(&mut self)->io::Result<()>{Ok(())}}
+fn code_in(err:&[u8])->Option<String>{let text=String::from_utf8_lossy(err);let at=text.find("containing only ")?;let code=text[at+16..].get(..16)?;
+ code.bytes().all(|b|b.is_ascii_hexdigit()).then(||code.to_string())}
+fn run_nonpty(scenario:&str,root:PathBuf){
+ let entropy=scenario=="recovery";assert!(entropy||scenario=="noentropy");NO_ENTROPY.store(!entropy,Ordering::SeqCst);std::fs::create_dir(&root).unwrap();
+ let(input_r,input_w)=posix::pipe();let(events_r,events_w)=posix::pipe();let(requests_r,requests_w)=posix::pipe();CONFIG.with(|c|*c.borrow_mut()=(input_r,events_r,requests_w,root.clone()));
+ let err=Arc::new(Mutex::new(Vec::new()));let seen=err.clone();let done=Arc::new(AtomicBool::new(false));let server_done=done.clone();
+ let server=std::thread::spawn(move||{
+  let mut decoder=control::Decoder::new(control::REQUESTS);let mut stdin:VecDeque<u8>=VecDeque::new();let mut input_w=input_w;
+  // Oversized command, a dangerous suffix in the same batch, a stale code-shaped line and an unfinished heredoc.
+  let mut first=b"echo '".to_vec();first.resize(1_048_600,b'x');first.extend_from_slice(b"' > /refused\necho bad > /suffix\n0123456789abcdef\necho bad > /stale\ncat <<EOF\nEOF\necho bad > /delimiter\n");
+  stdin.extend(first);let mut stage=0;let start=Instant::now();
+  while !server_done.load(Ordering::SeqCst){
+   assert!(start.elapsed()<Duration::from_secs(40),"non-PTY composition stalled at stage {stage}");
+   let mut b=[0;256];if let Ok(n)=posix::read_fd(requests_r,&mut b,0){if n>0{decoder.push(&b[..n]);}}
+   while let Ok(Some(frame))=decoder.next(){match frame{control::Frame::InputMode(mode, _)=>{audit(format!("mode:{mode}"));posix::all(events_w,&control::reply(0,""));},other=>panic!("unexpected control {other:?}")}}
+   while !stdin.is_empty()&&input_w!=0{let chunk:Vec<u8>=stdin.iter().take(256).copied().collect();match posix::write_fd(input_w,&chunk,0){Ok(n)=>{stdin.drain(..n);},Err(-110)=>break,other=>panic!("stdin {other:?}")}}
+   if stage==0&&stdin.is_empty(){
+    let err=seen.lock().unwrap().clone();
+    if entropy{if let Some(code)=code_in(&err){audit("code-shown");
+     let mut wrong=code.clone().into_bytes();wrong[15]=if wrong[15]==b'0'{b'1'}else{b'0'};
+     for line in [String::from_utf8(wrong).unwrap(),format!("x{code}"),format!("{code}x"),format!(" {code}"),String::from("echo bad > /wrong")]{stdin.extend(line.bytes());stdin.push_back(b'\n');}
+     stdin.extend(format!("{code}\necho ok > /ok\nexit 0\n").bytes());stage=1;}}
+    else if String::from_utf8_lossy(&err).contains("recovery entropy unavailable"){audit("entropy-refusal-shown");stdin.extend(b"0123456789abcdef\necho bad > /noentropy\n".iter());stage=1;}
+   }
+   if !entropy&&stage==1&&stdin.is_empty()&&input_w!=0{posix::close_fd(input_w);input_w=0;audit("stdin-closed");}
+   std::thread::yield_now();
+  }
+  if input_w!=0{posix::close_fd(input_w);}posix::close_fd(events_w);posix::close_fd(requests_r);
+ });
+ let mut shell=shell::Shell::new(native::Absd::new(),"/".into());let mut out=Vec::new();
+ let status=shell::session(&mut shell,shell::Mode::Interactive,&mut sh_input::interactive(),&mut out,&mut SharedErr(err.clone()));
+ done.store(true,Ordering::SeqCst);drop(shell);posix::close_fd(input_r);server.join().unwrap();
+ let notice=String::from_utf8(err.lock().unwrap().clone()).unwrap();std::fs::write(root.join("stderr.txt"),&notice).unwrap();
+ std::fs::write(root.join("audit.json"),format!("{:?}",AUDIT.get().unwrap().lock().unwrap())).unwrap();
+ assert_eq!(notice.matches("input exceeds 1 MiB").count(),1,"{notice}");
+ for name in ["refused","suffix","stale","delimiter","wrong","noentropy"]{assert!(!root.join(name).exists(),"effect escaped: {name}");}
+ if entropy{assert_eq!(status,0,"{notice}");assert!(notice.contains("input recovered"),"{notice}");assert_eq!(std::fs::read(root.join("ok")).unwrap(),b"ok\n");}
+ else{assert_eq!(status,shell::STATUS_USAGE,"{notice}");assert!(notice.contains("input ended while discarding"),"{notice}");assert!(!root.join("ok").exists());}
+ println!("frontend=nonpty scenario={scenario} status={status} suffix_effects=false fresh_ok={} code_shown={}",root.join("ok").exists(),code_in(notice.as_bytes()).is_some());
+ println!("stderr={notice:?}");println!("audit={:?}",AUDIT.get().unwrap().lock().unwrap());
+}
+
 fn main(){
- let args:Vec<String>=std::env::args().collect();let frontend=&args[1];let scenario=&args[2];STALE.store(scenario=="stale",Ordering::SeqCst);let root=PathBuf::from(&args[3]);std::fs::create_dir(&root).unwrap();
+ let args:Vec<String>=std::env::args().collect();let frontend=&args[1];let scenario=&args[2];
+ if frontend=="nonpty"{run_nonpty(scenario,PathBuf::from(&args[3]));return;}STALE.store(scenario=="stale",Ordering::SeqCst);let root=PathBuf::from(&args[3]);std::fs::create_dir(&root).unwrap();
  let(input_r,input_w)=posix::pipe();let(events_r,events_w)=posix::pipe();let(requests_r,requests_w)=posix::pipe();CONFIG.with(|c|*c.borrow_mut()=(input_r,events_r,requests_w,root.clone()));
  let done=Arc::new(AtomicBool::new(false));let server_done=done.clone();assert_eq!(frontend,"local");let scenario_copy=scenario.clone();
  let server=std::thread::spawn(move||{

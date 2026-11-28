@@ -30,7 +30,7 @@ fn readable_wait_adds_code_nine_without_renumbering_existing_waits() {
 }
 
 #[test]
-fn current_process_state_is_observed_without_exporting_fault_addresses() {
+fn current_process_state_is_observed_without_exporting_fault_addresses_or_pc() {
     let mut process = Process::EMPTY;
     process.pid = 47;
     process.parent = 2;
@@ -38,6 +38,15 @@ fn current_process_state_is_observed_without_exporting_fault_addresses() {
     process.wait_kind = WaitKind::Pipe;
     process.program = 30;
     process.fault_address = 0xdeadbeef;
+    // #231: the faulting PC goes to the wait-right holder only.
+    process.fault_pc = 0xfeedface;
+    // #231: crash registers go to the original parent's wait only.
+    process.crash_record = true;
+    process.crash_regs = crate::syscall::CrashRegs::new(
+        crate::syscall::CRASH_ARCH_X86_64,
+        &core::array::from_fn::<u64, 20, _>(|i| 0xc0ffee00 + i as u64),
+    )
+    .unwrap();
     process
         .handles
         .insert(Object::Console, RIGHT_WRITE)
@@ -52,11 +61,10 @@ fn current_process_state_is_observed_without_exporting_fault_addresses() {
     assert_eq!(word(&record, 7), 4);
     assert_eq!(word(&record, 8), 3);
     assert_eq!(word(&record, 9), 1);
-    assert!(
-        !record
-            .windows(8)
-            .any(|bytes| bytes == 0xdeadbeefu64.to_le_bytes())
-    );
+    let registers = (0..20).map(|i| 0xc0ffee00 + i);
+    for secret in [0xdeadbeefu64, 0xfeedface].into_iter().chain(registers) {
+        assert!(!record.windows(8).any(|bytes| bytes == secret.to_le_bytes()));
+    }
 }
 
 #[test]
@@ -175,13 +183,193 @@ fn capacity_record_reports_actual_tables_without_changing_the_spawn_vector() {
             word(&record, 6),
             word(&record, 7)
         ),
-        (32, 128, 64, 128, 32)
+        (64, 128, 64, 512, 32)
     );
     assert!(record[64..].iter().all(|b| *b == 0));
-    let hex = include_str!("../tests/fixtures/capacity-v1.hex").trim();
+    let hex = include_str!("../tests/fixtures/capacity-v1-512.hex").trim();
     let bytes: std::vec::Vec<_> = (0..hex.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
         .collect();
     assert_eq!(capacity_record(0).as_slice(), bytes);
+}
+
+#[test]
+fn terminating_process_matches_the_shared_v1_wire_vector() {
+    let process = Process {
+        pid: 47,
+        parent: 2,
+        program: 30,
+        state: ProcessState::Terminating,
+        cpu_owner: Some(crate::process::CpuClaim { cpu: 1, epoch: 9 }),
+        claim_epoch: 9,
+        ..Process::EMPTY
+    };
+    assert!(!process.is_terminal());
+    assert_eq!(
+        &process_record(&process, 900, 3),
+        include_bytes!("../conformance/session-bound-v1/terminating-process-v1.bin")
+    );
+}
+
+#[test]
+fn frame_peak_is_separate_versioned_output() {
+    let record = observation::frame_peak_record(900, 1234);
+    assert_eq!(
+        record,
+        golden(include_str!("../tests/fixtures/frame-peak-v1.hex"))
+    );
+    assert_eq!(word(&record, 0), 1);
+    assert_eq!(word(&record, 1), 5);
+    assert_eq!(word(&record, 2), 900);
+    assert_eq!(word(&record, 3), 1234);
+    assert_eq!(word(&record, 4), 4096);
+    assert!(record[40..].iter().all(|byte| *byte == 0));
+}
+
+#[test]
+fn frame_peak_requires_diagnostics_without_root_console_fallback() {
+    let mut handles = crate::handle::HandleTable::new(1);
+    assert!(observation::authorize_reader(&handles, 0, true, 258).is_err());
+    let console = handles.insert(Object::Console, RIGHT_WRITE).unwrap();
+    assert!(observation::authorize_reader(&handles, console, true, 258).is_err());
+    assert!(observation::authorize_reader(&handles, 0, true, 258).is_err());
+    assert!(observation::authorize_reader(&handles, 0, true, observation::QUERY_CAPACITY).is_ok());
+    let wrong_right = handles.insert(Object::Diagnostics, 0).unwrap();
+    assert!(observation::authorize_reader(&handles, wrong_right, false, 258).is_err());
+    let diagnostic = handles
+        .insert(Object::Diagnostics, crate::handle::RIGHT_READ)
+        .unwrap();
+    assert!(observation::authorize_reader(&handles, diagnostic, false, 258).is_ok());
+    assert!(observation::authorize_reader(&handles, 0, false, 258).is_ok());
+}
+
+fn label(text: &[u8]) -> absd_abi::syscall::DisplayLabel {
+    let mut raw = [0u8; absd_abi::syscall::SPAWN_DISPLAY_LABEL_RECORD_BYTES];
+    raw[..8].copy_from_slice(&(text.len() as u64).to_le_bytes());
+    raw[8..8 + text.len()].copy_from_slice(text);
+    absd_abi::syscall::DisplayLabel::parse(&raw).unwrap()
+}
+
+#[test]
+fn display_label_extends_the_zero_tail_without_a_version_change() {
+    let mut process = Process::EMPTY;
+    process.pid = 12;
+    process.parent = 11;
+    process.program = absd_abi::program::IMAGE as usize;
+    process.state = ProcessState::Running;
+    let unlabelled = process_record(&process, 5, 4);
+    assert!(unlabelled[15 * 8..].iter().all(|&b| b == 0));
+    // A filesystem image that declares the catalog name "init" keeps its
+    // kernel-observed image index; the label sits only in words 15..=19.
+    process.display_label = label(b"init");
+    let record = process_record(&process, 5, 4);
+    assert_eq!(word(&record, 0), 1, "version unchanged");
+    assert_eq!(word(&record, 6), absd_abi::program::IMAGE);
+    assert_eq!(&record[..15 * 8], &unlabelled[..15 * 8]);
+    assert_eq!(word(&record, 15), 4);
+    assert_eq!(&record[16 * 8..16 * 8 + 4], b"init");
+    assert!(record[16 * 8 + 4..].iter().all(|&b| b == 0));
+    assert_eq!(
+        record,
+        golden(include_str!(
+            "../tests/fixtures/observation-process-v1-label.hex"
+        ))
+    );
+}
+
+/// Owner bound 2026-11-16: the declared label is untrusted display metadata.
+/// Only the ABI, the process slot, staging, the spawn handlers and the
+/// observation record may name it; no serial output carries it, and no
+/// policy reads it.
+#[test]
+fn display_label_has_no_consumer_beyond_observation_and_no_serial_output() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let listed = std::process::Command::new("git")
+        .args([
+            "-C",
+            root.to_str().unwrap(),
+            "grep",
+            "-l",
+            "-I",
+            "-E",
+            "display_label|DisplayLabel|DISPLAY_LABEL",
+        ])
+        .output()
+        .expect("git grep");
+    let listed = std::string::String::from_utf8(listed.stdout).unwrap();
+    let allowed = [
+        "abi/src/syscall.rs",
+        "src/process.rs",
+        "src/sched_staged.rs",
+        "src/observation.rs",
+        "src/observation_tests.rs",
+        "src/syscalls/staged_spawn.rs",
+        "tests/staged-construct-dispatch.rs.in",
+        "tests/staged-spawn-host.rs.in",
+    ];
+    let unexpected: std::vec::Vec<&str> = listed
+        .lines()
+        .filter(|path| !path.ends_with(".md") && !allowed.contains(path))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "declared-label consumers outside observation: {unexpected:?}"
+    );
+    for path in allowed
+        .iter()
+        .filter(|path| path.starts_with("src/") || path.starts_with("abi/"))
+    {
+        let text = std::fs::read_to_string(root.join(path)).unwrap();
+        for line in text.lines().filter(|line| line.contains("serial::")) {
+            assert!(
+                !line.to_ascii_lowercase().contains("label"),
+                "{path}: serial output names the label: {line}"
+            );
+        }
+    }
+}
+
+/// binding-observe: the process record carries the row's incarnation (word
+/// 20) and its bound root's pid and incarnation (words 21 and 22, zero for
+/// an unbound process). Word 20 is zero only for an empty slot; incarnation
+/// 0 is never issued.
+#[test]
+fn a_process_row_carries_its_incarnation_and_bound_root() {
+    let mut process = Process::EMPTY;
+    process.pid = 47;
+    process.parent = 2;
+    process.state = ProcessState::Runnable;
+    process.incarnation = 61;
+    let record = process_record(&process, 900, 3);
+    assert_eq!(word(&record, INCARNATION_WORD), 61);
+    assert_eq!(word(&record, INCARNATION_WORD + 1), 0);
+    assert_eq!(word(&record, INCARNATION_WORD + 2), 0);
+    process.bound_account = 40;
+    process.bound_incarnation = 55;
+    let record = process_record(&process, 900, 3);
+    assert_eq!(word(&record, INCARNATION_WORD), 61);
+    assert_eq!(word(&record, INCARNATION_WORD + 1), 40);
+    assert_eq!(word(&record, INCARNATION_WORD + 2), 55);
+    // The words after the label; the label's own words are untouched.
+    assert_eq!(INCARNATION_WORD, DISPLAY_LABEL_WORD + 5);
+    assert!(record[(INCARNATION_WORD + 3) * 8..].iter().all(|b| *b == 0));
+}
+
+#[test]
+fn bound_process_encoder_matches_platform_shared_vector() {
+    let mut process = Process::EMPTY;
+    process.pid = 47;
+    process.parent = 2;
+    process.program = 30;
+    process.state = ProcessState::Terminating;
+    process.incarnation = 61;
+    process.bound_account = 40;
+    process.bound_incarnation = 55;
+    assert_eq!(
+        process_record(&process, 900, 3),
+        golden(include_str!(
+            "../tests/fixtures/observation-process-v1-binding.hex"
+        ))
+    );
 }

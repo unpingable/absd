@@ -4,17 +4,20 @@ use absd_fs::{Error, Fs, Kind, OpenFlags};
 use absd_fsd::log::{self as logfile, LogFile};
 use absd_fsd::proto::{self, Mount};
 use absd_fsd::recovery;
-use absd_fsd::{readiness, write_guard};
-use absd_fsd::{CONTROL, Event, Inbox, PipeState, Server, Taken};
+use absd_fsd::{readiness, slow, write_guard};
+use absd_fsd::lease_service::{Reserve, reserve_reply};
+use absd_fsd::{CONTROL, CommitWork, Event, Inbox, PipeState, Server, Taken};
+use absd_fs::{CycleKind, Step};
 use absd_runtime::fsd::pipe_info;
 use absd_runtime::storage::{self, RegionDevice};
 
 mod service_journal;
+mod fsd_leases;
 
 const SEED_PATH: &[u8] = b"/ssh/host_ed25519_seed";
 const SEED_STAGING: &[u8] = b"/ssh/host_ed25519_seed.new";
 const ERROR_TIMEOUT: i64 = -110;
-const MAX_TRANSFER: usize = 256;
+const MAX_TRANSFER: usize = absd_runtime::pipe_ready::MAX_BYTES;
 
 fn fatal(message: &str) -> ! {
     eprintln!("FSD FAILED {message}");
@@ -109,9 +112,15 @@ struct Io {
     sent: usize,
     quiet: readiness::Quiet,
     request_ended: bool,
+    /// Frames are delimited in both directions (`absd_fsd::delimit`): the
+    /// logger's channel, which init hands to every logd generation in turn.
+    delimited: Option<absd_fsd::delimit::Requests>,
+    /// The last idle wait spent on this reply moved nothing (`readiness::drain_wait`).
+    reply_stalled: bool,
 }
 
 impl Io {
+    fn new(request:u64,reply:u64)->Self{Self{request,reply,inbox:Inbox::new(),output:Vec::new(),sent:0,quiet:readiness::Quiet::default(),request_ended:false,delimited:None,reply_stalled:false}}
     fn pending(&self) -> bool {
         self.sent < self.output.len()
     }
@@ -131,9 +140,33 @@ fn state(io: &Io) -> Option<PipeState> {
     })
 }
 
+/// Records a CONTROL reply in its transport's dispatch record once the
+/// reply is final: at dispatch when it is answered at once, or when a
+/// reply split commit held for a cycle is released. A successful lease
+/// reserve's observation names the root constructor, which must be the PID
+/// CONTROL's frames carry (contract 3.4); a mismatch fences the primary.
+fn record_control(transport:&mut Option<absd_fsd::control::Control>,events:&mut Vec<Event>,op:u8,reply:&[u8]){
+    let Some(t)=transport.as_mut() else{return};
+    let Some((_,seq))=reply.get(..proto::HEADER).and_then(proto::parse_header) else{return};
+    if matches!(op,proto::op::LEASE_CHILD|proto::op::LEASE_ROOT){
+        let mut reader=proto::Reader(reply.get(proto::HEADER..reply.len().saturating_sub(proto::TRAILER)).unwrap_or(&[]));
+        if reader.i64()==Some(0) && let Ok(observation)=absd_fsd::lease_status::LeaseStatus::from_bytes(reader.rest())
+            && !t.confirm_constructor(observation.target().words()[0]) {
+            events.push(Event::ControlFenced{generation:t.primary_gen(),reason:absd_fsd::control::Fence::Identity.name()});
+        }
+    }
+    t.record(seq,reply);
+}
+
 /// Longest run of ticks one channel is served back to back before the
 /// others are looked at (each idle one costs at most a tick).
 const HOT_TICKS: u64 = 10;
+
+/// Console only, like `FSD DERIVE`: a slow-request line never writes the
+/// filesystem, so reporting one cannot itself make the server slow.
+fn slow_record(line: &str) {
+    println!("{line}");
+}
 
 /// Local VM controls a qualification boot sets on the command line; a
 /// normal boot sets neither, and neither adds a protocol operation.
@@ -148,12 +181,15 @@ struct QualificationControls {
 }
 
 fn report(server: &mut Server<RegionDevice>, log: &mut Log, events: Vec<Event>, qualification: QualificationControls) {
+    // Session-chosen paths: the whole list is console text
+    // (absd_fsd::console_text), the last field of its line.
     let list = |mounts: &[Mount]| {
-        mounts
+        let joined = mounts
             .iter()
-            .map(|m| format!("{}:{}", String::from_utf8_lossy(&m.path), if m.writable { "rw" } else { "ro" }))
+            .map(|m| [&m.path[..], if m.writable { &b":rw"[..] } else { &b":ro"[..] }].concat())
             .collect::<Vec<_>>()
-            .join(",")
+            .join(&b","[..]);
+        absd_fsd::console_text::render(&joined)
     };
     for event in events {
         let text = match event {
@@ -179,6 +215,15 @@ fn report(server: &mut Server<RegionDevice>, log: &mut Log, events: Vec<Event>, 
                 continue;
             }
             Event::DeriveRefused { owner, status } => format!("FSD DERIVE REFUSED owner={owner} status={status}"),
+            // `effect op= authority= event=` (absd_fsd::effects): the console,
+            // and so the kernel log as service.fsd, and /var/log/fsd.
+            Event::Effect(record) => format!("{record}"),
+            Event::ControlFenced { generation, reason } => format!("FSD CONTROL FENCED gen={generation} reason={reason}"),
+            Event::Rebound { old, new, executed_through, not_executed, partial, opens } => format!(
+                "FSD REBIND old={old} new={new} executed_through={executed_through} not_executed={not_executed} partial={partial} opens={opens}"),
+            Event::StandbyRefused { generation } => format!("FSD STANDBY REFUSED gen={generation}"),
+            Event::Recycled { generation } => format!("FSD RECYCLE standby={generation}"),
+            Event::RebindBusy { undispatched } => format!("FSD REBIND BUSY undispatched={undispatched}"),
             // sshd's line for the console: sshd has none of its own, and
             // logs the line itself (/var/log/sshd).
             Event::Notice(text) => {
@@ -202,7 +247,9 @@ fn report(server: &mut Server<RegionDevice>, log: &mut Log, events: Vec<Event>, 
                         std::hint::spin_loop();
                     }
                 }
-                println!("{}", String::from_utf8_lossy(&text));
+                // Never a line in a kernel record's or init frame's form,
+                // nor a piece of one (absd_fsd::console_text).
+                println!("{}", absd_fsd::console_text::notice_line(&text));
                 continue;
             }
         };
@@ -279,6 +326,11 @@ fn report_stats(server: &Server<RegionDevice>, phase: &str, timing: Option<(&Idl
 /// the bytes still waiting in the request pipe. Only a bind asks for this
 /// (`server.resets`); a release discards nothing, and the loop goes on
 /// reading the released channel until whatever its session left has gone.
+/// A channel dropped something its client sent; the server serves on.
+fn channel_dropped(channel: usize, text: &str) {
+    eprintln!("FSD CHANNEL DROPPED channel={channel} {text}");
+}
+
 fn reset(io: &mut Io) {
     io.inbox.discard();
     io.output.clear();
@@ -291,7 +343,7 @@ fn reset(io: &mut Io) {
             break;
         }
         let take = (available as usize).min(MAX_TRANSFER);
-        if absd_runtime::read_within(io.request, &mut chunk[..take], 1).unwrap_or(0) == 0 {
+        if absd_runtime::pipe_ready::read(io.request, &mut chunk[..take]).unwrap_or(0) == 0 {
             break;
         }
     }
@@ -373,6 +425,13 @@ fn main() {
     if std::env::args().any(|arg| arg == "--finalize-bounded") {
         finalize(true);
     }
+    // Init installs this noncopyable capability directly in this exact FSD
+    // child before startup delivery. The argument names that existing object.
+    let issuer = absd_runtime::fsd_escrow::startup_issuer(std::env::args())
+        .and_then(|handle| handle.map(absd_runtime::fsd_escrow::Issuer::open).transpose())
+        .unwrap_or_else(|code| fatal(&format!("issuer bootstrap: {code}")));
+    absd_runtime::pipe_ready::require()
+        .unwrap_or_else(|code| fatal(&format!("kernel lacks ready-only pipe transfers: {code}")));
     match absd_runtime::wait_readable(&[], absd_runtime::WAIT_READABLE_POLL) {
         Err(-22) => {} // The supported call validates the deliberately empty set.
         Err(-38) => fatal("kernel lacks wait_readable"),
@@ -383,10 +442,28 @@ fn main() {
         exit_on_notice: std::env::args().any(|arg| arg == "--qualification-exit-on-notice"),
         hang_on_notice: std::env::args().any(|arg| arg == "--qualification-hang-on-notice"),
     };
+    let lease_mode=std::env::args().any(|arg|arg=="--fsd-leases=v1");
+    if lease_mode && issuer.is_none(){fatal("lease profile needs issuer");}
     let ends = absd_runtime::server::channels();
     let logger_channel=std::env::args().find_map(|a|a.strip_prefix("--logger-channel=").map(str::to_string)).map(|s|s.parse::<usize>().unwrap_or(usize::MAX));
     if logger_channel.is_some_and(|n|n==0 || n+1!=ends.len()) {fatal("invalid private logger channel");}
-    if ends.len() < 2 || !absd_runtime::has_block_device() {
+    // Init's one maintenance inspector channel: never the control channel,
+    // never the logger's, inside the vector.
+    let maintenance_channel = std::env::args()
+        .find_map(|a| a.strip_prefix("--maintenance-channel=").map(str::to_string))
+        .map(|s| s.parse::<usize>().unwrap_or(usize::MAX));
+    if maintenance_channel.is_some_and(|n| n == 0 || n >= ends.len() || Some(n) == logger_channel) {
+        fatal("invalid private maintenance channel");
+    }
+    // Init's standby control pair (lane fsd-release-20261120): lease
+    // profile only, never the control, logger or maintenance channel.
+    let standby_channel = std::env::args()
+        .find_map(|a| a.strip_prefix("--standby-channel=").map(str::to_string))
+        .map(|s| s.parse::<usize>().unwrap_or(usize::MAX));
+    if standby_channel.is_some_and(|n| !lease_mode || n == 0 || n >= ends.len() || Some(n) == logger_channel || Some(n) == maintenance_channel) {
+        fatal("invalid standby control channel");
+    }
+    if ends.len() < if lease_mode{1}else{2} || !absd_runtime::has_block_device() {
         fatal("needs the block handle and at least the control channel and one slot");
     }
     // Every writable entry is assessed, including net-fsd boots without a
@@ -423,12 +500,18 @@ fn main() {
         .unwrap_or_else(|_| fatal("boot identity is not 32 hex digits"));
     let (ledger, previous) = recovery::charge(&mut fs, &boot_id)
         .unwrap_or_else(|error| fatal(&format!("recovery charge: {error:?}")));
+    let fsd_generation = ledger.seq;
     if previous != admission.previous { fatal("recovery changed after assessment"); }
     // `mtime` comes from the wall clock; the loop refreshes it per request.
     fs.set_clock(absd_runtime::wall_clock_seconds().ok());
     for dir in [&b"/tmp"[..], b"/home", b"/home/operator", b"/var", logfile::DIR] {
         ensure_dir(&mut fs, dir).unwrap_or_else(|e| fatal(&format!("{}: {e:?}", String::from_utf8_lossy(dir))));
     }
+    // The inspector's report directory is startup work only in a boot that
+    // selected the inspection; an ordinary boot does not touch the path.
+    absd_fsd::maintenance::prepare(&mut fs, maintenance_channel.is_some()).unwrap_or_else(|e| {
+        fatal(&format!("{}: {e:?}", String::from_utf8_lossy(absd_fsd::maintenance::DIR)))
+    });
     let key = host_key(&mut fs, regenerate).unwrap_or_else(|e| fatal(&e));
     fs.sync().unwrap_or_else(|e| fatal(&format!("sync: {e:?}")));
     // sshd reads the host key, its configuration under /etc, and the
@@ -452,8 +535,34 @@ fn main() {
             match fs.open(path,OpenFlags{write:true,create:true,..Default::default()}){Ok(h)=>{let _=fs.close(h);},Err(e)=>eprintln!("FSD JOURNAL PREPARE {e:?}")}
         }
     }
-    let mut server = Server::new(fs, ends.len() - 1, control);
+    // Lease rows are logical slots, not preallocated physical pipes. Raw
+    // private logger/maintenance channels follow them without changing their
+    // init-owned handles. Legacy profiles retain their original vector.
+    if lease_mode && (1..ends.len()).any(|index|Some(index)!=logger_channel && Some(index)!=maintenance_channel && Some(index)!=standby_channel){fatal("lease profile contains legacy client pipes");}
+    let logger_channel=logger_channel.map(|index|if lease_mode{index+48}else{index});
+    let maintenance_channel=maintenance_channel.map(|index|if lease_mode{index+48}else{index});
+    let standby_channel=standby_channel.map(|index|index+48);
+    // CONTROL's transport custody: the dispatch record, fencing and in-place
+    // replacement by the standby pair (absd_fsd::control).
+    let mut transport=lease_mode.then(||absd_fsd::control::Control::new(standby_channel));
+    let logical_count=ends.len()+if lease_mode{48}else{0};
+    let mut server = Server::new(fs, logical_count - 1, control);
+    // Opt-in: one console line per lease filesystem effect (absd_fsd::effects).
+    // Identity: the kernel boot and this file server's recovery generation.
+    if std::env::args().any(|arg|arg=="--effect-records=v1"){server.enable_effect_records(boot.as_bytes(),fsd_generation);}
+    let mut leases=if lease_mode{
+        server.enable_lease_mode().unwrap_or_else(|code|fatal(&format!("lease dispatcher: {code}")));
+        Some(absd_fsd::lease_service::Registry::new(fsd_leases::LeaseKernel(issuer.unwrap())))
+    }else{None};
+    let mut lease_error=None;
+
+    server.recover_config().unwrap_or_else(|error|fatal(&format!("configuration recovery refused: {error:?}")));
     if let Some(channel)=logger_channel {if !server.attach_logger(channel){fatal("private logger construction");}}
+    if let Some(channel) = maintenance_channel {
+        if !server.attach_maintenance(channel) {
+            fatal("private maintenance channel construction");
+        }
+    }
     let mut journal = if logger_channel.is_none(){Some(service_journal::Collector::new(&mut server.fs, boot_id))}else{None};
     let mut log = Log { file: LogFile::new(b"/var/log/fsd", "fsd") };
     log.write(&mut server, &format!("started: boot {boot}, uptime {} ms", absd_runtime::boot_millis()));
@@ -490,17 +599,19 @@ fn main() {
     log.say(&mut server,
         &format!("FSD STORAGE FENCE fence={} previous={} assessed={}",
             fence.name(), previous.name(), admission.previous.name()));
-    let mut io: Vec<Io> = ends
-        .iter()
-        .map(|&(request, reply)| Io { request, reply, inbox: Inbox::new(), output: Vec::new(), sent: 0, quiet: readiness::Quiet::default(), request_ended: false })
-        .collect();
+    let mut io:Vec<Io>=Vec::with_capacity(logical_count);
+    io.push(Io::new(ends[0].0,ends[0].1));
+    if lease_mode{for _ in 0..48{io.push(Io::new(0,0));}}
+    io.extend(ends.iter().skip(1).map(|&(request,reply)|Io::new(request,reply)));
+    // The lease profile's logd speaks delimited frames (`delimit::LOGGER`).
+    if lease_mode && let Some(channel)=logger_channel {io[channel].delimited=Some(absd_fsd::delimit::Requests::new());}
     let ready_objects = server.fs.object_count();
     log.say(
         &mut server,
         &format!(
             "FSD READY channels={} slots={} fs_seq={} formatted={} fs_objects={}",
             io.len(),
-            io.len() - 1 - usize::from(logger_channel.is_some()),
+            io.len() - 1 - usize::from(logger_channel.is_some()) - usize::from(standby_channel.is_some()),
             mounted.sequence,
             mounted.formatted,
             ready_objects
@@ -513,6 +624,10 @@ fn main() {
     let mut next = 0usize;
     // The channel served back to back, and since which tick.
     let mut hot: Option<(usize, u64)> = None;
+    // Requests that held the server long (`absd_fsd::slow`).
+    let mut slow = slow::Slow::default();
+    // Ticks the commit cycle in flight has taken so far, step by step.
+    let mut cycle_ticks = 0u64;
     let mut stopping:Option<u64>=None;
     loop {
         // One liveness beat per pass, and one more for every transfer
@@ -524,15 +639,139 @@ fn main() {
         // a beat missing for init's bound means the server stopped moving
         // (kernel docs/service-lifecycle-20261008/LIVENESS.md).
         absd_runtime::liveness_beat();
+        // Effect records settled outside a dispatch (lease management's
+        // fence, the idle commit) are reported on the next pass.
+        server.observe_effects();
+        if !server.events.is_empty(){let events=std::mem::take(&mut server.events);report(&mut server,&mut log,events,qualification);}
         if let Some(journal)=&mut journal {if journal.poll(&mut server.fs) { server.note_write(absd_runtime::ticks()); }}
+        match server.expire_config(absd_runtime::ticks()) {
+            Ok(true)=>log.say(&mut server,"CONFIGURATION trial expired; known-good selection restored"),
+            Ok(false)=>{},Err(error)=>eprintln!("CONFIGURATION rollback persistence UNKNOWN: {error:?}"),
+        }
         let mut progress = false;
         // Round robin over the channels served now, starting after the one
         // last served. Poll every request, then wait once on at most eleven
         // sources after an idle pass; omitted sources rotate each idle wait.
-        // Timed reply writes still wake as the client drains. `pipe_info`
-        // is kept for the binding checks, off this path.
+        // Reply transfers poll atomically: a full reply cannot put FSD
+        // to sleep while it holds this channel's mutable service state.
         let count = io.len();
         for channel in readiness::round_robin(next, count) {
+            if let Some(registry)=leases.as_mut(){
+                // Management advances even when this visit finds full output.
+                // A row withdrawn at its requester's death: before its ends
+                // close, read what is queued on the request end (bounded) and
+                // let the server refuse each whole frame. `active` stays the
+                // only serving truth; this never serves, it records `refused`.
+                // Best-effort up to 64 reads: past the bound, or with a partial
+                // frame left, one `refused-unrecorded count>=1` record says so;
+                // the rest closes with the request end, with no effect.
+                let managed=registry.management_with(&mut server,&mut |server,row,request|{
+                    let mut inbox=Inbox::new();let mut chunk=[0u8;MAX_TRANSFER];let mut drained=false;
+                    for _ in 0..64 {
+                        match absd_runtime::pipe_ready::read(request,&mut chunk){Ok(count) if count>0=>inbox.push(&chunk[..count]),_=>{drained=true;break}}
+                        while let Ok(Taken::Frame{body,..})=inbox.take_exact(){
+                            let _=server.dispatch(row+1,&body,&|_:usize|None,absd_runtime::ticks());
+                        }
+                    }
+                    let more=!drained && absd_runtime::pipe_ready::read(request,&mut chunk).is_ok_and(|count|count>0);
+                    if more || inbox.len()>0 {server.refuse_unrecorded(row+1,1);}
+                });
+                if let Some(reference)=registry.take_violation(){
+                    let [row,issue]=reference.words();
+                    eprintln!("FSD LEASE CONTRACT VIOLATION row={row} issue={issue} state=fenced-before-commit");
+                }
+                if let Err(code)=managed{
+                    if !matches!(code,-5|-11|-16) || server.fs.poisoned(){fatal(&format!("lease authority unavailable code={code}"));}
+                    if !matches!(code,-11|-16) && lease_error!=Some(code){
+                        eprintln!("FSD LEASE management retained code={code}");lease_error=Some(code);
+                    }
+                }
+                for row in 0..48{
+                    let ends=registry.endpoints(row).unwrap_or([0,0]);
+                    if [io[row+1].request,io[row+1].reply]!=ends{io[row+1]=Io::new(ends[0],ends[1]);}
+                }
+            }
+            if transport.as_ref().is_some_and(|t|t.owns(channel)) {
+                // The standby or retiring control pair is never dispatched
+                // through the server. Only a valid first-frame REBIND acts.
+                let t=transport.as_mut().unwrap();
+                let mut rebound=false;
+                let this=&mut io[channel];
+                if !this.request_ended && stopping.is_none() {
+                    let mut chunk=[0u8;MAX_TRANSFER];
+                    match absd_runtime::pipe_ready::read(this.request,&mut chunk){
+                        Ok(0)=>this.request_ended=true,
+                        Ok(count)=>{this.inbox.push(&chunk[..count]);progress=true;}
+                        Err(-11)=>{},
+                        Err(_)=>this.request_ended=true,
+                    }
+                }
+                // One refusal on the standby's reply end, only if it has room
+                // for the whole frame; never retried.
+                let refuse=|reply:u64,code:i64,seq:u64|{
+                    let mut refusal=proto::Frame::reply(code).finish();proto::stamp_seq(&mut refusal,seq);
+                    if pipe_info(reply).is_ok_and(|p|p[1] as usize>=refusal.len()){let _=absd_runtime::pipe_ready::write(reply,&refusal);}
+                };
+                let generation=match t.other(){absd_fsd::control::Other::Standby(generation)=>Some(generation),absd_fsd::control::Other::Retiring(_)=>None};
+                // Contract 2.2 step 1: a REBIND waits while CONTROL holds a
+                // durability reply (split commit's `parked`); that reply
+                // then becomes the dispatch record's last reply.
+                let taken=match generation {
+                    None=>{this.inbox.discard();None},
+                    Some(_) if server.parked(CONTROL)=>None,
+                    Some(_)=>Some(this.inbox.take_exact()),
+                };
+                let reply_end=this.reply;
+                match (generation,taken) {
+                    (Some(generation),Some(Err(_)))=>{
+                        // Not a frame at all: -116 once, then the pair retires.
+                        refuse(reply_end,absd_fsd::control::REFUSED,0);
+                        t.standby_invalid();io[channel].inbox.discard();server.events.push(Event::StandbyRefused{generation});
+                    }
+                    (Some(generation),Some(Ok(Taken::Frame{seq,body})))=>{
+                        // The old transport's undispatched whole frames, counted
+                        // exactly before anything changes.
+                        let mut probe=io[CONTROL].inbox.clone();let mut undispatched=Vec::new();
+                        while let Ok(Taken::Frame{seq,..})=probe.take_exact(){undispatched.push(seq);}
+                        let holders=state(&io[channel]).is_some_and(|p|p.request_writers==1&&p.reply_readers==1);
+                        let valid=t.rebind_valid(seq,&body,holders);
+                        if valid.is_ok() && !absd_fsd::control::Control::rebind_fits(undispatched.len()) {
+                            // Not encodable exactly: refused with no effect; the
+                            // standby stays usable and the client retries.
+                            refuse(reply_end,proto::status::BUSY,seq);
+                            server.events.push(Event::RebindBusy{undispatched:undispatched.len()});
+                        } else {
+                            match t.rebind(seq,&body,holders) {
+                                Err(code)=>{
+                                    refuse(reply_end,code,seq);
+                                    io[channel].inbox.discard();server.events.push(Event::StandbyRefused{generation});
+                                }
+                                Ok((old_gen,new_gen,executed_through,last_reply))=>{
+                                    // Contract 2.2: what the old transport carried and
+                                    // never dispatched is listed, then dropped.
+                                    let (fenced_frames,fenced_bytes)=t.fenced_counts_before_rebind();
+                                    let old=&mut io[CONTROL];
+                                    let partial_dropped=probe.len() as u64;
+                                    old.inbox.discard();old.output=Vec::new();old.sent=0;
+                                    io.swap(CONTROL,channel);
+                                    let report=absd_fsd::control::RebindReply{old_gen,new_gen,executed_through,last_reply,not_executed:undispatched,partial_dropped,
+                                        fenced_frames,fenced_bytes,opens:server.open_handles(CONTROL),root_rows:leases.as_ref().map_or(Vec::new(),|r|r.custody_rows())};
+                                    let mut reply=proto::Frame::reply(0).bytes(&report.payload()).finish();proto::stamp_seq(&mut reply,seq);
+                                    t.record(seq,&reply);
+                                    io[CONTROL].output=reply;io[CONTROL].sent=0;rebound=true;
+                                    server.events.push(Event::Rebound{old:old_gen,new:new_gen,executed_through,not_executed:report.not_executed.len(),partial:partial_dropped,opens:report.opens.len()});
+                                }
+                            }
+                        }
+                    }
+                    _=>{},
+                }
+                let events=std::mem::take(&mut server.events);
+                report(&mut server,&mut log,events,qualification);
+                // Like a dispatch, a REBIND ends the pass; its reply goes first.
+                if rebound {progress=true;next=CONTROL;break;}
+                continue;
+            }
             if (stopping.is_some() && channel==CONTROL) || !server.active(channel) {
                 continue;
             }
@@ -540,27 +779,42 @@ fn main() {
             // must not monopolize FSD before the dispatch-level hot bound.
             let transfer_end=absd_runtime::ticks().saturating_add(HOT_TICKS);
             let mut transfers=0usize;
-            // Stream the reply while the client keeps draining it: the pipe
-            // holds four transfers, and every wait here ends the moment the
-            // client reads. A tick without room means it is not reading.
-            while io[channel].pending() && transfers<64 && absd_runtime::ticks()<transfer_end {
-                transfers+=1;
+            {
                 let this = &mut io[channel];
-                let end = (this.sent + MAX_TRANSFER).min(this.output.len());
-                match absd_runtime::write_within(this.reply, &this.output[this.sent..end], 1) {
-                    Ok(count) if count > 0 => {
-                        this.sent += count;
-                        progress = true;
-                        absd_runtime::liveness_beat();
+                let reply = this.reply;
+                let before = this.sent;
+                match readiness::reply_turn(
+                    &this.output, &mut this.sent, &mut transfers,
+                    || absd_runtime::ticks() < transfer_end,
+                    |bytes| {
+                        let result = absd_runtime::pipe_ready::write(reply, bytes);
+                        if result.is_ok_and(|count| count > 0) { absd_runtime::liveness_beat(); }
+                        result
+                    },
+                ) {
+                    Ok(moved) => {
+                        progress |= moved;
+                        if moved { this.reply_stalled = false; }
                     }
-                    Ok(_) | Err(ERROR_TIMEOUT) => break,
-                    // No reader left: the client is gone with its reply.
+                    // No reader left, or an invalid transfer: the client is gone.
                     Err(_) => {
+                        if lease_mode && (1..=48).contains(&channel){if let Some(registry)=leases.as_mut(){registry.mark_dead(&mut server,channel-1);}}
+                        // CONTROL: the reply is kept in the dispatch record
+                        // (last_reply); the transport is fenced for REBIND.
+                        if channel==CONTROL && let Some(t)=transport.as_mut() && t.fence(absd_fsd::control::Fence::ReplyWrite) {
+                            server.events.push(Event::ControlFenced{generation:t.primary_gen(),reason:absd_fsd::control::Fence::ReplyWrite.name()});
+                        }
+                        progress |= this.sent > before;
                         this.output = Vec::new();
                         this.sent = 0;
                     }
                 }
             }
+            // A death transition in the reply turn withdrew the row at once.
+            if !server.active(channel){continue;}
+            debug_assert!(!lease_mode || !(1..=48).contains(&channel)
+                || leases.as_ref().is_some_and(|registry|registry.endpoints(channel-1).is_some()),
+                "a served lease row has endpoints");
             if io[channel].pending() {
                 continue;
             }
@@ -573,7 +827,7 @@ fn main() {
             }
             let this = &mut io[channel];
             // Take the request whole while the client is still writing it.
-            // `quiet`: the pipe had nothing more for a tick.
+            // `quiet`: the existing empty-poll quiet interval elapsed.
             let mut quiet = false;
             while this.inbox.wants_more() && transfers<64 && absd_runtime::ticks()<transfer_end {
                 transfers+=1;
@@ -595,34 +849,102 @@ fn main() {
                     }
                 }
                 let mut chunk = [0u8; MAX_TRANSFER];
-                match absd_runtime::read_within(this.request, &mut chunk, 1) {
+                match absd_runtime::pipe_ready::read(this.request, &mut chunk) {
                     Ok(0) if channel == CONTROL => {
                         // Keep serving only bounded outstanding logger work;
                         // init independently closes its stop pipe on worker exit.
                         stopping.get_or_insert_with(absd_runtime::ticks);
+                        if let Some(registry)=leases.as_mut(){registry.begin_shutdown(&mut server);}
                         break;
                     }
                     // A bound slot always has a writer (sshd keeps one).
                     Ok(0) => {
+                        if lease_mode && (1..=48).contains(&channel){if let Some(registry)=leases.as_mut(){registry.mark_dead(&mut server,channel-1);}}
                         this.request_ended = true;
                         quiet = true;
                         break;
                     }
                     Ok(count) => {
                         this.quiet.reset();
-                        this.inbox.push(&chunk[..count]);
+                        if let Some(requests)=this.delimited.as_mut() {
+                            // A damaged run is dropped and reported; the next
+                            // whole request is served, whoever sends it.
+                            requests.push(&chunk[..count],&mut this.inbox);
+                            if let Some((runs,bytes,claimed))=requests.take_damage(){
+                                let claimed=claimed.map_or("none".to_string(),|pid|pid.to_string());
+                                channel_dropped(channel,&format!("reason=damaged-request runs={runs} bytes={bytes} last_claimed_pid={claimed} (unauthenticated)"));
+                            }
+                        } else {
+                            this.inbox.push(&chunk[..count]);
+                        }
                         progress = true;
                         absd_runtime::liveness_beat();
                     }
-                    Err(ERROR_TIMEOUT) => {
-                        quiet = true;
+                    Err(-11) => {
+                        quiet = this.quiet.empty(absd_runtime::ticks());
                         break;
                     }
                     Err(code) => fatal(&format!("request read {code}")),
                 }
             }
-            let mut taken = this.inbox.take();
-            if taken == Taken::Nothing && quiet {
+            if lease_mode && this.request_ended{continue;}
+            // Parked: its served request waits for a commit cycle. Its next
+            // request (none, from a client that waits for the reply) stays
+            // in the inbox, so per-channel order is kept. A request that ran
+            // out of space is served again on this channel's turn once its
+            // cycle has completed: this pass's one served request.
+            if server.parked(channel){
+                let Some(retry)=server.take_retry(channel) else{continue;};
+                let lookup = |index: usize| io.get(index).and_then(state);
+                let now = absd_runtime::ticks();
+                let reply = server.serve_retry(&retry, &lookup, now);
+                for index in std::mem::take(&mut server.resets) {
+                    reset(&mut io[index]);
+                }
+                if let Some(mut reply) = reply {
+                    proto::stamp_seq(&mut reply, retry.seq);
+                    if channel==CONTROL {record_control(&mut transport,&mut server.events,retry.body.first().copied().unwrap_or(0),&reply);}
+                    io[channel].output = if io[channel].delimited.is_some() {absd_fsd::delimit::encode(&reply)} else {reply};
+                    io[channel].sent = 0;
+                }
+                let events = std::mem::take(&mut server.events);
+                report(&mut server, &mut log, events, qualification);
+                if server.fs.poisoned() {
+                    fatal("filesystem poisoned by a device failure");
+                }
+                progress = true;
+                next = (channel + 1) % count;
+                break;
+            }
+            if channel==CONTROL && let Some(t)=transport.as_mut() && t.fenced().is_some() {
+                // A fenced primary dispatches nothing; what it drops is
+                // counted exactly for the next REBIND.
+                let mut frames=0;while let Ok(Taken::Frame{..})=this.inbox.take_exact(){frames+=1;}
+                t.fenced_dropped(frames,this.inbox.len() as u64);this.inbox.discard();continue;
+            }
+            let mut taken = if lease_mode{
+                match this.inbox.take_exact(){Ok(taken)=>taken,Err(_)=>{
+                    if (1..=48).contains(&channel){
+                        if let Some(registry)=leases.as_mut(){registry.mark_dead(&mut server,channel-1);}continue;
+                    }
+                    // CONTROL's framing is lost: fence its transport, keep
+                    // its client record, and wait for REBIND on the standby.
+                    if channel==CONTROL && let Some(t)=transport.as_mut() {
+                        let fenced=t.fence(absd_fsd::control::Fence::Malformed);
+                        t.fenced_dropped(0,this.inbox.len() as u64);this.inbox.discard();
+                        if fenced {
+                            server.events.push(Event::ControlFenced{generation:t.primary_gen(),reason:absd_fsd::control::Fence::Malformed.name()});
+                            let events=std::mem::take(&mut server.events);report(&mut server,&mut log,events,qualification);
+                        }
+                        continue;
+                    }
+                    // Legacy CONTROL and maintenance: plain frames, no boundary to
+                    // resume at. The exit hands recovery to init. A delimited
+                    // channel never reaches this: only whole frames enter its inbox.
+                    fatal("malformed fixed private channel frame");
+                }}
+            }else{this.inbox.take()};
+            if !lease_mode && taken == Taken::Nothing && quiet {
                 // Quiet with a frame not all here: if it is a dead
                 // holder's, the next holder's whole frame is behind it.
                 this.inbox.idle();
@@ -648,18 +970,73 @@ fn main() {
                     // The binding checks look at every channel's pipes.
                     let lookup = |index: usize| io.get(index).and_then(state);
                     let now = absd_runtime::ticks();
+                    let commits = server.fs.write_stats().commits;
                     refresh_civil_clock(&mut server,now);
-                    let mut reply = server.dispatch(channel, &body, &lookup, now);
-                    // The reply carries its request's sequence word, so
-                    // the holder that asked can tell it from a reply to
-                    // an earlier holder of the channel.
-                    proto::stamp_seq(&mut reply, seq);
+                    // `None`: the reply promises durability and is held for a
+                    // commit cycle, run a step at a time below; the channel
+                    // is parked until then (docs/fsd-split-commit-20261120/CONTRACT.md).
+                    // A lease reserve parks its requester the same way while
+                    // its scratch preparation commits; the registry answers it
+                    // (`advance`, below) before any kernel call publishes it.
+                    // CONTROL admission (contract 3.4): PID half and a fresh
+                    // seq, or the frame never enters a handler.
+                    let admitted=match transport.as_mut() {Some(t) if channel==CONTROL=>t.admit(seq),_=>Ok(())};
+                    let reply = if let Err(code)=admitted {Some(proto::Frame::reply(code).finish())}
+                    else if channel==CONTROL && transport.is_some() && body.first()==Some(&proto::op::RECYCLE) {
+                        let t=transport.as_mut().unwrap();
+                        let quiet=t.standby_index().and_then(|index|io.get(index)).is_some_and(|pair|!pair.request_ended
+                            && pair.inbox.is_empty() && pair.output.is_empty()
+                            && state(pair).is_some_and(|p|p.request_available==0&&p.reply_available==0&&p.request_writers==1&&p.reply_readers==1));
+                        match t.recycle(&body,quiet) {
+                            Ok(generation)=>{server.events.push(Event::Recycled{generation});Some(proto::Frame::reply(0).u64(generation).finish())},
+                            Err(code)=>Some(proto::Frame::reply(code).finish()),
+                        }
+                    } else if channel==CONTROL && transport.is_some() && body.first()==Some(&proto::op::LEASE_CUSTODY) {
+                        if body.len()!=1 {Some(proto::Frame::reply(proto::status::INVALID).finish())} else {
+                            let mut rows=Vec::new();absd_fsd::control::encode_rows(&mut rows,&leases.as_ref().map_or(Vec::new(),|r|r.custody_rows()));
+                            Some(proto::Frame::reply(0).bytes(&rows).finish())
+                        }
+                    } else if matches!(body.first(),Some(&proto::op::LEASE_CHILD)|Some(&proto::op::LEASE_ROOT)){
+                        match leases.as_mut(){
+                            Some(registry)=>{
+                                let reserved=registry.reserve_deferred(&mut server,channel,seq,&body,now);
+                                // Reserve observes too: record its violation now, before
+                                // a later management call can set another.
+                                if let Some(reference)=registry.take_violation(){
+                                    let [row,issue]=reference.words();
+                                    eprintln!("FSD LEASE CONTRACT VIOLATION row={row} issue={issue} state=fenced-before-commit");
+                                }
+                                match reserved{
+                                    Reserve::Done(result)=>Some(reserve_reply(result)),
+                                    Reserve::Held=>None,
+                                }
+                            },
+                            None=>Some(proto::Frame::reply(proto::status::UNSUPPORTED).finish()),
+                        }
+                    }else{server.serve(channel, seq, &body, &lookup, now)};
+                    let held = absd_runtime::ticks().saturating_sub(now);
+                    let op = slow::Op::Request(body.first().copied().unwrap_or(0));
+                    let committed = server.fs.write_stats().commits != commits;
+                    if let Some(line) = slow.observe(now + held, slow::Client::Channel(channel), op, held, committed) {
+                        slow_record(&line);
+                    }
                     served += 1;
                     for index in std::mem::take(&mut server.resets) {
                         reset(&mut io[index]);
                     }
-                    io[channel].output = reply;
-                    io[channel].sent = 0;
+                    if let Some(mut reply) = reply {
+                        // The reply carries its request's sequence word, so
+                        // the holder that asked can tell it from a reply to
+                        // an earlier holder of the channel.
+                        proto::stamp_seq(&mut reply, seq);
+                        // Invariant D: every frame that entered a handler is
+                        // recorded with its whole reply before anything else is
+                        // dispatched or rebound. A held reply (`None`) is
+                        // recorded when it is released, below.
+                        if channel==CONTROL && admitted.is_ok() {record_control(&mut transport,&mut server.events,body.first().copied().unwrap_or(0),&reply);}
+                        io[channel].output = if io[channel].delimited.is_some() {absd_fsd::delimit::encode(&reply)} else {reply};
+                        io[channel].sent = 0;
+                    }
                     let events = std::mem::take(&mut server.events);
                     report(&mut server, &mut log, events, qualification);
                     if server.fs.poisoned() {
@@ -688,12 +1065,73 @@ fn main() {
                 }
             }
         }
+        // Commit work: at most one bounded step of a cycle per pass, so
+        // between two served requests the server never spends more than one
+        // step (image runs, a flush, or the superblock) on a commit.
+        let commits = server.fs.write_stats().commits;
+        let start = absd_runtime::ticks();
+        let work = server.commit_step(start).unwrap_or_else(|e| fatal(&format!("commit: {e:?}")));
+        if work != CommitWork::None {
+            progress = true;
+            let ticks = absd_runtime::ticks().saturating_sub(start);
+            cycle_ticks += ticks;
+            let committed = server.fs.write_stats().commits != commits;
+            let step = match work {
+                CommitWork::Began { kind: CycleKind::Image, .. } => "commit-begin",
+                CommitWork::Began { .. } => "flush",
+                CommitWork::Stepped(Step::Wrote) => "commit-write",
+                CommitWork::Stepped(Step::Flushed) => "commit-flush",
+                CommitWork::Stepped(Step::Superblock) => "commit-super",
+                CommitWork::Stepped(Step::Completed { .. }) | CommitWork::None => "commit-done",
+            };
+            if let Some(line) = slow.observe(start + ticks, slow::Client::Server, slow::Op::Commit(step), ticks, committed) {
+                slow_record(&line);
+            }
+            if let CommitWork::Stepped(Step::Completed { .. }) = work {
+                if committed && server.idle_cycle() {
+                    idle_commits.count += 1;
+                    idle_commits.ticks += cycle_ticks;
+                    idle_commits.max = idle_commits.max.max(cycle_ticks);
+                }
+                cycle_ticks = 0;
+            }
+        }
+        // Lease reserves whose scratch preparation is durable now: their
+        // kernel calls run and their answers join the released replies.
+        if let Some(registry) = leases.as_mut() {
+            if registry.advance(&mut server) > 0 {
+                progress = true;
+            }
+            // Completing a reserve observes too.
+            if let Some(reference)=registry.take_violation(){
+                let [row,issue]=reference.words();
+                eprintln!("FSD LEASE CONTRACT VIOLATION row={row} issue={issue} state=fenced-before-commit");
+            }
+        }
+        // Held replies whose cycle completed: the reply is true now.
+        let now = absd_runtime::ticks();
+        for released in server.take_released() {
+            let waited = now.saturating_sub(released.since);
+            if let Some(line) = slow.observe_held(now, slow::Client::Channel(released.channel), slow::Op::Request(released.op), waited) {
+                slow_record(&line);
+            }
+            // Split-commit seam (fsd-release contract section 8): a held
+            // CONTROL reply enters the dispatch record now, whole and
+            // stamped. CONTROL took no frame while parked, and a REBIND
+            // waits for `parked`, so the record is complete before either.
+            if released.channel==CONTROL {record_control(&mut transport,&mut server.events,released.op,&released.frame);}
+            io[released.channel].output = if io[released.channel].delimited.is_some() {absd_fsd::delimit::encode(&released.frame)} else {released.frame};
+            io[released.channel].sent = 0;
+        }
         if let Some(since)=stopping {
             let done=logger_channel.is_none_or(|index| {
                 let pipe=pipe_info(io[index].request).ok();
-                pipe.is_some_and(|p|p[3]<=1&&p[0]==0)&&io[index].inbox.is_empty()&&!io[index].pending()
+                pipe.is_some_and(|p|p[3]<=1&&p[0]==0)&&io[index].inbox.is_empty()&&!io[index].pending()&&!server.parked(index)
             });
-            if done || absd_runtime::ticks().saturating_sub(since)>=2000 {
+            let pending=leases.as_ref().map_or(0,|registry|registry.pending());
+            let ready=readiness::stop_ready(done,pending,absd_runtime::ticks().saturating_sub(since))
+                .unwrap_or_else(|code|fatal(&format!("lease cleanup incomplete pending={pending} code={code}")));
+            if ready {
                 if !done {eprintln!("FSD JOURNAL STOP logger grace expired; final commit follows");}
                 if let Some(channel)=logger_channel {server.retire_logger(channel);}
 
@@ -720,17 +1158,6 @@ fn main() {
 
             }
         }
-        let commits = server.fs.write_stats().commits;
-        let start = absd_runtime::ticks();
-        if let Err(e) = server.idle_commit(start) {
-            fatal(&format!("commit: {e:?}"));
-        }
-        if server.fs.write_stats().commits != commits {
-            let ticks = absd_runtime::ticks() - start;
-            idle_commits.count += 1;
-            idle_commits.ticks += ticks;
-            idle_commits.max = idle_commits.max.max(ticks);
-        }
         if !progress {
             let wait_start = next;
             next = readiness::next_idle_start(next, io.len());
@@ -739,14 +1166,29 @@ fn main() {
                     let io = &io[channel];
                     readiness::Channel {
                         request: io.request,
-                        active: server.active(channel) && !(stopping.is_some() && channel == CONTROL),
+                        active: (server.active(channel) && !(stopping.is_some() && channel == CONTROL))
+                            || (stopping.is_none() && transport.as_ref().is_some_and(|t| t.owns(channel))),
                         reply_pending: io.pending(),
                         buffered_work: !io.inbox.wants_more(),
                         request_ended: io.request_ended,
                     }
                 }));
                 if plan.buffered_work { continue; }
-                if plan.handles().is_empty() {
+                // A reply its client is draining takes this wait instead:
+                // the write ends as soon as the client reads.
+                let draining = readiness::round_robin(wait_start, io.len()).find(|&channel| {
+                    io[channel].pending() && !io[channel].reply_stalled
+                        && server.active(channel) && !(stopping.is_some() && channel == CONTROL)
+                });
+                if let Some(channel) = draining {
+                    let this = &mut io[channel];
+                    let reply = this.reply;
+                    if readiness::drain_wait(&this.output, &mut this.sent, &mut this.reply_stalled, |bytes| {
+                        absd_runtime::fsd::write_fsd_within(reply, bytes, readiness::IDLE_TICKS)
+                    }) {
+                        absd_runtime::liveness_beat();
+                    }
+                } else if plan.handles().is_empty() {
                     // Read readiness cannot notify that a reply gained room.
                     // Preserve bounded retry for the existing timed writes.
                     absd_runtime::sleep_ticks(readiness::IDLE_TICKS);

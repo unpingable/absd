@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QEMU qualification of `block-partition=GUID` (coordination record #123;
+"""QEMU qualification of `block-partition=GUID` (absd-coord #123;
 docs/hardware/GPT-PARTITION.md).
 
 Every boot attaches QEMU's `ich9-ahci` with one `ide-hd` disk, serial
@@ -71,6 +71,21 @@ to agree with each variant's expected verdict; then it judges synthetic
 logs and runs the host image checks against simulated outcomes, each with
 negative controls.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 from pathlib import Path
 import argparse
 import hashlib
@@ -119,7 +134,7 @@ PARTITION_WRITES = True
 def guid_bytes(text):
     """Canonical text to on-disk bytes: first three fields little-endian."""
     parts = text.split('-')
-    assert [len(part) for part in parts] == [8, 4, 4, 4, 12], text
+    _require(([len(part) for part in parts] == [8, 4, 4, 4, 12]), (text))
     return (int(parts[0], 16).to_bytes(4, 'little') + int(parts[1], 16).to_bytes(2, 'little')
             + int(parts[2], 16).to_bytes(2, 'little') + bytes.fromhex(parts[3] + parts[4]))
 
@@ -246,7 +261,7 @@ def crc_patch(data, at, want):
         if target[0] & mask:
             target[0] ^= value
             target[1] ^= bits
-    assert target[0] == 0, 'no CRC patch'
+    _require((target[0] == 0), ('no CRC patch'))
     return struct.pack('<I', target[1])
 
 
@@ -351,7 +366,7 @@ def corrupt(image, variant, layout):
         put64(array, ENTRY_BYTES + 32, ABSD_FIRST + 1)
         at = ENTRY_BYTES + 56
         array[at:at + 4] = crc_patch(bytes(array), at, want)
-        assert zlib.crc32(bytes(array)) == want
+        _require((zlib.crc32(bytes(array)) == want), ('scripts/gpt-partition-test.py: zlib.crc32(bytes(array)) == want'))
         image[offset:offset + len(array)] = array
     elif variant == 'backup-missing':
         image[BACKUP_ARRAY * SECTOR:] = bytes(DISK_SECTORS * SECTOR - BACKUP_ARRAY * SECTOR)
@@ -364,7 +379,7 @@ class Layout:
     whether its first and last sectors are seeded."""
 
     def __init__(self, variant='standard', absd_sectors=ABSD_SECTORS, seed=True):
-        assert variant in VARIANTS, variant
+        _require((variant in VARIANTS), (variant))
         self.variant, self.absd_sectors, self.seed = variant, absd_sectors, seed
 
     @property
@@ -789,9 +804,9 @@ def rust_verdict(path, cargo):
 
 def self_test(rust=None):
     makefile_guid()
-    assert guid_bytes(ESP_TYPE).hex() == '28732ac11ff8d211ba4b00a0c93ec93b'
-    assert guid_bytes(ABSD_TYPE).hex() == 'a714f67a5b2cba4eb8f6217aec90357a'
-    assert ABSD_FIRST % 2048 == 0 and ESP_FIRST % 2048 == 0 and LAST_USABLE >= ABSD_FIRST + ABSD_SECTORS
+    _require((guid_bytes(ESP_TYPE).hex() == '28732ac11ff8d211ba4b00a0c93ec93b'), ("scripts/gpt-partition-test.py: guid_bytes(ESP_TYPE).hex() == '28732ac11ff8d211ba4b00a0c93ec93b'"))
+    _require((guid_bytes(ABSD_TYPE).hex() == 'a714f67a5b2cba4eb8f6217aec90357a'), ("scripts/gpt-partition-test.py: guid_bytes(ABSD_TYPE).hex() == 'a714f67a5b2cba4eb8f6217aec90357a'"))
+    _require((ABSD_FIRST % 2048 == 0 and ESP_FIRST % 2048 == 0 and LAST_USABLE >= ABSD_FIRST + ABSD_SECTORS), ('scripts/gpt-partition-test.py: ABSD_FIRST % 2048 == 0 and ESP_FIRST % 2048 == 0 and (LAST_USABLE >= ABSD_FIRST + ABSD_SECTORS)'))
     total = 0
     agreement = []
     with tempfile.TemporaryDirectory() as temporary:
@@ -799,13 +814,13 @@ def self_test(rust=None):
         first = image_of(Layout(), temporary, 'again')
         standard = Layout()
         before = image_of(standard, temporary, 'standard')
-        assert sha(first) == sha(before), 'sgdisk image not reproducible'
+        _require((sha(first) == sha(before)), ('sgdisk image not reproducible'))
         del first
         entries = read_gpt(before)
-        assert entries == [(guid_bytes(ESP_TYPE), guid_bytes(ESP_GUID), ESP_FIRST, ESP_FIRST + ESP_SECTORS - 1),
-                           (guid_bytes(ABSD_TYPE), guid_bytes(ABSD_GUID), ABSD_FIRST, ABSD_FIRST + ABSD_SECTORS - 1)]
+        _require((entries == [(guid_bytes(ESP_TYPE), guid_bytes(ESP_GUID), ESP_FIRST, ESP_FIRST + ESP_SECTORS - 1),
+                           (guid_bytes(ABSD_TYPE), guid_bytes(ABSD_GUID), ABSD_FIRST, ABSD_FIRST + ABSD_SECTORS - 1)]), ('scripts/gpt-partition-test.py: entries == [(guid_bytes(ESP_TYPE), guid_bytes(ESP_GUID), ESP_FIRST, ESP_FIRST + ESP_SECTORS - 1), (guid_bytes(ABSD_TYPE), guid_bytes(ABSD_GUID), ABSD_FIRST, ABSD_FIRST + ABSD_SECTORS - 1)]'))
         check_esp(before)
-        assert before[ABSD_FIRST * SECTOR:(ABSD_FIRST + 1) * SECTOR] == FIRST_SEED
+        _require((before[ABSD_FIRST * SECTOR:(ABSD_FIRST + 1) * SECTOR] == FIRST_SEED), ('scripts/gpt-partition-test.py: before[ABSD_FIRST * SECTOR:(ABSD_FIRST + 1) * SECTOR] == FIRST_SEED'))
 
         # Every variant and the two other positive layouts: sgdisk --verify,
         # this script's reader and (with --rust) the kernel's parser must
@@ -833,11 +848,11 @@ def self_test(rust=None):
             if verified != (variant in SGDISK_CLEAN):
                 raise AssertionError(f'{name}: sgdisk --verify says clean={verified}')
             if variant == 'overlap':
-                assert found[0][3] >= found[1][2], 'overlap variant does not overlap'
+                _require((found[0][3] >= found[1][2]), ('overlap variant does not overlap'))
             if variant == 'duplicate':
-                assert [entry[1] for entry in found].count(guid_bytes(ABSD_GUID)) == 2
+                _require(([entry[1] for entry in found].count(guid_bytes(ABSD_GUID)) == 2), ('scripts/gpt-partition-test.py: [entry[1] for entry in found].count(guid_bytes(ABSD_GUID)) == 2'))
             if variant == 'wrong-type':
-                assert found[1][0] == guid_bytes(LINUX_TYPE)
+                _require((found[1][0] == guid_bytes(LINUX_TYPE)), ('scripts/gpt-partition-test.py: found[1][0] == guid_bytes(LINUX_TYPE)'))
             if rust:
                 want = VARIANTS[variant]
                 want = f'{ABSD_FIRST}:{layout.absd_sectors}' if want is None else want

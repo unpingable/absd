@@ -1,0 +1,241 @@
+ABSD per-port patch for sbase 0.1 join (userland/README.md, "Patches").
+
+Failures (each reproduced on the unpatched source, lane dev-userland-20261116):
+1. Key order. jlinecmp() compared memcmp(..., MAX(lena, lenb)), reading
+   past the shorter field into the separator, and past the end of its line
+   buffer when the other key is longer (ASan: heap-buffer-overflow, READ of
+   size 300, for key "a" against a 300-byte key). With -t: "ab" sorted after
+   "ab0" (':' > '0'), so correctly sorted input missed pairs: `join -t:` of
+   "ab:1\nab0:2" and "ab0:x" printed nothing; byte order gives "ab0:2:x".
+2. Lost unpaired lines. When one file ended inside a matched group (or a
+   pair of lines that both lacked the join field), the loop stopped and the
+   other file's remaining lines were dropped under -a/-v: `join -a2` of
+   "x" and "x\ny" printed only "x".
+3. -o ignored on unpaired lines. They were printed whole, so -e never
+   filled the other file's fields: `join -a1 -a2 -e - -o 0,1.2,2.2` printed
+   "bin/cc 2222" where POSIX's -o/-e give "bin/cc 2222 -".
+4. Trailing separator. The default output wrote a separator after file 1's
+   fields unconditionally and decided file 2's last separator by index, so
+   a line whose remaining fields were empty, or whose join field was last,
+   ended in a separator: "a 1" joined with "a" printed "a 1 ".
+5. Memory. Every input line (and its field array) was leaked: memory grew
+   with the size of both inputs.
+Against GNU join (C locale, --nocheck-order) on 4,500 random sorted inputs
+(three seeds, nine option sets including -a, -v, -o, -e and -t) the
+unpatched source disagreed on 1,717; the patched source agrees on all 4,500
+under ASan/UBSan/LeakSanitizer.
+
+Change: compare the common prefix, then length (a proper prefix sorts
+first); after the merge loop, print the remaining lines of a file still
+open when -a/-v asks for its unpaired lines; format unpaired lines through
+the -o list when one is given, the other file's fields missing; write a
+separator before each further output field, never after the last; free
+each line when its slot is reused, on end of input and at exit.
+Applied to both builds (ABSD and the reference), so both run the same source.
+
+Preserved: options, the -o list grammar, -e replacing missing fields only
+(upstream's reading; GNU also replaces fields that are present but empty),
+field splitting (runs of blanks, leading blanks ignored; -t exact and
+unescape()d), the cross product of equal keys, diagnostics and status.
+
+--- a/join.c
++++ b/join.c
+@@ -47,6 +47,7 @@
+ struct span {
+ 	size_t nl;
+ 	size_t maxl;
++	size_t nheld;   /* ABSD: slots [0, nheld) own a line */
+ 	struct jline **lines;
+ };
+ 
+@@ -127,20 +128,19 @@
+ 				prsep();
+ 		}
+ 	} else {
++		/* ABSD: a separator before each further field, none after the last */
+ 		prfield(joinfield);
+-		prsep();
+ 
+ 		for (i = 0; i < la->nf; i++) {
+ 			if (i != jfa) {
+-				prfield(&la->fields[i]);
+ 				prsep();
++				prfield(&la->fields[i]);
+ 			}
+ 		}
+ 		for (i = 0; i < lb->nf; i++) {
+ 			if (i != jfb) {
++				prsep();
+ 				prfield(&lb->fields[i]);
+-				if (i < lb->nf - 1)
+-					prsep();
+ 			}
+ 		}
+ 	}
+@@ -148,10 +148,30 @@
+ }
+ 
+ static void
+-prline(struct jline *lp)
++prline(struct jline *lp, size_t fileno, size_t jf)
+ {
+-	if (fwrite(lp->text.data, 1, lp->text.len, stdout) != lp->text.len)
+-		eprintf("fwrite:");
++	struct spec *sp;
++	size_t i;
++
++	if (!oflag) {
++		if (fwrite(lp->text.data, 1, lp->text.len, stdout) != lp->text.len)
++			eprintf("fwrite:");
++		putchar('\n');
++		return;
++	}
++	/* ABSD: -o applies to unpaired lines too; the other file's fields
++	   are missing, so -e replaces them (POSIX) */
++	for (i = 0; i < output.ns; i++) {
++		sp = output.specs[i];
++		if (sp->fileno == 0 && jf < lp->nf)
++			prfield(&lp->fields[jf]);
++		else if (sp->fileno == fileno && sp->fldno < lp->nf)
++			prfield(&lp->fields[sp->fldno]);
++		else if (replace)
++			fputs(replace, stdout);
++		if (i < output.ns - 1)
++			prsep();
++	}
+ 	putchar('\n');
+ }
+ 
+@@ -166,8 +186,13 @@
+ 	} else if (jfb >= lb->nf) {
+ 		status = 1;
+ 	} else {
++		/* ABSD: compare the common prefix only; a proper prefix sorts first */
++		size_t lena = la->fields[jfa].len, lenb = lb->fields[jfb].len;
++
+ 		status = memcmp(la->fields[jfa].s, lb->fields[jfb].s,
+-		                MAX(la->fields[jfa].len, lb->fields[jfb].len));
++		                MIN(lena, lenb));
++		if (!status)
++			status = (lena > lenb) - (lena < lenb);
+ 		LIMIT(status, -1, 1);
+ 	}
+ 
+@@ -242,6 +267,14 @@
+ 	return lp;
+ }
+ 
++static void
++freeline(struct jline *lp)
++{
++	free(lp->fields);
++	free(lp->text.data);
++	free(lp);
++}
++
+ static int
+ addtospan(struct span *sp, FILE *fp, int reset)
+ {
+@@ -252,8 +285,8 @@
+ 	if ((len = getline(&newl, &size, fp)) < 0) {
+ 		if (ferror(fp))
+ 			eprintf("getline:");
+-		else
+-			return 0;
++		free(newl);
++		return 0;
+ 	}
+ 
+ 	if (reset)
+@@ -265,6 +298,11 @@
+ 		sp->maxl *= GROW;
+ 	}
+ 
++	/* ABSD: a reused slot's line is finished; free it instead of leaking it */
++	if (sp->nl < sp->nheld)
++		freeline(sp->lines[sp->nl]);
++	else
++		sp->nheld = sp->nl + 1;
+ 	sp->lines[sp->nl] = makeline(newl, len);
+ 	sp->nl++;
+ 	return 1;
+@@ -275,6 +313,7 @@
+ {
+ 	sp->nl = 0;
+ 	sp->maxl = INIT;
++	sp->nheld = 0;
+ 	sp->lines = ereallocarray(NULL, INIT, sizeof(struct jline *));
+ }
+ 
+@@ -283,10 +322,8 @@
+ {
+ 	size_t i;
+ 
+-	for (i = 0; i < sp->nl; i++) {
+-		free(sp->lines[i]->fields);
+-		free(sp->lines[i]->text.data);
+-	}
++	for (i = 0; i < sp->nheld; i++)
++		freeline(sp->lines[i]);
+ 	free(sp->lines);
+ }
+ 
+@@ -373,11 +410,11 @@
+ 	while (spa.nl && spb.nl) {
+ 		if ((cmp = jlinecmp(spa.lines[0], spb.lines[0], jfa, jfb)) < 0) {
+ 			if (unpairsa)
+-				prline(spa.lines[0]);
++				prline(spa.lines[0], 1, jfa);
+ 			if (!addtospan(&spa, fa, RESET)) {
+ 				if (unpairsb) {    /* a is EOF'd; print the rest of b */
+ 					do
+-						prline(spb.lines[0]);
++						prline(spb.lines[0], 2, jfb);
+ 					while (addtospan(&spb, fb, RESET));
+ 				}
+ 				eofa = eofb = 1;
+@@ -386,11 +423,11 @@
+ 			}
+ 		} else if (cmp > 0) {
+ 			if (unpairsb)
+-				prline(spb.lines[0]);
++				prline(spb.lines[0], 2, jfb);
+ 			if (!addtospan(&spb, fb, RESET)) {
+ 				if (unpairsa) {    /* b is EOF'd; print the rest of a */
+ 					do
+-						prline(spa.lines[0]);
++						prline(spa.lines[0], 1, jfa);
+ 					while (addtospan(&spa, fa, RESET));
+ 				}
+ 				eofa = eofb = 1;
+@@ -421,9 +458,9 @@
+ 
+ 		} else {      /* FIELD_ERROR: both lines lacked join fields */
+ 			if (unpairsa)
+-				prline(spa.lines[0]);
++				prline(spa.lines[0], 1, jfa);
+ 			if (unpairsb)
+-				prline(spb.lines[0]);
++				prline(spb.lines[0], 2, jfb);
+ 			eofa = addtospan(&spa, fa, RESET) ? 0 : 1;
+ 			eofb = addtospan(&spb, fb, RESET) ? 0 : 1;
+ 			if (!eofa && !eofb)
+@@ -444,6 +481,18 @@
+ 			spb.nl = 1;
+ 		}
+ 	}
++	/* ABSD: after one file ends inside a matched group (or a pair of lines
++	   without join fields), the other file's remaining lines are unpaired too */
++	if (unpairsa && spa.nl) {
++		do
++			prline(spa.lines[0], 1, jfa);
++		while (addtospan(&spa, fa, RESET));
++	}
++	if (unpairsb && spb.nl) {
++		do
++			prline(spb.lines[0], 2, jfb);
++		while (addtospan(&spb, fb, RESET));
++	}
+ 	freespan(&spa);
+ 	freespan(&spb);
+ }

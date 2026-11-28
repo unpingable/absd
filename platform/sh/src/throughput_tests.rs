@@ -83,12 +83,12 @@ fn shared_file_coalesces_both_actual_drains_in_received_order() {
     let mut expected = Vec::new();
     for _ in 0..128 {
         assert!(matches!(
-            a.step(1, |r, b, _| r.read(b).map(Some)),
+            a.step(1, |r, b, _| r.read(&mut b[..256]).map(Some)),
             Step::Moved
         ));
         expected.extend_from_slice(&[b'a'; 256]);
         assert!(matches!(
-            b.step(1, |r, b, _| r.read(b).map(Some)),
+            b.step(1, |r, b, _| r.read(&mut b[..256]).map(Some)),
             Step::Moved
         ));
         expected.extend_from_slice(&[b'b'; 256]);
@@ -101,6 +101,31 @@ fn shared_file_coalesces_both_actual_drains_in_received_order() {
         16,
         "one shared4KiB buffer must coalesce256 receivedchunks without alias reordering"
     );
+}
+
+#[test]
+fn mixed_short_reads_preserve_order_and_flush_boundaries() {
+    let (sink, state, _) = endpoint();
+    let sizes = [256, 1024, 256, 1024, 256, 1024, 256, 256];
+    let data: Vec<u8> = (0..4352).map(|i| ((i * 37 + i / 251) % 251) as u8).collect();
+    let mut d = Drain::new(0, Cursor::new(data.clone()), sink);
+    let mut index = 0;
+    let mut offset = 0;
+    for _ in sizes {
+        assert!(matches!(
+            d.step(1, |_, b, _| {
+                let n = sizes[index];
+                index += 1;
+                b[..n].copy_from_slice(&data[offset..offset + n]);
+                offset += n;
+                Ok(Some(n))
+            }),
+            Step::Moved
+        ));
+    }
+    assert!(matches!(d.step(1, |_, _, _| Ok(Some(0))), Step::Done));
+    assert_eq!(state.borrow().bytes, data);
+    assert_eq!(state.borrow().writes, 2);
 }
 
 #[test]
@@ -216,6 +241,36 @@ fn short_read_is_not_eof() {
     assert!(matches!(d.step(1, |_, _, _| Ok(Some(0))), Step::Done));
     assert_eq!(s.borrow().bytes, b"abbccc");
     assert_eq!(s.borrow().flushes, 1);
+}
+#[test]
+fn bounded_chunks_preserve_nonuniform_payload_and_exact_tail() {
+    let state = Rc::new(RefCell::new(State::default()));
+    let data: Vec<u8> = (0..70_000).map(|i| ((i * 37 + i / 251) % 251) as u8).collect();
+    let mut d = Drain::new(0, Cursor::new(data.clone()), Immediate(Writer(state.clone())));
+    pump(&mut d).unwrap();
+    assert_eq!(state.borrow().bytes, data);
+    assert_eq!(state.borrow().writes, 70_000_usize.div_ceil(1024));
+}
+#[test]
+fn bounded_chunks_keep_two_aliases_ordered_through_shared_file() {
+    let (sink, state, _) = endpoint();
+    let a_data: Vec<u8> = (0..70_000).map(|i| ((i * 37 + i / 251) % 251) as u8).collect();
+    let b_data: Vec<u8> = (0..70_000).map(|i| ((i * 53 + 17 + i / 241) % 251) as u8).collect();
+    let mut a = Drain::new(1, Cursor::new(a_data.clone()), sink.clone());
+    let mut b = Drain::new(2, Cursor::new(b_data.clone()), sink.clone());
+    let mut expected = Vec::new();
+    for index in 0..70_000_usize.div_ceil(1024) {
+        let start = index * 1024;
+        let end = (start + 1024).min(70_000);
+        assert!(matches!(a.step(1, |r, b, _| r.read(b).map(Some)), Step::Moved));
+        expected.extend_from_slice(&a_data[start..end]);
+        assert!(matches!(b.step(1, |r, b, _| r.read(b).map(Some)), Step::Moved));
+        expected.extend_from_slice(&b_data[start..end]);
+    }
+    a.finish(true).unwrap();
+    b.finish(true).unwrap();
+    assert_eq!(state.borrow().bytes, expected);
+    assert_eq!(state.borrow().writes, 35);
 }
 #[test]
 fn one_eof_keeps_the_shared_file_writable_by_another_drain() {
@@ -464,6 +519,13 @@ fn drain_has_no_large_inline_output_buffer() {
     assert!(std::mem::size_of::<Drain<(), SharedSink<File>>>() < 256);
     assert_eq!(copier::FILE_BUFFER_BYTES, 4096);
     assert_eq!(copier::MAX_BUFFER_TICKS, 16);
+}
+#[test]
+fn drain_read_buffer_is_heap_allocated() {
+    let (sink, _, _) = endpoint();
+    let drain = Drain::new(0, (), sink);
+    assert_eq!(drain.read_buffer.len(), copier::PIPE_CHUNK_BYTES);
+    assert!(std::mem::size_of::<Drain<(), SharedSink<File>>>() < 256);
 }
 #[cfg(target_os = "linux")]
 #[test]

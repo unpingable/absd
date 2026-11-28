@@ -40,7 +40,7 @@ cp -R "$root/fixtures/nightshift-pipeline/tools/request-builder" "$work/tools/re
 (cd "$work/tools/request-builder" && env -u RUSTFLAGS cargo build --release --locked --offline \
     --target-dir "$work/target")
 gcc -shared -fPIC -O2 -Wall -Werror -o "$work/twin-shim.so" "$root/tools/ag-linux-twin/twin-shim.c" -ldl
-python3 "$root/scripts/reference_fixture.py" make --linux-bin "$linux_bin" \
+python3 -I "$root/scripts/reference_fixture.py" make --linux-bin "$linux_bin" \
     --request-builder "$work/target/release/laned-request-builder" --shim "$work/twin-shim.so" \
     --fixtures "$root/fixtures"
 chmod -R u+w "$reference"

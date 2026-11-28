@@ -48,11 +48,16 @@ pub struct Terminal {
 }
 impl Terminal {
     pub fn new() -> Result<Self, &'static str> {
+        Self::new_with(|| Pipe::create().map_err(|_| "local terminal pipe"))
+    }
+    pub fn new_with(
+        create: impl FnOnce() -> Result<Pipe, &'static str>,
+    ) -> Result<Self, &'static str> {
         // Framing cannot resume after intentionally omitted runtime bytes.
         if startup_capture_closed() {
             return Err("local startup capture already closed");
         }
-        let both = Pipe::create().map_err(|_| "local terminal pipe")?;
+        let both = create()?;
         let reader = duplicate(both.raw(), RIGHT_READ).map_err(|_| "local terminal reader")?;
         let writer = duplicate(both.raw(), RIGHT_WRITE).map_err(|_| "local terminal writer")?;
         close(both.raw()).map_err(|_| "local terminal split")?;
@@ -88,7 +93,7 @@ impl Terminal {
         let mut bytes = [0u8; 128];
         if let Ok(n) = console.read_timeout(&mut bytes, 1) {
             for &b in &bytes[..n] {
-                match self.router.input(b) {
+                match self.router.input(b, absd_user::time()) {
                     Action::None => {}
                     Action::Forward(bytes, n) if self.startup.active() => {
                         self.relay.enqueue(&bytes[..n]);
@@ -99,8 +104,11 @@ impl Terminal {
                         // publication is retired; it never revives that stream.
                         let _ = super::console_lines::boundary(console);
                         // No queued future input may cross the maintenance boundary.
-                        self.relay.pending.fill(0);
-                        self.relay.count = 0;
+                        self.relay.enter_maintenance();
+                        if !self.startup.active() {
+                            self.relay.pending.fill(0);
+                            self.relay.count = 0;
+                        }
                         self.snapshot.restart();
                         let _ = console.write_str("\nABSD kernel maintenance (read-only; no filesystem/network required)\nCtrl-] r returns to local login. Ctrl-] k restarts snapshot.\n");
                     }
@@ -112,18 +120,26 @@ impl Terminal {
                 }
             }
         }
-        if self.relay.count > 0 {
-            match input.write_timeout(&self.relay.pending[..self.relay.count], 1) {
-                Ok(n) => {
-                    self.relay.pending.copy_within(n..self.relay.count, 0);
-                    self.relay.count -= n;
-                    self.relay.pending[self.relay.count..].fill(0);
-                }
-                Err(Error::Timeout) => {}
-                Err(_) => {
-                    self.relay.pending.fill(0);
-                    self.relay.count = 0;
-                }
+        if self.relay.count > 0 && !self.relay.poisoned() {
+            match input.info() {
+                Ok(info) => self.relay.publish(
+                    info.readers,
+                    info.writers,
+                    info.space.min(absd_user::MAX_WRITE as u64) as usize,
+                    absd_user::MAX_WRITE,
+                    |bytes| {
+                        input.write_timeout(bytes, 1).map_err(|error| match error {
+                            Error::Timeout => router::PublishError::Timeout,
+                            _ => router::PublishError::Failed,
+                        })
+                    },
+                ),
+                Err(_) => self.relay.poison(),
+            }
+            if self.relay.poisoned() {
+                let _ = console.write_str(
+                    "\n[local worker input stopped; kernel maintenance remains available]\n",
+                );
             }
         }
         if self.relay.dropped > 0 {
@@ -136,12 +152,25 @@ impl Terminal {
             let _ = console.write_all(line.as_bytes());
             self.relay.dropped = 0;
         }
-        let mut output = [0u8; 256];
-        if self.startup.active()
-            && let Ok(n) = self.reader.read_timeout(&mut output, 1)
-            && !self.router.maintenance
-        {
-            let _ = console.write_all(&output[..n]);
+        if self.startup.active() {
+            // Input above is relayed first in every pass. The console write is
+            // the kernel's bounded write; nothing here waits on sshd, which
+            // waits on this pipe (no cycle). Bytes left in the pipe hold sshd,
+            // and through it the program, back: they are not discarded.
+            let (reader, maintenance) = (self.reader, self.router.maintenance);
+            router::drain_output(
+                |buffer, first| {
+                    if !first && !reader.info().is_ok_and(|info| info.available > 0) {
+                        return 0;
+                    }
+                    reader.read_timeout(buffer, 1).unwrap_or(0)
+                },
+                |bytes| {
+                    if !maintenance {
+                        let _ = console.write_all(bytes);
+                    }
+                },
+            );
         }
         if self.router.maintenance {
             let _ = super::console_lines::boundary(console);
@@ -188,7 +217,7 @@ pub fn hold(console: Console, reason: &str) -> ! {
         let mut bytes = [0u8; 128];
         if let Ok(n) = console.read_timeout(&mut bytes, 20) {
             for &b in &bytes[..n] {
-                if router.input(b) == Action::Kernel {
+                if router.input(b, absd_user::time()) == Action::Kernel {
                     snapshot.restart();
                 }
             }

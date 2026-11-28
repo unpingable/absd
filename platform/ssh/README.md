@@ -44,6 +44,17 @@ by itself diagnose an sshd service failure. The retained J1 journal keeps
 trusted source/PID/stream metadata; the legacy text projection accepts both
 streams. No service receives new log-write authority or a logging protocol.
 
+A session child that faults (`ssh host PROGRAM`, or the login shell itself)
+is reported to that session's client the way absd-sh reports one, once the
+child's own output is sent: one stderr line (the screen on a PTY) naming the
+program sshd ran (the shell, for a line the shell parses), for example
+`sshd: /bin/prog: fault: page fault writing 0x10000000010 (not mapped, error
+0x6) at pc 0x8000401a2b, vector 14`, then `exit-status` 128. The address goes to that client
+only; sshd's own log records `Fault(vector N)`. A session closed at the end of
+the shutdown grace sends the status without the line. A child that ended
+without a status or a fault record (reclaimed or forced) still sends no
+`exit-status`.
+
 The capture helper ends its owned process group with TERM, then a bounded
 KILL/reap fallback while the direct child still reserves that group identity.
 It verifies group disappearance before retiring test keys. Unknown cleanup

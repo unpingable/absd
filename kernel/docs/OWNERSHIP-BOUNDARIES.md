@@ -1041,3 +1041,25 @@ this documentation constraint; no runtime or transition model changes, and no
 new model is selected. Future profile schemas, engine construction
 correspondence, failure laws, generation-binding representations, migration
 and downgrade rules remain unqualified until separately specified and admitted.
+
+### Keyboard event seat and physical Console routing
+
+The ProcessTable owns the one keyboard Seat. All authority, observations, READ
+transactions, and KeyboardReady snapshots are serialized by the BKL. Control
+and event READ handles retain BSP affinity even with zero rights. Physical
+Reports state progresses in the BSP xHCI pump for both text and event routes.
+
+Seat cleanup records a pending FIFO purge effect; it never calls into the
+scheduler or serial globals. Native consumers extract the effect in a short
+table scope, end that borrow, purge keyboard-tagged bytes with IF clear on BSP,
+republish the atomic Console level, and run the existing readable-wait scan. UART bytes
+survive. AP lifecycle cleanup can leave the effect pending but cannot consume
+it or publish a readable wake until BSP reconciliation. The BSP applies it
+before boot liveness or further keyboard text publication. Stale closes have
+no effect on a successor. The accepted terminal-drain borrow scopes remain;
+scheduler device-progress callbacks likewise run outside live table borrows.
+
+Keyboard READ uses at most 256 bytes of scratch and consumes only after a
+successful full-record copy. Its address-space callbacks do not reborrow the
+global process table or wake tasks. See [the keyboard contract](KEYBOARD.md) for
+read/wait errors, baseline acquisition, recovery and native qualification limits.

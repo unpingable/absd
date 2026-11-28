@@ -1,0 +1,6 @@
+status 0
+--- stdout
+        int x;
+                y = 1;
+ab      cd      ef
+--- stderr

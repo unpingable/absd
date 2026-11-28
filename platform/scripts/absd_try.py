@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """absd-try: run an ABSD developer preview under QEMU without building it
-(coordination record #31, design docs/preview-pipeline-20261015/DESIGN.md, slice C).
+(absd-coord #31, design docs/preview-pipeline-20261015/DESIGN.md, slice C).
 
 Python 3.11+ standard library only, plus the platform's own host reader
 (scripts/absd_fs.py and scripts/absd_image.py, also standard library only),
@@ -9,11 +9,13 @@ which the preview producer ships beside this file or bundles with it.
     absd-try verify ASSETS
     absd-try create DIR --assets ASSETS --key KEY.pub [--replace]
     absd-try enroll DIR --key KEY.pub
-    absd-try boot DIR [--port 2222] [--accel auto|kvm|tcg] [--login-key KEY]
+    absd-try boot DIR [--port 2222] [--accel auto|kvm|tcg]
 
 ASSETS is a directory holding one release's downloaded files. DIR is one
 machine: disk.img (the writable disk), operator.iso, enroll.iso,
-MANIFEST.toml, known_hosts and console.log. Every refusal is one line
+MANIFEST.toml, known_hosts, console.log and login-key (the absolute path
+of the private key to log in with, taken from the name of the enrolled
+KEY.pub; the helper never opens the private key). Every refusal is one line
 beginning `absd-try: REFUSED` with a reason word and exit status 2; the
 helper never retries silently and never repairs anything.
 
@@ -49,10 +51,10 @@ import lzma
 import os
 import pathlib
 import re
-import shutil
 import shlex
-import signal
+import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -61,14 +63,14 @@ import time
 import tomllib
 
 # The helper modules are imported from the user's download directory; never
-# leave a __pycache__ there (coordination record #62 item 7). Set before any import.
+# leave a __pycache__ there (absd-coord #62 item 7). Set before any import.
 sys.dont_write_bytecode = True
 here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
+from operator_boot_binding import orderly_end
 from served_ram import served_qemu
 
 SCHEMA = "absd-preview-manifest/1"
-CPU_TCG = "max,vendor=GenuineIntel,+rdrand"
 SUMS = "SHA256SUMS"
 MANIFEST = "MANIFEST.toml"
 DISK = "disk.img"
@@ -78,6 +80,7 @@ KNOWN_HOSTS = "known_hosts"
 CONSOLE = "console.log"
 LOCK = ".absd-try.lock"
 MARKER = ".absd-try-machine"
+LOGIN_KEY = "login-key"  # where the enrolled key's private half should be; a path, never the key
 
 KEYS_PATH = "/ssh/authorized_keys"
 SEED_PATH = "/ssh/host_ed25519_seed"
@@ -100,9 +103,6 @@ HOST_KEY = re.compile(r"^SSH HOST KEY (GENERATED|LOADED) (ssh-ed25519 [A-Za-z0-9
 LISTENING = re.compile(r"^SSH LISTENING port=", re.M)
 
 ENROLL_TIMEOUT = 600
-# Same host shutdown allowance as media_operator.operator_boot; one deadline
-# covers both the authenticated request and observed QEMU termination here.
-SHUTDOWN_TIMEOUT = 180
 QEMU_HALTED = 3
 
 
@@ -289,9 +289,9 @@ def enrol_changes(before, after, key_bytes):
 
 def key_lines(data):
     """The ed25519 public keys of an authorized_keys file, under sshd's own
-    rules (ssh/src/keys.rs parse_authorized): blank lines and `#` comments
+    rules (ssh/keys/src/lib.rs parse_authorized): blank lines and `#` comments
     skipped, every other line `ssh-ed25519 <base64> [comment]`, at least one.
-    The enroll worker's further rules apply too (ssh/src/enroll_main.rs
+    The enroll worker's further rules apply too (ssh/enroll/src/main.rs
     validate_keys): printable ASCII, tab and line ends only (CR only before
     LF), and no key twice. Both are held to ssh/enroll-cases/."""
     if len(data) > KEYS_MAX_BYTES:
@@ -323,18 +323,17 @@ def key_lines(data):
 
 
 def enrolled(tree):
-    try:
-        return key_lines(tree.get(KEYS_PATH, b""))
-    except Refused:
-        return []
+    import config_generation
+    try:tree=config_generation.boot_view(tree)
+    except config_generation.Refused as error:raise Refused("configuration_state_invalid",str(error)) from None
+    try:return key_lines(tree.get(KEYS_PATH,b""))
+    except Refused:return []
 
 
 def check_blank(tree, release_id):
     """A downloaded disk: nobody's key, no host identity, no user state."""
     if tree.get(SELECTED_PATH, b"").strip() != release_id.encode():
         raise Refused("disk_not_blank", f"{SELECTED_PATH} does not name {release_id}")
-    if "/ssh/local-login" in tree:
-        raise Refused("disk_not_blank", "/ssh/local-login present (a downloaded disk never carries a local-console credential)")
     if SEED_PATH in tree:
         raise Refused("disk_not_blank", f"{SEED_PATH} present (a downloaded disk never carries a host key)")
     if KEYS_PATH not in tree or tree[KEYS_PATH].strip():
@@ -370,7 +369,17 @@ def decode_console(raw):
 # -- QEMU --------------------------------------------------------------------------
 
 def qemu_binary():
-    return os.environ.get("ABSD_TRY_QEMU", "qemu-system-x86_64")
+    command = os.environ.get("ABSD_TRY_QEMU", "qemu-system-x86_64")
+    executable = shutil.which(command)
+    if executable is None:
+        raise Refused("qemu_unavailable",
+                      f"{command!r} is missing or not executable; install QEMU or check ABSD_TRY_QEMU")
+    return executable
+
+
+def qemu_option_path(path):
+    """Encode a filesystem path for a comma-separated QEMU option."""
+    return os.fspath(path).replace(",", ",,")
 
 
 def host_has(flag):
@@ -383,7 +392,7 @@ def host_has(flag):
 def accel_args(choice, doc):
     """`-accel`/`-cpu` for the request. sshd refuses to start without RDRAND
     ("SSH ENTROPY"), so KVM needs a host CPU that has it."""
-    tcg_cpu = doc.get("qemu", {}).get("cpu_tcg", CPU_TCG)
+    tcg_cpu = doc.get("qemu", {}).get("cpu_tcg", "max,vendor=GenuineIntel,+rdrand")
     if choice == "auto":
         choice = "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) and host_has("rdrand") else "tcg"
     if choice == "kvm":
@@ -486,34 +495,52 @@ def send_stream(sock, payload, log, deadline):
     raise Refused("enroll_timeout", f"no end of the enroll boot within {ENROLL_TIMEOUT} s")
 
 
+@contextlib.contextmanager
+def enrollment_socket():
+    """Keep the enrollment socket within the Linux pathname byte limit."""
+    with tempfile.TemporaryDirectory(prefix="absd-try-") as work:
+        path = pathlib.Path(work) / "console.sock"
+        # sockaddr_un.sun_path has 108 bytes including its terminating NUL.
+        if len(os.fsencode(path)) <= 107:
+            yield path
+            return
+    try:
+        short = tempfile.TemporaryDirectory(prefix="absd-try-", dir="/tmp")
+    except OSError as error:
+        raise Refused("enroll_socket", f"cannot allocate a short enrollment socket in /tmp: {error}") from None
+    with short as work:
+        yield pathlib.Path(work) / "console.sock"
+
+
 def run_enroll(machine, doc, key_bytes, accel):
     """One enroll boot of the release's enroll image against the disk;
     the decoded worker output."""
-    with tempfile.TemporaryDirectory(prefix="absd-try-") as work:
-        sock_path = pathlib.Path(work) / "console.sock"
+    with enrollment_socket() as sock_path:
         log_path = machine / "enroll-console.log"
         accel_argv, _ = accel_args(accel, doc)
         argv = [*served_qemu([qemu_binary(), *accel_argv]), "-rtc", "base=utc", "-cdrom", str(machine / ENROLL_ISO),
-                "-drive", f"file={machine / DISK},format=raw,if=ide,index=0", "-nic", "none", "-display", "none",
-                "-chardev", f"socket,id=con,path={sock_path},server=on,wait=on", "-serial", "chardev:con",
+                "-drive", f"file={qemu_option_path(machine / DISK)},format=raw,if=ide,index=0",
+                "-nic", "none", "-display", "none",
+                "-chardev", f"socket,id=con,path={qemu_option_path(sock_path)},server=on,wait=on",
+                "-serial", "chardev:con",
                 "-no-reboot", "-no-shutdown", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]
         qemu_log = machine / "qemu.log"
         with open(qemu_log, "wb") as errors:
             qemu = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=errors)
         deadline = time.monotonic() + ENROLL_TIMEOUT
         try:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            while True:
-                try:
-                    sock.connect(str(sock_path))
-                    break
-                except OSError:
-                    if qemu.poll() is not None or time.monotonic() >= deadline:
-                        raise Refused("enroll_qemu", f"QEMU did not open its console (status {qemu.poll()}): "
-                                      + qemu_log.read_text(errors="replace")[-400:]) from None
-                    time.sleep(0.05)
-            with sock, open(log_path, "wb") as log:
-                send_stream(sock, stream_record(KEYS_PATH, key_bytes), log, deadline)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                while True:
+                    try:
+                        sock.connect(str(sock_path))
+                        break
+                    except OSError:
+                        if qemu.poll() is not None or time.monotonic() >= deadline:
+                            raise Refused("enroll_qemu", f"QEMU did not open its console (status {qemu.poll()}): "
+                                          + qemu_log.read_text(errors="replace")[-400:]) from None
+                        time.sleep(0.05)
+                with open(log_path, "wb") as log:
+                    send_stream(sock, stream_record(KEYS_PATH, key_bytes), log, deadline)
             status = qemu.wait(timeout=max(1, deadline - time.monotonic()))
         except BaseException:
             stop(qemu)
@@ -608,7 +635,12 @@ def enroll(machine, key_path, accel="auto"):
     doc = load_manifest(machine / MANIFEST)
     key_bytes = pathlib.Path(key_path).read_bytes()
     count = len(key_lines(key_bytes))
+    ssh_path(machine / KNOWN_HOSTS)
+    private = private_path(key_path, count)
     with machine_lock(machine), recovery_boundary(machine):
+        import config_generation
+        if config_generation.SELECTOR in read_tree(machine / DISK):
+            raise Refused("managed_configuration", "use config apply for authorized-keys (no timed rollback) or generation-aware offline reconfigure; legacy enrollment cannot replace the selected keys")
         before = read_state(machine / DISK)
         streams = run_enroll(machine, doc, key_bytes, accel)
         found = ENROLL_OK.search(streams[-1] if streams else "")
@@ -622,32 +654,73 @@ def enroll(machine, key_path, accel="auto"):
         changed = enrol_changes(before, after, key_bytes)
         if changed:
             raise Refused("enroll_wrote_elsewhere", ", ".join(changed))
+        record = machine / LOGIN_KEY
+        # Replace the name, never write through it: it may be a link by now.
+        with contextlib.suppress(FileNotFoundError):
+            record.unlink()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        with os.fdopen(os.open(record, flags, 0o600), "w") as stream:
+            stream.write(private + "\n")
     say(f"ENROLLED keys={count} sha256={sha256_bytes(key_bytes)} machine={machine}")
+
+
+def refuse_managed_replacement(machine):
+    import config_generation
+    try:
+        config_generation.refuse_destructive_replacement(read_tree(machine / DISK),
+                                                          namespace=read_state(machine / DISK)['objects'])
+    except (config_generation.Refused, Refused, OSError, ValueError) as error:
+        raise Refused("configuration_replacement_refused", f"{error}; retain this machine and use a fresh directory") from None
+
+
+def expand_disk(archive, destination, entry):
+    """Verify the uncompressed size and digest while keeping zero runs sparse."""
+    size = entry["raw_bytes"]
+    offset = 0
+    digest = hashlib.sha256()
+    try:
+        with lzma.open(archive, "rb") as source, destination.open("xb") as dest:
+            os.fchmod(dest.fileno(), 0o600)
+            while offset < size:
+                chunk = source.read(min(1 << 20, size - offset))
+                if not chunk:
+                    break
+                digest.update(chunk)
+                offset += len(chunk)
+                if chunk.count(0) == len(chunk):
+                    dest.seek(len(chunk), os.SEEK_CUR)
+                else:
+                    dest.write(chunk)
+            if offset != size or source.read(1) or digest.hexdigest() != entry["raw_sha256"]:
+                raise Refused("disk_digest", "the decompressed disk differs from the manifest")
+            dest.truncate(size)
+    except (lzma.LZMAError, EOFError) as error:
+        raise Refused("disk_digest", f"could not decode disk archive: {error}") from None
 
 
 def create(machine, assets, key_path, replace=False, accel="auto"):
     machine, assets = pathlib.Path(machine), pathlib.Path(assets)
-    key_lines(pathlib.Path(key_path).read_bytes())  # refuse a bad key before any work
+    # Refuse a bad key, or a key path the login command cannot name, before any work.
+    private_path(key_path, len(key_lines(pathlib.Path(key_path).read_bytes())))
     doc = verify_assets(assets)
     if machine.is_symlink() or (machine.exists() and not machine.is_dir()):
         raise Refused("machine_not_directory", str(machine))
+    ssh_path(machine / KNOWN_HOSTS)
+    qemu_binary()
     if machine.exists() and any(machine.iterdir()):
         if not replace:
             raise Refused("machine_exists", f"{machine} is not empty; --replace destroys it")
         if not (machine / MARKER).is_file():
             raise Refused("machine_foreign", f"{machine} was not made by absd-try ({MARKER} missing); not deleting it")
+        refuse_managed_replacement(machine)
         with machine_lock(machine):
-            pass
-        shutil.rmtree(machine)
+            refuse_managed_replacement(machine)
+            shutil.rmtree(machine)
     machine.mkdir(parents=True, exist_ok=True)
     (machine / MARKER).write_text(f"absd-try machine for release {doc['release']['id']}\n")
     a = doc["assets"]
     raw = machine / DISK
-    with lzma.open(assets / a["disk"]["name"]) as source, open(raw, "wb") as dest:
-        shutil.copyfileobj(source, dest, 1 << 20)
-    raw.chmod(0o600)
-    if raw.stat().st_size != a["disk"]["raw_bytes"] or sha256_file(raw) != a["disk"]["raw_sha256"]:
-        raise Refused("disk_digest", "the decompressed disk differs from the manifest")
+    expand_disk(assets / a["disk"]["name"], raw, a["disk"])
     for role, name in (("operator_iso", OPERATOR_ISO), ("enroll_iso", ENROLL_ISO)):
         shutil.copyfile(assets / a[role]["name"], machine / name)
         if sha256_file(machine / name) != a[role]["sha256"]:
@@ -662,6 +735,9 @@ def create(machine, assets, key_path, replace=False, accel="auto"):
 
 def endpoint(tree):
     """(guest address, guest port) from the disk's /etc, as boot-operator.sh."""
+    import config_generation
+    try: tree=config_generation.boot_view(tree)
+    except config_generation.Refused as error: raise Refused("configuration_state_invalid",str(error)) from None
     def setting(path, keyword, default):
         for line in tree.get(path, b"").decode(errors="replace").splitlines():
             words = line.split()
@@ -690,7 +766,7 @@ def free_port(port):
 
 
 def stop(qemu):
-    """Stop and reap only where the caller explicitly authorizes a hard stop."""
+    """No QEMU outlives the helper's supervision."""
     if qemu.poll() is None:
         qemu.kill()
     qemu.wait()
@@ -708,66 +784,69 @@ def known_key(path):
     return " ".join(words[1:3]) if len(words) >= 3 else None
 
 
-def shutdown_command(machine, port, login_key):
-    # -o uses SSH configuration syntax even though argv bypasses the shell.
-    known = str(machine / KNOWN_HOSTS).replace("%", "%%").replace("\\", "\\\\").replace('"', '\\"')
-    command = ["ssh", "-F", "/dev/null", "-p", str(port), "-o", "BatchMode=yes",
-               "-o", "StrictHostKeyChecking=yes", "-o", f'UserKnownHostsFile="{known}"',
-               "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ConnectTimeout=30"]
-    if login_key is not None:
-        command += ["-i", str(login_key), "-o", "IdentitiesOnly=yes"]
-    return command + ["operator@127.0.0.1", "shutdown"]
+def ssh_path(path):
+    """The path the login command names: its directory resolved through
+    any symbolic links, its final name as given. OpenSSH expands % tokens
+    and ${VAR} in the paths it is given, whatever the shell quoting, so such
+    a name is refused instead of escaped."""
+    parent, name = os.path.split(os.fspath(path))
+    if name in ("", ".", ".."):
+        parent, name = os.path.join(parent, name), ""
+    # Resolve the directory as the filesystem does (a link followed by `..`
+    # is not the textual parent); the final name is kept and never followed.
+    text = os.path.join(os.path.realpath(parent or "."), name) if name else os.path.realpath(parent)
+    if "%" in text or "${" in text or '"' in text or "\\" in text or any(ord(c) < 32 or ord(c) == 127 for c in text):
+        raise Refused("ssh_path_unsupported", f"{text!r}: move it to a path without %, ${{, quotes, backslashes "
+                      "or control characters")
+    return text
 
 
-def interrupt_shutdown(qemu, machine, port, login_key, ready):
-    """Request the same authenticated shutdown as an operator SSH session.
+def private_path(key_path, count):
+    """ssh-keygen names the public half KEY.pub; KEY is remembered for the
+    READY line. Empty when the name or the key count gives no single KEY."""
+    return ssh_path(str(key_path)[:-4]) if count == 1 and str(key_path).endswith(".pub") else ""
 
-    No timeout or failed request authorizes killing QEMU. Only another
-    KeyboardInterrupt while handling this request is an explicit force.
-    """
-    command = shutdown_command(machine, port, login_key)
-    deadline = time.monotonic() + SHUTDOWN_TIMEOUT
-    log = machine / "shutdown.log"
+
+def login_key(machine):
+    """The private key path `enroll` remembered, or the placeholder KEY.
+    The final name of the record and of the key is never followed as a
+    symbolic link; their directories were resolved at enrollment. The key
+    itself is never opened."""
     try:
-        say("Shutdown requested. Waiting for the machine to halt. "
-            "Press Ctrl-C again only to force a stop; the next boot may need recovery.")
-        if qemu.poll() == QEMU_HALTED:
-            return QEMU_HALTED
-        if not ready:
-            raise Refused("shutdown_not_ready", "SSH is not ready; no shutdown request was sent")
-        with open(log, "wb") as output:
-            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output,
-                                    stderr=subprocess.STDOUT, start_new_session=True,
-                                    timeout=max(0.001, deadline - time.monotonic()))
-        if result.returncode and qemu.poll() != QEMU_HALTED:
-            raise Refused("shutdown_failed", f"SSH exited {result.returncode}; see {log}")
-        status = qemu.wait(timeout=max(0.001, deadline - time.monotonic()))
-        if status != QEMU_HALTED:
-            raise Refused("shutdown_failed", f"QEMU exited {status}, without a confirmed clean halt")
-        return status
-    except KeyboardInterrupt:
-        say("Forced stop explicitly requested. Warning: the next boot may need recovery. "
-            f"Keep {machine}; do not replace it if it contains files you need.")
-        stop(qemu)
-        raise Refused("shutdown_forced", "QEMU stopped; the machine directory is preserved") from None
-    except (Refused, OSError, subprocess.TimeoutExpired) as error:
-        if qemu.poll() == QEMU_HALTED:
-            return QEMU_HALTED
-        detail = ("Shutdown timed out" if isinstance(error, subprocess.TimeoutExpired) else str(error))
-        state = f"QEMU is still running (PID {qemu.pid})" if qemu.poll() is None else f"QEMU exited {qemu.returncode}"
-        say(f"{detail}. {state}; your machine is preserved at {machine}.")
-        say("To request a clean shutdown, run: " + shlex.join(command))
-        say("If SSH needs your private key, add -i /path/to/your/private-key. "
-            "Keep this directory and wait for shutdown before starting or replacing the machine.")
-        if not ready:
-            say(f"Check {machine / CONSOLE} for startup progress. If {machine / KNOWN_HOSTS} "
-                "has not been recorded, keep the machine running and seek help; do not disable host-key checking.")
-        raise Refused("shutdown_incomplete", "clean shutdown was not confirmed; no forced stop was attempted") from None
+        fd = os.open(machine / LOGIN_KEY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return "KEY"
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "KEY"
+        data = stream.read(4097)
+    try:
+        text = data.decode().removesuffix("\n")
+        if len(data) > 4096 or not os.path.isabs(text) or ssh_path(text) != text:
+            return "KEY"
+        return text if stat.S_ISREG(os.lstat(text).st_mode) else "KEY"
+    except (UnicodeDecodeError, OSError, ValueError, Refused):
+        return "KEY"
 
 
-def boot(machine, port=2222, accel="auto", poll=0.2, login_key=None):
+def ssh_command(machine, port):
+    """The one login command, for a POSIX shell. It reads no user or system
+    SSH configuration and no system known-hosts file, offers only the
+    enrolled key, forwards no agent, and accepts only the host key this
+    machine's console showed. Its paths are absolute."""
+    known = ssh_path(machine / KNOWN_HOSTS)
+    if not re.fullmatch(r"[A-Za-z0-9_./,+@:-]+", known):
+        known = '"' + known + '"'  # -o takes ssh_config syntax
+    return shlex.join(["ssh", "-tt", "-F", "/dev/null", "-p", str(port), "-i", login_key(machine),
+                       "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "ForwardAgent=no",
+                       "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known}",
+                       "-o", "GlobalKnownHostsFile=/dev/null", "operator@127.0.0.1"])
+
+
+def boot(machine, port=2222, accel="auto", poll=0.2):
     machine = pathlib.Path(machine)
     doc = load_manifest(machine / MANIFEST)
+    ssh_path(machine / KNOWN_HOSTS)
     with machine_lock(machine):
         tree = read_tree(machine / DISK)
         if not enrolled(tree):
@@ -776,38 +855,24 @@ def boot(machine, port=2222, accel="auto", poll=0.2, login_key=None):
         guest, guest_port = endpoint(tree)
         net = ".".join(guest.split(".")[:3]) + ".0/24"
         accel_argv, chosen = accel_args(accel, doc)
+        executable = qemu_binary()
         console = machine / CONSOLE
         console.write_bytes(b"")
-        argv = [*served_qemu([qemu_binary(), *accel_argv]), "-rtc", "base=utc", "-cdrom", str(machine / OPERATOR_ISO),
-                "-drive", f"file={machine / DISK},format=raw,if=ide,index=0",
+        argv = [*served_qemu([executable, *accel_argv]), "-rtc", "base=utc", "-cdrom", str(machine / OPERATOR_ISO),
+                "-drive", f"file={qemu_option_path(machine / DISK)},format=raw,if=ide,index=0",
                 "-netdev", f"user,id=n0,net={net},hostfwd=tcp:127.0.0.1:{port}-{guest}:{guest_port}",
                 "-device", "e1000,netdev=n0", "-display", "none", "-serial", f"file:{console}",
                 "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]
         known = machine / KNOWN_HOSTS
         say(f"BOOTING accel={chosen} console={console}")
+        with open(machine / "qemu.log", "wb") as errors:
+            qemu = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=errors)
         keyed, listening = set(), set()  # boot streams already handled
-        qemu, interrupted = None, False
-        def defer_interrupt(signum, frame):
-            nonlocal interrupted
-            interrupted = True
-        # Acquire the child before a SIGINT can unwind its constructor. A
-        # Python handler is reset on exec; QEMU does not inherit a blocked signal.
-        previous_handler = signal.signal(signal.SIGINT, defer_interrupt)
         try:
-            try:
-                if interrupted:
-                    raise KeyboardInterrupt
-                with open(machine / "qemu.log", "wb") as errors:
-                    # Terminal SIGINT belongs to this supervisor, never directly to QEMU.
-                    qemu = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                            stderr=errors, start_new_session=True)
-            finally:
-                signal.signal(signal.SIGINT, previous_handler)
-            if interrupted:
-                raise KeyboardInterrupt
             while True:
                 status = qemu.poll()
-                streams = decode_console(console.read_bytes())
+                raw_console = console.read_bytes()
+                streams = decode_console(raw_console)
                 for index, text in enumerate(streams):
                     if index not in keyed:
                         seen = HOST_KEY.search(text)
@@ -822,20 +887,22 @@ def boot(machine, port=2222, accel="auto", poll=0.2, login_key=None):
                         say(f"HOST KEY {state} {fingerprint} (read from the VM console, recorded in {known})")
                         keyed.add(index)
                     if index not in listening and LISTENING.search(text):
-                        say(f"READY ssh -p {port} -i KEY -o UserKnownHostsFile={known} operator@127.0.0.1")
+                        say(f"READY {ssh_command(machine, port)}")
                         listening.add(index)
                 if status is not None:
                     break
                 time.sleep(poll)
         except KeyboardInterrupt:
-            if qemu is None:
-                raise Refused("interrupted", f"no virtual machine was started; {machine} is preserved") from None
-            status = interrupt_shutdown(qemu, machine, port, login_key, bool(listening))
+            stop(qemu)
+            raise Refused("interrupted", "QEMU was stopped hard; run `shutdown` in a session next time") from None
         except BaseException:
-            if qemu is not None:
-                stop(qemu)
+            stop(qemu)
             raise
-    if status == QEMU_HALTED:
+    ending = orderly_end(status, raw_console)
+    if ending == "poweroff":
+        say("POWERED OFF cleanly (ACPI S5)")
+        return 0
+    if ending == "halt":
         say("HALTED cleanly")
         return 0
     raise Refused("boot_failed", f"QEMU exited {status}; see {console}")
@@ -861,7 +928,6 @@ def main(argv=None):
     b = sub.add_parser("boot")
     b.add_argument("machine")
     b.add_argument("--port", type=int, default=2222)
-    b.add_argument("--login-key", help="your SSH private key for Ctrl-C shutdown (otherwise use SSH defaults/agent; never copied)")
     b.add_argument("--accel", choices=("auto", "kvm", "tcg"), default="auto")
     args = ap.parse_args(argv)
     try:
@@ -873,7 +939,7 @@ def main(argv=None):
         elif args.command == "enroll":
             enroll(args.machine, args.key, args.accel)
         else:
-            return boot(args.machine, args.port, args.accel, login_key=args.login_key)
+            return boot(args.machine, args.port, args.accel)
         return 0
     except Refused as error:
         say(f"REFUSED {error}")

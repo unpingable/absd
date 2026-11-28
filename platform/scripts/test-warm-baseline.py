@@ -7,6 +7,7 @@ import sys
 import unittest
 from unittest.mock import patch
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import warm_baseline as w
 
 
@@ -63,6 +64,14 @@ class Plateau(unittest.TestCase):
         with self.assertRaisesRegex(w.BaselineError,'flat'): b.measured_group(sample(4,102,12))
         b,_=self.baseline([sample(1),sample(2)])
         with self.assertRaisesRegex(w.BaselineError,'residual'): b.measured_group(sample(3,101,10))
+
+    def test_unterminated_newest_cut_mid_number_is_unavailable(self):
+        # A live log that stops inside the newest record's last number: unavailable, not the older record and
+        # not the shorter value.
+        older = 'SERVED CAPACITY boot=a frames=10 heap_pages_peak=7\n'
+        self.assertIsNone(w.latest_capacity(older + 'SERVED CAPACITY boot=a frames=10 heap_pages_peak=2', 'SERVED CAPACITY'))
+        self.assertEqual(w.latest_capacity(older + 'SERVED CAPACITY boot=a frames=10 heap_pages_peak=25\n',
+                                           'SERVED CAPACITY')['heap_pages_peak'], 25)
 
     def test_latest_malformed_and_normalized_logs(self):
         self.assertIsNone(w.latest_capacity('SERVED CAPACITY boot=a\nSERVED CAPACITY invalid','SERVED CAPACITY'))

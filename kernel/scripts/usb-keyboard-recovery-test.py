@@ -74,7 +74,7 @@ def run_case(name, qemu, work):
     g = Guest('recover-' + name, qemu, work, serial=True, variant=variant, keyboard=not empty)
     minimum = 1
     try:
-        g.wait(rb'^> ')
+        g.wait(rb'^> ', prompt=True)
         if name == 'late-entry':
             g.wait(rb'USB KEYBOARD QUARANTINED statics=reserved$')
             require(b'USB KEYBOARD RECOVERY FIXTURE late-entry source=software-entry' in g.console(), 'missing explicit late-entry fixture')

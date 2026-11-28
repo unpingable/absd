@@ -11,9 +11,11 @@ toolchain=${ABSD_HOLDER_TOOLCHAIN:-1.95.0}
 base=c54dc90007fe509c0e118b7ec9c6cbd6ea9aa356
 git -C "$root" show "$base:runtime/src/fsd.rs" > "$out/original-fsd.rs"
 cp "$root/runtime/src/fsd.rs" "$out/repaired-fsd.rs"
-python3 - "$root" "$out" <<'PY'
-import json, sys
+python3 -I - "$root" "$out" <<'PY'
+import json, os, sys
 from pathlib import Path
+if not __debug__ or (not sys.flags.ignore_environment and os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("check-channel-holder: optimized Python is refused")
 root, out = map(Path, sys.argv[1:])
 for name, source, module in (
     ('original', 'fsd/tests/fixtures/runtime_holder_original.rs', 'original-fsd.rs'),
@@ -21,7 +23,8 @@ for name, source, module in (
 ):
     text = (root / source).read_text()
     old = '#[path = "../../runtime/src/fsd.rs"]'
-    assert text.count(old) == 1, source
+    if text.count(old) != 1:
+        raise SystemExit(f"{source}: expected exactly one runtime module path")
     text = text.replace(old, '#[path = ' + json.dumps(str(out / module)) + ']')
     text = text.replace('#[path = "../../runtime/src/wire_kind.rs"]',
                         '#[path = ' + json.dumps(str(root / 'runtime/src/wire_kind.rs')) + ']')

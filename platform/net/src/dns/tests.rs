@@ -1370,3 +1370,60 @@ fn interrupted_udp_transaction_fences_the_entire_paired_channel() {
         assert_eq!(shared.borrow().output.len(), bytes_after_interruption);
     }
 }
+
+fn lookup_response(id: u16, qname: &[u8], records: &[(&[u8], u16, &[u8])]) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&id.to_be_bytes());
+    p.extend_from_slice(&[0x81, 0x80, 0, 1]);
+    p.extend_from_slice(&(records.len() as u16).to_be_bytes());
+    p.extend_from_slice(&[0, 0, 0, 0]);
+    p.extend_from_slice(qname);
+    p.extend_from_slice(&[0, 1, 0, 1]);
+    for (owner, kind, data) in records {
+        p.extend_from_slice(owner);
+        p.extend_from_slice(&kind.to_be_bytes());
+        p.extend_from_slice(&[0, 1, 0, 0, 0, if *kind == 5 { 120 } else { 60 }]);
+        p.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        p.extend_from_slice(data);
+    }
+    p
+}
+
+#[test]
+fn nonblocking_lookup_matches_answers_and_follows_aliases() {
+    let name = b"\x07fixture\x07example\x00";
+    let alias = b"\x05other\x07example\x00";
+    let mut lookup = Lookup::new("Fixture.Example.", 0x1234).unwrap();
+    let query = lookup.query().to_vec();
+    assert_eq!(&query[..2], &[0x12, 0x34]);
+    assert_eq!(&query[12..12 + name.len()], name);
+    // Another transaction is ignored; a matching answer completes.
+    let foreign = lookup_response(0x9999, name, &[(name, 1, &[203, 0, 113, 9])]);
+    assert_eq!(lookup.answer(&foreign, 1), Ok(None));
+    // An alias-only answer requeries for the alias under the next id.
+    let cname = lookup_response(0x1234, name, &[(name, 5, alias)]);
+    assert_eq!(lookup.answer(&cname, 0x2000), Ok(Some(Progress::Requery)));
+    assert_eq!(&lookup.query()[..2], &[0x20, 0x00]);
+    assert_eq!(&lookup.query()[12..12 + alias.len()], alias);
+    let done = lookup_response(0x2000, alias, &[(alias, 1, &[203, 0, 113, 9]), (alias, 1, &[203, 0, 113, 10])]);
+    match lookup.answer(&done, 0x2001) {
+        Ok(Some(Progress::Addresses(answer))) => {
+            assert_eq!(answer.count, 2);
+            assert_eq!(answer.addresses[..2], [[203, 0, 113, 9], [203, 0, 113, 10]]);
+            assert_eq!(answer.cname_transitions, 1);
+        }
+        other => panic!("{other:?}"),
+    }
+    // The smallest TTL across both hops (the alias said 120, the A records 60).
+    assert_eq!(lookup.ttl(), 60);
+    assert_eq!(lookup.id(), 0x2000);
+    // NXDOMAIN and truncation are typed refusals.
+    let mut lookup = Lookup::new("fixture.example", 7).unwrap();
+    let mut nx = lookup_response(7, name, &[]);
+    nx[3] = 0x83;
+    assert_eq!(lookup.answer(&nx, 8), Err(Error::NxDomain));
+    let mut tc = lookup_response(7, name, &[]);
+    tc[2] |= 0x02;
+    assert_eq!(lookup.answer(&tc, 8), Err(Error::Truncated));
+    assert_eq!(Lookup::new("bad name", 1).err(), Some(Error::InvalidName));
+}

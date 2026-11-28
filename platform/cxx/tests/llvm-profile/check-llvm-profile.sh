@@ -18,7 +18,7 @@ for t in ok relock call_once_reentry condvar_wait sp_mut_nested rs_nested; do
     # left C++17; the probes name it to reach random_shuffle.cpp's lock.
     ABSD_CXX_BUILD=$cxx sh "$cxx/bin/absd-c++" -O2 -D_GNU_SOURCE -D_LIBCPP_ENABLE_CXX17_REMOVED_RANDOM_SHUFFLE \
         -o "$out/$t" "$root/cxx/tests/llvm-profile/$t.cpp"
-    python3 "$root/scripts/check-c-elf.py" "$out/$t" --map "$out/$t.map"
+    python3 -I "$root/scripts/check-c-elf.py" "$out/$t" --map "$out/$t.map"
     # The would-wait probes must carry the abort message (the glue's text).
     case $t in
         ok) ;;

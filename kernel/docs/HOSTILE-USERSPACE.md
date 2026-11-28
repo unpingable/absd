@@ -1,5 +1,12 @@
 # Hostile userspace qualification
 
+The resource/lifecycle scenario now runs only in explicit `test-init` (mode 10).
+`make hostile-test` builds that profile through `fpu-build`, checks its linked
+identity before creating the ISO, and uses `build/fpu/target/debug/absd-kernel`.
+The existing target name and every native verdict remain unchanged. Ordinary
+`make build` refuses `hostile` and leaves program slot 40 empty. Normal served,
+local/SSH and shutdown checks must still use actual production init.
+
 ## Current default-profile regression contract
 
 The results recorded below retain their original 16-process, 64-handle,
@@ -21,9 +28,16 @@ fresh pipe/cell reuse controls.
 The isolated canonical hostile boot has one console handle in that child:
 it admits 127 pipes, then reports `limit=handles`. Global occupancy is tested
 separately by the actual PipeTable host control. The process-exhaustion child
-admits 29 sleepers (32 slots minus init, probe and the unreaped witness).
-The proposed `src/suite.rs` and Makefile default-profile oracles expect 37 kills: the prior
-21 plus the 16 additional sleeper children. The pipe phase now adds one
+reads a resource census before spawning, requires the occupied slot count to
+equal `HOSTILE_FORK_BOMB_OCCUPANTS` (init, the probe and the unreaped first
+witness; `abi/src/program.rs`), and then requires exactly
+`spawned = MAX_PROCESS_SLOTS - occupied` sleepers. It prints
+`hostile: fork bomb spawned=N capacity=C occupied=O`. The kernel verdict
+(`src/suite_hostile.rs`) and the Makefile expect
+`kills = spawned + HOSTILE_NON_BOMB_KILLS` (the flood and the seven
+lifecycle/kill cases), and the Makefile reads every term from source through
+`scripts/kernel_capacities.py`, so a capacity change moves the expectation
+instead of breaking it. The pipe phase now adds one
 handle refusal instead of one pipe-object refusal, changing the complete
 battery's expected totals from handle=33/pipe=1 to handle=34/pipe=0. These are
 source-derived contract expectations; they are not a new canonical run or a
@@ -108,7 +122,7 @@ Verified against source, not intent documents:
 ## Test vehicle
 
 One new catalog program, `hostile-probe` (index 40,
-`user/src/bin/hostile_probe.rs`), selected by its start argument:
+`user/src/test_init/hostile_probe.rs`), selected by its start argument:
 
 - `0` — non-fatal battery: must be refused cleanly, then exits 0.
 - `1`-`12` — one fatal act each; the kernel must terminate exactly this
@@ -119,8 +133,8 @@ One new catalog program, `hostile-probe` (index 40,
   lifetime abuse, process/VM/object-table exhaustion, scheduler churn, and
   blocked-child helpers for init's kill paths (see below).
 
-Init's `hostile` boot mode (`INIT_MODE_HOSTILE`, `run_hostile` in
-`user/src/bin/init.rs`) spawns a well-behaved `hello-b` witness first and
+Test-init's `hostile` boot mode (`INIT_MODE_HOSTILE`, `run_hostile` in
+`user/src/test_init/hostile.rs`) spawns a well-behaved `hello-b` witness first and
 keeps it alive across the whole battery, then checks both witnesses exited
 normally at the end. `make hostile-test` boots it under a 60 s timeout with
 `-no-reboot -no-shutdown`: a kernel hang, a `KERNEL FAULT`, or a `PANIC`
@@ -135,7 +149,10 @@ observation (see "Defects and findings").
 Non-fatal battery (probe arg 0) — all refused with the defined error, process
 and kernel state coherent afterwards (positive controls pass after each
 class): undefined numbers 0 / 23 / 999 / `u64::MAX` with garbage argument
-registers (`-38`); garbage handle/rights/size arguments on write, kill, info,
+registers (`-38`); kill mode and reserved arguments are validated before its
+handle: unknown modes or nonzero reserved refuse `-22`, while a separate valid
+synchronous request with a bad handle retains the handle-refusal coverage;
+garbage handle/rights/size arguments on write, info,
 duplicate, map, wait (`-3`/`-4`/`-22` as defined); write pointers null,
 supervisor (`0x10_0000`), gap, limit-crossing, at-limit, near-`u64::MAX`
 (`-14`); write lengths 0 and 257 (`-22`); a write straddling a mapped page
@@ -144,9 +161,10 @@ into an unmapped one (`-14`); output records (`wait`, `transfer`,
 read-only memory refused before one byte changes (sentinel verified); a
 record straddling into an unmapped page refused whole (sentinel verified);
 `unmap` of null, `.text`, stack, unmapped heap, and a wraparound page count
-(`-22`); pipe write/read through null pointers (`-14`); 100 000 repeated
+(`-22`); pipe write/read through null pointers (`-14`); 1,024-byte
+read/write ranges straddling into an unmapped page (`-14`); 100 000 repeated
 invalid syscalls under timer preemption, every one returning `-38`. Kernel
-counter: exactly 17 pointer refusals. **Pass.**
+counter: exactly 19 pointer refusals. **Pass.**
 
 Fatal cases — each spawned fresh, expected = observed:
 
@@ -263,7 +281,9 @@ Scenarios (all pass; probe arg — content):
   reaping closes every duplicate of the child's handle; a bounded wait on a
   live child times out (`-110`) and leaves it alive (not terminal).
 
-End-of-boot receipt (pinned by `src/suite.rs` and the Makefile):
+Historical end-of-boot receipt from the first green boot (16 process slots;
+the current pins and derived kill count live in `src/suite_hostile.rs` and
+the Makefile):
 
 ```
 HOSTILE status=0 frames=0 faults=46 kills=21 preempts=1795 refused unknown=152596 pointer=17 handle=33 wait=2 spawn=1 map=12 cell=1 pipe=1 timeouts=2
@@ -271,8 +291,8 @@ HOSTILE OK
 ABSD BOOT OK
 ```
 
-Every pinned counter was derived from the handler source before the boot
-first ran green: 44 phase-1 faults plus cases 17 and 23; 21 kills (the flood,
+Every pinned counter in that historical receipt was derived from the handler
+source before that boot first ran green: 44 phase-1 faults plus cases 17 and 23; 21 kills (the flood,
 13 fork-bomb children, seven lifecycle/kill cases); 17 pointer refusals;
 33 handle refusals (battery 5, case 14 gives 23, init lifecycle edges 5);
 2 wait refusals (the empty `wait_any` and the drain loop's final `NoChild`);
@@ -527,7 +547,22 @@ oracles remain the durable regression infrastructure.
 
 ## FPU/MXCSR process isolation
 
-`make fpu-test` boots `fpu-test`. Init runs the `fpu-mxcsr` probe in
+The `test-init` feature owns the kernel's FPU qualification verdict,
+`FpuTest` boot dispatch and peer-preemption counter as well as the userspace
+fixture. Production retains ordinary FPU state handling and mandatory
+validation. Selecting `fpu-test` on a production image is refused; it never
+falls back to a successful ordinary suite. The FPU catalog index remains
+reserved and unavailable in production, so later program IDs do not move.
+Shared ABI name tables used by legacy embedded consumers may still name
+that reserved ID; such a name does not make its fixture available.
+
+The existing artifact profile checker inspects loadable kernel contents
+for the FPU verdict and rejects contaminated production artifacts. Its
+checks distinguish executable contents from debug-only strings. These
+profile checks are composition controls, not binary authenticity checks.
+
+`make fpu-test` explicitly builds the x86 `test-init` Cargo profile and boots
+`fpu-test`. Its separate `test_init` artifact runs the `fpu-mxcsr` probe in
 these roles, one after another:
 
 - **Isolation.** Tasks A and B run concurrently. A uses MXCSR `0xff80`
@@ -726,3 +761,16 @@ No kernel
 defect is established by the census decrease; no original qualification
 result or equality/refusal predicate was weakened. See [the qualification
 map](QUALIFICATION.md) for exact receipts, scope and live-evolution limits.
+
+## Kernel verdict and catalog profile boundary
+
+The resource/lifecycle battery selected by the historical `hostile` mode is
+available only in the existing `test-init` artifact. Its kernel terminal
+verdict lives in `src/suite_hostile.rs`, with the same counter thresholds and
+reclamation checks. The ordinary kernel explicitly refuses that mode and
+keeps catalog slot 40 empty and named `reserved`; the test kernel retains the
+`hostile-probe` image at that exact ID. RT scenario glue and slot 41 have the
+same profile boundary; FPU remains at slot 42. The shared production scheduler,
+process fault/kill/refusal enforcement, RT transitions and runtime accounting
+remain enabled. See [Init test separation](INIT-TEST-SEPARATION.md#kernel-residue-ownership-188-slice-2)
+for exact ownership, artifact checks and the native acceptance boundary.

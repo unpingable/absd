@@ -105,8 +105,13 @@ SPDX-FileCopyrightText = "The Rust Project Developers"
 SPDX-License-Identifier = "MIT OR Apache-2.0"
 
 [[annotations]]
-path = ["patches/sunset-server-channel.patch", "patches/sunset-terminal-metadata.patch"]
+path = ["patches/sunset-server-channel.patch", "patches/sunset-terminal-metadata.patch", "patches/sunset-pubkey-signature.patch"]
 SPDX-FileCopyrightText = "2022-2024 Matt Johnston and contributors"
+SPDX-License-Identifier = "0BSD"
+
+[[annotations]]
+path = "patches/smoltcp-0.14-absd-isn.patch"
+SPDX-FileCopyrightText = "smoltcp contributors"
 SPDX-License-Identifier = "0BSD"
 
 [[annotations]]
@@ -117,6 +122,11 @@ SPDX-License-Identifier = "ISC"
 [[annotations]]
 path = ["userland/diff/diff.c", "userland/diff/diff.patch"]
 SPDX-FileCopyrightText = "2014 Sandeep Sharma and Ashwini Kumar"
+SPDX-License-Identifier = "0BSD"
+
+[[annotations]]
+path = ["userland/patch/patch.c", "userland/patch/patch.patch", "userland/patch/LICENSE"]
+SPDX-FileCopyrightText = "2007 Rob Landley"
 SPDX-License-Identifier = "0BSD"
 
 [[annotations]]
@@ -141,3 +151,12 @@ SPDX-License-Identifier = "MIT OR Apache-2.0"
 [[annotations]]
 path = "patches/sqlite-3.54.0-clock.patch"
 SPDX-License-Identifier = "blessing"
+
+[[annotations]]
+path = ["vendor/getrandom-rdrand/**", "runtime/src/random.rs"]
+SPDX-FileCopyrightText = ["2018-2026 The rust-random Project Developers", "2014 The Rust Project Developers"]
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = ["cports/pdpmake/upstream/**", "LICENSES/LicenseRef-pdpmake-public-domain-dedication.txt"]
+SPDX-License-Identifier = "LicenseRef-pdpmake-public-domain-dedication"

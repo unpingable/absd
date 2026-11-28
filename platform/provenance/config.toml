@@ -74,6 +74,12 @@ owner_projects = ["ag-*", "pulse-*", "nq-*", "nightshift*", "absd-*"]
 
 [policy.decisions]
 # component = "licence taken", for anything the preference order cannot settle.
+# Owner 2026-11-16: the pdpmake dedication, for this component and version
+# (userland/PIN row: snapshot 02f03e29), GPLv2 testsuite excluded. The key is
+# exact on the version string; the adapted bytes are cports/pdpmake's, whose
+# changes spdx-check reports as adapted material, and whose original bill is
+# cports/pdpmake/UPSTREAM.json. A new snapshot needs a new decision.
+"pdpmake-make snapshot.02f03e29" = "LicenseRef-pdpmake-public-domain-dedication"
 
 [scan]
 # Directories whose binary files the project generates itself (fixtures,
@@ -81,7 +87,7 @@ owner_projects = ["ag-*", "pulse-*", "nq-*", "nightshift*", "absd-*"]
 # c/tests/kit/inputs/bytes.bin is first-party random input for the C kit's
 # shell-route stdio case; c/vectors/startup/*.bin are the broker's emitted
 # startup vectors (see provenance.toml).
-binary_ok = ["broker/fixtures/terminal-startup.bin", "fixtures/native-quic/pki/*.der", "fixtures/native-tls/pki/*.der", "fixtures/*", "fs/testdata/*", "compat/data/*", "docs/*", "c/tests/kit/inputs/*", "c/vectors/startup/*", "userland/tar-vectors/basic.ustar", "userland/expected/tee-binary", "userland/expected/paste-nul-parallel", "ssh/enroll-cases/*"]
+binary_ok = ["broker/fixtures/terminal-startup.bin", "fixtures/native-quic/pki/*.der", "fixtures/native-tls/pki/*.der", "fixtures/*", "fs/testdata/*", "compat/data/*", "docs/*", "c/tests/kit/inputs/*", "c/vectors/startup/*", "userland/tar-vectors/basic.ustar", "userland/expected/tee-binary", "userland/expected/sponge-create", "userland/expected/paste-nul-parallel", "ssh/enroll-cases/*"]
 # Build manifests known to name absolute development paths (obligation
 # PORT-ABSOLUTE-PATHS tracks them; new ones elsewhere fail the check).
 path_ok = ["Cargo.toml", ".cargo/config.toml"]
@@ -105,14 +111,14 @@ distributed = true
   lock = "Cargo.lock"
   package = "absd-std-probe"
   evidence = "target/x86_64-unknown-absd/release/deps"
-  # NATIVE also installs the SSH workspace's absd-sftp. Keep this list
-  # scoped to this package; test_operator_provenance_units.py checks the
-  # complete installed-program mapping against both Cargo workspaces.
+  # NATIVE also installs absd-sftp (unit sftp). Keep this list scoped to
+  # this package; test_operator_provenance_units.py checks the complete
+  # installed-program mapping against the packages that build them.
   bins = [
     "absd_sh", "echo", "pwd", "ls", "cat", "printenv", "uname", "mkdir",
     "rm", "mv", "cp", "head", "tail", "wc", "sha256sum", "stat", "df",
-    "sync", "man", "date", "uptime", "release", "sysinfo", "health",
-    "net-status", "terminal-size", "ps", "interfaces", "dmesg", "logs",
+    "sync", "man", "more", "date", "uptime", "release", "sysinfo", "health",
+    "net-status", "terminal-size", "ps", "interfaces", "ifconfig", "netstat", "dmesg", "effects", "logs", "owe", "hinv", "alibi",
   ]
 
   # /bin ports: unmodified crates.io programs, one pinned lock each.
@@ -139,14 +145,25 @@ distributed = true
   pin = "userland/PIN"
   # Toybox's diff and hexdump copies carry the same upstream LICENSE bytes.
   # Select by pinned upstream; never copy both upstreams into every port.
-  notice_files = { "sbase-0.1" = ["userland/sbase.LICENSE"], "toybox-0.8.15" = ["userland/diff/LICENSE"] }
+  notice_files = { "sbase-0.1" = ["userland/sbase.LICENSE"], "toybox-0.8.15" = ["userland/diff/LICENSE"], "pdpmake-snapshot.02f03e29" = ["cports/pdpmake/upstream/LICENSE"] }
+
+  # The sftp worker installed on disk (/bin/absd-sftp): its own package in
+  # the root workspace, built by scripts/build-ssh.sh into target/sftp.
+  [[artifact.unit]]
+  name = "sftp"
+  lock = "Cargo.lock"
+  package = "absd-sftp"
+  evidence = "target/sftp/x86_64-unknown-absd/release/deps"
+  evidence_exact = true
 
   # The SSH workspace: sshd and the file server in the boot ISO, and the
-  # absd-sftp worker installed on disk. This unit covers the whole package.
+  # enrollment image's absd-enroll. This unit covers the whole sshd package
+  # and the absd-enroll package (which shares absd-ssh-keys with it).
   [[artifact.unit]]
   name = "sshd"
   lock = "ssh/Cargo.lock"
   package = "absd-sshd"
+  roots = ["absd-enroll"]
   # ssh/ names the tree's crates through ssh/tree/ links that
   # scripts/stage-ssh.sh makes; the tree's own workspace finds them where the
   # links are not made yet.
@@ -171,6 +188,16 @@ distributed = true
     "~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/share/doc/rust/COPYRIGHT-library.html",
     "~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/share/doc/rust/licenses",
   ]
+
+  [[artifact.component]]
+  name = "getrandom RDRAND mechanism (runtime source reuse)"
+  version = "0.4.3"
+  origin = "adapted"
+  license = "MIT OR Apache-2.0"
+  use = "compiler-input"
+  source = "vendor/getrandom-rdrand and runtime/src/random.rs; getrandom 0.4.3 archive SHA256 300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099; module paths and cfg syntax adapted, algorithm preserved; compiled into runtime, not a per-ELF membership claim"
+  notice_files = ["vendor/getrandom-rdrand/LICENSE-MIT", "vendor/getrandom-rdrand/LICENSE-APACHE"]
+  actions = ["Retain the rust-random and Rust Project Developers notices and licence texts for any binary linking this mechanism; identify the module integration adaptation. Source correspondence is checked by scripts/test-std-random.py."]
 
   # Not Rust dependencies: placed on the ISO by the host's grub-mkrescue.
   [[artifact.component]]
@@ -218,9 +245,9 @@ distributed = true
   # Its licence is the member table's: the consumed rows' expressions, each
   # judged per linked member there. The gate fails if the two disagree.
   member_table = "c/picolibc/PROVENANCE.tsv"
-  license = "(Apache-2.0 OR BSL-1.0) AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND LicenseRef-picolibc-FreeBSD-1 AND LicenseRef-picolibc-Other-1 AND LicenseRef-picolibc-Other-15 AND LicenseRef-picolibc-Other-16 AND LicenseRef-picolibc-Other-4 AND LicenseRef-picolibc-Other-5 AND LicenseRef-picolibc-UCB-1 AND LicenseRef-picolibc-UCB-2 AND SunPro"
+  license = "(Apache-2.0 OR BSL-1.0) AND Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND LicenseRef-picolibc-FreeBSD-1 AND LicenseRef-picolibc-Other-1 AND LicenseRef-picolibc-Other-15 AND LicenseRef-picolibc-Other-16 AND LicenseRef-picolibc-Other-22 AND LicenseRef-picolibc-Other-3 AND LicenseRef-picolibc-Other-4 AND LicenseRef-picolibc-Other-5 AND LicenseRef-picolibc-UCB-1 AND LicenseRef-picolibc-UCB-2 AND SunPro"
   use = "linked"
-  source = "c/picolibc/PIN picolibc-1.8.12.tar.xz sha256:64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa (libc.a sha256:7924073af8c975a4d623917070cbe098276632f0e332accfd82e11cdb7975f20); libc.a members linked into all 12 userland/PORTS.tsv ports by c/bin/absd-cc"
+  source = "c/picolibc/PIN picolibc-1.8.12.tar.xz sha256:64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa (libc.a sha256:7924073af8c975a4d623917070cbe098276632f0e332accfd82e11cdb7975f20); libc.a members linked into the userland/PORTS.tsv ports by c/bin/absd-cc"
   notice_files = ["provenance/linked-notices/picolibc-1.8.12/COPYING.picolibc"]
   actions = [
     "Carry COPYING.picolibc (verbatim from the pinned archive) with any image whose /bin holds a C port. It is the upstream aggregate; it also names files ABSD does not build (GPL-2.0 test-printf sources, excluded by -Dtests=false, and the AGPL-3.0 GeneratePicolibcCrossFile.sh script, unused), which are not part of any shipped object.",
@@ -232,7 +259,7 @@ distributed = true
   origin = "host-package"
   license = "Apache-2.0 WITH LLVM-exception"
   use = "compiler-input"
-  source = "libclang_rt.builtins-x86_64.a from clang -print-resource-dir, last on the c/bin/absd-cc link line; the retained RC2-source link maps select no member of it in any of the 12 ports"
+  source = "libclang_rt.builtins-x86_64.a from clang -print-resource-dir, last on the c/bin/absd-cc link line; the canonical current-port relinks select no member of it in any of the userland/PORTS.tsv ports"
   notice_files = ["cxx/llvm-project.LICENSE"]
   actions = [
     "Listed conservatively because its archive is on the C link line. If a later link map selects a member, the LLVM licence text here applies to that binary; the text is LLVM's llvmorg-18.1.8 LICENSE.TXT, the same project licence as the host package build.",
@@ -265,6 +292,10 @@ distributed = true
   paired_artifact = "kernel-image"
   incorporated_commit = "1a44e3c207e514e1f776f3d745d62eb870d0c608"
   paired_audit = "provenance/paired/kernel-image.toml"
+  # Not the same kernel: the qualification default in scripts/check-all.sh.
+  distinct_identities = [
+    { commit = "f4fb468fdcec1af81104b698988dfb60ea9ac951", role = "scripts/check-all.sh default ABSD_KERNEL_COMMIT (ABI 2 latest)" },
+  ]
   license = ""
   use = "included"
   source = "see the kernel repository's provenance/inventory/kernel-image.tsv for its third-party content (Rust core/alloc, console font)"
@@ -296,6 +327,18 @@ distributed = false
   note = "Standalone production-AST/executor host tests; no host binary ships. Native shell dependencies are inventoried under the operator-image commands unit in Cargo.lock."
 
   [[artifact.unit]]
+  name = "ssh-terminal-host-tests"
+  lock = "ssh/terminal/Cargo.lock"
+  listed = false
+  note = "Standalone workspace for the absd-terminal crate's host tests; it has no registry dependencies. The crate's code ships only inside sshd, which is inventoried through ssh/Cargo.lock."
+
+  [[artifact.unit]]
+  name = "backpressure-witness-fixture"
+  lock = "scripts/fixtures/backpressure-witness/Cargo.lock"
+  listed = false
+  note = "Capture-apparatus slow-output witness only; this standalone workspace is not installed by operator_image.py and no binary or library from it is distributed. Its locked dependencies belong only to this non-shipping test fixture; like the other workload-images test units, it is not resolved or inventoried crate by crate. Any future installation requires an explicitly inventoried shipping unit."
+
+  [[artifact.unit]]
   name = "health-observation-host-tests"
   lock = "tests/Cargo.lock"
   listed = false
@@ -314,6 +357,48 @@ distributed = false
   note = "resolving it needs the Pulse and AG sources, which a checkout of this repository alone does not have; the programs are test programs and are never distributed"
 
   [[artifact.unit]]
+  name = "ag-loopctl-workload"
+  lock = "pins/ag-absd.Cargo.lock"
+  listed = false
+  note = "Staged AG-loopctl integration workload; never installed on an operator image or distributed. NQ and AG upstream source pins remain independent of this consumer lock."
+
+  [[artifact.unit]]
+  name = "nq-workload"
+  lock = "pins/nq-absd.Cargo.lock"
+  listed = false
+  note = "Staged NQ integration workload; never distributed. This consumer lock is outside NQ's upstream profile-digest inputs."
+
+  [[artifact.unit]]
+  name = "nightshift-workload"
+  lock = "pins/nightshift-absd.Cargo.lock"
+  listed = false
+  note = "Staged Nightshift integration workload; never installed on an operator image or distributed."
+
+  [[artifact.unit]]
+  name = "pulse-workload"
+  lock = "pins/pulse-absd.Cargo.lock"
+  listed = false
+  note = "Staged Pulse resolver integration workload; never installed on an operator image or distributed."
+
+  [[artifact.unit]]
+  name = "pulse-observe-workload"
+  lock = "pins/pulse-observe-absd.Cargo.lock"
+  listed = false
+  note = "Staged Pulse frame-pressure integration workload; never installed on an operator image or distributed."
+
+  [[artifact.unit]]
+  name = "pulse-support-host-reference"
+  lock = "tools/pulse-support-reference/Cargo.lock"
+  listed = false
+  note = "Linux-only reference for the staged Pulse resolver; no host binary ships."
+
+  [[artifact.unit]]
+  name = "pulse-frame-pressure-host-reference"
+  lock = "tools/pulse-frame-pressure-reference/Cargo.lock"
+  listed = false
+  note = "Linux-only reference for the staged Pulse frame-pressure resolver; no host binary ships."
+
+  [[artifact.unit]]
   name = "native-markdown-probe"
   lock = "pins/native-app/pulldown-cmark-0.13.4.Cargo.lock"
   listed = false
@@ -323,7 +408,7 @@ distributed = false
   name = "native-tls-fixture"
   lock = "tls/Cargo.lock"
   listed = false
-  note = "Private source-admitted native HTTPS fixture, excluded from operator_image.py:NATIVE. This non-inventoried workload unit does not licence-check its closure; the separately reviewed resolved checksum, target, feature and licence manifest is required before build. Generated public DER inputs are sealed separately from tracked source."
+  note = "Private source-admitted native HTTPS fixture, excluded from operator_image.py:NATIVE. This non-inventoried workload unit does not licence-check its closure; the separately reviewed resolved checksum, target, feature and licence manifest is required before build. Generated public DER inputs are sealed separately from tracked source. The two applications built from this lock are inventoried by their own artifacts: operator-image-document and operator-image-fetch."
 
   [[artifact.unit]]
   name = "native-quic-fixture"
@@ -369,6 +454,16 @@ distributed = false
   source = "the owner's project, Apache-2.0, no NOTICE file; built with patches/nq-absd.patch"
   notice_files = ["LICENSES/Apache-2.0.txt"]
 
+  [[artifact.component]]
+  name = "getrandom RDRAND mechanism (runtime source reuse)"
+  version = "0.4.3"
+  origin = "adapted"
+  license = "MIT OR Apache-2.0"
+  use = "compiler-input"
+  source = "vendor/getrandom-rdrand and runtime/src/random.rs; getrandom 0.4.3 archive SHA256 300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099; module paths and cfg syntax adapted, algorithm preserved; compiled into runtime, not a per-ELF membership claim"
+  notice_files = ["vendor/getrandom-rdrand/LICENSE-MIT", "vendor/getrandom-rdrand/LICENSE-APACHE"]
+  actions = ["Retain the rust-random and Rust Project Developers notices and licence texts for any binary linking this mechanism; identify the module integration adaptation. Source correspondence is checked by scripts/test-std-random.py."]
+
 # The published website is described by its own audit baseline. Its
 # deployment is not coupled to these checks.
 [website]
@@ -389,6 +484,26 @@ manifest_dir = "tls"
 package = "absd-native-tls-fixture"
 # The application calls this package's library as well as its direct deps.
 # Resolve the complete library roots, not a textual binary-only projection.
+features = []
+
+# The release operator image's https-fetch (scripts/build-operator-image.sh
+# --https-fetch-receipt). Activated only by `provenance.py notices
+# operator-image-fetch` with the image's MANIFEST, the client's native build
+# receipt and its actual-target dep-info. Like the document application it
+# never changes the default operator-image inventory or `update` output.
+[fetch_application]
+artifact = "operator-image-fetch"
+base = "operator-image"
+# The client as its build leaves it in this checkout, and where the image
+# builder installs those bytes.
+binary = "https-fetch.elf"
+installed = "/bin/https-fetch"
+
+[fetch_application.unit]
+name = "https-fetch"
+lock = "tls/Cargo.lock"
+manifest_dir = "tls"
+package = "absd-native-tls-fixture"
 features = []
 
 # ---------------------------------------------------------------- licence policy
@@ -451,6 +566,28 @@ version = "1.8.12"
 source_sha256 = "64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa"
 conditions = "preserve this notice: the exact licence text and each linked file's copyright notice in the distribution notices (c/picolibc/NOTICES.txt)"
 decision = "Owner, 2026-10-29: accepted on conditions (PICOLIBC-LICENCE-TEXTS.md, latest-integration-20261029 lane)"
+
+[[licence_policy.accepted]]
+licence = "LicenseRef-picolibc-Other-22"
+member_table = "c/picolibc/PROVENANCE.tsv"
+name = "picolibc"
+version = "1.8.12"
+source_sha256 = "64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa"
+inputs = ["libc/stdlib/getopt.c"]
+input_sha256 = { "libc/stdlib/getopt.c" = "d2dd5aa38268aec83c45766ae69315102e94bb55e32905257921ed7a7187d83f" }
+conditions = "the source unchanged and the verbatim public-domain declaration, with Gregory Pietsch credited, in the distribution notices (c/picolibc/NOTICES.txt)"
+decision = "Owner, 2026-11-16: accepted narrowly for exactly libc/stdlib/getopt.c at Picolibc 1.8.12 (linked by /bin/make); no other file"
+
+[[licence_policy.accepted]]
+licence = "LicenseRef-picolibc-Other-3"
+member_table = "c/picolibc/PROVENANCE.tsv"
+name = "picolibc"
+version = "1.8.12"
+source_sha256 = "64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa"
+inputs = ["libc/include/getopt.h"]
+input_sha256 = { "libc/include/getopt.h" = "cfa8fc0babe0ff074b8f11c33f6e28035c5e285b21bf475ae1b8832b830267ad" }
+conditions = "the source unchanged and the verbatim public-domain declaration, with Gregory Pietsch credited, in the distribution notices (c/picolibc/NOTICES.txt)"
+decision = "Owner, 2026-11-16: accepted narrowly for exactly libc/include/getopt.h at Picolibc 1.8.12 (linked by /bin/make); no other file"
 
 [[licence_policy.accepted]]
 licence = "LicenseRef-picolibc-Other-4"
@@ -540,6 +677,19 @@ decision = "Owner, 2026-10-29 (second): FreeBSD-1 accepted, interpreted as BSD-2
 # and its source identity (source, equal; or sha256, which the component's
 # source states); a path exception to exact paths and the wording families it
 # covers there. Nothing else may be added without an owner decision.
+[[licence_policy.exception]]
+id = "pdpmake"
+# The one exception that covers a closure row (a C port), by exact source.
+closure = true
+component = "pdpmake-make"
+version = "snapshot.02f03e29"
+artifacts = ["operator-image"]
+source = "https://codeload.github.com/rmyorston/pdpmake/tar.gz/refs/heads/master sha256:037c0bdd2183d3a0009b3b421a98b9ec43cbc7dedeaaefeded646d1ed26d72d7 cports/pdpmake"
+licence = "LicenseRef-pdpmake-public-domain-dedication"
+scope = "/bin/make built from the frozen standalone pdpmake snapshot 02f03e29 (cports/pdpmake); the GPLv2 upstream testsuite is excluded and not in the tree"
+paths = ["cports/pdpmake/upstream/*.c", "cports/pdpmake/upstream/make.h", "cports/pdpmake/upstream/LICENSE", "cports/pdpmake/upstream/**", "LICENSES/LicenseRef-pdpmake-public-domain-dedication.txt"]
+decision = "Owner, 2026-11-16: the pdpmake dedication for exactly this component and source; not generalized to other public-domain texts, not CC0 or Unlicense"
+
 [[licence_policy.exception]]
 id = "GRUB"
 component = "GRUB"
@@ -634,7 +784,8 @@ decision = "Owner, 2026-10-29: elect MIT for r-efi (not built for ABSD; recorded
 # The picolibc code the userland ports link (decision 2026-10-29: file-level
 # review): each linked libc.a member and every file it was compiled from,
 # generated by scripts/picolibc-provenance.py from the pinned tarball and
-# build and the link maps of the gated port ELFs (userland/PORTS.tsv).
+# build and the path-normalised link maps of the gated port ELFs
+# (userland/PORTS.tsv; receipt schema 2).
 # Bound to its sealed receipt: receipt_sha256 is the receipt's sha256, and
 # the receipt binds the table's sha256, members, row counts and the files it
 # was generated from. Regenerate both and update this pin together.
@@ -653,7 +804,7 @@ labels = "c/picolibc/LICENCE-LABELS.tsv"
 # The pinned source the notice is verified against (its sha256 must be the
 # receipt's source_sha256); $ABSD_SOURCE_ARCHIVE_PICOLIBC overrides.
 source_archives = ["../picolibc/dl/picolibc-1.8.12.tar.xz"]
-receipt_sha256 = "047e337d2dbddf90bc853015fb00b76a53cfd122a24e0269030fb071f646f0bf"
+receipt_sha256 = "6eeba25a18c84c635ec04e1f1dd08fd2c3491eb25d9ed349d6e91dd8d56ea430"
 
 # Build variants the gate does not cover: refused while selected.
 [[licence_policy.variant]]
@@ -663,7 +814,7 @@ reason = "installs tree/bin/https-document (scripts/operator_image.py), whose cl
 
 # Lock roots and staged copies have no checksum in their lock: the checksum
 # each one's own pin records (compat/programs.tsv SHA256, the crates.io
-# checksum; scripts/stage-ssh.sh for sunset).
+# checksum; scripts/stage-ssh.sh for sunset, scripts/stage-smoltcp.sh for smoltcp).
 [licence_policy.crate_checksums]
 "ripgrep 15.2.0" = "a30750b6d0743bfdd2656ebbaf4555aa278c43144b84bc389bcbfa399485ec71"
 "uu_base64 0.12.0" = "bd6b72f857b343f12c7f4be39917343a00d214a8250eaf49509cf9df6f6c8ddc"
@@ -674,6 +825,7 @@ reason = "installs tree/bin/https-document (scripts/operator_image.py), whose cl
 "uu_seq 0.12.0" = "ad149ba156667c2ce8d1d87411e091632db5608d5c8777fbe1a134856e89eae0"
 "uu_uniq 0.12.0" = "53c59563ff6419f674e2cd5b50cef9f3a0f0e73a06291dd635c006fc253ad268"
 "sunset 0.6.0" = "3b52312b804ac95f10d3963f6ef5889117ad678bd6ce977be4aa4cf491bad78f"
+"smoltcp 0.14.0" = "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f"
 
 # Host tools (README.md "Host tools"): run on the build or test host, never
 # distributed. Distributing one is a separate decision with these obligations.
@@ -757,11 +909,6 @@ record = true
 reason = "the reviewed label-to-licence map the member table is generated from"
 
 [[licence_policy.marker_exempt]]
-path = "media/boot-source-pins.json"
-reason = "source archive filename/hash inventory; GPL-3 names the pinned accompanying licence-text file, not the licence of this first-party JSON; actual component terms and notices remain separately judged"
-lines = { "8" = "    \"GPL-3\": \"3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986\"," }
-
-[[licence_policy.marker_exempt]]
 path = "docs/PROVENANCE.md"
 reason = "describes this policy and its exceptions"
 
@@ -801,7 +948,7 @@ decision = "Owner, 2026-11-01: scanner exception for verified verbatim upstream 
 peer_required = true
 
 [shared_tools.sha256]
-"scripts/provenance.py" = "cf0211241e7565ce9be9d801e40e8500452d766f0291c0ef660c594555e39697"
+"scripts/provenance.py" = "57f03edafd49f10e605d7756c9e9c815699c87c247a55ede578b53547086caa2"
 "scripts/spdx-check.py" = "c2f2d8e1d7d6af4b1bc0fe6cad0ce2b361a0e53186c087b85cbb6cc746211c93"
 "scripts/provenance-counterexamples.toml" = "39a72947d8a004595bd8892345c9a23fccc327a87ffafcf846639b4c0a1c9f34"
-"scripts/test_provenance.py" = "e21e8e3c5e755e20cdbae61332b478937da32859652ef71500d4d111c6275a40"
+"scripts/test_provenance.py" = "1562e7459665949bf800e6a5d27cd00d4fb91f75656ff82540b4266a0bf42000"

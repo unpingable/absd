@@ -1,0 +1,5 @@
+about to write 0x10000000010 at pc {pc}
+--
+absd-sh: /bin/fault: fault: page fault writing 0x10000000010 (not mapped, error 0x6) at pc {pc}, vector 14
+--
+status=128

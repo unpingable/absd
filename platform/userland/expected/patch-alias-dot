@@ -1,0 +1,4 @@
+status 2
+--- stdout
+--- stderr
+/bin/patch: "pt-old.c" is patched twice; split the patch

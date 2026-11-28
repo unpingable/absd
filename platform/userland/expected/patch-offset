@@ -1,0 +1,19 @@
+status 0
+--- stdout
+patching pt-offset.c
+Hunk #1 succeeded at 4 (offset 3 lines).
+--- stderr
+--- files
+file pt-offset.c 24
+X
+Y
+Z
+a
+b
+c
+D
+e
+f
+g
+h
+I

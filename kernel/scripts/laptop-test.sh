@@ -27,7 +27,7 @@ truncate -s 2M "$image"
 printf 'ABSD LAPTOP READ-ONLY WITNESS' | dd of="$image" conv=notrunc status=none
 before=$(sha256sum < "$image")
 log=$work/suite.log
-python3 scripts/laptop-boot.py --qemu "$qemu" --iso "$physical" --log "$log" \
+python3 -I scripts/laptop-boot.py --qemu "$qemu" --iso "$physical" --log "$log" \
     --screen "$work/suite.ppm" --nvme "$image:laptop-witness" \
     --describe "$work/suite.machine" --timeout 600 > "$work/suite.result" \
     || { cat "$work/suite.result"; die "suite boot"; }
@@ -84,7 +84,7 @@ echo "TIMER PREEMPTION OK timer_ticks=$ticks preempt_lines=$preempts frames_tick
 # fresh boot plus a warm reset, both verifying read-only, over one image.
 image=$work/nvme.img
 truncate -s 2M "$image"
-python3 scripts/laptop-boot.py --qemu "$qemu" --iso "$write_iso" --log "$work/nvme-write.log" \
+python3 -I scripts/laptop-boot.py --qemu "$qemu" --iso "$write_iso" --log "$work/nvme-write.log" \
     --screen "$work/nvme-write.ppm" --nvme "$image:absd" --timeout 300 > "$work/nvme-write.result" \
     || { cat "$work/nvme-write.result"; die "NVMe write boot"; }
 cat "$work/nvme-write.result"
@@ -95,9 +95,9 @@ has 'NVME NAMESPACE nsid=1 lba_bytes=512 sectors=4096 access=read-write (selecte
 has 'NVME BLOCK OK lbas=5 sectors=4096' "$log"
 has 'NVME FLUSH OK flush_commands=1' "$log"
 has 'NVME BOUNDS OK kernel=OutOfRange device_status=0x0080' "$log"
-python3 scripts/nvme-image-check.py "$image" >/dev/null || die "host image check after the write boot"
+python3 -I scripts/nvme-image-check.py "$image" >/dev/null || die "host image check after the write boot"
 written=$(sha256sum < "$image")
-python3 scripts/laptop-boot.py --qemu "$qemu" --iso "$verify_iso" --log "$work/nvme-verify.log" \
+python3 -I scripts/laptop-boot.py --qemu "$qemu" --iso "$verify_iso" --log "$work/nvme-verify.log" \
     --screen "$work/nvme-verify.ppm" --nvme "$image:absd" --reset-boots 1 --timeout 400 > "$work/nvme-verify.result" \
     || { cat "$work/nvme-verify.result"; die "NVMe verify boots"; }
 cat "$work/nvme-verify.result"

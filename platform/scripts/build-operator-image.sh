@@ -2,7 +2,8 @@
 # Builds the operator image (scripts/operator_image.py; afterboot(8)):
 #
 #   build-operator-image.sh --authorized-keys KEYS [--etc DIR]
-#       [--disk-profile 128m|2g]
+#       [--disk-profile 128m|512m|2g] [--no-acpi-poweroff]
+#       [--https-fetch-receipt FILE]
 #       [--local-token-file FILE | --local-login-verifier FILE] OUT
 #   build-operator-image.sh --reconfigure --etc DIR [--authorized-keys KEYS] OUT
 #
@@ -22,8 +23,38 @@
 # platform build compiles in. ABSD_KERNEL_RUN names a
 # disposable kernel checkout at the commit scripts/check-all.sh pins (the
 # build writes into its build/). Builds the platform and the ports first
-# unless ABSD_SKIP_BUILD=1.
+# unless ABSD_SKIP_BUILD=1. The ISO boots `net fsd served acpi-poweroff`:
+# an orderly shutdown powers the machine off through ACPI S5 (QEMU exits 0;
+# no debug-exit device needed) and a failed boot still halts.
+# --no-acpi-poweroff builds the halt-only `net fsd served` ISO instead.
 set -eu
+
+usage() {
+    cat <<'USAGE'
+usage: build-operator-image.sh --authorized-keys KEYS [--etc DIR]
+       [--disk-profile 128m|512m|2g] [--no-acpi-poweroff]
+       [--https-fetch-receipt FILE]
+       [--local-token-file FILE | --local-login-verifier FILE] OUT
+       build-operator-image.sh --reconfigure --etc DIR [--authorized-keys KEYS] OUT
+       build-operator-image.sh --help
+
+Fresh construction writes absd-operator.iso, absd-operator.img and MANIFEST
+inside OUT. Local-console enrollment writes private token/verifier sidecars
+outside OUT. --reconfigure updates an existing halted operator image.
+--https-fetch-receipt installs /bin/https-fetch from the build that FILE
+records (docs/NATIVE-HTTPS-FETCH.md); --private-https-fetch-receipt is the
+same option under its earlier name.
+
+Environment:
+  ABSD_KERNEL_RUN          disposable kernel checkout (required except for --help)
+  ABSD_PROFILE=core        export in every build shell; a clone defaults to full
+  ABSD_SKIP_BUILD=1        use an already built platform
+  ABSD_QEMU               QEMU command for importer boots (default: TCG)
+  ABSD_NATIVE_C_TOOLCHAIN  optional pinned private native C materials
+See docs/OPERATOR-RUNBOOK.md section 2 for inputs and supported disk profiles.
+USAGE
+}
+case ${1:-} in --help) usage; exit 0 ;; esac
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 kernel=${ABSD_KERNEL_RUN:?set ABSD_KERNEL_RUN to a disposable kernel checkout}
@@ -37,6 +68,8 @@ etc=
 local_token=
 local_verifier=
 disk_profile=
+no_poweroff=
+https_fetch_receipt=
 while [ "$#" -gt 1 ]; do
     case $1 in
     --reconfigure) mode=reconfigure; shift ;;
@@ -45,36 +78,46 @@ while [ "$#" -gt 1 ]; do
     --local-token-file) local_token=${2:?}; shift 2 ;;
     --local-login-verifier) local_verifier=${2:?}; shift 2 ;;
     --disk-profile) disk_profile=${2:?}; shift 2 ;;
+    --no-acpi-poweroff) no_poweroff=1; shift ;;
+    --https-fetch-receipt|--private-https-fetch-receipt) https_fetch_receipt=${2:?}; shift 2 ;;
     *) echo "build-operator-image.sh: unknown argument $1" >&2; exit 2 ;;
     esac
 done
 out=${1:?usage: build-operator-image.sh [--reconfigure] [--authorized-keys KEYS] [--etc DIR] OUT}
+if [ "$mode" = reconfigure ] && [ -n "$https_fetch_receipt" ]; then
+    echo 'build-operator-image.sh: --https-fetch-receipt is for fresh construction' >&2
+    exit 2
+fi
 if [ "$mode" = reconfigure ] && [ -n "$disk_profile" ]; then
     echo 'build-operator-image.sh: --disk-profile is for fresh construction, not reconfigure' >&2
     exit 2
 fi
 case $disk_profile in
-''|128m|2g) ;;
-*) echo 'build-operator-image.sh: --disk-profile must be 128m or 2g' >&2; exit 2 ;;
+''|128m|512m|2g) ;;
+*) echo 'build-operator-image.sh: --disk-profile must be 128m, 512m or 2g' >&2; exit 2 ;;
 esac
 if [ "${ABSD_SKIP_BUILD:-0}" != 1 ] && [ "$mode" = build ]; then
     "$root/scripts/prepare-and-build.sh"
     "$root/scripts/build-ports.sh"
 fi
 if [ "$mode" = build ]; then
-    set -- python3 "$root/scripts/operator_image.py" build --kernel "$kernel" \
+    set -- python3 -I "$root/scripts/operator_image.py" build --kernel "$kernel" \
         --authorized-keys "${keys:?--authorized-keys is required}" \
         --qemu "$qemu -cpu max,vendor=GenuineIntel,+rdrand"
     if [ -n "$etc" ]; then set -- "$@" --etc "$etc"; fi
+    if [ -n "$https_fetch_receipt" ]; then
+        set -- "$@" --https-fetch-receipt "$https_fetch_receipt"
+    fi
     if [ -n "$disk_profile" ]; then set -- "$@" --disk-profile "$disk_profile"; fi
+    if [ -n "$no_poweroff" ]; then set -- "$@" --no-acpi-poweroff; fi
     if [ -n "$local_token" ]; then set -- "$@" --local-token-file "$local_token"; fi
     if [ -n "$local_verifier" ]; then set -- "$@" --local-login-verifier "$local_verifier"; fi
     exec "$@" "$out"
 fi
-if [ -n "$local_token$local_verifier" ]; then
-    echo "build-operator-image.sh: enrollment options apply only to fresh construction" >&2
+if [ -n "$local_token$local_verifier$no_poweroff" ]; then
+    echo "build-operator-image.sh: enrollment and --no-acpi-poweroff apply only to fresh construction" >&2
     exit 2
 fi
-exec python3 "$root/scripts/operator_image.py" reconfigure --kernel "$kernel" \
+exec python3 -I "$root/scripts/operator_image.py" reconfigure --kernel "$kernel" \
     --etc "${etc:?--reconfigure needs --etc}" ${keys:+--authorized-keys "$keys"} \
     --qemu "$qemu -cpu max,vendor=GenuineIntel,+rdrand" "$out"

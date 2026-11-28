@@ -1,6 +1,5 @@
 #!/bin/sh
-# Vertical A link cases (scripts/link-matrix.py); arguments pass through
-# (`--only CASE`). Host rules while U1 runs: nice 10, one QEMU of this lane,
+# Vertical A link cases (scripts/link-matrix.py); optional `--only CASE`. Host rules while U1 runs: nice 10, one QEMU of this lane,
 # 1-minute load <= 10. ABSD_KERNEL_RUN is a disposable kernel copy.
 # Work directory: ABSD_LINK_WORK or .link-work; it is removed before and after
 # the run.
@@ -21,7 +20,8 @@ load=$(cut -d' ' -f1 /proc/loadavg)
 if awk -v l="$load" 'BEGIN { exit !(l > 10) }'; then
     echo "run-link-matrix: 1-minute load $load exceeds 10; not starting QEMU" >&2; exit 1
 fi
-if ps -eo args= | awk -v lane="$lane" '$1 ~ /qemu-system/ && index($0, lane) { f = 1 } END { exit !f }'; then
+processes=$(ps -eo args=) || { printf '%s\n' "$processes" >&2; exit 1; }
+if printf '%s\n' "$processes" | awk -v lane="$lane" '$1 ~ /qemu-system/ && index($0, lane) { f = 1 } END { exit !f }'; then
     echo "run-link-matrix: a QEMU of this lane is already running" >&2; exit 1
 fi
 if [ "${ABSD_SKIP_BUILD:-0}" != 1 ]; then "$root/scripts/prepare-and-build.sh"; fi
@@ -30,10 +30,30 @@ for file in sshd.elf absd-fsd.elf sshtest.elf fsd-probe.elf fixture-import.elf c
 done
 rm -rf "${work:?}"; mkdir -p "$work"; absd_mark_work "$work"
 # Host controls for the fault-reset successor oracle and the case count.
-python3 -B "$root/scripts/test_link_matrix.py"
+python3 -B -I "$root/scripts/test_link_matrix.py"
 # The disabled-nic-budget case also prints WRITABLE RECOVERY UNSUPPORTED
 # (owner 2026-10-19; #63): a disclosed capability, not a pass.
-nice -n 10 python3 "$root/scripts/link-matrix.py" --work "$work" --kernel "$kernel" \
-    --shell "$root/commands/absd-sh" --qemu "$qemu -cpu max,vendor=GenuineIntel,+rdrand" "$@"
+# Kernel #188 slice 3: nic-ring-fault and nic-tx-hold[-stuck] exist only in the
+# kernel's fault-qualification build (production refuses them at entry). Those
+# cases build their ISOs through served_kernel.py's own fault-qualification
+# selection (ABSD_SERVED_FAULT_QUALIFICATION=1); every other case uses the
+# ordinary served kernel. Cases run in link-matrix.py's own order, one
+# `--only` run each, each in a fresh work directory.
+fault_cases="disabled-nic disabled-nic-budget tx-hold tx-hold-stuck"
+production_cases="link-down-at-boot loss-after-ready flaps persistent-outage absent-nic"
+run_case() {
+    case " $fault_cases " in *" $1 "*) fault=1 ;; *) fault=0 ;; esac
+    rm -rf "${work:?}"; mkdir -p "$work"; absd_mark_work "$work"
+    ABSD_SERVED_FAULT_QUALIFICATION=$fault nice -n 10 python3 -I "$root/scripts/link-matrix.py" --work "$work" \
+        --kernel "$kernel" --shell "$root/commands/absd-sh" \
+        --qemu "$qemu -cpu max,vendor=GenuineIntel,+rdrand" --only "$1"
+}
+if [ $# -eq 0 ]; then
+    for case in $production_cases $fault_cases; do run_case "$case"; done
+elif [ $# -eq 2 ] && [ "$1" = --only ]; then
+    run_case "$2"
+else
+    echo "usage: run-link-matrix.sh [--only CASE]" >&2; exit 2
+fi
 rm -rf "${work:?}"
 printf '%s\n' 'ABSD RUST LINK OK'

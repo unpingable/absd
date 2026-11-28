@@ -6,6 +6,21 @@ file. After QEMU ends, bind the observed ready-line boundary to both exact raw
 files in a sidecar. An observation is not a synchronized kernel counter reset.
 Any ambiguous refused frame or counter mismatch therefore fails the case.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-ipv6-accounting: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import hashlib
 import ipaddress
 import json
@@ -15,8 +30,6 @@ import re
 import struct
 import time
 
-if not __debug__ or os.environ.get("PYTHONOPTIMIZE"):
-    raise SystemExit("native-ipv6-accounting: optimized Python is refused")
 
 CASE = "ipv6-post-ready-filter-accounting-v1"
 MAX_PCAP = 2 * 1024 * 1024
@@ -54,9 +67,9 @@ def digest(data):
 def bounded(path, maximum):
     if not path.exists():
         return b""
-    assert path.stat().st_size <= maximum, str(path) + " byte bound"
+    _oracle_require((path.stat().st_size <= maximum), lambda: (str(path) + " byte bound"))
     data = path.read_bytes()
-    assert len(data) <= maximum, str(path) + " byte bound"
+    _oracle_require((len(data) <= maximum), lambda: (str(path) + " byte bound"))
     return data
 
 
@@ -70,25 +83,25 @@ def capture_records(data, partial=False):
     """PCAP 2.4 Ethernet, exact original frames, at most 256 records."""
     if len(data) < 24 and partial:
         return [], 0
-    assert len(data) >= 24, "short PCAP header"
+    _oracle_require((len(data) >= 24), lambda: ("short PCAP header"))
     order = {b"\xd4\xc3\xb2\xa1": "<", b"\xa1\xb2\xc3\xd4": ">"}.get(data[:4])
-    assert order is not None, "unsupported PCAP magic"
+    _oracle_require((order is not None), lambda: ("unsupported PCAP magic"))
     major, minor, _, _, snaplen, link = struct.unpack(order + "HHIIII", data[4:24])
-    assert (major, minor, link) == (2, 4, 1) and snaplen >= 1514
+    _oracle_require(((major, minor, link) == (2, 4, 1) and snaplen >= 1514))
     at, records = 24, []
     while at < len(data):
         if partial and at + 16 > len(data):
             break
-        assert at + 16 <= len(data), "short PCAP record header"
+        _oracle_require((at + 16 <= len(data)), lambda: ("short PCAP record header"))
         seconds, micros, size, original = struct.unpack(order + "IIII", data[at:at + 16])
-        assert micros < 1_000_000 and size == original and 14 <= size <= 1514
+        _oracle_require((micros < 1_000_000 and size == original and 14 <= size <= 1514))
         if partial and at + 16 + size > len(data):
             break
-        assert at + 16 + size <= len(data), "short PCAP frame"
+        _oracle_require((at + 16 + size <= len(data)), lambda: ("short PCAP frame"))
         end = at + 16 + size
         records.append({"index": len(records) + 1, "offset": at, "end_offset": end,
                         "timestamp": [seconds, micros], "frame": data[at + 16:end]})
-        assert len(records) <= 256, "frame census bound"
+        _oracle_require((len(records) <= 256), lambda: ("frame census bound"))
         at = end
     return records, at
 
@@ -123,7 +136,7 @@ class ReadyMarker:
         if not matches:
             self.previous_absent = sample
             return
-        assert len(matches) == 1, "duplicate NIC-ready line"
+        _oracle_require((len(matches) == 1), lambda: ("duplicate NIC-ready line"))
         line = matches[0]
         sample.update(serial_ready_line=line.group(1).decode("ascii"),
                       serial_ready_line_offset=line.start(1), serial_ready_line_end=line.end(1))
@@ -131,7 +144,7 @@ class ReadyMarker:
 
     def seal(self, work):
         """Call only after QEMU is terminal. This writes metadata, never PCAP."""
-        assert self.annotation is None, "ready annotation already sealed"
+        _oracle_require((self.annotation is None), lambda: ("ready annotation already sealed"))
         capture = bounded(self.capture, MAX_PCAP)
         serial = bounded(self.serial, MAX_SERIAL)
         annotation = {"schema": "absd-ipv6-ready-capture-sidecar/1", "case": CASE,
@@ -298,11 +311,11 @@ def evaluate(work, marker, fields, guest_mac, host_mac, profile):
     """Return PASS only for exact accounting; write all classifications on FAIL."""
     work = Path(work)
     annotation = marker.annotation
-    assert annotation is not None, "capture annotation must be sealed after producer termination"
+    _oracle_require((annotation is not None), lambda: ("capture annotation must be sealed after producer termination"))
     capture = bounded(marker.capture, MAX_PCAP)
     serial = bounded(marker.serial, MAX_SERIAL)
     records, _ = capture_records(capture)
-    assert profile in PROFILES, "unknown explicit peer profile"
+    _oracle_require((profile in PROFILES), lambda: ("unknown explicit peer profile"))
     classes = [classify(r, bytes.fromhex(guest_mac.replace(":", "")),
                         bytes.fromhex(host_mac.replace(":", "")), PROFILES[profile]) for r in records]
     failures, ambiguities = [], []
@@ -368,5 +381,5 @@ def evaluate(work, marker, fields, guest_mac, host_mac, profile):
               "capture_sha256": digest(capture), "serial_sha256": digest(serial),
               "annotation_sha256": digest((work / "NIC-READY-CAPTURE.json").read_bytes()), "limits": LIMITS}
     write_new(work / "NIC-ACCOUNTING.json", result)
-    assert result["disposition"] == "PASS", ("IPv6 accounting FAIL", failures, ambiguities)
+    _oracle_require((result["disposition"] == "PASS"), lambda: (("IPv6 accounting FAIL", failures, ambiguities)))
     return result

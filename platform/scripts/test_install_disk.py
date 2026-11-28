@@ -785,11 +785,11 @@ class InstallTests(unittest.TestCase):
         interpreter's exit flush). `wrapper` is Python run before cli()."""
         script = pathlib.Path(inst.__file__)
         if wrapper is None:
-            command = [sys.executable, "-I", "-B", "-X", f"pycache_prefix={sys.pycache_prefix or ''}", str(script), *argv]
+            command = [sys.executable, "-I", "-B", str(script), *argv]
         else:
             code = (f"import sys; sys.path.insert(0, {str(script.parent)!r}); import install_disk as inst; "
                     f"{wrapper}; inst.run({argv!r})")
-            command = [sys.executable, "-I", "-B", "-X", f"pycache_prefix={sys.pycache_prefix or ''}", "-c", code]
+            command = [sys.executable, "-I", "-B", "-c", code]
         fds = {}
         for name, closed in (("stdout", stdout_closed), ("stderr", stderr_closed)):
             if closed:
@@ -859,14 +859,14 @@ class InstallTests(unittest.TestCase):
                 code = (f"import os, sys; sys.path.insert(0, {str(script.parent)!r}); import install_disk as inst; "
                         f"os.close(1); inst.emit('stdout', 'INSTALL OK'); inst.emit('stdout', 'again'); "
                         f"inst.finish({status})")
-                done = subprocess.run([sys.executable, "-I", "-B", "-X", f"pycache_prefix={sys.pycache_prefix or ''}", "-c", code], stderr=subprocess.PIPE, timeout=60)
+                done = subprocess.run([sys.executable, "-I", "-B", "-c", code], stderr=subprocess.PIPE, timeout=60)
                 self.assertEqual(done.returncode, status, done.stderr)
                 self.assertNotIn(b"Bad file descriptor", done.stderr)
         for status in (0, 3):
             with self.subTest(stream="stderr", status=status):
                 code = (f"import os, sys; sys.path.insert(0, {str(script.parent)!r}); import install_disk as inst; "
                         f"os.close(2); inst.emit('stderr', 'INSTALL FAILED x'); inst.finish({status})")
-                done = subprocess.run([sys.executable, "-I", "-B", "-X", f"pycache_prefix={sys.pycache_prefix or ''}", "-c", code], stdout=subprocess.PIPE, timeout=60)
+                done = subprocess.run([sys.executable, "-I", "-B", "-c", code], stdout=subprocess.PIPE, timeout=60)
                 self.assertEqual(done.returncode, status)
 
     def test_no_devnull_still_keeps_the_status(self):
@@ -888,11 +888,11 @@ class InstallTests(unittest.TestCase):
                     if closing == "pipe":
                         r, w = os.pipe()
                         os.close(r)
-                        done = subprocess.run([sys.executable, "-I", "-B", "-X", f"pycache_prefix={sys.pycache_prefix or ''}", "-c", code], stdout=w,
+                        done = subprocess.run([sys.executable, "-I", "-B", "-c", code], stdout=w,
                                               stderr=subprocess.PIPE, timeout=60)
                         os.close(w)
                     else:
-                        done = subprocess.run([sys.executable, "-I", "-B", "-X", f"pycache_prefix={sys.pycache_prefix or ''}", "-c", code], stderr=subprocess.PIPE,
+                        done = subprocess.run([sys.executable, "-I", "-B", "-c", code], stderr=subprocess.PIPE,
                                               timeout=60)
                     self.assertEqual(done.returncode, status, done.stderr)
 

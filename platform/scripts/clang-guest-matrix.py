@@ -15,7 +15,7 @@ image carries, beside ssh_absd's deployment and cports-matrix's extra
 commands, /bin/cp and /bin/sha256sum; the three LLVM images
 (<llvm-build>/kit/bin/<name>.stripped, each bound by digest to
 kit/BUILT-FROM's `image <name> <sha256> bytes=<n>` line, each at most the
-32 MiB spawn cap) at /bin/lld, /bin/cc1-fe-o0, /bin/llc; the share tree
+60 MiB spawn cap) at /bin/lld, /bin/cc1-fe-o0, /bin/llc; the share tree
 SHARE: the kit's include/ tree, its crt0.o, libabs.a, libc.a, libm.a,
 libabs_builtins.a and absd-c.ld (digests bound to kit/BUILT-FROM's
 `kit-lib/` and `kit-absd-c.ld` lines where it records them), the clang-18
@@ -113,7 +113,7 @@ gate = load("check-abi-elf")
 em = ssh_absd.em
 
 PROMPT = b"absd$ "                   # sh/src/lib.rs PROMPT, written before every line read
-MAX_IMAGE = 32 * 1024 * 1024         # runtime/src/process.rs:40 MAX_IMAGE (= abi MAX_SPAWN_IMAGE_BYTES)
+MAX_IMAGE = gate.MAX_SPAWN_IMAGE_BYTES  # same acceptance cap as staged_image.rs
 SHARE = "/share/absd-clang"
 RESOURCE = f"{SHARE}/lib/clang/18"
 CASES_DIR = "/home/operator/clang-cases"
@@ -691,7 +691,9 @@ class ClangMatrix(cm.CportsMatrix):
         return any(c.name == name for c in self.cases)
 
     def capacity(self):
-        return SERVED.findall(self.t.output())
+        # Only complete lines: a record cut inside heap_pages_peak would still match, with a smaller value.
+        text = self.t.output()
+        return SERVED.findall(text[:text.rfind("\n") + 1])
 
     def capacity_after(self, n):
         deadline = time.monotonic() + CAPACITY_TIMEOUT

@@ -81,6 +81,9 @@ impl Link for Mock {
             Ok(None)
         }
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 fn link() -> (Rc<RefCell<State>>, Mock) {
     let s = Rc::new(RefCell::new(State {
@@ -762,7 +765,6 @@ fn actual_engine_channel_and_resolver_work_after_dad_activation() {
     assert_eq!(a.addresses[0], [192, 0, 2, 88]);
     let a = resolver.lookup_aaaa("aaaa.example").unwrap();
     assert_eq!(a.addresses[0][15], 0x88);
-    drop(resolver);
     assert_eq!(s.borrow().sent[0], packet(Policy::fixture(), MAC, false));
     assert!(s.borrow().sent.iter().skip(1).any(|f| f[20] == 17));
     o.retire();
@@ -830,7 +832,6 @@ fn active_owner_preserves_real_submitted_datagram_feedback_through_issued_pipe()
             Ok(session::HEADER)
         );
         assert_eq!(reply[2], crate::ipv6::Error::Again.code());
-        drop(client);
         owner.check().unwrap();
         assert_eq!(owner.observations().malformed, 0);
         assert_eq!(

@@ -7,6 +7,21 @@ The reviewed shared helper requires exhaustive first-four driver reasons and
 compatible captured destinations, with explicit capture-prefix uncertainty.
 Normal Linux MLD remains enabled. No source rewriting at runtime.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-ipv6-tcp-reason-matrix: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 import json
 import os
@@ -21,8 +36,6 @@ import importlib.util
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from served_ram import served_qemu
 
-if not __debug__ or os.environ.get("PYTHONOPTIMIZE"):
-    raise SystemExit("native-ipv6-tcp-accounting-matrix: optimized Python is refused")
 
 
 def sibling(name, filename):
@@ -66,7 +79,7 @@ def guest(args, work):
         checked(["ip", "-n", namespace, "link", "set", tap, "mtu", "1500"])
         checked(["ip", "-n", namespace, "link", "set", tap, "up"])
         link = json.loads(checked(["ip", "-n", namespace, "-j", "link", "show", "dev", tap]).stdout)[0]
-        assert link["mtu"] == 1500, link
+        _oracle_require((link["mtu"] == 1500), lambda: (link))
         checked(["ip", "-n", namespace, "-6", "addr", "add", "fd00:ab5d::2/64", "dev", tap, "nodad"])
         peer_log = (work / "peer.log").open("wb")
         owned_logs.append(peer_log)
@@ -76,7 +89,7 @@ def guest(args, work):
         fixture = subprocess.Popen(fixture_command, stdout=peer_log, stderr=subprocess.STDOUT)
         ready_deadline = time.monotonic() + 5
         while not (work / "PEER-READY.json").exists():
-            assert fixture.poll() is None, "Linux fixture exited before ready"
+            _oracle_require((fixture.poll() is None), lambda: ("Linux fixture exited before ready"))
             if time.monotonic() >= ready_deadline:
                 raise TimeoutError("Linux fixture readiness")
             time.sleep(0.05)
@@ -110,17 +123,17 @@ def guest(args, work):
             marker.poll(running=qemu.poll() is None)
             if time.monotonic() >= deadline:
                 raise TimeoutError("native guest absolute deadline")
-            assert fixture.poll() is None, "Linux fixture ended during native execution"
-            assert not capture.exists() or capture.stat().st_size <= MAX_PCAP, "capture byte bound"
-            assert not serial.exists() or serial.stat().st_size <= MAX_SERIAL, "serial byte bound"
+            _oracle_require((fixture.poll() is None), lambda: ("Linux fixture ended during native execution"))
+            _oracle_require((not capture.exists() or capture.stat().st_size <= MAX_PCAP), lambda: ("capture byte bound"))
+            _oracle_require((not serial.exists() or serial.stat().st_size <= MAX_SERIAL), lambda: ("serial byte bound"))
             time.sleep(0.05)
         marker.poll(running=False)
         marker.seal(work)
-        assert serial.stat().st_size <= MAX_SERIAL, "final serial byte bound"
+        _oracle_require((serial.stat().st_size <= MAX_SERIAL), lambda: ("final serial byte bound"))
         _, counters = n.finish_boot(qemu, str(serial), rb"IPV6 TCP SERVICE PASS")
-        assert counters != "none", "missing NIC terminal counters"
+        _oracle_require((counters != "none"), lambda: ("missing NIC terminal counters"))
         fields = dict(field.split("=", 1) for field in counters.split() if "=" in field)
-        assert int(fields["rx_frames"]) > 0 and int(fields["tx_frames"]) > 0, counters
+        _oracle_require((int(fields["rx_frames"]) > 0 and int(fields["tx_frames"]) > 0), lambda: (counters))
         accounting_result = accounting.evaluate(work, marker, fields, GUEST_MAC, HOST_MAC, profile="tcp")
         output = n.stdout_of(str(serial)).decode("utf-8")
         for expected in ("IPV6 TCP CLIENT AUTHORITY PASS scope-and-peer-refused no-nic",
@@ -128,23 +141,23 @@ def guest(args, work):
                          "IPV6 TCP DNS A PASS name=tc.example address=192.0.2.9",
                          "IPV6 TCP DNS AAAA PASS name=tcaaaa.example address=2001:db8::9",
                          "IPV6 TCP DNS CLOSE PASS", "IPV6 TCP LOCAL RETIRE sockets=0 closing-bounded=1"):
-            assert expected in output, (expected, output)
-        assert "IPV6 TCP SERVICE ERROR" not in output and "IPV6 TCP CLIENT ERROR" not in output
+            _oracle_require((expected in output), lambda: ((expected, output)))
+        _oracle_require(("IPV6 TCP SERVICE ERROR" not in output and "IPV6 TCP CLIENT ERROR" not in output))
         (work / "PEER-STOP").touch()
-        assert fixture.wait(timeout=3) == 0, "Linux fixture terminal failure"
+        _oracle_require((fixture.wait(timeout=3) == 0), lambda: ("Linux fixture terminal failure"))
         observed = json.loads((work / "PEER-RESULT.json").read_text())
-        assert observed["disposition"] == "PASS" and not observed["errors"], observed
+        _oracle_require((observed["disposition"] == "PASS" and not observed["errors"]), lambda: (observed))
         records = observed["records"]
         udp = [record for record in records if record["transport"] == "UDP"]
-        assert {record["name"] for record in udp} == {"a.example", "tc.example", "tcaaaa.example"}, records
+        _oracle_require(({record["name"] for record in udp} == {"a.example", "tc.example", "tcaaaa.example"}), lambda: (records))
         for name in ("a.example", "tc.example", "tcaaaa.example"):
             copies = [record for record in udp if record["name"] == name]
-            assert 1 <= len(copies) <= 2 and len({record["query_hex"] for record in copies}) == 1
-        assert sum("reverse_nd" in record for record in udp) == 1
-        assert observed["tcp_accepts"] == 1
+            _oracle_require((1 <= len(copies) <= 2 and len({record["query_hex"] for record in copies}) == 1))
+        _oracle_require((sum("reverse_nd" in record for record in udp) == 1))
+        _oracle_require((observed["tcp_accepts"] == 1))
         questions = [record for record in records if record["transport"] == "TCP-DNS"]
-        assert [record["name"] for record in questions] == ["tc.example", "tcaaaa.example"]
-        assert any(record["transport"] == "TCP-FIN-EOF" and record["queries"] == 2 for record in records)
+        _oracle_require(([record["name"] for record in questions] == ["tc.example", "tcaaaa.example"]))
+        _oracle_require((any(record["transport"] == "TCP-FIN-EOF" and record["queries"] == 2 for record in records)))
         capture_result = inspect_capture(capture, records)
         result = {"case": "native-Linux-kernel-IPv6-TCP-DNS-driver-reason-correspondence-successor", "disposition": "PASS",
                   "counters": counters, "output": output, "peer_records": records,

@@ -51,12 +51,11 @@ import tomllib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import absd_inputs
-from served_kernel import FEATURES as SERVED_KERNEL_FEATURES
+from served_kernel import RELEASE_FEATURES as SERVED_KERNEL_FEATURES
 
-# /2: build.kernel_image records EXTERNAL_KERNEL_FEATURES (reconstruction
-# replays it). /1 manifests are reconstructed by reconstruct-release.sh at
-# their own platform commit.
-SCHEMA = "absd-release-manifest/2"
+# /3 binds the stripped boot ELF and retained original/full-debug artifact.
+# Older manifests are reconstructed at their own platform commit.
+SCHEMA = "absd-release-manifest/3"
 MANIFEST = "release-manifest.toml"
 RECEIPT = "reconstruction-receipt.toml"
 ISO = "absd-operator.iso"
@@ -86,6 +85,7 @@ STRIP = "llvm-strip-18"
 # variables name platform artifacts; EXTERNAL_INPUT is empty.
 KERNEL_MAKE = {"ABSD_LOCAL_CONSOLE": "1", "DURABLE_STEP": "0", "DURABLE_OPTIONS": "net fsd served", "EXTERNAL_USER_ELF": "sshd.elf",
                "FILE_SERVER_ELF": "absd-fsd.elf", "LOGD_ELF": "absd-logd.elf", "LOGD_FAULT": "0", "EXTERNAL_READER_ELF": "", "EXTERNAL_READER_INPUT": "",
+               "MAINTENANCE_INSPECTOR_ELF": "",
                "NET_WAIT_TICKS": "", "EXTERNAL_KERNEL_FEATURES": SERVED_KERNEL_FEATURES}
 KERNEL_NORMALIZATION = f"{STRIP} --strip-all, then the .note.gnu.build-id descriptor zeroed"
 HOST_TOOLS = {
@@ -224,6 +224,21 @@ def iso_contents(iso, strip=STRIP):
         kernel, cfg = iso_extract(iso, work)
         return {"boot/absd-kernel": sha256_file(kernel), "boot/grub/grub.cfg": sha256_file(cfg),
                 "kernel_normalized": kernel_normalized(kernel, strip)}
+
+
+def kernel_artifacts(iso):
+    """Verify the released boot ELF against the retained original, independently
+    of checkout paths. The manifest binds packaging separately from source."""
+    import kernel_artifacts as artifacts
+    debug, record_path = artifacts.sidecars(iso)
+    with tempfile.TemporaryDirectory(prefix="absd-release-boot-") as work:
+        boot, _ = iso_extract(iso, work)
+        record = artifacts.verify(boot, debug, record_path)
+    return dict(schema=record["schema"], transformation="objcopy --strip-debug",
+                original_sha256=record["original"]["sha256"],
+                debug_sha256=record["debug"]["sha256"], boot_sha256=record["boot"]["sha256"],
+                debug_file=debug.name, correspondence_file=record_path.name,
+                correspondence_sha256=sha256_file(record_path))
 
 
 # -- TOML -------------------------------------------------------------------------
@@ -544,6 +559,8 @@ def artifacts(release_dir, platform):
         entry = {"sha256": digest, "bytes": (release_dir / rel).stat().st_size}
         if rel == ISO:
             entry["origin"] = "kernel make durable-iso (compared by contents: artifacts.iso)"
+        elif rel in (ISO + ".kernel.debug", ISO + ".kernel.json"):
+            entry["origin"] = "kernel make durable-iso (boot/full correspondence: artifacts.kernel)"
         else:
             for candidate in origin_candidates(rel):
                 path = platform / candidate
@@ -664,6 +681,7 @@ def build(release_dir, platform, kernel, rid=None, given=None, tarball=None, com
     doc["artifacts.iso"] = dict(iso, kernel_normalization=KERNEL_NORMALIZATION,
                                 embedded_worker=vars_["EXTERNAL_USER_ELF"],
                                 embedded_file_server=vars_["FILE_SERVER_ELF"])
+    doc["artifacts.kernel"] = kernel_artifacts(release_dir / ISO)
     doc["artifacts.files"] = dict(sorted(files.items()))
     doc["artifacts.summary"] = {"files": len(files),
                                 "manual_tree_sha256": dot_tree_hash(manual) if manual.is_dir() else "absent"}
@@ -701,6 +719,12 @@ def verify(release_dir, manifest=None):
         for key in ("boot/absd-kernel", "boot/grub/grub.cfg", "kernel_normalized"):
             if got[key] != want.get(key):
                 problems.append(f"digest mismatch {ISO}:{key}")
+    if doc.get("schema") == SCHEMA:
+        try:
+            if kernel_artifacts(release_dir / ISO) != table(doc, "artifacts.kernel"):
+                problems.append("kernel original/debug/boot correspondence mismatch")
+        except (ValueError, OSError, subprocess.CalledProcessError) as error:
+            problems.append(f"kernel artifact correspondence refused: {error}")
     return problems
 
 
@@ -765,7 +789,7 @@ def compare(manifest, platform, iso, built_kernel_root=None, release_dir=None):
     results = {}
     for rel, entry in sorted(table(doc, "artifacts.files").items()):
         origin = entry.get("origin", "")
-        if rel == ISO:
+        if rel in (ISO, ISO + ".kernel.debug", ISO + ".kernel.json"):
             continue
         if origin and origin != "release tool":
             path = platform / origin
@@ -778,6 +802,14 @@ def compare(manifest, platform, iso, built_kernel_root=None, release_dir=None):
         else:
             results[rel] = {"origin": "release tool", "result": "not rebuilt",
                             "method": "generated by scripts/release.py from the identity and site defaults"}
+    rebuilt_artifacts = kernel_artifacts(iso)
+    wanted_artifacts = table(doc, "artifacts.kernel")
+    for suffix, field in ((".kernel.debug", "debug_sha256"), (".kernel.json", "correspondence_sha256")):
+        results[ISO + suffix] = {
+            "origin": "kernel make durable-iso", "result": "verified boot correspondence",
+            "method": "exact GNU strip-debug replay against rebuilt original",
+            "bytes_identical": rebuilt_artifacts[field] == wanted_artifacts.get(field),
+            "rebuilt_sha256": rebuilt_artifacts[field]}
     want = table(doc, "artifacts.iso")
     iso_result = {"origin": "kernel make durable-iso", "rebuilt_sha256": sha256_file(iso)}
     iso_result["whole_image"] = ("identical" if iso_result["rebuilt_sha256"] == table(doc, "artifacts.files")
@@ -799,7 +831,7 @@ def compare(manifest, platform, iso, built_kernel_root=None, release_dir=None):
         iso_result["kernel_root"] = str(built_kernel_root)
         iso_result["kernel_root_as_recorded"] = str(built_kernel_root) == table(doc, "build").get("kernel_root")
     results[ISO] = iso_result
-    ok = all(r["result"] in ("identical", "not rebuilt") for k, r in results.items() if k != ISO)
+    ok = all(r["result"] in ("identical", "not rebuilt", "verified boot correspondence") for k, r in results.items() if k != ISO)
     ok = ok and iso_result["grub_cfg"] == "identical" and iso_result["kernel"] != "differs"
     return results, ok
 
@@ -840,7 +872,8 @@ def main(argv=None):
         b.add_argument("--" + key.replace("_", "-"), type=int, dest=key)
     b.add_argument("--rust-src-tarball", help="also check the published tarball against the installed tree")
     b.add_argument("--components", default=os.environ.get("ABSD_COMPONENTS_TOML"),
-                   help="optional qualified-lineage file (explicit --components or ABSD_COMPONENTS_TOML only)")
+                   help="the qualified-lineage file (default: ABSD_COMPONENTS_TOML, else absd-coord/"
+                        "absd-components.toml beside the platform, when it exists)")
     b.add_argument("--kernel-make-var", action="append", default=[], metavar="NAME=VALUE",
                    help="a make variable the ISO was built with that differs from operator_image.py's")
     b.add_argument("--receipt", action="append", default=[], help="a qualification receipt name")
@@ -866,7 +899,8 @@ def main(argv=None):
         if args.command == "build":
             make_vars = dict(item.split("=", 1) for item in args.kernel_make_var)
             given = {k: getattr(args, k) for k in IDENTITY_KEYS}
-            components = args.components
+            components = args.components or (
+                pathlib.Path(args.platform).resolve().parent / "absd-coord" / "absd-components.toml")
             build(args.release_dir, args.platform, args.kernel, args.release_id, given, args.rust_src_tarball,
                   components, make_vars, args.receipt, args.partial)
             print(f"RELEASE MANIFEST WRITTEN {pathlib.Path(args.release_dir) / MANIFEST}")

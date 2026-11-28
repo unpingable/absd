@@ -10,8 +10,9 @@ class Refused(ValueError):
     pass
 
 
-def check(root, names, files=None):
+def check(root, names, files=None, extra_man_dirs=()):
     root = Path(root)
+    extra_man_dirs = [Path(path) for path in extra_man_dirs]
     names = list(names)
     if len(names) != len(set(names)):
         raise Refused('duplicate command in composition')
@@ -28,7 +29,7 @@ def check(root, names, files=None):
     pages = {}
     errors = []
     for name in names:
-        candidates = [root / 'man' / f'{name}.{s}' for s in (1, 8)]
+        candidates = [directory / f'{name}.{s}' for directory in [root / 'man', *extra_man_dirs] for s in (1, 8)]
         found = [p for p in candidates if p.is_file() and p.read_bytes().strip()]
         if len(found) != 1:
             errors.append(f'{name}: ' + ('ambiguous duplicate sources' if len(found) > 1 else 'missing nonempty source'))

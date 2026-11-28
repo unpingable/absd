@@ -76,7 +76,7 @@ for port in $ports; do
     # Change only the dependency stanza stage-compat.sh appended. Keep the
     # compatibility probe and upstream source bodies unchanged; refuse if
     # that generated boundary has changed.
-    python3 - "$stage/absd/$tree/Cargo.toml" "$root/runtime" <<'PY'
+    python3 -I - "$stage/absd/$tree/Cargo.toml" "$root/runtime" <<'PY'
 from pathlib import Path
 import sys
 manifest = Path(sys.argv[1])

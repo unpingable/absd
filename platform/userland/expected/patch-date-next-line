@@ -1,0 +1,14 @@
+status 0
+--- stdout
+patching pt-old.c
+--- stderr
+--- files
+file pt-old.c 16
+A
+b
+c
+d
+e
+f
+g
+h

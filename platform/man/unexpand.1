@@ -1,0 +1,50 @@
+.Dd November 17, 2026
+.Dt UNEXPAND 1
+.Os ABSD
+.Sh NAME
+.Nm unexpand
+.Nd convert spaces to tabs
+.Sh SYNOPSIS
+.Nm
+.Op Fl a
+.Op Fl t Ar tablist
+.Op Ar file ...
+.Sh DESCRIPTION
+Copy each file, or standard input when none is named or a file is a
+dash, replacing the leading blanks of each line with tabs where they reach
+a tab stop.
+With
+.Fl a
+blanks anywhere in the line are converted.
+Tab stops are every 8 columns, every
+.Ar n
+columns with
+.Fl t Ar n ,
+or at the ascending columns of a
+.Ar tablist .
+Specifying
+.Fl t
+also enables
+.Fl a ,
+so every tab list converts blanks throughout each line, not only leading blanks.
+Past the last listed stop a tab is kept as a tab.
+The output looks the same as the input once both are expanded by
+.Xr expand 1
+(without
+.Fl i )
+with the same tab stops; a single blank that reaches a stop may become a
+tab.
+.Pp
+Makefile recipe lines must begin with a tab;
+.Nm
+restores tabs to a Makefile whose recipes were indented with spaces only
+when those spaces end exactly on a tab stop.
+.Sh EXIT STATUS
+Zero on success, nonzero on input, output or usage errors.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+unexpand Makefile.spaces > Makefile
+.Ed
+.Sh SEE ALSO
+.Xr expand 1 ,
+.Xr sbase 7

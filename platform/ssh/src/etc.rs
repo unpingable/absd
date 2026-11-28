@@ -177,8 +177,8 @@ pub fn parse_sshd(text: &[u8]) -> Result<Sshd, String> {
             // --only capacity): 48 kernel pipes, 24 taken by the file
             // server's channels and sshd's own streams, 5 per shell session
             // without a terminal (3 streams, 2 control); a fifth such shell
-            // is refused its control channel (-12). Every session also
-            // keeps a file server slot and a spare in reserve for the others.
+            // is refused its control channel (-12). A shell session is
+            // admitted only if its file server slot and both spares bind.
             "max-connections" => out.max_connections = number(line, keyword, value, 1, MAX_CONNECTIONS)? as usize,
             "login-grace-time" => out.login_grace = Duration::from_secs(number(line, keyword, value, 1, 3600)?),
             "idle-timeout" => out.idle_timeout = Duration::from_secs(number(line, keyword, value, 1, 604_800)?),
@@ -187,6 +187,9 @@ pub fn parse_sshd(text: &[u8]) -> Result<Sshd, String> {
     }
     Ok(out)
 }
+
+pub const HOSTNAME_PATH:&str="/etc/hostname";
+pub fn parse_hostname(bytes:&[u8])->Result<String,String>{absd_fsd::config::hostname(bytes).map_err(str::to_string)}
 
 #[cfg(test)]
 mod tests {

@@ -275,6 +275,7 @@ fn every_former_enable_routes_through_arm_with_its_declaration() {
         ("src/ahci_block.rs", "AHCI_BLOCK", "ahci"),
         ("src/i219_device.rs", "I219", "i219-spt"),
         ("src/rtl8125_device.rs", "RTL8125", "rtl8125"),
+        ("src/virtio_blk_pci.rs", "VIRTIO_BLK", "virtio-blk"),
     ] {
         let source = text(file);
         assert!(
@@ -307,7 +308,7 @@ fn every_former_enable_routes_through_arm_with_its_declaration() {
         .sum();
     // One per declared driver, RTL8125's contained path, and the fixture's
     // re-arm probe (which the gate must refuse).
-    assert_eq!(arms, 11, "one arm per declared driver");
+    assert_eq!(arms, 12, "one arm per declared driver");
 }
 
 fn file(path: &str, text: &str) -> (String, String) {
@@ -429,12 +430,18 @@ fn rtl8125_arms_only_with_the_vm_envelope_token() {
         admit(Profile::Enforced, &RTL8125, Some(&token)),
         Err(Refusal::Profile)
     );
-    // Only RTL8125 needs the token; the other declarations are unchanged.
+    // Only RTL8125 and virtio-blk (#232) need the token; the other
+    // declarations are unchanged.
+    assert_eq!(
+        admit(Profile::Recording, &VIRTIO_BLK, None),
+        Err(Refusal::WitnessMissing)
+    );
+    assert_eq!(admit(Profile::Recording, &VIRTIO_BLK, Some(&token)), Ok(()));
     for declaration in DECLARATIONS {
         let needs = declaration.witness == Witness::VmEnvelopeObserved;
         assert_eq!(
             needs,
-            declaration.owner == "rtl8125",
+            declaration.owner == "rtl8125" || declaration.owner == "virtio-blk",
             "{}",
             declaration.owner
         );
@@ -460,6 +467,10 @@ fn only_dma_arm_in_vm_takes_the_token() {
     );
     let device = text("src/rtl8125_device.rs");
     assert!(device.contains("dma::arm_in_vm(self.function, &dma_policy::RTL8125, &observed)"));
+    assert!(
+        text("src/virtio_blk_pci.rs")
+            .contains("dma::arm_in_vm(self.function, &dma_policy::VIRTIO_BLK, &observed)")
+    );
     for (path, source) in &files {
         if path != "src/dma_policy.rs" && path != "src/rtl8125_pci.rs" {
             assert!(!source.contains("VmEnvelopeObserved::checked()"), "{path}");

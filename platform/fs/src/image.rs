@@ -237,7 +237,7 @@ pub(crate) fn encode_records<'a>(
     // buffers and doubling while commits serialize large block maps.
     let length = HEADER_BYTES
         + records.clone().map(|record| {
-            record_bytes(record.name.len()) + record.blocks.len() * size_of::<u32>()
+            record_bytes(record.name.len()) + core::mem::size_of_val(record.blocks)
         }).sum::<usize>();
     let mut bytes = Vec::with_capacity(length);
     bytes.extend_from_slice(IMAGE_MAGIC);

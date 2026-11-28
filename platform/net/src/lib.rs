@@ -27,53 +27,132 @@
 //! every call at once) still waits out the bound on the local clock, so a
 //! dead link degrades the loop to the idle cadence and cannot spin it.
 //! `recv` and `send` never block: `Ok(0)` means "nothing now".
+//!
+//! `Stack` and everything built on smoltcp sit behind the default `smoltcp`
+//! feature. Without it the crate is the engine-neutral contract (the
+//! `Link`, grants, sessions, channels, the service traits, DNS, appnet),
+//! which another engine such as absd-netstack serves (absd-coord #156 N4).
 
 #![no_std]
 
 extern crate alloc;
+pub mod appnet;
 pub mod datagram;
 #[cfg(feature = "dhcpv4")]
 pub mod dhcp;
 pub mod dns;
+#[cfg(feature = "smoltcp")]
 pub mod echo;
+#[cfg(any(target_os = "absd", test))]
+pub mod frame_policy;
 pub mod icmp;
 pub mod ipv6;
+pub mod serve;
 pub mod sntp;
 pub mod stream;
 #[cfg(test)]
 extern crate std;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "smoltcp"))]
 mod mtu_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "smoltcp"))]
 mod tests;
 
+#[cfg(feature = "smoltcp")]
 use alloc::boxed::Box;
+#[cfg(feature = "smoltcp")]
 use alloc::collections::VecDeque;
+#[cfg(feature = "smoltcp")]
 use alloc::vec;
+#[cfg(feature = "smoltcp")]
 use alloc::vec::Vec;
 
+#[cfg(feature = "smoltcp")]
 use smoltcp::iface::{Config as IfaceConfig, Interface, PollResult, SocketHandle, SocketSet};
+#[cfg(feature = "smoltcp")]
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
+#[cfg(feature = "smoltcp")]
 use smoltcp::socket::tcp;
+#[cfg(feature = "smoltcp")]
 use smoltcp::time::{Duration, Instant};
+#[cfg(feature = "smoltcp")]
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
 
-pub use smoltcp::socket::tcp::State as TcpState;
-pub use smoltcp::wire::Ipv4Address;
+/// The engine's socket state type, internal to the smoltcp reference.
+#[cfg(feature = "smoltcp")]
+use smoltcp::socket::tcp::State as SocketState;
+
+/// A TCP connection's state (RFC 9293 names), as either engine reports
+/// it. The contract's own type: no engine's type crosses the public API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TcpState {
+    Closed,
+    Listen,
+    SynSent,
+    SynReceived,
+    Established,
+    FinWait1,
+    FinWait2,
+    CloseWait,
+    Closing,
+    LastAck,
+    TimeWait,
+}
+
+#[cfg(feature = "smoltcp")]
+impl From<SocketState> for TcpState {
+    fn from(state: SocketState) -> Self {
+        match state {
+            SocketState::Closed => Self::Closed,
+            SocketState::Listen => Self::Listen,
+            SocketState::SynSent => Self::SynSent,
+            SocketState::SynReceived => Self::SynReceived,
+            SocketState::Established => Self::Established,
+            SocketState::FinWait1 => Self::FinWait1,
+            SocketState::FinWait2 => Self::FinWait2,
+            SocketState::CloseWait => Self::CloseWait,
+            SocketState::Closing => Self::Closing,
+            SocketState::LastAck => Self::LastAck,
+            SocketState::TimeWait => Self::TimeWait,
+        }
+    }
+}
+/// The contract's IPv4 address (smoltcp 0.14 re-exports the same type).
+pub use core::net::Ipv4Addr as Ipv4Address;
 
 /// Largest frame the NIC ABI carries: header plus a 1500-byte payload.
 pub const FRAME_MAX: usize = 1514;
 /// Longest single wait `wait` ever makes.
 pub const MAX_WAIT_MS: u64 = 10;
+/// Full-size segments smoltcp lets one advertised TCP window invite: it
+/// clamps the 16-bit window field of every segment to this many. The clamp
+/// is on the encoded field, so it is the window only while no socket
+/// shifts it ([`TCP_RX_BUFFER_MAX`]). The kernel NIC rings hold 32 received
+/// frames between two drains by this process (kernel docs/NETWORK.md):
+/// four such windows can fill a ring, before any other traffic, and
+/// nothing here bounds the sum over connections. On the e1000 an overrun
+/// is counted loss that TCP repairs. The opt-in RTL8125 backend ends the
+/// NIC for the boot when its ring runs out (kernel docs/RTL8125.md), so
+/// this setting is not qualified there.
+/// At 1 every peer was held to stop-and-wait: one segment, then this
+/// side's delayed ACK. The socket buffers still bound what is held; the
+/// window never exceeds the receive buffer's free space.
+pub const RX_BURST_FRAMES: usize = 8;
+/// Largest TCP receive buffer a socket is given. smoltcp selects a window
+/// shift for anything larger (one for 64 KiB) and then advertises twice
+/// what the burst clamp says to a peer that scales.
+pub const TCP_RX_BUFFER_MAX: usize = u16::MAX as usize;
 /// Raw frames of a diverted EtherType kept for the application.
+#[cfg(feature = "smoltcp")]
 const RAW_QUEUE: usize = 16;
 /// A connection the application closed is dropped after this long even if
 /// the peer never finishes the close (FIN-WAIT-2 has no timer of its own).
+#[cfg(feature = "smoltcp")]
 const CLOSE_LINGER_MS: u64 = 30_000;
 /// A connection that receives nothing for this long is aborted by smoltcp,
 /// whatever its state: a half-open handshake, a passive idle established
 /// connection, or one with unacknowledged data.
+#[cfg(feature = "smoltcp")]
 const TCP_TIMEOUT_MS: u64 = 60_000;
 
 /// What the stack needs from a NIC. [`NicLink`] is the kernel's; tests use
@@ -120,7 +199,22 @@ pub trait Link {
             rx_missed: 0,
         })
     }
+    /// Fills all of `bytes` from the platform's entropy source; this seeds
+    /// smoltcp's generator (TCP initial sequence numbers among others) when
+    /// a stack opens. Any failure, a partial fill included, is `Err`. The
+    /// default has no source and refuses, so a link without one cannot open
+    /// a stack; a wrapping link forwards to the link it wraps. [`NicLink`]
+    /// draws RDRAND (`absd_runtime::random_fill`); host test links fill a
+    /// fixed pattern of their own.
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        let _ = bytes;
+        Err(ENTROPY_UNAVAILABLE)
+    }
 }
+
+/// [`Link::fill_entropy`]'s refusal without a source (ENOSYS, as
+/// `absd_runtime::random_fill` without RDRAND).
+pub const ENTROPY_UNAVAILABLE: i64 = -38;
 
 /// The kernel NIC handle as a [`Link`]: `nic_send`, `nic_receive`, and the
 /// tick clock (`absd_runtime::boot_millis`; one tick is about 1 ms, so a
@@ -129,6 +223,27 @@ pub trait Link {
 pub struct NicLink {
     handle: u64,
     mac: [u8; 6],
+    policy: Option<PrivateFilter>,
+}
+
+#[cfg(target_os = "absd")]
+#[derive(Clone)]
+pub struct PrivateFilter {
+    filter: alloc::rc::Rc<core::cell::RefCell<frame_policy::Filter>>,
+}
+
+#[cfg(target_os = "absd")]
+impl PrivateFilter {
+    pub fn counters(&self) -> frame_policy::Counters {
+        self.filter.borrow().counters()
+    }
+
+    pub fn reconcile_ssh(&self, stack: &impl serve::Service) {
+        self.filter.borrow_mut().reconcile_ssh(
+            absd_runtime::boot_millis(),
+            |peer, port| stack.tcp_transport(frame_policy::SSH_PORT, peer, port),
+        );
+    }
 }
 
 #[cfg(target_os = "absd")]
@@ -157,11 +272,36 @@ impl NicLink {
         }
         let mut mac = [0u8; 6];
         mac.copy_from_slice(&info[..6]);
-        Ok(Self { handle, mac })
+        Ok(Self {
+            handle,
+            mac,
+            policy: None,
+        })
     }
 
     pub fn handle(&self) -> u64 {
         self.handle
+    }
+
+    /// Installs the profile before transferring the only NIC link to an engine.
+    pub fn with_private_filter(mut self) -> (Self, PrivateFilter) {
+        let policy = PrivateFilter {
+            filter: alloc::rc::Rc::new(core::cell::RefCell::new(frame_policy::Filter::new(self.mac))),
+        };
+        self.policy = Some(policy.clone());
+        (self, policy)
+    }
+
+    fn receive_frame(
+        handle: u64,
+        buffer: &mut [u8; FRAME_MAX],
+        timeout_ms: u64,
+    ) -> Result<Option<usize>, i64> {
+        match absd_runtime::nic::receive(handle, buffer, timeout_ms) {
+            Ok(length) => Ok(Some(length)),
+            Err(absd_runtime::nic::ERROR_AGAIN | absd_runtime::nic::ERROR_TIMEOUT) => Ok(None),
+            Err(code) => Err(code),
+        }
     }
 }
 
@@ -172,7 +312,12 @@ impl Link for NicLink {
     }
 
     fn send(&mut self, frame: &[u8]) -> Result<(), i64> {
-        absd_runtime::nic::send(self.handle, frame)
+        let handle = self.handle;
+        let transmit = || absd_runtime::nic::send(handle, frame);
+        let Some(policy) = &mut self.policy else {
+            return transmit();
+        };
+        policy.filter.borrow_mut().send(absd_runtime::boot_millis(), frame, transmit)
     }
 
     fn receive(
@@ -180,11 +325,14 @@ impl Link for NicLink {
         buffer: &mut [u8; FRAME_MAX],
         timeout_ms: u64,
     ) -> Result<Option<usize>, i64> {
-        match absd_runtime::nic::receive(self.handle, buffer, timeout_ms) {
-            Ok(length) => Ok(Some(length)),
-            Err(absd_runtime::nic::ERROR_AGAIN | absd_runtime::nic::ERROR_TIMEOUT) => Ok(None),
-            Err(code) => Err(code),
-        }
+        let handle = self.handle;
+        let receive = |buffer: &mut [u8; FRAME_MAX], timeout| {
+            Self::receive_frame(handle, buffer, timeout)
+        };
+        let Some(policy) = &mut self.policy else {
+            return receive(buffer, timeout_ms);
+        };
+        policy.filter.borrow_mut().read(buffer, timeout_ms, absd_runtime::boot_millis, receive)
     }
 
     fn now_ms(&self) -> u64 {
@@ -210,9 +358,20 @@ impl Link for NicLink {
     }
 
     fn read(&self) -> Option<LinkReading> {
-        absd_runtime::nic::info(self.handle)
+        let reading = absd_runtime::nic::info(self.handle)
             .ok()
-            .map(|info| reading_from_info(&info))
+            .map(|info| reading_from_info(&info));
+        if let Some(policy) = &self.policy {
+            policy
+                .filter
+                .borrow_mut()
+                .observe(reading.is_some_and(|reading| reading.link_up && !reading.disabled));
+        }
+        reading
+    }
+
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        absd_runtime::random_fill(bytes)
     }
 }
 
@@ -228,10 +387,15 @@ pub enum NetError {
     Unknown,
     /// The port is already listened on.
     InUse,
+    /// A bounded table (listeners, connections) is full.
+    Exhausted,
     /// The peer finished sending and everything it sent has been read.
     Finished,
     /// The connection is closed or was reset; nothing more moves.
     Closed,
+    /// The link has no entropy source, or it failed: the stack refuses to
+    /// open rather than run with a guessable random seed.
+    Entropy,
 }
 
 /// A static IPv4 configuration.
@@ -240,7 +404,8 @@ pub struct Config {
     pub address: Ipv4Address,
     pub prefix_len: u8,
     pub gateway: Option<Ipv4Address>,
-    /// Per-connection receive and send buffers, in bytes.
+    /// Per-connection receive and send buffers, in bytes. A socket's
+    /// receive buffer is at most [`TCP_RX_BUFFER_MAX`].
     pub rx_buffer: usize,
     pub tx_buffer: usize,
 }
@@ -308,6 +473,7 @@ pub struct Stats {
 
 /// The smoltcp device over a [`Link`], with one frame of look-ahead: a
 /// frame `wait` received is kept here until the next `poll` takes it.
+#[cfg(feature = "smoltcp")]
 struct Port<L: Link> {
     link: L,
     /// Immutable Ethernet capability; physical buffers remain FRAME_MAX bytes.
@@ -331,6 +497,7 @@ struct Port<L: Link> {
     ipv6_server_rules: [Option<ipv6::stream::server::Filter>; ipv6::stream::MAX_ENDPOINTS],
 }
 
+#[cfg(feature = "smoltcp")]
 impl<L: Link> Port<L> {
     fn ipv6_peer_addresses(
         &self,
@@ -520,10 +687,12 @@ impl<L: Link> Port<L> {
     }
 }
 
+#[cfg(feature = "smoltcp")]
 struct RxToken<'a> {
     frame: &'a [u8],
 }
 
+#[cfg(feature = "smoltcp")]
 impl phy::RxToken for RxToken<'_> {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
         f(self.frame)
@@ -537,6 +706,7 @@ impl phy::RxToken for RxToken<'_> {
 pub const NIC_NO_CARRIER: i64 = -100;
 
 /// Counts one [`Link::send`] result.
+#[cfg(feature = "smoltcp")]
 fn count_send(stats: &mut Stats, sent: Result<(), i64>) {
     match sent {
         Ok(()) => {
@@ -554,6 +724,7 @@ fn count_send(stats: &mut Stats, sent: Result<(), i64>) {
     }
 }
 
+#[cfg(feature = "smoltcp")]
 struct TxToken<'a, L: Link> {
     link: &'a mut L,
     frame_mtu: usize,
@@ -566,6 +737,7 @@ struct TxToken<'a, L: Link> {
     ipv6_server_rules: &'a mut [Option<ipv6::stream::server::Filter>; ipv6::stream::MAX_ENDPOINTS],
 }
 
+#[cfg(feature = "smoltcp")]
 impl<L: Link> phy::TxToken for TxToken<'_, L> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, length: usize, f: F) -> R {
         // smoltcp never builds more than the MTU it was given; a larger
@@ -640,6 +812,7 @@ impl<L: Link> phy::TxToken for TxToken<'_, L> {
     }
 }
 
+#[cfg(feature = "smoltcp")]
 impl<L: Link> phy::Device for Port<L> {
     type RxToken<'a>
         = RxToken<'a>
@@ -709,7 +882,7 @@ impl<L: Link> phy::Device for Port<L> {
         let mut capabilities = DeviceCapabilities::default();
         capabilities.medium = Medium::Ethernet;
         capabilities.max_transmission_unit = self.frame_mtu;
-        capabilities.max_burst_size = Some(1);
+        capabilities.max_burst_size = Some(RX_BURST_FRAMES);
         capabilities
     }
 }
@@ -718,6 +891,7 @@ impl<L: Link> phy::Device for Port<L> {
 /// a live listener from a spent one whose slot a later `listen` reused; a
 /// spent handle never names a live listener again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(feature = "smoltcp")]
 pub struct Listener {
     index: usize,
     epoch: u64,
@@ -727,11 +901,13 @@ pub struct Listener {
 /// every call on it returns `NetError::Unknown`. The epoch distinguishes a
 /// connection from an earlier one whose socket-set slot was recycled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(feature = "smoltcp")]
 pub struct Connection {
     handle: SocketHandle,
     epoch: u64,
 }
 
+#[cfg(feature = "smoltcp")]
 struct ListenerEntry {
     port: u16,
     /// Bumped each time the slot is vacated, so a handle minted for an
@@ -741,12 +917,15 @@ struct ListenerEntry {
     backlog: Vec<SocketHandle>,
 }
 
+#[cfg(feature = "smoltcp")]
 struct Closing {
     handle: SocketHandle,
     since_ms: u64,
+    timeout_ms: u64,
 }
 
 /// The protocol stack of one process.
+#[cfg(feature = "smoltcp")]
 pub struct Stack<L: Link> {
     datagrams: datagram::Endpoints,
     ipv6_datagrams: ipv6::Endpoints,
@@ -760,18 +939,53 @@ pub struct Stack<L: Link> {
     connections: Vec<(SocketHandle, u64)>,
     next_epoch: u64,
     closing: Vec<Closing>,
+    /// The RFC 6528 key of every TCP socket's ISN ([`isn_secret`]).
+    isn_secret: [u8; 16],
 }
 
-fn seed(link_mac: [u8; 6], now: u64) -> u64 {
-    #[cfg(target_os = "absd")]
-    if let Ok(id) = absd_runtime::boot_id() {
-        return u64::from_le_bytes(id[..8].try_into().unwrap_or([0; 8])) ^ now;
+/// smoltcp's whole random seed (`IfaceConfig::random_seed`, 64 bits), drawn
+/// from the link's entropy source ([`Link::fill_entropy`]). smoltcp takes
+/// DHCP transaction ids, DNS ids and ports and its IPv4 identification start
+/// from one generator seeded here (TCP ISNs are keyed by [`isn_secret`]
+/// instead), so a guessable seed makes them all guessable. Any failure, a partial fill included, refuses
+/// with [`NetError::Entropy`]; no clock, MAC or boot id is substituted.
+///
+/// Before this the seed was the first half of the boot id XOR the clock on
+/// ABSD (the boot id is readable by every process of the boot and stamped
+/// into authority traces) and the MAC XOR the clock otherwise.
+#[cfg(feature = "smoltcp")]
+fn seed<L: Link>(link: &mut L) -> Result<u64, NetError> {
+    let mut bytes = [0u8; 8];
+    link.fill_entropy(&mut bytes).map_err(|_| NetError::Entropy)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// The 128-bit RFC 6528 key smoltcp hashes each TCP connection's tuple
+/// under for its initial sequence number (patches/smoltcp-0.14-absd-isn.patch),
+/// drawn from the link's entropy separately from [`seed`]. smoltcp 0.14 alone
+/// took every ISN from the seeded generator, so ISNs observed on one's own
+/// connections predicted everyone else's. Refuses like [`seed`].
+#[cfg(feature = "smoltcp")]
+fn isn_secret<L: Link>(link: &mut L) -> Result<[u8; 16], NetError> {
+    let mut secret = [0u8; 16];
+    link.fill_entropy(&mut secret).map_err(|_| NetError::Entropy)?;
+    Ok(secret)
+}
+
+/// PREDICTABLE: a fixed byte pattern for [`Link::fill_entropy`] in this
+/// crate's host tests, whose links have no entropy source. Compiled only
+/// for those tests (other crates' test links fill their own), so no build
+/// a dependent ships can name it; scripts/test-net-seed-mutants.py checks
+/// that a dependent cannot call it.
+#[cfg(test)]
+pub(crate) fn predictable_test_entropy(bytes: &mut [u8]) -> Result<(), i64> {
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = (index as u8).wrapping_mul(0x9d) ^ 0x5a;
     }
-    let mut mac = [0u8; 8];
-    mac[..6].copy_from_slice(&link_mac);
-    u64::from_le_bytes(mac) ^ now.rotate_left(29) ^ 0x9e37_79b9_7f4a_7c15
+    Ok(())
 }
 
+#[cfg(feature = "smoltcp")]
 impl<L: Link> Stack<L> {
     pub fn open(link: L, config: Config) -> Result<Self, NetError> {
         Self::open_with_ip_mtu(link, config, 1500)
@@ -822,7 +1036,8 @@ impl<L: Link> Stack<L> {
             ipv6_server_rules: [None; ipv6::stream::MAX_ENDPOINTS],
         };
         let mut iface_config = IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
-        iface_config.random_seed = seed(mac, now);
+        iface_config.random_seed = seed(&mut port.link)?;
+        let isn_secret = isn_secret(&mut port.link)?;
         let mut iface = Interface::new(iface_config, &mut port, Instant::from_millis(now as i64));
         let mut added = true;
         iface.update_ip_addrs(|addresses| {
@@ -855,6 +1070,7 @@ impl<L: Link> Stack<L> {
             connections: Vec::new(),
             next_epoch: 1,
             closing: Vec::new(),
+            isn_secret,
         })
     }
 
@@ -864,6 +1080,31 @@ impl<L: Link> Stack<L> {
 
     pub fn config(&self) -> Config {
         self.config
+    }
+
+    /// Configuration does not infer another application's endpoint custody.
+    /// The owner must close its exact endpoints first, or refuse activation.
+    pub fn configuration_busy(&self)->bool {
+        self.datagrams.active() || self.streams.active() || self.ipv6_datagrams.active()
+            || self.ipv6_streams.active() || self.port.ipv6_config.is_some()
+            || self.port.divert.is_some()
+    }
+    /// Reconfigure static IPv4 only after listeners, accepted TCP connections
+    /// and application endpoints have been explicitly retired. Existing
+    /// endpoint/listener epochs are not reset, and no NIC right is transferred.
+    pub fn reconfigure_ipv4(&mut self,config:Config)->Result<(),NetError>{
+        if config.prefix_len==0||config.prefix_len>30||config.rx_buffer==0||config.tx_buffer==0{return Err(NetError::Config);}
+        if self.configuration_busy() || self.socket_count()!=0 || !self.connections.is_empty()
+            || !self.closing.is_empty() || self.listeners.iter().any(|entry|entry.port!=0){return Err(NetError::InUse);}
+        let previous=self.config;
+        self.iface.routes_mut().remove_default_ipv4_route();
+        if let Some(gateway)=config.gateway
+            && self.iface.routes_mut().add_default_ipv4_route(gateway).is_err(){
+                if let Some(old)=previous.gateway{let _=self.iface.routes_mut().add_default_ipv4_route(old);}
+                return Err(NetError::Config);
+            }
+        self.iface.update_ip_addrs(|addresses|{addresses.clear();let _=addresses.push(IpCidr::new(IpAddress::Ipv4(config.address),config.prefix_len));});
+        self.port.rx_length=None;self.port.raw.clear();self.config=config;Ok(())
     }
 
     pub fn stats(&self) -> Stats {
@@ -910,11 +1151,21 @@ impl<L: Link> Stack<L> {
     }
 
     fn new_socket(&self) -> tcp::Socket<'static> {
-        let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; self.config.rx_buffer]),
-            tcp::SocketBuffer::new(vec![0; self.config.tx_buffer]),
-        );
+        let mut socket = self.tcp_socket(self.config.rx_buffer, self.config.tx_buffer);
         socket.set_timeout(Some(Duration::from_millis(TCP_TIMEOUT_MS)));
+        socket
+    }
+
+    /// Every TCP socket of this stack, keyed with the stack's RFC 6528 ISN
+    /// secret (patches/smoltcp-0.14-absd-isn.patch); smoltcp refuses to
+    /// listen or connect on a socket without one.
+    pub(crate) fn tcp_socket(&self, rx: usize, tx: usize) -> tcp::Socket<'static> {
+        let mut socket =
+            tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; rx.min(TCP_RX_BUFFER_MAX)]),
+                tcp::SocketBuffer::new(vec![0; tx]),
+            );
+        socket.set_isn_secret(self.isn_secret);
         socket
     }
 
@@ -983,7 +1234,7 @@ impl<L: Link> Stack<L> {
                 let socket = self.sockets.get_mut::<tcp::Socket>(handle);
                 // A handshake reset by the peer leaves the socket closed:
                 // listen on it again.
-                if socket.state() == TcpState::Closed {
+                if socket.state() == SocketState::Closed {
                     let _ = socket.listen((self.config.address, port));
                 }
             }
@@ -994,12 +1245,12 @@ impl<L: Link> Stack<L> {
             let entry = &self.closing[index];
             let socket = self.sockets.get_mut::<tcp::Socket>(entry.handle);
             let state = socket.state();
-            let finished = matches!(state, TcpState::Closed | TcpState::TimeWait);
+            let finished = matches!(state, SocketState::Closed | SocketState::TimeWait);
             if finished {
                 let entry = self.closing.swap_remove(index);
                 self.sockets.remove(entry.handle);
                 self.port.stats.released += 1;
-            } else if now.saturating_sub(entry.since_ms) > CLOSE_LINGER_MS {
+            } else if now.saturating_sub(entry.since_ms) >= entry.timeout_ms {
                 // The bound expired: abort, but release only on a later
                 // pass, once the next `poll` has dispatched the reset —
                 // removing the socket here would drop it silently.
@@ -1077,6 +1328,27 @@ impl<L: Link> Stack<L> {
         self.closing.len()
     }
 
+    fn tcp_transport(&self, local_port: u16, peer: [u8; 4], port: u16) -> Option<serve::TcpTransport> {
+        self.sockets.iter().find_map(|(handle, socket)| {
+            let smoltcp::socket::Socket::Tcp(socket) = socket else { return None };
+            if socket.local_endpoint().is_none_or(|endpoint| endpoint.port != local_port)
+                || socket.remote_endpoint().is_none_or(|endpoint| {
+                    endpoint.addr != IpAddress::Ipv4(Ipv4Address::from(peer)) || endpoint.port != port
+                })
+            {
+                return None;
+            }
+            match socket.state() {
+                SocketState::Closed if self.closing.iter().any(|entry| entry.handle == handle) => {
+                    // maintain() can queue a reset after interface dispatch.
+                    Some(serve::TcpTransport::PendingReset)
+                }
+                SocketState::Listen | SocketState::SynSent | SocketState::Closed | SocketState::TimeWait => None,
+                _ => Some(serve::TcpTransport::Live),
+            }
+        })
+    }
+
     /// Listener table slots, live or vacated.
     pub fn listener_count(&self) -> usize {
         self.listeners.len()
@@ -1093,7 +1365,7 @@ impl<L: Link> Stack<L> {
         let position = entry.backlog.iter().position(|&handle| {
             !matches!(
                 self.sockets.get::<tcp::Socket>(handle).state(),
-                TcpState::Listen | TcpState::SynReceived | TcpState::Closed
+                SocketState::Listen | SocketState::SynReceived | SocketState::Closed
             )
         })?;
         let handle = self.listeners[listener.index].backlog.swap_remove(position);
@@ -1171,7 +1443,7 @@ impl<L: Link> Stack<L> {
     }
 
     pub fn state(&mut self, connection: Connection) -> Result<TcpState, NetError> {
-        Ok(self.socket(connection)?.state())
+        Ok(self.socket(connection)?.state().into())
     }
 
     /// An accepted service may opt out of the default 60-second transport
@@ -1182,6 +1454,18 @@ impl<L: Link> Stack<L> {
     /// explicitly opt out.
     pub fn disable_transport_timeout(&mut self, connection: Connection) -> Result<(), NetError> {
         self.socket(connection)?.set_timeout(None);
+        Ok(())
+    }
+
+    /// An interactive service may send each small write at once
+    /// (TCP_NODELAY). By default a small segment waits until the peer has
+    /// acknowledged the one before it (Nagle's algorithm), so a peer that
+    /// delays its acknowledgements adds that whole delay to every reply
+    /// that follows another: for sshd, the prompt after the echo of Enter.
+    /// The byte stream is unchanged; only when a segment leaves differs.
+    /// Other consumers keep the default unless they explicitly opt out.
+    pub fn disable_nagle(&mut self, connection: Connection) -> Result<(), NetError> {
+        self.socket(connection)?.set_nagle_enabled(false);
         Ok(())
     }
 
@@ -1208,7 +1492,7 @@ impl<L: Link> Stack<L> {
             Err(tcp::RecvError::Finished) => Err(NetError::Finished),
             // Still opening: nothing yet, not an error.
             Err(tcp::RecvError::InvalidState)
-                if matches!(socket.state(), TcpState::SynSent | TcpState::SynReceived) =>
+                if matches!(socket.state(), SocketState::SynSent | SocketState::SynReceived) =>
             {
                 Ok(0)
             }
@@ -1242,7 +1526,12 @@ impl<L: Link> Stack<L> {
         Ok(self.socket(connection)?.may_recv())
     }
 
-    fn retire(&mut self, connection: Connection, abort: bool) -> Result<(), NetError> {
+    fn retire(
+        &mut self,
+        connection: Connection,
+        abort: bool,
+        timeout_ms: u64,
+    ) -> Result<(), NetError> {
         let socket = self.socket(connection)?;
         if abort {
             socket.abort();
@@ -1250,7 +1539,7 @@ impl<L: Link> Stack<L> {
         } else {
             let state = socket.state();
             socket.close();
-            if state == TcpState::Closed {
+            if state == SocketState::Closed {
                 // Reset or timed out before the application closed it.
                 self.port.stats.reset += 1;
             }
@@ -1261,6 +1550,7 @@ impl<L: Link> Stack<L> {
         self.closing.push(Closing {
             handle: connection.handle,
             since_ms,
+            timeout_ms,
         });
         Ok(())
     }
@@ -1268,12 +1558,24 @@ impl<L: Link> Stack<L> {
     /// Sends FIN after everything queued. The stack releases the socket
     /// once the close completes (or after a bound); the handle is spent.
     pub fn close(&mut self, connection: Connection) -> Result<(), NetError> {
-        self.retire(connection, false)
+        self.close_with_timeout(connection, CLOSE_LINGER_MS)
+    }
+
+    /// Sends queued bytes and FIN, allowing at most `timeout_ms` for close
+    /// completion before aborting. Two polls at/after the deadline dispatch
+    /// the reset and release the socket, even if the peer never ACKs.
+    /// The connection handle is spent immediately, as with `close`.
+    pub fn close_with_timeout(
+        &mut self,
+        connection: Connection,
+        timeout_ms: u64,
+    ) -> Result<(), NetError> {
+        self.retire(connection, false, timeout_ms)
     }
 
     /// Sends RST and releases the socket at the next `poll`.
     pub fn abort(&mut self, connection: Connection) -> Result<(), NetError> {
-        self.retire(connection, true)
+        self.retire(connection, true, 0)
     }
 
     /// Frames of `ethertype` bypass the stack and queue for `raw_receive`
@@ -1371,8 +1673,8 @@ impl NetWatch {
     }
 
     /// Reads the NIC now; true on the first call and on every transition.
-    pub fn observe<L: Link>(&mut self, stack: &Stack<L>) -> bool {
-        self.next_ms = stack.link().now_ms().saturating_add(NET_SAMPLE_MS);
+    pub fn observe<H: serve::Host + ?Sized>(&mut self, stack: &H) -> bool {
+        self.next_ms = stack.now_ms().saturating_add(NET_SAMPLE_MS);
         let (carrier, disabled) = match stack.read_link() {
             Some(r) => {
                 self.rx_missed = r.rx_missed;
@@ -1392,7 +1694,7 @@ impl NetWatch {
 
     /// `observe` once `NET_SAMPLE_MS` has passed on the link's clock since
     /// the last reading; false, with no read, before then.
-    pub fn sample<L: Link>(&mut self, stack: &Stack<L>) -> bool {
+    pub fn sample<H: serve::Host + ?Sized>(&mut self, stack: &H) -> bool {
         self.sample_fresh(stack).unwrap_or(false)
     }
 
@@ -1400,8 +1702,8 @@ impl NetWatch {
     /// refused read represented as Unknown. `None` means cached state only.
     /// An owner may timestamp the former, never rejuvenate the latter.
     /// This preserves `sample`'s cadence and transition-only boolean.
-    pub fn sample_fresh<L: Link>(&mut self, stack: &Stack<L>) -> Option<bool> {
-        if self.carrier.is_some() && stack.link().now_ms() < self.next_ms {
+    pub fn sample_fresh<H: serve::Host + ?Sized>(&mut self, stack: &H) -> Option<bool> {
+        if self.carrier.is_some() && stack.now_ms() < self.next_ms {
             return None;
         }
         Some(self.observe(stack))
@@ -1424,7 +1726,7 @@ impl NetWatch {
 
     /// `link=… disabled=0|1|unknown rx_missed=N link_errors=N` (`rx_missed`
     /// from the last successful reading, `link_errors` the stack's count).
-    pub fn fields<L: Link>(&self, stack: &Stack<L>) -> alloc::string::String {
+    pub fn fields<H: serve::Host + ?Sized>(&self, stack: &H) -> alloc::string::String {
         let disabled = match self.disabled {
             Some(true) => "1",
             Some(false) => "0",
@@ -1434,7 +1736,7 @@ impl NetWatch {
             "link={} disabled={disabled} rx_missed={} link_errors={}",
             self.carrier().word(),
             self.rx_missed,
-            stack.stats().link_errors
+            stack.link_errors()
         )
     }
 
@@ -1443,19 +1745,19 @@ impl NetWatch {
     /// other send result clears it. Reads no NIC state; nothing at
     /// readiness, since the hold starts clear. A hold set and cleared
     /// between two calls prints no line; `no_carrier` still counts it.
-    pub fn tx_changed<L: Link>(&mut self, stack: &Stack<L>) -> bool {
-        let held = stack.stats().tx_held;
+    pub fn tx_changed<H: serve::Host + ?Sized>(&mut self, stack: &H) -> bool {
+        let held = stack.tx_held();
         let changed = held != self.tx_held;
         self.tx_held = held;
         changed
     }
 
     /// `held=0|1 no_carrier=N`.
-    pub fn tx_fields<L: Link>(&self, stack: &Stack<L>) -> alloc::string::String {
+    pub fn tx_fields<H: serve::Host + ?Sized>(&self, stack: &H) -> alloc::string::String {
         alloc::format!(
             "held={} no_carrier={}",
             u8::from(self.tx_held),
-            stack.stats().no_carrier
+            stack.no_carrier()
         )
     }
 }

@@ -7,6 +7,10 @@ extern crate alloc;
 #[allow(dead_code)]
 #[path = "../../runtime/src/fsd.rs"]
 mod runtime_fsd;
+#[allow(dead_code)]
+#[path = "../../runtime/src/fsd_escrow.rs"]
+mod fsd_escrow;
+
 
 use std::sync::Mutex;
 

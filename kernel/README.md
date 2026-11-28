@@ -19,11 +19,13 @@ lifecycle live in userspace on the Rust platform (`absd-rust-std`). See
 "What exists now" below for what is default, experimental, demonstrated by
 test only, or unqualified.
 Terms are defined in [docs/TERMINOLOGY.md](docs/TERMINOLOGY.md).
+Internal development and coordination records referenced here are not publicly accessible. Published source and release documentation are authoritative for this distribution.
 
 ## Prerequisites
 
 `cargo`, `rustc`, a C toolchain linker (`cc`/`ld`), `grub-mkrescue`,
-`xorriso`, `qemu-system-x86_64`, and `python3` (for `make shell-test`)
+`xorriso`, GNU `objcopy`, `llvm-readobj-18`, `grub-file`,
+`qemu-system-x86_64`, and `python3`
 must be available locally. `rust-toolchain.toml` pins the toolchain
 (1.98.0). For the default x86_64 build no network download or extra Rust
 target is needed: the kernel and the userspace programs are both built for the
@@ -31,16 +33,30 @@ host target as static, freestanding binaries. The ARM64 build
 (`scripts/build-arm64.sh`) additionally needs the `aarch64-unknown-none` and
 `aarch64-unknown-none-softfloat` targets.
 
+Ordinary ISO builds retain the full original kernel ELF and a correspondence
+record beside the ISO, while the boot ELF has DWARF removed with
+`--strip-debug`. Keep those sidecars for debugging and verification; see
+[boot artifacts](docs/BOOT-ARTIFACTS.md).
+
 ## Run
 
 ```
 make run
 ```
 
-Expected serial output includes `ABSD KERNEL BOOT` and `ABSD BOOT OK`. The
-kernel reports its Multiboot2 information block and supplied memory-map entry
-count, then exits QEMU through the emulated debug-exit device, so the run is
-deterministic and noninteractive.
+This boots the qualification suite from the explicit test-init ISO
+(`build/absd-suite.iso`, boot word `suite`). Expected serial output includes
+`ABSD KERNEL BOOT` and `ABSD BOOT OK`. The kernel reports its Multiboot2
+information block and supplied memory-map entry count, then exits QEMU through
+the emulated debug-exit device, so the run is deterministic and noninteractive.
+
+The production kernel booted with no option (`make iso`, an empty GRUB
+command line) starts the interactive console shell instead. That shell holds
+exactly one console handle and no machine, storage, network, file-server or
+diagnostics authority; the kernel refuses the boot otherwise. A production
+kernel refuses `suite`, unknown words and malformed command lines.
+`make production-default-test` drives that session. See
+`docs/INIT-TEST-SEPARATION.md` (#185).
 
 ## Smoke test
 
@@ -136,7 +152,9 @@ At every boot the kernel probes NVMe first and falls back to ATA PIO; NVMe is
 written only when the boot names the controller (`nvme-write=SERIAL`). A boot
 that names a SATA disk (`ahci-disk=SERIAL` read-only, `ahci-write=SERIAL`
 writable) uses that AHCI disk and nothing else
-(docs/hardware/SATA-AHCI-BLOCK.md). Every backend moves 1..=8 sectors per
+(docs/hardware/SATA-AHCI-BLOCK.md); `virtio-blk=SERIAL` and
+`virtio-blk-write=SERIAL` do the same for one virtio-blk disk in a KVM q35 guest
+(docs/hardware/VIRTIO-BLK.md, `make block-probe-test BLOCK_DEVICE=virtio`). Every backend moves 1..=8 sectors per
 command (syscalls 43/44). `block-partition=GUID` makes the selected disk's
 GPT partition with that unique GUID the device: block_info is its length
 and every LBA is relative to its first sector; a partition that cannot be
@@ -281,7 +299,7 @@ hostile `1,3,2` gap/replay handling.
 
 ## What exists now
 
-The default boot is a uniprocessor x86_64 suite under QEMU. Everything the
+The suite boot (`make run`, test-init) is a uniprocessor x86_64 suite under QEMU. Everything the
 kernel does beyond that is opt-in by boot word or build feature, and each
 item below carries the class `docs/QUALIFICATION.md` gives it.
 

@@ -149,6 +149,24 @@ pub struct FrameAllocator {
     reservations: [Reservation; crate::process::MAX_PROCESSES],
     #[cfg(feature = "frame-admission-core")]
     idle_reserved: usize,
+    #[cfg(feature = "e24-init-census")]
+    census: Census,
+    /// E24: the last request a reserved owner made beyond its own
+    /// reservation (pid, frames asked, frames left), until reported.
+    #[cfg(feature = "e24-headroom")]
+    exhausted: Option<(u32, usize, usize)>,
+}
+
+/// E24 measurement only: one watched reservation's admission-time and peak
+/// ownership. Updated by the allocator; printed by the kernel binary.
+#[cfg(feature = "e24-init-census")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Census {
+    pub pid: u32,
+    pub total: u32,
+    pub admitted_used: u32,
+    pub peak: u32,
+    pub reported: u32,
 }
 
 impl FrameAllocator {
@@ -177,6 +195,16 @@ impl FrameAllocator {
             reservations: [Reservation::EMPTY; crate::process::MAX_PROCESSES],
             #[cfg(feature = "frame-admission-core")]
             idle_reserved: 0,
+            #[cfg(feature = "e24-headroom")]
+            exhausted: None,
+            #[cfg(feature = "e24-init-census")]
+            census: Census {
+                pid: 0,
+                total: 0,
+                admitted_used: 0,
+                peak: 0,
+                reported: 0,
+            },
         }
     }
 
@@ -357,6 +385,24 @@ impl FrameAllocator {
         Ok(())
     }
 
+    /// Headroom admission (E24): reserve `headroom` frames beyond everything `pid`
+    /// owns now (user pages, page tables and kernel stack), measured in the
+    /// same allocator borrow as the reservation. Returns the resulting total.
+    #[cfg(feature = "e24-headroom")]
+    pub fn admit_headroom(&mut self, pid: u32, headroom: usize) -> Result<usize, AdmissionError> {
+        if headroom == 0 {
+            return Err(AdmissionError::Invalid);
+        }
+        let total = self
+            .frames_owned_by(pid)
+            .checked_add(headroom)
+            .ok_or(AdmissionError::Invalid)?;
+        // admit() recounts ownership in this same borrow and keeps every
+        // existing check: pid, record maximum, single admission, capacity.
+        self.admit(pid, total)?;
+        Ok(total)
+    }
+
     #[cfg(feature = "frame-admission-core")]
     fn available_frames(&self) -> usize {
         self.free_frames.min(
@@ -383,6 +429,37 @@ impl FrameAllocator {
     #[cfg(feature = "frame-admission-core")]
     pub fn idle_reserved_frames(&self) -> usize {
         self.idle_reserved
+    }
+
+    /// E24: takes the last refusal of a reserved owner at its own
+    /// reservation (pid, frames asked, frames left), if any.
+    #[cfg(feature = "e24-headroom")]
+    pub fn take_reservation_exhaustion(&mut self) -> Option<(u32, usize, usize)> {
+        self.exhausted.take()
+    }
+
+    /// E24 measurement only: watch `pid`'s reservation from now on.
+    #[cfg(feature = "e24-init-census")]
+    pub fn census_begin(&mut self, pid: u32) {
+        if let Some((total, used)) = self.reservation(pid) {
+            self.census = Census {
+                pid,
+                total: total as u32,
+                admitted_used: used as u32,
+                peak: used as u32,
+                reported: used as u32,
+            };
+        }
+    }
+
+    #[cfg(feature = "e24-init-census")]
+    pub fn census(&self) -> Census {
+        self.census
+    }
+
+    #[cfg(feature = "e24-init-census")]
+    pub fn census_reported(&mut self, peak: u32) {
+        self.census.reported = peak;
     }
 
     /// Snapshot all records, including fully consumed commitments (idle zero).
@@ -487,6 +564,10 @@ impl FrameAllocator {
                 (r.total - r.used) as usize
             });
             if count > allowance {
+                #[cfg(feature = "e24-headroom")]
+                if let Some(i) = reservation {
+                    self.exhausted = Some((self.reservations[i].pid, count, allowance));
+                }
                 return None;
             }
         }
@@ -515,6 +596,10 @@ impl FrameAllocator {
                     if let Some(i) = reservation {
                         self.reservations[i].used += count as u32;
                         self.idle_reserved -= count;
+                        #[cfg(feature = "e24-init-census")]
+                        if self.reservations[i].pid == self.census.pid {
+                            self.census.peak = self.census.peak.max(self.reservations[i].used);
+                        }
                     }
                     self.peak_allocated = self.peak_allocated.max(self.allocated_frames);
                     if run_start == self.hint {
@@ -1337,5 +1422,84 @@ mod accounting_tests {
         f.free(page, FrameOwner::UserPage(1)).unwrap();
         f.retire_reservation(1).unwrap();
         assert!(f.admission_accounting().clean());
+    }
+}
+
+#[cfg(all(test, feature = "e24-init-census"))]
+mod census_tests {
+    use super::*;
+
+    #[test]
+    fn census_tracks_only_the_watched_reservation_peak() {
+        let mut f = FrameAllocator::new();
+        f.add_usable(4096, 1025 * 4096);
+        let owned: std::vec::Vec<_> = (0..5)
+            .map(|_| f.allocate(FrameOwner::UserPage(3)).unwrap())
+            .collect();
+        f.admit(3, 40).unwrap();
+        f.admit(4, 40).unwrap();
+        f.census_begin(3);
+        let begin = f.census();
+        assert_eq!(
+            (begin.pid, begin.total, begin.admitted_used, begin.peak),
+            (3, 40, 5, 5)
+        );
+        // Another reservation's growth is not the watched one's.
+        for _ in 0..9 {
+            f.allocate(FrameOwner::UserPage(4)).unwrap();
+        }
+        assert_eq!(f.census().peak, 5);
+        let a = f.allocate(FrameOwner::PageTable(3)).unwrap();
+        let b = f.allocate(FrameOwner::UserPage(3)).unwrap();
+        assert_eq!(f.census().peak, 7);
+        f.free(a, FrameOwner::PageTable(3)).unwrap();
+        f.free(b, FrameOwner::UserPage(3)).unwrap();
+        // A fall leaves the peak; growth back to it does not raise it.
+        f.allocate(FrameOwner::UserPage(3)).unwrap();
+        assert_eq!(f.census().peak, 7);
+        for frame in owned {
+            f.free(frame, FrameOwner::UserPage(3)).unwrap();
+        }
+        assert_eq!(f.census().peak, 7);
+        f.census_reported(7);
+        assert_eq!(f.census().reported, 7);
+        // Without an admitted record nothing is watched.
+        let mut g = FrameAllocator::new();
+        g.add_usable(4096, 65 * 4096);
+        g.census_begin(9);
+        assert_eq!(g.census(), Census::default());
+    }
+}
+
+#[cfg(all(test, feature = "e24-headroom"))]
+mod exhaustion_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_refusal_at_the_owners_own_reservation_is_recorded_once() {
+        let mut f = FrameAllocator::new();
+        f.add_usable(4096, 65 * 4096);
+        f.admit(3, 4).unwrap();
+        for _ in 0..4 {
+            f.allocate(FrameOwner::UserPage(3)).unwrap();
+        }
+        assert_eq!(f.take_reservation_exhaustion(), None);
+        assert!(f.allocate(FrameOwner::PageTable(3)).is_none());
+        assert_eq!(f.take_reservation_exhaustion(), Some((3, 1, 0)));
+        assert_eq!(f.take_reservation_exhaustion(), None);
+        assert!(f.allocate_contiguous(2, FrameOwner::UserPage(3)).is_none());
+        assert_eq!(f.take_reservation_exhaustion(), Some((3, 2, 0)));
+        // An unreserved owner refused at the allowance check (free frames
+        // remain, all held idle by another reservation) is not a reservation
+        // exhaustion; neither is a kernel allocation refused there.
+        let free = f.free_frames();
+        f.admit(4, free).unwrap();
+        assert!(f.free_frames() > 0);
+        assert!(f.allocate(FrameOwner::UserPage(9)).is_none());
+        assert!(f.allocate(FrameOwner::Kernel).is_none());
+        assert_eq!(f.take_reservation_exhaustion(), None);
+        // Refused when free frames run out first: also not recorded.
+        while f.allocate(FrameOwner::UserPage(4)).is_some() {}
+        assert_eq!(f.take_reservation_exhaustion(), None);
     }
 }

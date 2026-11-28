@@ -14,7 +14,9 @@ import importlib.util
 import os
 import pathlib
 import re
+import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import storage_fence_guest as guest
 import storage_fence_state as guard
 

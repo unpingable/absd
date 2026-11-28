@@ -7,6 +7,21 @@ controls revert each hook or substitute a wrong wire word/invented epoch in
 extracted source; they never change product sources or historical verdicts.
 Native end-to-end qualification is scripts/mtime-matrix.py, separately.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("check-mtime: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import importlib.util
 import os
 from pathlib import Path
@@ -65,7 +80,7 @@ def main():
                r'^fn write_attr<T: From<RawAttrV2>>\(']
     runtime = '\n'.join(item(source, a, kinds) for a in anchors)
     proto = (root / 'fsd/src/proto.rs').read_text()
-    assert re.search(r'pub const ATTR_BYTES: usize = 48;', proto), 'wire fixture size changed'
+    _oracle_require((re.search(r'pub const ATTR_BYTES: usize = 48;', proto)), lambda: ('wire fixture size changed'))
     runtime = 'mod absd_fsd { pub mod proto { pub const ATTR_BYTES: usize = 48; } }\n' + runtime
     std = kinds.std_items(root)
     full_std = kinds.std_fs_source(root, 'mtime')
@@ -90,9 +105,9 @@ def main():
                ABSD_STD_FS_ITEMS=str(out / 'std_items.rs'), ABSD_TIME_PAL=str(out / 'time_pal.rs'))
     versions = [('current', runtime, std, 0)]
     if negative:
-        assert runtime.count('mtime: word(40)') == 1
+        _oracle_require((runtime.count('mtime: word(40)') == 1))
         wrong_word = runtime.replace('mtime: word(40)', 'mtime: word(32)')
-        assert std.count('return unsupported();') == 1
+        _oracle_require((std.count('return unsupported();') == 1))
         invented_epoch = std.replace('return unsupported();', 'return Ok(UNIX_EPOCH);')
         versions += [('wrong-wire-word', wrong_word, std, 1), ('invented-epoch', runtime, invented_epoch, 1)]
     for label, runtime_body, std_body, expected in versions:

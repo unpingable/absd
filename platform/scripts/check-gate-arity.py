@@ -49,7 +49,9 @@ def check(text):
     module = ast.parse((Path(__file__).parent / 'operator_image.py').read_text())
     native = next(ast.literal_eval(node.value) for node in module.body
                   if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'NATIVE' for t in node.targets))
-    expected = {'commands/' + name for name in native} | {'commands/absd-sh', 'commands/sh', 'commands/sh-probe'}
+    aliases = next(ast.literal_eval(node.value) for node in module.body
+                   if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'ALIASES' for t in node.targets))
+    expected = {'commands/' + name for name in [*native, *aliases, 'absd-sh', 'sh-probe']}
     for profile, paths in profiles.items():
         if {p for p in paths if p.startswith('commands/')} != expected:
             raise Refused(f'{profile} commands differ from owning image declaration')

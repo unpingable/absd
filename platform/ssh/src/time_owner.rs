@@ -1,8 +1,7 @@
 //! The existing NIC owner performs bounded, nonblocking unauthenticated SNTP.
 //! Clock write authority stays here; session children receive no Clock object.
 use absd_net::{
-    Link, Stack,
-    datagram::{self, Address, Endpoint, Grant},
+    datagram::{self, Address, Endpoint, Grant, Service as Datagrams},
     sntp::poller::{Action, Poller},
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,6 +69,7 @@ pub struct Service {
     failures: u32,
     suppressed: u32,
     last_notice: Option<(Retry, u64)>,
+    paused_target: Option<u64>,
 }
 impl Service {
     pub fn new(config: crate::etc::Time) -> Self {
@@ -95,9 +95,10 @@ impl Service {
             failures: 0,
             suppressed: 0,
             last_notice: None,
+            paused_target: None,
         }
     }
-    fn close<L: Link>(&mut self, stack: &mut Stack<L>) {
+    fn close<S: Datagrams + ?Sized>(&mut self, stack: &mut S) {
         if let Some(e) = self.endpoint.take() {
             let _ = stack.datagram_close(e);
         }
@@ -110,9 +111,9 @@ impl Service {
         self.suppressed = 0;
         self.last_notice = None;
     }
-    fn fail<L: Link>(
+    fn fail<S: Datagrams + ?Sized>(
         &mut self,
-        stack: &mut Stack<L>,
+        stack: &mut S,
         now: u64,
         code: i64,
         reason: &str,
@@ -168,7 +169,29 @@ impl Service {
             self.suppressed = self.suppressed.saturating_add(1);
         }
     }
-    pub fn poll<L: Link>(&mut self, stack: &mut Stack<L>, link_available: bool) {
+    /// Config/recovery drains call once, then skip poll until transport resumes.
+    /// Only this service's exact endpoint is retired; unrelated sockets stay owned.
+    pub fn pause<S: Datagrams + ?Sized>(&mut self, stack: &mut S, reason: &str) {
+        let now = absd_runtime::boot_millis();
+        if self.poller.active() {
+            self.fail(stack, now, -125, reason, Retry::Interval);
+        } else {
+            self.close(stack);
+            self.next = now.saturating_add(self.config.interval_seconds * 1000);
+        }
+    }
+    /// Retire only our endpoint before the owner's generic busy fence. A stable
+    /// or target-free pass resets identity, so a query started during Trial is
+    /// canceled again on Restore even if that good ID was seen before.
+    pub fn configuration_transition<S: Datagrams + ?Sized>(&mut self, stack: &mut S, target: Option<u64>) {
+        if self.paused_target != target {
+            self.paused_target = target;
+            if target.is_some() {
+                self.pause(stack, "configuration transport transition");
+            }
+        }
+    }
+    pub fn poll<S: Datagrams + ?Sized>(&mut self, stack: &mut S, link_available: bool) {
         let now = absd_runtime::boot_millis();
         let carrier_rising = link_available && !self.link_up;
         self.link_up = link_available;

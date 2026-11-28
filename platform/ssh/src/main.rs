@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "absd", feature(restricted_std))]
 #![cfg_attr(target_os = "absd", feature(absd_fs_ext))]
+#![cfg_attr(target_os = "absd", feature(absd_spawn_pending))]
 //! A small SSH server on sunset's sans-IO core: one process, one thread, a
 //! poll loop over the network and each session child's pipes.
 //!
@@ -20,7 +21,33 @@ macro_rules! info {
     ($($arg:tt)*) => { $crate::oplog::info(format!($($arg)*)) };
 }
 
+#[cfg(any(target_os = "absd", test))]
+mod admission;
+mod power_button;
 mod conn;
+// Used by the ABSD accept loop; the Linux reference backend has no management class.
+#[cfg_attr(not(target_os = "absd"), allow(dead_code))]
+mod capacity;
+#[cfg_attr(not(target_os = "absd"), allow(dead_code))]
+mod management;
+#[cfg(any(target_os = "absd", test))]
+mod start_owner;
+#[cfg(test)]
+extern crate alloc;
+#[cfg(test)]
+#[path = "../../runtime/src/spawn_stages.rs"]
+#[allow(dead_code)]
+mod spawn_stages;
+#[cfg(test)]
+mod start_owner_tests;
+// absd-sh's words for a child's fault record, shared so both say the same.
+#[path = "../../sh/src/fault.rs"]
+mod fault;
+#[path = "../../runtime/src/keyboard_wire.rs"]
+mod keyboard_wire;
+mod foreground;
+#[cfg(any(target_os = "absd", test))]
+mod pipe_write;
 #[cfg(any(target_os = "absd", test))]
 mod pipe_read;
 #[cfg(any(target_os = "absd", test))]
@@ -35,10 +62,14 @@ mod oplog;
 // The session control protocol; only the ABSD backend has the channel.
 #[cfg_attr(not(target_os = "absd"), allow(dead_code))]
 mod control;
-mod keys;
+mod config_request;
+mod service_request;
+mod config_owner;
+#[cfg(test)]
+mod config_apply_tests;
+use absd_ssh_keys as keys;
+use absd_terminal::{keyboard, plain_input, tty};
 mod motd;
-mod tty;
-mod plain_input;
 mod local_console;
 #[cfg_attr(not(target_os = "absd"), allow(dead_code))]
 mod session_pool;
@@ -46,6 +77,14 @@ mod local_auth;
 
 #[cfg(target_os = "absd")]
 mod absd;
+#[cfg(any(target_os = "absd", test))]
+mod ssh_transport;
+/// #225 temporary sshd-hosted application network adapter (removable).
+#[cfg(any(target_os = "absd", test))]
+#[cfg_attr(not(target_os = "absd"), allow(dead_code))]
+mod appnet_session;
+#[cfg(test)]
+mod absd_nagle_tests;
 #[cfg(target_os = "absd")]
 mod net_diagnostics;
 #[cfg(target_os="absd")]
@@ -73,6 +112,9 @@ pub struct Config {
     pub listen: String,
     pub host_key: PathBuf,
     pub authorized_keys: PathBuf,
+    /// #234: management credential class keys (absent: no management login).
+    #[cfg_attr(not(target_os = "absd"), allow(dead_code))]
+    pub admin_keys: PathBuf,
     pub shell: PathBuf,
     pub exec_mode: ExecMode,
     pub bin_dir: PathBuf,
@@ -101,6 +143,7 @@ impl Config {
             listen: "0.0.0.0:22".into(),
             host_key: "/ssh/host_ed25519_seed".into(),
             authorized_keys: "/ssh/authorized_keys".into(),
+            admin_keys: "/ssh/admin_keys".into(),
             shell: if cfg!(target_os = "absd") { "/bin/absd-sh" } else { "/bin/sh" }.into(),
             // On ABSD an exec runs the named program as sshd's own child
             // (see README "SSH"); the Linux reference runs `sh -c`.
@@ -129,6 +172,7 @@ impl Config {
                 "--listen" => config.listen = value()?,
                 "--host-key" => config.host_key = value()?.into(),
                 "--authorized-keys" => config.authorized_keys = value()?.into(),
+                "--admin-keys" => config.admin_keys = value()?.into(),
                 "--shell" => config.shell = value()?.into(),
                 "--bin-dir" => config.bin_dir = value()?.into(),
                 "--exec" => {
@@ -161,8 +205,8 @@ impl Config {
     /// the session control channel): a `shell` request, any `exec` in shell
     /// mode, and in argv mode an `exec` whose text uses the shell's syntax
     /// (operators, quoting, expansion, assignments or script builtins),
-    /// such as `cat > FILE`, the upload
-    /// half of file transfer.
+    /// such as `cat > FILE`, the upload half of file transfer, or invokes
+    /// the installed cc script.
     pub fn runs_shell(&self, command: &conn::Command) -> bool {
         match command {
             conn::Command::Shell => true,
@@ -194,6 +238,17 @@ impl Config {
             .is_some_and(|name| !name.is_empty() && !name.contains('/') && name != "." && name != "..")
     }
 
+    /// The program a session command runs, as a fault report names it:
+    /// the argv[0] `argv` gives (the shell for a line it parses).
+    // Unused in the Linux host build outside tests; used on ABSD.
+    #[allow(dead_code)]
+    pub fn program(&self, command: &conn::Command) -> String {
+        self.argv(command)
+            .ok()
+            .and_then(|argv| argv.into_iter().next())
+            .unwrap_or_else(|| conn::program_name(command))
+    }
+
     /// The program and arguments a session command runs.
     pub fn argv(&self, command: &conn::Command) -> Result<Vec<String>, String> {
         let shell = self.shell.to_string_lossy().into_owned();
@@ -217,15 +272,33 @@ impl Config {
 }
 
 /// An `exec` text only the shell can run: a pipeline, a redirection, a
-/// list, or a quoted word.
+/// list, a quoted word, or the installed compiler script.
 fn shell_syntax(text: &str) -> bool {
     if text.contains(['|', '<', '>', '"', '\'', ';', '&', '$', '`', '\\', '*', '?', '[', ']', '~', '(', ')', '{', '}', '\n', '#']) { return true; }
     let first = text.split_ascii_whitespace().next().unwrap_or("");
+    // cc sequences native stages; it needs the shell's existing spawn right.
+    if matches!(first, "cc" | "/bin/cc") { return true; }
     first.contains('=') || matches!(first,
         "sh" | "/bin/sh" | "absd-sh" | "/bin/absd-sh" | "cd" | "exit" |
-        "status" | "help" | "clock" | "true" | "false" | ":" | "export" | "unset" |
+        "status" | "help" | "authpath" | "/bin/authpath" | "clock" | "config" | "svc" | "true" | "false" | ":" | "export" | "unset" |
         "set" | "shift" | "break" | "continue" | "." | "if" | "for" |
-        "while" | "until" | "case" | "!" | "ro" | "nofs" | "shutdown" | "reboot")
+        "while" | "until" | "case" | "!" | "ro" | "nofs" | "net" | "shutdown" | "reboot")
+}
+
+fn main() {
+    #[cfg(target_os = "absd")]
+    absd_runtime::link_anchor();
+    let config = match Config::parse(std::env::args().skip(1)) {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("sshd: {message}");
+            std::process::exit(2);
+        }
+    };
+    #[cfg(unix)]
+    linux::run(config);
+    #[cfg(target_os = "absd")]
+    absd::run(config);
 }
 
 #[cfg(test)]
@@ -280,6 +353,73 @@ mod tests {
             let command = Command::Exec(text.into());
             assert!(config.runs_shell(&command), "{text}");
             assert_eq!(config.argv(&command).unwrap(), ["/bin/absd-sh", "-c", text], "{text}");
+        }
+    }
+
+    #[test]
+    fn https_fetch_uses_the_existing_net_session_prefix() {
+        let mut config = Config::defaults();
+        config.exec_mode = ExecMode::Argv;
+        config.shell = "/bin/absd-sh".into();
+        let text = "net https-fetch https://sources.example/source.tar.gz source.tar.gz";
+        let lookup = Command::Exec(text.into());
+        assert!(config.runs_shell(&lookup));
+        assert_eq!(config.argv(&lookup).unwrap(), ["/bin/absd-sh", "-c", text]);
+        let explicit = Command::Exec("/bin/net https-fetch".into());
+        assert!(!config.runs_shell(&explicit));
+        let sample = Command::Exec("https-fetch --sample".into());
+        assert!(!config.runs_shell(&sample));
+        assert_eq!(config.argv(&sample).unwrap(), ["/bin/https-fetch", "--sample"]);
+    }
+
+    #[test]
+    fn svc_runs_only_in_a_session_shell_and_a_direct_program_gets_no_control() {
+        // `ssh host svc ...` is run by the authenticated session's shell (the
+        // only child sshd gives a session control channel, absd.rs
+        // spawn_session); a directly executed program is not a shell and
+        // gets none, so it cannot send SERVICE.
+        let mut config = Config::defaults();
+        config.exec_mode = ExecMode::Argv;
+        config.shell = "/bin/absd-sh".into();
+        for text in ["svc status", "svc stop logd@1"] {
+            let command = Command::Exec(text.into());
+            assert!(config.runs_shell(&command), "{text}");
+            assert_eq!(config.argv(&command).unwrap(), ["/bin/absd-sh", "-c", text], "{text}");
+        }
+        assert!(!config.runs_shell(&Command::Exec("cat /home/operator/f".into())));
+        assert!(!config.runs_shell(&Command::Sftp));
+    }
+
+    #[test]
+    fn authpath_exec_keeps_the_session_shell() {
+        let mut config = Config::defaults();
+        config.exec_mode = ExecMode::Argv;
+        config.shell = "/bin/absd-sh".into();
+        for text in ["authpath", "authpath check", "authpath run -- /bin/echo", "/bin/authpath inspect 1"] {
+            let command = Command::Exec(text.into());
+            assert!(config.runs_shell(&command), "{text}");
+            assert_eq!(config.argv(&command).unwrap(), ["/bin/absd-sh", "-c", text], "{text}");
+        }
+    }
+
+    #[test]
+    fn resident_cc_exec_keeps_shell_spawn_and_control_authority() {
+        let mut config = Config::defaults();
+        config.exec_mode = ExecMode::Argv;
+        config.shell = "/bin/absd-sh".into();
+        for text in ["cc hello.c -o hello", "/bin/cc hello.c -o hello"] {
+            let command = Command::Exec(text.into());
+            assert_eq!(config.argv(&command).unwrap(), ["/bin/absd-sh", "-c", text], "{text}");
+            assert!(config.runs_shell(&command), "{text}");
+        }
+        for (text, expected) in [
+            ("cc1-fe-o0 -version", vec!["/bin/cc1-fe-o0", "-version"]),
+            ("cc-other hello.c", vec!["/bin/cc-other", "hello.c"]),
+            ("/bin/cc-other hello.c", vec!["/bin/cc-other", "hello.c"]),
+        ] {
+            let command = Command::Exec(text.into());
+            assert_eq!(config.argv(&command).unwrap(), expected, "{text}");
+            assert!(!config.runs_shell(&command), "{text}");
         }
     }
 
@@ -344,20 +484,4 @@ mod tests {
             assert_eq!(config.runs_shell(&exec(text)), !direct, "{text}");
         }
     }
-}
-
-fn main() {
-    #[cfg(target_os = "absd")]
-    absd_runtime::link_anchor();
-    let config = match Config::parse(std::env::args().skip(1)) {
-        Ok(config) => config,
-        Err(message) => {
-            eprintln!("sshd: {message}");
-            std::process::exit(2);
-        }
-    };
-    #[cfg(unix)]
-    linux::run(config);
-    #[cfg(target_os = "absd")]
-    absd::run(config);
 }

@@ -3,6 +3,21 @@
 Uses the existing net-matrix boot/accounting helpers without altering them.
 Guest invocation requires an exact steward slot. --linux needs no guest.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-dns-matrix: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 import hashlib
 import importlib.util
@@ -126,11 +141,11 @@ def linux_control():
             command=['dig','@127.0.0.1','-p',str(port),name,'A','+noedns','+noadflag','+time=1','+tries=1']+options
             completed=subprocess.run(command,capture_output=True,text=True,timeout=4)
             text=completed.stdout
-            if expected=='Truncated':assert 'flags: qr tc rd ra' in text,text
-            else:assert expected in text,text
-            assert completed.returncode==0,(completed.returncode,text,completed.stderr)
+            if expected=='Truncated':_oracle_require(('flags: qr tc rd ra' in text), lambda: (text))
+            else:_oracle_require((expected in text), lambda: (text))
+            _oracle_require((completed.returncode==0), lambda: ((completed.returncode,text,completed.stderr)))
             results.append({'name':name,'options':options,'stdout':text,'returncode':completed.returncode})
-        assert fixture.tcp_accepts==1
+        _oracle_require((fixture.tcp_accepts==1))
     finally:fixture.close()
     return {'case':'independent-linux-dig','results':results,'tcp_positive_control':True}
 
@@ -144,35 +159,35 @@ def guest(kernel,elf,work):
         n.wait_output(log,rb'DNS SERVICE READY',qemu,timeout=90)
         with socket.create_connection(('127.0.0.1',port),timeout=5) as tcp:
             data=b'independent Linux TCP alongside native DNS\n';tcp.sendall(data)
-            assert receive_exact(tcp,len(data))==data
+            _oracle_require((receive_exact(tcp,len(data))==data))
         done,counters=n.finish_boot(qemu,log,rb'DNS SERVICE DONE native=3 partial=1 interrupted=1 fresh=1 tcp_bytes=\d+ sockets=0')
         output=n.stdout_of(log).decode('utf-8')
-        assert output.count('DNS LOOKUP name=')==29,output
-        assert output.count('name=tc.example result=Err(Truncated)')==2
-        assert fixture.tcp_accepts==0,'native client unexpectedly used TCP DNS'
-        assert output.count('DNS TIMEOUT FENCED fresh-channel-required')==2
-        assert 'DNS FRESH GRANT AFTER TIMEOUT local=7006' in output
-        assert 'DNS CLIENT DONE mode=3 kind=3 status=0' in output
-        assert 'DNS CLIENT DONE mode=4 kind=1 status=0' in output
+        _oracle_require((output.count('DNS LOOKUP name=')==29), lambda: (output))
+        _oracle_require((output.count('name=tc.example result=Err(Truncated)')==2))
+        _oracle_require((fixture.tcp_accepts==0), lambda: ('native client unexpectedly used TCP DNS'))
+        _oracle_require((output.count('DNS TIMEOUT FENCED fresh-channel-required')==2))
+        _oracle_require(('DNS FRESH GRANT AFTER TIMEOUT local=7006' in output))
+        _oracle_require(('DNS CLIENT DONE mode=3 kind=3 status=0' in output))
+        _oracle_require(('DNS CLIENT DONE mode=4 kind=1 status=0' in output))
         expected={'a.example','cname.example','target.example','order.example','nx.example','empty.example','fail.example','refused.example','tc.example','bad.example','loop.example','match.example','after.example','retry.example','absent.example'}
         for p in (42010,42011):
             records=[r for r in fixture.records if r['port']==p]
             sources={tuple(r['source']) for r in records}
-            assert len(sources)==(2 if p==42010 else 1),(p,sources)
+            _oracle_require((len(sources)==(2 if p==42010 else 1)), lambda: ((p,sources)))
             for source in sources:
                 own=[r for r in records if tuple(r['source'])==source]
                 names={r['name'] for r in own}
                 suite='a.example' in names
-                assert names==(expected if suite else {'after.example'}),(p,source,names)
+                _oracle_require((names==(expected if suite else {'after.example'})), lambda: ((p,source,names)))
                 for name in names:
                     copies=[r for r in own if r['name']==name]
                     # The product contract permits at most two identical sends
                     # per queried name; ARP/startup delay can use that retry.
-                    assert 1<=len(copies)<=2,(p,source,name,copies)
-                    assert len({r['bytes'] for r in copies})==1,(p,source,name,copies)
-                    if name in ('retry.example','absent.example'):assert len(copies)==2
+                    _oracle_require((1<=len(copies)<=2), lambda: ((p,source,name,copies)))
+                    _oracle_require((len({r['bytes'] for r in copies})==1), lambda: ((p,source,name,copies)))
+                    if name in ('retry.example','absent.example'):_oracle_require((len(copies)==2))
                 ids={name:next(r['id'] for r in own if r['name']==name) for name in names}
-                assert len(set(ids.values()))==len(ids),(p,source,ids)
+                _oracle_require((len(set(ids.values()))==len(ids)), lambda: ((p,source,ids)))
         return {'case':'native-linux-peer','queries':fixture.records,'dns_tcp_accepts':fixture.tcp_accepts,'tcp_echo':True,'counters':counters,'output':output}
     finally:
         try:fixture.close()

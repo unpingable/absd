@@ -1,0 +1,33 @@
+#![allow(dead_code)]
+use std::sync::atomic::{AtomicI64,AtomicU64,Ordering};
+static WAIT:AtomicI64=AtomicI64::new(0);
+static QUERY:AtomicI64=AtomicI64::new(0x4b494c4c0001);
+static INTENTS:AtomicU64=AtomicU64::new(0);
+unsafe fn syscall3(number:u64,handle:u64,mode:u64,reserved:u64)->i64 {
+ assert_eq!(reserved,0);
+ if number==58 {assert_eq!((handle,mode),(0,0));return 0x465344410001;}
+ assert_eq!(number,20);
+ if handle==0 {assert_eq!(mode,2);return QUERY.load(Ordering::SeqCst);}
+ assert_eq!((handle,mode),(71,1));INTENTS.fetch_add(1,Ordering::SeqCst);0
+}
+mod process {
+ pub const IMAGE_CHILD:u64=1<<63;
+ pub fn wait(token:u64,nonblocking:bool,record:&mut [u64;4])->i64 {
+  assert_eq!(token,IMAGE_CHILD|71);assert!(nonblocking);
+  assert!(super::INTENTS.load(super::Ordering::SeqCst)>0,"intent must precede reap");
+  *record=[1,7,0,0];super::WAIT.load(super::Ordering::SeqCst)
+ }
+}
+#[path="@CONSTRUCTION@"] mod construction;
+@RAW_SPAWN@
+#[unsafe(no_mangle)] pub extern "C" fn fixture_failed()->u64 {u64::from(construction::retain_failed_start(71,-110))}
+#[unsafe(no_mangle)] pub extern "C" fn fixture_wait(value:i64){WAIT.store(value,Ordering::SeqCst);}
+#[unsafe(no_mangle)] pub extern "C" fn fixture_query(value:i64){QUERY.store(value,Ordering::SeqCst);}
+#[unsafe(no_mangle)] pub unsafe extern "C" fn fixture_layout(out:*mut [u64;12]) {
+ unsafe{*out=[core::mem::size_of::<RawSpawn>() as u64,core::mem::align_of::<RawSpawn>() as u64,
+ core::mem::offset_of!(RawSpawn,path) as u64,core::mem::offset_of!(RawSpawn,path_length) as u64,
+ core::mem::offset_of!(RawSpawn,args) as u64,core::mem::offset_of!(RawSpawn,argc) as u64,
+ core::mem::offset_of!(RawSpawn,env) as u64,core::mem::offset_of!(RawSpawn,envc) as u64,
+ core::mem::offset_of!(RawSpawn,cwd) as u64,core::mem::offset_of!(RawSpawn,cwd_length) as u64,
+ core::mem::offset_of!(RawSpawn,stdio) as u64,core::mem::offset_of!(RawSpawn,handles) as u64]};
+}

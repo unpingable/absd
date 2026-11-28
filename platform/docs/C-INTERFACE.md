@@ -18,7 +18,7 @@ Pieces and where they live:
 
 | piece | file | what it is |
 |---|---|---|
-| runtime hooks | `c/include/absd/runtime.h` | the 41 `__absd_std_*` C-ABI functions the runtime exports, `ABSD_FS_*` open flags, `struct absd_raw_attr`; each one specified in section 12 |
+| runtime hooks | `c/include/absd/runtime.h` | the exported `__absd_std_*` C-ABI functions the runtime exports, `ABSD_FS_*` open flags, `struct absd_raw_attr`; each one specified in section 12 |
 | kit interface | `c/include/absd/kit.h` | `ABSD_FD_MAX`, `ABSD_STACK_PRETOUCH_BYTES`, the descriptor-table helpers the POSIX lane builds on |
 | raw syscall shim | `c/include/absd/syscall.h` | `absd_sys3` (`int $0x80`), `ABSD_SYS_TIME` 17, `ABSD_SYS_SLEEP` 18; the kit uses it only for sleep |
 | C entry | `c/libabs/crt0.c` | `__absd_program_main`, stack pre-touch, `environ`, `_exit` |
@@ -31,9 +31,22 @@ Pieces and where they live:
 | panic handler | `c/absd-c/src/lib.rs` | the Rust panic handler for a link without std (status 101) |
 | driver, link form | `c/bin/absd-cc`, `c/absd-c.ld`, `scripts/check-c-elf.py` | section 8 |
 
+The canonical `scripts/build-c-kit.sh` removes `ABSD_RELEASE_ID` from the
+Cargo compiler environment. A C runtime archive and its linked ports carry no
+per-release label, so changing a release name does not invalidate their Cargo
+fingerprints or require new C-port pins. Their protocol and kernel ABI checks
+remain effective. Release manifests bind the shipped artifact hashes.
+
+Use the running system's `release` command to query its serving release: it asks
+the file server's VERSION operation rather than reporting a per-port compiled
+constant. The selected release record is also available under
+`/releases/<id>/release`; see [release identity](RELEASE.md). The shared release
+library's development fallback is not a claim about the release serving a C
+process. A direct ad hoc Cargo invocation is not the canonical C-kit build.
+
 ## 1. Process entry
 
-**What the kernel guarantees at entry (KERNEL_ABI 1).** RIP is the ELF
+**What the kernel guarantees at entry (KERNEL_ABI 2).** RIP is the ELF
 entry; RFLAGS is 0x202 (IF set, DF clear); every general register is zero
 except RDI (the console handle, or 0), RSI (address of the handle vector,
 8 bytes per handle, little endian) and RDX (the handle count); RSP is
@@ -118,6 +131,8 @@ output.
 A process that faults is ended by the kernel; its parent's wait reports the
 fault, which the platform's runtime encodes as status `-1000 - vector`
 (e.g. -1014 for a page fault). A process killed by its parent is -1.
+`__absd_std_process_wait_outcome` (section 9) also gives the fault address and error code (`_pc`: and the
+faulting PC); Rust has them as `std::os::absd::process::ExitStatusExt::fault`.
 
 ## 2. Limits
 
@@ -135,7 +150,7 @@ From the kernel at ABI 1 and the platform at this revision.
 | startup record | 8192 bytes; at most 32 arguments (no per-argument limit beyond the record size); at most 32 environment entries of at most 1024 bytes each; cwd at most 1024 bytes; name 1 to 1024 bytes |
 | processes, kernel-wide (including unreaped) | 16 |
 | pipes, kernel-wide | 48; capacity 1024 bytes each |
-| image | ELF64 ET_EXEC, x86-64, PT_LOAD only (PT_NULL skipped), at most 8, input at most 32 MiB, every segment inside 0x80_0040_0000..0x80_0400_0000, no two segments sharing a 4 KiB page |
+| image | ELF64 ET_EXEC, x86-64, PT_LOAD only (PT_NULL skipped), at most 8, input at most 60 MiB, every segment inside 0x80_0040_0000..0x80_0400_0000, no two segments sharing a 4 KiB page |
 | page tables per process | 32, each covering 2 MiB, shared by image, stack and heap and never freed |
 | frames | no per-process quota: one global pool |
 | threads | one task per process |
@@ -268,7 +283,7 @@ calls nothing except for `SEEK_END`.
 |---|---|
 | `fsync(fd)` | on a file, returns after the file server (or the in-process filesystem) has committed; the server's commit covers the whole filesystem, not only this file. On 0, 1, 2 returns 0 |
 | `ftruncate(fd, len)` | sets the file's length; EINVAL for a negative length or a stdio descriptor |
-| `fstat(fd, &st)` | on a file: `st_mode` `S_IFREG` (attribute kind 1) or `S_IFDIR` (kind 2) with 0644, or 0444 when the object is read-only; any other attribute kind is -1 with EIO, no mode chosen (section 6, SPEC A13); `st_size`; `st_ino` the object serial; `st_dev` the filesystem id; `st_nlink`; `st_uid` and `st_gid` 1000 (the synthetic identity of SPEC A8: no authority, no ownership); `st_blksize` 65536, the file server's per-request transfer cap (`MAX_IO`, fsd/src/proto.rs), as the preferred I/O size; `st_mtime` 0 (no timestamps reach C at Stage 1); every other field 0. Directories report 0644 (or 0444) with no search bits: the kit has no execute or search notion, so `S_IXUSR` (and any `S_IX*`) tests on a directory are false by design. On 0, 1, 2: `S_IFCHR\|0600`, uid and gid 1000, all else 0 |
+| `fstat(fd, &st)` | on a file: `st_mode` `S_IFREG` (attribute kind 1) or `S_IFDIR` (kind 2) with 0644, or 0444 when the object is read-only; any other attribute kind is -1 with EIO, no mode chosen (section 6, SPEC A13); `st_size`; `st_ino` the object serial; `st_dev` the filesystem id; `st_nlink`; `st_uid` and `st_gid` 1000 (the synthetic identity of SPEC A8: no authority, no ownership); `st_blksize` 65536, the file server's per-request transfer cap (`MAX_IO`, fsd/src/proto.rs), as the preferred I/O size; `st_mtime` from the V2 attribute hook in whole UTC Unix seconds (0 unknown), with unrepresentable seconds refused as -1/EOVERFLOW and output untouched; every other time field and nanoseconds 0. Directories report 0644 (or 0444) with no search bits: the kit has no execute or search notion, so `S_IXUSR` (and any `S_IX*`) tests on a directory are false by design. On 0, 1, 2: `S_IFCHR\|0600`, uid and gid 1000, all else 0 |
 | `unlink(path)` | removes the name through the runtime; refusals as in section 5 |
 | `absd_fd_access_mode(fd)` | `O_RDONLY`, `O_WRONLY` or `O_RDWR` as opened; -1 with EBADF |
 | `absd_fd_lock(fd, mode)` | advisory whole-file lock on the file's handle: 0 unlock, 1 shared, 2 exclusive; never waits, a conflict is EAGAIN; EBADF on a stdio descriptor, EINVAL for a mode outside 0..2 (refused by the kit before the runtime sees it). Whether it excludes another process is the file server's lock (SPEC A7, a POSIX-lane qualification case) |
@@ -348,6 +363,28 @@ descriptor 2 through the kit's `write` and the runtime's stderr hook, and leaves
 the writes succeed.
 
 ## 6. Authority
+
+The C-kit shell matrix boots the `net fsd` fixture, which does not receive
+an inherited Diagnostics read grant. Its `sysinfo` resource readings require
+valid release, boot, memory, kernel-occupancy and filesystem lines with empty
+stderr. The sole permitted status-1 reply has exactly
+`limits: unknown (kernel capacity query refused: -1)` in addition to those
+five lines, as documented by [sysinfo(1)](../man/sysinfo.1). Both rest and held
+readings reject any other refusal, malformed or duplicate line, stderr or
+status mismatch. This apparatus rule grants no authority and does not change
+`sysinfo`'s status. Known capacity with status 0 remains valid.
+
+Current matrix consumers share `scripts/sysinfo_text.py`. It reads the existing
+text by label, tolerates unknown extra lines and reordered labels, and refuses
+duplicate labels or missing used data. C-kit, cports warmup and cmds use the same
+status/refusal contract; userland and clang inherit the shared census path.
+Interactive cmds merges stdout/stderr, so it additionally rejects lines
+labeled `sysinfo` or `absd-sh` after consuming the single terminal status
+marker. Such diagnostics are not unknown sysinfo data fields. In no-filesystem
+mode both release and filesystem must carry their exact unavailability lines;
+a valid release or a garbage release line still refuses at status 1.
+Frame and handle extraction also uses this reader. No producer format changes
+or new Diagnostics grants follow from this host apparatus contract.
 
 - A C process holds exactly the handles its startup vector carries and its
   record names; the kit opens nothing else and asks for nothing else.
@@ -530,13 +567,12 @@ data segment is accepted. On success: `C ELF OK <path> loads=<n>` (with
 `map=checked`).
 
 **Header check.** `scripts/build-c-kit.sh` runs
-`scripts/check-c-headers.py` and fails the build unless every `__absd_std_*` prototype in
-`runtime.h` matches the Rust definition and every Rust standard-library hook is declared, every `ABSD_FS_*` constant equals
-the bit both the runtime's and the file server's open test, and
-`struct absd_raw_attr` matches `RawAttr`
-(`C HEADERS OK hooks=41 constants=5`). `--self-test` shows it refusing an
-injected parameter, return, constant and struct-field change and a removed
-prototype.
+`scripts/check-c-headers.py`. It compares every declared runtime hook with
+its Rust definition and refuses missing exports in either direction. It also
+checks filesystem flags against both consumers, stream modes against the
+runtime, and the versioned attribute and spawn structs against their Rust
+fields. The current result is `C HEADERS OK hooks=50 constants=11`.
+`--self-test` rejects ten altered declarations, constants and layouts.
 
 **Compilers.** The Stage 0 verdict
 (`docs/c-ecosystem-20261010/c-kit/receipts/stage0/verdict.md`): clang is
@@ -592,8 +628,8 @@ u32 readonly, u64 size, u64 filesystem, u64 serial, u64 links}`, checked
 against `RawAttr` by the header check. It has no timestamp. The internal
 platform V2 hooks (`__absd_std_fs_{stat,fstat,readdir}_v2`) use a separate
 48-byte `absd_raw_attr_v2`, adding whole-second mtime (0 unknown) at offset40.
-The pinned Rust std uses V2. The C kit remains on V1, so `st_mtime` stays0;
-its consumers and old40-byte buffers are unchanged. Both versions share
+The pinned Rust std and ordinary C file `fstat`/POSIX `stat`/`lstat` use V2.
+Existing V1 hooks, size-only uses and40-byte buffers stay unchanged. Both versions share
 the runtime decoder; V2 requires matching runtime symbols at link time.
 A file server
 kind word outside 1..2 is never passed through and never converted
@@ -622,12 +658,12 @@ time (section 8).
 | `pathconf`, `fpathconf` | `_PC_PATH_MAX` 1024, `_PC_NAME_MAX` 256 for any path or descriptor; any other name -1 with EINVAL |
 | `getentropy(buf, n)` | RDRAND bytes; `n` above 256 is -1 with EIO; RDRAND failing 100 times in a row is -1 with EIO |
 | `getpid` | the kernel's PID |
-| file timestamps | `st_mtime` (and every other time field) is 0: the attribute record carries no time at Stage 1 |
+| file timestamps | file `fstat` and POSIX `stat`/`lstat` read V2 `st_mtime` in whole UTC Unix seconds, 0 unknown; unrepresentable seconds are EOVERFLOW without output mutation. Nanoseconds, access/change times and character-descriptor times remain 0; setting timestamps remains unsupported |
 | `setjmp`/`longjmp` | Picolibc's; crosses no kernel boundary |
 
 ## 11. Stage 1 limitations, collected
 
-- `st_mtime` is 0 for every file (no timestamp reaches C; deferred).
+- File mtimes have whole-second resolution; 0 means unknown. Equal or unknown times cannot establish that a source is older than a target. Access/change times and nanoseconds remain 0; timestamp-setting calls remain refused.
 - The kit provides no `access`, `stat`, `dup`, `pipe` or spawn; those are
   the POSIX lane's.
 - Sleeps can end up to 0.015% early (1 ms requested per tick of 0.99985 ms).
@@ -649,7 +685,7 @@ time (section 8).
 
 ## 12. Runtime hooks (`c/include/absd/runtime.h`)
 
-The 41 `__absd_std_*` functions are the runtime's C ABI; the kit's C code
+The exported `__absd_std_*` functions are the runtime's C ABI; the kit's C code
 and the POSIX lane's adapter are built on them. Each is checked against
 its Rust definition by `scripts/check-c-headers.py` (both directions).
 
@@ -693,9 +729,9 @@ its Rust definition by `scripts/check-c-headers.py` (both directions).
 
 | prototype | meaning and arguments | result and refusals |
 |---|---|---|
-| `ptrdiff_t __absd_std_read(unsigned char *bytes, size_t length)` | one kernel read of at most 256 bytes from stdin (lib.rs:517-533) | bytes read; 0 for `length` 0, for no stdin handle, or end of file on a pipe; kernel refusals (-9 bad handle, -14 unusable buffer, -1 no read right) |
-| `ptrdiff_t __absd_std_write(const unsigned char *bytes, size_t length)` | one kernel write of at most 256 bytes to stdout, the vector's console position (lib.rs:536-552) | bytes written (may be short on a pipe); 0 for `length` 0; -1 with no output handle; -32 when a pipe has no reader (no signal); kernel -9, -14 |
-| `ptrdiff_t __absd_std_stderr_write(const unsigned char *bytes, size_t length)` | as `write`, to the record's stderr, else the console (lib.rs:555-574) | as `write` |
+| `ptrdiff_t __absd_std_read(unsigned char *bytes, size_t length)` | one kernel read of at most 1,024 bytes from stdin (`runtime/src/lib.rs` `__absd_std_read`) | bytes read; 0 for `length` 0, for no stdin handle, or end of file on a pipe; kernel refusals (-9 bad handle, -14 unusable buffer, -1 no read right) |
+| `ptrdiff_t __absd_std_write(const unsigned char *bytes, size_t length)` | one kernel write to the record's stdout, else the vector's console; at most 1,024 bytes to a pipe and at most 256 bytes to a non-pipe object (`runtime/src/lib.rs` `__absd_std_write`, `runtime/src/write_limit.rs`) | bytes written (may be short); 0 for `length` 0; -1 with no output handle; -32 when a pipe has no reader (no signal); kernel -9, -14 |
+| `ptrdiff_t __absd_std_stderr_write(const unsigned char *bytes, size_t length)` | as `write`, to the record's stderr, else the console; the output object's own 1,024-byte pipe or 256-byte non-pipe bound applies (`runtime/src/lib.rs` `__absd_std_stderr_write`) | as `write` |
 | `uint32_t __absd_std_getpid(void)` | the kernel's PID for this process | always succeeds |
 | `_Noreturn void __absd_std_exit(int32_t code)` | ends the process with `code` as its status | never returns |
 | `const size_t (*__absd_std_environ(size_t *count))[2]` | the record's environment: stores the entry count at `*count` and returns an array of `count` `[pointer, length]` pairs, each a `KEY=VALUE` byte string without a NUL, in record order; valid until exit (lib.rs:88-99) | with no environment, `*count` is 0 and the pointer is NULL |
@@ -736,16 +772,66 @@ its Rust definition by `scripts/check-c-headers.py` (both directions).
 A child is named by a token: an image child (started from a file) is
 `IMAGE_CHILD` (bit 63) or-ed with its process handle; a brokered child is
 its slot number (below bit 63). Outcome values use the broker's encoding:
-the exit status; a fault `-1000 - vector`; killed -1 (process.rs:433-442).
+the exit status; a fault `-1000 - vector`; killed -1 (`absd_broker::outcome`).
+
+**Construction and failed-start custody** (`runtime/src/construction.rs`).
+These process-local hooks are shared by Rust and C callers. They provide no
+POSIX signal delivery or new process service. Accounted construction supports
+NoFs and the admitted FSD child policies. It plans the child's binding and,
+when required, its FSD escrow reservation, then reserves Created before charged
+startup/stdio allocation. Deferred session, foreground, network and terminal
+endpoints are materialized only after Created admission. The image prefix is
+retained for the first LOAD; attachment precedes LOAD, and kernel staging
+redeems an FSD reservation for the constructed child. These paths never select
+spare/lent fallback.
+
+Accounted construction still refuses already-materialized optional endpoint
+arms, network attachments that cannot attach to the accounted child,
+`native-pcm-delegate` playback, and a direct block-backed FSD view. The
+experimental playback path is not converted to accounted construction.
+These implementation controls and host tests do not qualify native make
+recipe execution; its native conditions and acceptance remain separate.
+
+Require `__absd_std_process_account_mode()` to return 1 for accounted work;
+0 means legacy, and negative errors refuse. Begin a batch with
+`__absd_std_process_construction_begin()` (0 or negative refusal), then finish
+publication with `__absd_std_process_construction_finish()` (0; -22 without a
+C-owned scope). A nested begin refuses -11. Finish does not release a child.
+The scope is single-threaded, like the existing next-child runtime contexts.
+
+`__absd_std_process_failed_start(out)` returns 1 and stores the existing
+`[child token, signed error bits]`, or 0 and two zeros. The view does not
+transfer custody. Submit end intent to every owned child with
+`__absd_std_process_end_intent(token)` and to the retained failed start with
+`__absd_std_process_failed_start_end(token)` before observing any reap. Both
+negotiate intent-only mode; refusal never selects synchronous kill/wait.
+Both failed-start cleanup hooks require the exact observed child token; a
+stale token refuses -116 before acting on another obligation.
+`__absd_std_process_failed_start_reap(token, out)` is nonblocking and exit-only:
+1 stores the actual four-word outcome and clears custody; 0 is pending;
+negative error retains custody. With no retained obligation, end/reap refuse
+-116. Null output refuses -22 before any reap. Nonnull output must point to
+writable storage of the declared size. A successful ordinary wait on that
+failed child is not a substitute for this custody-clearing operation.
+
+The first integration cancellation path is the owning parent's whole-tree
+end intent. C make has no implicit foreground channel or cooperative interrupt
+consumer. Transport/effect retirement remains independent of process reap.
+`scripts/test-c-construction.py` links an actual C caller and header to the
+actual Rust construction exports, compares compiler-produced spawn size,
+alignment and offsets, and rejects a changed C layout. Its syscall/wait
+callbacks are host stubs; it is not native process evidence.
 
 | prototype | meaning and arguments | result and refusals |
 |---|---|---|
 | `uint64_t __absd_std_process_brokered(void)` | whether children go through init's broker (a brokered worker) rather than being started from files (process.rs:130-134) | 1 or 0 |
-| `int64_t __absd_std_process_spawn_image(const struct absd_raw_spawn *request, uint64_t (*out)[5])` | starts the file at `request->path` as a child with its own startup record. `struct absd_raw_spawn` is laid out by `RawSpawn` (process.rs:68-82, opaque in `runtime.h`): path and length, `args` (`[pointer, length]` pairs, after argv[0]) and count, `env` (`KEY=VALUE` pairs, the child's whole environment) and count, `cwd` and length (empty: ours), `stdio[3]` (0 null, 1 pipe, 2 inherit, 3 our stdout, 4 our stderr, 5 a handle we pass), `handles[3]` (the pipe end for each mode-5 stream). The child gets this process's file-server channel or a derived one per the runtime's policy (fsd.rs:396-) | 0 with `*out` = `[IMAGE_CHILD \| process handle, pid, stdin writer, stdout reader, stderr reader]` (an end not piped is 0; the three ends belong to the caller) (process.rs:224-239). Refusals (process.rs:242-432): -2002 empty path, NUL, an unknown stdio mode or mode 5 with handle 0; -2010 a path without `/` (no search path); -2011 an environment entry without `=` or with an empty key; -2014 cwd not a directory, -2 cwd missing, -5 cwd of unknown kind (server route); -2012 not a regular file (a directory), -5 an image of unknown kind (server route); -2013 image over 32 MiB; -2003 record too large or too many arguments; the image read's refusals (route as for files); the kernel's `spawn_image`, `pipe_create` and `duplicate` refusals (-1 no spawn right, -24, -11 no process slot, -75, -8 not an executable image, -12, -14, -22); the file server's refusal to derive a channel. If the record cannot be delivered the child is killed and reaped and the write or info refusal returned |
+| `int64_t __absd_std_process_spawn_image(const struct absd_raw_spawn *request, uint64_t (*out)[5])` | starts the file at `request->path` as a child with its own startup record. `struct absd_raw_spawn` is laid out by `RawSpawn` (declared in `runtime.h` and checked against the Rust fields): path and length, `args` (`[pointer, length]` pairs, after argv[0]) and count, `env` (`KEY=VALUE` pairs, the child's whole environment) and count, `cwd` and length (empty: ours), `stdio[3]` (0 null, 1 pipe, 2 inherit, 3 our stdout, 4 our stderr, 5 a handle we pass), `handles[3]` (the pipe end for each mode-5 stream). The child gets this process's file-server channel or a derived one per the runtime's policy (fsd.rs:396-) | 0 with `*out` = `[IMAGE_CHILD \| process handle, pid, stdin writer, stdout reader, stderr reader]` (an end not piped is 0; the three ends belong to the caller) (process.rs:224-239). Refusals (process.rs:242-432): -2002 empty path, NUL, an unknown stdio mode or mode 5 with handle 0; -2010 a path without `/` (no search path); -2011 an environment entry without `=` or with an empty key; -2014 cwd not a directory, -2 cwd missing, -5 cwd of unknown kind (server route); -2012 not a regular file (a directory), -5 an image of unknown kind (server route); -2013 image over 60 MiB; -2003 record too large or too many arguments; the image read's refusals (route as for files); the kernel's staged-spawn (48-51), `pipe_create` and `duplicate` refusals (-1 no spawn right, -24, -11 no process slot, -75, -8 not an executable image, -12, -14, -22); the file server's refusal to derive a channel. If startup delivery fails within an active construction scope, the real published child remains in runtime failed-start custody and the write or info refusal is returned; without that scope, the existing legacy path kills and reaps it |
 | `int64_t __absd_std_process_kill(uint64_t token)` | ends an image child at once (process.rs:462-470) | 0; -2000 for a token without `IMAGE_CHILD` (brokered children cannot be killed here); the kernel's kill refusals (-9, -1 without the kill right) |
 | `int64_t __absd_std_process_spawn(const unsigned char *path, size_t path_length, const size_t (*args)[2], size_t argc, uint64_t (*out)[5])` | asks init's broker to start `path` with `argc` `[pointer, length]` arguments, in the next unspent slot (broker.rs:112-160) | 0 with `*out` = `[slot, pid, stdin writer, stdout reader, stderr reader]`, the ends owned by the caller. Refusals: -2000 no broker; -2005 the broker channel is poisoned (protocol error); -2001 no unspent slot; -2002 invalid request; -2003 too large; `-2100 - code` when init refuses (code 1 not permitted, 2 slot unavailable, 3 malformed, 4 no resources); -2006 init closed the reply channel; the kernel's write and read refusals |
-| `int64_t __absd_std_process_wait(uint64_t slot, uint64_t nonblocking, int64_t *value)` | waits for a child named by its token (image child) or slot (brokered); `nonblocking` non-zero waits about one tick at most (broker.rs:165-189, process.rs:444-460) | 1 with `*value` set to the outcome (an image child is then reaped and its handle closed by the kernel); 0 when `nonblocking` and it has not ended; -10 no such child, -9, -2000 no broker for a slot, -2005, -22 (a slot with no pending child), the kernel's wait refusals |
-| `ptrdiff_t __absd_std_handle_read(uint64_t handle, unsigned char *bytes, size_t length, uint64_t timeout)` | one read of at most 256 bytes from a kernel handle (a pipe end); `timeout` in ticks, 0 for none (broker.rs:68-75, 191-205) | bytes read; 0 for `length` 0 or end of file; -110 when the timeout passes first; kernel -9, -14, -1 |
+| `int64_t __absd_std_process_wait(uint64_t slot, uint64_t nonblocking, int64_t *value)` | waits for a child named by its token (image child) or slot (brokered); `nonblocking` non-zero waits about one tick at most (broker.rs `__absd_std_process_wait`, process.rs `wait`) | 1 with `*value` set to the outcome (an image child is then reaped and its handle closed by the kernel); 0 when `nonblocking` and it has not ended; -10 no such child, -9, -2000 no broker for a slot, -2005, -22 (a slot with no pending child), the kernel's wait refusals |
+| `int64_t __absd_std_process_wait_outcome(uint64_t slot, uint64_t nonblocking, int64_t *value, uint64_t (*record)[4])` | as `__absd_std_process_wait`, also storing the outcome record (`record` must not be null) `{kind (1 exited, 2 faulted, 3 killed), status or vector, fault address, error code}` (broker.rs `__absd_std_process_wait_outcome`). The fault address is CR2 for a page fault (AArch64: FAR for an abort), otherwise the faulting instruction's address; the error code is the x86 error code (AArch64: ESR) | 1 when `*record` is the kernel's own record (an image child); 2 when it was rebuilt from init's EXITED value (a brokered child: only the vector is known, address and error read 0); 0 and refusals as `__absd_std_process_wait` |
+| `int64_t __absd_std_process_wait_outcome_pc(uint64_t slot, uint64_t nonblocking, int64_t *value, uint64_t (*record)[5])` | as `__absd_std_process_wait_outcome`, with a fifth record word: the faulting instruction's address (#231, kernel `wait_outcome_pc` 0x7faa), zero unless faulted. For a fault other than a page fault (AArch64: an abort) it equals the fault address. The runtime makes the call and, on a kernel that answers -38, falls back to `wait` for this and every later wait | 1 when `*record` is the kernel's record with the PC; 3 when it is the kernel's record without it (an older kernel: the fifth word is 0); 2 for a brokered child (address, error and PC 0); 0 and refusals as `__absd_std_process_wait` |
+| `ptrdiff_t __absd_std_handle_read(uint64_t handle, unsigned char *bytes, size_t length, uint64_t timeout)` | one read of at most 256 bytes from a kernel handle (a pipe end); `timeout` in ticks, 0 for none (broker.rs:68-75, 191-205) | bytes read; 0 for `length` 0 or end of file; -110 when the timeout passes first (`ABSD_RUNTIME_TIMEOUT` in `runtime.h`, the kernel's number: compare with it, not with `-ETIMEDOUT`, which Picolibc numbers 116); kernel -9, -14, -1 |
 | `ptrdiff_t __absd_std_handle_write(uint64_t handle, const unsigned char *bytes, size_t length)` | one write of at most 256 bytes to a kernel handle (broker.rs:207-214) | bytes written; 0 for `length` 0; -32 no reader (no signal); kernel -9, -14, -1 |
 | `int64_t __absd_std_handle_close(uint64_t handle)` | closes a kernel handle this process owns (broker.rs:216-219) | 0; -9 |
 
@@ -777,7 +863,14 @@ The existing `__absd_std_fs_stat_v2`, `__absd_std_fs_fstat_v2`, and
 arguments and result/refusal rules, with `struct absd_raw_attr_v2 *out`.
 That 48-byte structure appends `uint64_t mtime` to the 40-byte attribute
 layout: whole UTC Unix seconds, zero when unknown. The unversioned hooks
-retain their original 40-byte layout. The header check covers all 41
+retain their original 40-byte layout. C file `fstat` and POSIX `stat`/`lstat`
+now use V2 via `absd_stat_from_attr_v2`; the existing V1 converter still
+reports no time for callers that explicitly use it. The V2 converter keeps
+all non-time field/refusal rules, copies whole UTC seconds into signed
+`time_t`, and refuses unrepresentable values with EOVERFLOW without
+changing the caller's output. A successful unknown time remains 0, not an
+error or a fabricated timestamp. Standard character descriptors remain 0.
+The header check covers all exported
 `__absd_std_*` prototypes, including these three v2 entries.
 
 `int __absd_terminal_size(uint32_t *columns, uint32_t *rows)` is a separate

@@ -2,8 +2,12 @@
 //! Only its SHA-256 verifier is installed, under /ssh (excluded from sessions).
 use sha2::{Digest, Sha256};
 #[derive(Clone)]
+// Unused in the Linux host build; used on ABSD or by other includers of this file.
+#[allow(dead_code)]
 pub struct Verifier([u8; 32]);
 impl Verifier {
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         let text = std::str::from_utf8(bytes).ok()?;
         let hex = text
@@ -23,6 +27,8 @@ impl Verifier {
         }
         Some(Self(digest))
     }
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
     pub fn verify(&self, token: &[u8]) -> bool {
         if token.len() != 32
             || !token

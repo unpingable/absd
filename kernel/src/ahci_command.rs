@@ -1,4 +1,4 @@
-//! The AHCI block backend's pure rules (coordination record #45, #123 step 3): which
+//! The AHCI block backend's pure rules (absd-coord #45, #123 step 3): which
 //! disk a boot selects, the command FIS and header for each ATA command the
 //! backend issues, how a finished command is judged, and what follows a
 //! failed one. Host-tested here; src/ahci_block.rs does the register and
@@ -371,7 +371,7 @@ pub fn emulated_disk(model: &[u8]) -> bool {
 
 /// Whether `ahci-write=` may serve this disk writable. A physical disk only
 /// from inside a live containment domain for its controller, and the owner names
-/// it by serial (the explicitly selected test disk).
+/// it by serial (the fungible disk of `docs/hardware/IGNER-CONTAINMENT.md`).
 pub fn write_admitted(model: &[u8], contained: bool) -> bool {
     emulated_disk(model) || contained || cfg!(absd_mutant_ahci_write_uncontained)
 }
@@ -594,7 +594,7 @@ mod tests {
     #[test]
     fn only_the_emulated_target_is_taken() {
         assert!(emulated_controller(0x8086, 0x2922, 0x1100_1af4));
-        // hardware_fixture's FCH SATA, a passed-through Intel part.
+        // igner's FCH SATA, a passed-through Intel part.
         assert!(!emulated_controller(0x1022, 0x7901, 0x1100_1af4));
         assert!(!emulated_controller(0x1022, 0x7901, 0x7901_1022));
         assert!(!emulated_controller(0x8086, 0x2922, 0x2922_8086));

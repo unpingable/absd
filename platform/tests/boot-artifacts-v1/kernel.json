@@ -1,0 +1,377 @@
+{
+  "boot": {
+    "bytes": 4744,
+    "sha256": "e90238f76684c8a5d02d4ccdb990bda2fe0a8faec5acf7299a5d4d6a00789fe4"
+  },
+  "boot_sections": [
+    {
+      "address": 0,
+      "alignment": 0,
+      "bytes": 0,
+      "entry_bytes": 0,
+      "flags": 0,
+      "info": 0,
+      "kind": 0,
+      "link": 0,
+      "name": "",
+      "offset": 0,
+      "sha256": null
+    },
+    {
+      "address": 1048576,
+      "alignment": 1,
+      "bytes": 3,
+      "entry_bytes": 0,
+      "flags": 6,
+      "info": 0,
+      "kind": 1,
+      "link": 0,
+      "name": ".text",
+      "offset": 4096,
+      "sha256": "251447ee91a9067dcd6ab96703133f617565974cd6c4819021760c4688c91abf"
+    },
+    {
+      "address": 0,
+      "alignment": 8,
+      "bytes": 48,
+      "entry_bytes": 0,
+      "flags": 0,
+      "info": 0,
+      "kind": 1,
+      "link": 0,
+      "name": ".multiboot",
+      "offset": 4104,
+      "sha256": "f2f17a2d8b50ce986d7c3cd78817d0e67060314c42d303933b4df1aa9010f049"
+    },
+    {
+      "address": 0,
+      "alignment": 4,
+      "bytes": 20,
+      "entry_bytes": 0,
+      "flags": 0,
+      "info": 0,
+      "kind": 7,
+      "link": 0,
+      "name": ".note.fixture",
+      "offset": 4152,
+      "sha256": "45b279f4fe3cbeeb44718c3a2ad5c6bbde6d3f8ce9c040a2896736a851f9a8a1"
+    },
+    {
+      "address": 0,
+      "alignment": 8,
+      "bytes": 48,
+      "entry_bytes": 24,
+      "flags": 0,
+      "info": 1,
+      "kind": 2,
+      "link": 5,
+      "name": ".symtab",
+      "offset": 4176,
+      "sha256": "0f8de2a5c2e1b7c656049022889a0488b5729a73c60ce9ff115df30d2344d5da"
+    },
+    {
+      "address": 0,
+      "alignment": 1,
+      "bytes": 8,
+      "entry_bytes": 0,
+      "flags": 0,
+      "info": 0,
+      "kind": 3,
+      "link": 0,
+      "name": ".strtab",
+      "offset": 4224,
+      "sha256": "3bb6dc63f7a158fca94294971830d866eb07df5363c8d13b991da00c19a3198d"
+    },
+    {
+      "address": 0,
+      "alignment": 1,
+      "bytes": 58,
+      "entry_bytes": 0,
+      "flags": 0,
+      "info": 0,
+      "kind": 3,
+      "link": 0,
+      "name": ".shstrtab",
+      "offset": 4232,
+      "sha256": "cf7b7a0145de5b87f922b13a1b097987c841004b87c8c4d00efe154dc935fded"
+    }
+  ],
+  "debug": {
+    "bytes": 5408,
+    "sha256": "f4eb42bb4fcc676bd6440c821f5567123209af4b6fd6f6ff47950d4b7a6634a6"
+  },
+  "debug_sections": [
+    {
+      "address": 0,
+      "alignment": 0,
+      "bytes": 0,
+      "entry_bytes": 0,
+      "flags": 0,
+      "info": 0,
+      "kind": 0,
+      "link": 0,
+      "name": "",
+      "offset": 0,
+      "sha256": null
+    },
+    {
+      "address": 1048576,
+      "alignment": 1,
+      "bytes": 3,
+      "entry_bytes": 0,
+      "flags": 6,
+      "info": 0,
+      "kind": 1,
+      "link": 0,
+      "name": ".text",
+      "offset": 4096,
+      "sha256": "251447ee91a9067dcd6ab96703133f617565974cd6c4819021760c4688c91abf"
+    },
+    {
+      "address": 0,
+      "alignment": 8,
+      "bytes": 48,
+      "entry_bytes": 0,
+      "flags": 0,
+      "info": 0,
+      "kind": 1,
+      "link": 0,
+      "name": ".multiboot",
+      "offset": 4104,
+      "sha256": "f2f17a2d8b50ce986d7c3cd78817d0e67060314c42d303933b4df1aa9010f049"
+    },
+    {
+      "address": 0,
+      "alignment": 4,
+      "bytes": 20,
+      "entry_bytes": 0,
+      "flags": 0,
+      "info": 0,
+      "kind": 7,
+      "link": 0,
+      "name": ".note.fixture",
+      "offset": 4152,
+      "sha256": "45b279f4fe3cbeeb44718c3a2ad5c6bbde6d3f8ce9c040a2896736a851f9a8a1"
+    },
+    {
+      "address": 0,
+      "alignment": 1,
+      "bytes": 74,
+      "entry_bytes": 0,
+      "flags": 0,
+      "info": 0,
+      "kind": 1,
+      "link": 0,
+      "name": ".debug_line",
+      "offset": 4172,
+      "sha256": "f4e3a8f2acb28896ed7abb971b93eb6042769eb5153dac73232c1c4b580c2a32"
+    },
+    {
+      "address": 0,
+      "alignment": 1,
+      "bytes": 46,
+      "entry_bytes": 0,
+      "flags": 0,
+      "info": 0,
+      "kind": 1,
+      "link": 0,
+      "name": ".debug_info",
+      "offset": 4246,
+      "sha256": "5afc045c4809234f14cb875da0f229e7956154bb5e98fa659307f73048a4799d"
+    },
+    {
+      "address": 0,
+      "alignment": 1,
+      "bytes": 20,
+      "entry_bytes": 0,
+      "flags": 0,
+      "info": 0,
+      "kind": 1,
+      "link": 0,
+      "name": ".debug_abbrev",
+      "offset": 4292,
+      "sha256": "5084e79faa36e9f1bd9099f6eb67dea1270d128cb1ee32033a602f2ad3e585bf"
+    },
+    {
+      "address": 0,
+      "alignment": 16,
+      "bytes": 48,
+      "entry_bytes": 0,
+      "flags": 0,
+      "info": 0,
+      "kind": 1,
+      "link": 0,
+      "name": ".debug_aranges",
+      "offset": 4320,
+      "sha256": "67e5d50d6a73c14a934c5b8e9084645bee88a734275c0377693a855550752734"
+    },
+    {
+      "address": 0,
+      "alignment": 1,
+      "bytes": 86,
+      "entry_bytes": 1,
+      "flags": 48,
+      "info": 0,
+      "kind": 1,
+      "link": 0,
+      "name": ".debug_str",
+      "offset": 4368,
+      "sha256": "00315c66ed1e0b9f747851e64e358a333106998a05fac26f2cdf0dabfac9cbfd"
+    },
+    {
+      "address": 0,
+      "alignment": 8,
+      "bytes": 48,
+      "entry_bytes": 24,
+      "flags": 0,
+      "info": 1,
+      "kind": 2,
+      "link": 10,
+      "name": ".symtab",
+      "offset": 4456,
+      "sha256": "0f8de2a5c2e1b7c656049022889a0488b5729a73c60ce9ff115df30d2344d5da"
+    },
+    {
+      "address": 0,
+      "alignment": 1,
+      "bytes": 8,
+      "entry_bytes": 0,
+      "flags": 0,
+      "info": 0,
+      "kind": 3,
+      "link": 0,
+      "name": ".strtab",
+      "offset": 4504,
+      "sha256": "3bb6dc63f7a158fca94294971830d866eb07df5363c8d13b991da00c19a3198d"
+    },
+    {
+      "address": 0,
+      "alignment": 1,
+      "bytes": 122,
+      "entry_bytes": 0,
+      "flags": 0,
+      "info": 0,
+      "kind": 3,
+      "link": 0,
+      "name": ".shstrtab",
+      "offset": 4512,
+      "sha256": "e8b3c9ea6f53c02084f0b426380a08b20b6c54dc49f9df7e6654732435ec365d"
+    }
+  ],
+  "identity": {
+    "elf_header": {
+      "Entry": 1048576,
+      "Flags": {
+        "Flags": [],
+        "Value": 0
+      },
+      "HeaderSize": 64,
+      "Ident": {
+        "ABIVersion": 0,
+        "Class": {
+          "Name": "64-bit",
+          "Value": 2
+        },
+        "DataEncoding": {
+          "Name": "LittleEndian",
+          "Value": 1
+        },
+        "FileVersion": 1,
+        "Magic": {
+          "Bytes": [
+            127,
+            69,
+            76,
+            70
+          ],
+          "Offset": 0
+        },
+        "OS/ABI": {
+          "Name": "SystemV",
+          "Value": 0
+        },
+        "Unused": {
+          "Bytes": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "Offset": 0
+        }
+      },
+      "Machine": {
+        "Name": "EM_X86_64",
+        "Value": 62
+      },
+      "ProgramHeaderCount": 1,
+      "ProgramHeaderEntrySize": 56,
+      "ProgramHeaderOffset": 64,
+      "SectionHeaderEntrySize": 64,
+      "Type": "Executable (0x2)",
+      "Version": 1
+    },
+    "entry": 1048576,
+    "loads": [
+      {
+        "alignment": 4096,
+        "file_bytes": 3,
+        "flags": 5,
+        "memory_bytes": 3,
+        "offset": 4096,
+        "physical_address": 1048576,
+        "sha256": "251447ee91a9067dcd6ab96703133f617565974cd6c4819021760c4688c91abf",
+        "virtual_address": 1048576
+      }
+    ],
+    "multiboot2": {
+      "bytes": 48,
+      "offset": 4104,
+      "sha256": "f2f17a2d8b50ce986d7c3cd78817d0e67060314c42d303933b4df1aa9010f049"
+    },
+    "notes": [
+      {
+        "address": 0,
+        "alignment": 4,
+        "bytes": 20,
+        "entry_bytes": 0,
+        "flags": 0,
+        "kind": 7,
+        "name": ".note.fixture",
+        "sha256": "45b279f4fe3cbeeb44718c3a2ad5c6bbde6d3f8ce9c040a2896736a851f9a8a1"
+      }
+    ],
+    "program_headers": [
+      {
+        "alignment": 4096,
+        "file_bytes": 3,
+        "flags": 5,
+        "kind": 1,
+        "memory_bytes": 3,
+        "offset": 4096,
+        "physical_address": 1048576,
+        "sha256": "251447ee91a9067dcd6ab96703133f617565974cd6c4819021760c4688c91abf",
+        "virtual_address": 1048576
+      }
+    ]
+  },
+  "original": {
+    "bytes": 5408,
+    "sha256": "f4eb42bb4fcc676bd6440c821f5567123209af4b6fd6f6ff47950d4b7a6634a6"
+  },
+  "packager": {
+    "grub": "grub-mkrescue (GRUB) 2.12-1ubuntu7.3",
+    "grub_file_sha256": "2935773c1f6500d79d91de346ed987ba04cbb5c771ffb00ca4b5a34e44c2ffb1",
+    "llvm": "Ubuntu LLVM version 18.1.3",
+    "objcopy": "GNU objcopy (GNU Binutils for Ubuntu) 2.42",
+    "script_sha256": "d424c5f0aca549470fb21c7f84c44780f3e6992c63c0e22e609ebb2f292061c9"
+  },
+  "schema": "absd-kernel-boot/1",
+  "transformation": [
+    "objcopy",
+    "--strip-debug"
+  ]
+}

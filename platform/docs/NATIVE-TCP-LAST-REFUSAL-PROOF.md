@@ -1,7 +1,7 @@
 # Two distinct refused TCP connection attempts
 
 This source-only follow-up belongs to existing
-#29. It implements the
+absd-coord #29. It implements the
 future-fixture request in steward acceptance note
 `20261018T064757Z-steward-29-telemetry-accepted.md`: make the first and last
 refused sequence numbers observably different. Historical refusal, telemetry
@@ -83,7 +83,7 @@ standard library. The two target bins are `tcp_server_echo` and
 and `tcp-server-service-probe.elf`, with exact child bytes embedded in parent.
 Relocate completed outputs into occurrence evidence before source-after checks.
 Bind actual Cargo metadata, selected source, target/features and staged std;
-no compiler or metadata query runs on build_host during this source task.
+the source handoff includes no compiler or metadata query.
 
 Kernel remains `2775bbaf6c1b8ebbaec66579b39d1fd78d71e57b`, with actual
 `scripts/served_kernel.py` invocation, pinned wrapper
@@ -176,7 +176,7 @@ observed frame delta, not full-memory restoration.
 Exact custody is collector `3735718d-960b-4737-be2f-f9cc07a394b5`,
 `exact-tcp-evidence.tar.gz`, 34,067,190 bytes, SHA256
 `bc7c3b0cd9b83cb342e247b9c53a98541e7d6ecbda8069d53a18a6d6143ada3d`,
-under `archived-occurrence` (96 members).
+with 96 members.
 Root's `11ed32ab-8a33-41f0-b938-80517a0d66fa/RAW-READBACK.json` has SHA256
 `087f78cee2bbfb4f30168519d66718dc8e821cb392aee0b365f6e663e8648c55`.
 At this documentation update, independent raw review, steward acceptance and

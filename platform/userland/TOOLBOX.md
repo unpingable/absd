@@ -1,6 +1,160 @@
 # Operator toolbox inventory
 
-Canonical task inventory for coordination record #53; observed 2026-11-05. This is
+## Current state — November 22, 2026
+
+This section supersedes the availability claims in the dated inventory below;
+it does not replace its historical results. The accepted local development
+baseline is merge74: kernel `0bbed75c696acdfa73d7c69019d2f91b1a7cdb6c`,
+platform `19697f22a3863118cadf529d79d842e012e12d13`. Candidate merge75 is
+kernel `d39c1b55d2d12dc40a3b2c1c7d8c10d9a9a3911f`, platform
+`a17630f2960df484512ec55c874412ed989caca0`; it is **unlanded**, with
+`appnet-wire` still failed. Both use utils
+`ed288eefc9d7322f4ff7c1aaf19b5a779a9e9542`. Candidate observations are not
+baseline acceptance or a release claim.
+
+At both platform pins, [the operator catalog](../scripts/operator_image.py)
+declares the same **79 names and 78 installed executable paths**. There are
+37 native commands, `absd-sh`, copied aliases `sh` and `why`, the shell-only
+builtin `authpath`, and 38 ports. Of the ports, eight are Rust ports and
+30 are [source-bound C ports](PORTS.tsv). Regenerated digests do not add
+commands. The opt-in `https-document` and the private native-C composition's
+`cc` are outside this default catalog; their presence must be established for
+the selected image. Private compiler use does not clear the distribution
+hold in absd-coord #121.
+
+Since those pins the catalog has gained the `sponge` C port: 39 ports, 31
+of them C, for 80 names and 79 installed paths. The release image builder
+also installs [`https-fetch`](../docs/NATIVE-HTTPS-FETCH.md) when it is
+given that client's build receipt, which makes 81 names and 80 paths. Like
+`https-document` it is outside the default catalog, and it fetches nothing
+until the image carries a network grant and a pinned issuer.
+
+The catalog is consumed by image construction, manual coverage and the
+operator matrix. Both exact-pair operator matrices checked the installed
+command set and manuals, plus selected SSH file, log, persistence and recovery
+workflows. Merge74's accepted operator matrix records 117 checks. Merge75's
+operator and C-kit cells passed; its full candidate did not. These are native
+observations of those tasks, **not all-utility semantic coverage**. A host
+build, ELF check, Linux reference case or mock child is separately labeled
+host evidence. [The porting record](README.md) retains that distinction.
+Historical SSH results below keep their original pairs and trust limits;
+they are not fresh execution of regenerated candidate bytes.
+
+### Current operator questions and visibility
+
+The observer column is the minimum intended existing scope, not a new grant.
+An ordinary session has its existing file mounts and command authority;
+command discovery never grants wider inspection or resource management.
+
+| Operator question | Current operation and evidence | Minimum observer; refusal or unknown | Existing owner and disposition |
+| --- | --- | --- | --- |
+| Identify the boot, release and available resources | `release`, `uname`, `uptime`, `df`, `stat`, `sysinfo`; selected native C-kit rehearsals query `sysinfo` | Ordinary session for available facts; the capacity observation requires Diagnostics READ. `sysinfo` still prints `limits: unknown (kernel capacity query refused: -1)` and exits 1 when that query is refused. Reader acceptance is not a grant. CPU%, per-process RSS, pressure and unseen consumers must not be invented. | Existing; absd-coord #148, measurement #49; ordinary-session observation scope remains unresolved under #53/#235. |
+| Inspect work and explain an authority refusal | `ps`, `alibi`/`why`, `owe`, `effects` are cataloged native interfaces | Only the caller's granted query scope. Process identity, ancestry, service ownership and authority are different facts; handle counts do not establish a complete file/socket-holder inventory. | Existing bounded views and native candidates; [absd-utils #2](https://github.com/unpingable/absd-utils/issues/2), #134/#162/#163. |
+| Read service activity and recent failure | `dmesg`, `logs`, retained `sshd`/`fsd` projections; native operator checks cover timestamps, rotation and persistence | Existing authorized journal view. Retention is bounded, gaps remain visible, and successful flush is needed for persistence. A retained line is not current readiness; complete fault or abrupt-loss history is not promised. | Existing; #145/#147/#148. The old blanket retained-log failure is historical. |
+| Read a long manual or file | `man`, `more`, and text slices are installed | Managed interactive foreground keys for paging; ordinary byte streams otherwise. [more(1)](../man/more.1) is forward-only Space/Enter/q, default 20 lines with size unknown, 80-column rendering and no retained page history. `-n` selects 1..64 lines. No backward search or full-screen `less` equivalence is claimed. | Existing bounded pager; absd-coord #76, #133/#148. Pager host controls do not establish a new exact-pair interactive trial. |
+| Move files over SSH | SSH streams and the `absd-sftp` server are present; [afterboot(8)](../man/afterboot.8) documents client OpenSSH `sftp` and default modern `scp` | Existing authenticated session and file mounts. Relative SFTP paths start in `/home/operator`; legacy `scp -O` and metadata preservation are unsupported. No native outgoing SSH/SCP/SFTP client follows from server support. | Existing server and workflow owner #148. The old no-subsystem assertion is superseded. |
+| Process text and files with familiar tools | `find`, `grep`, `rg`, `sed`, `sort`, `diff`, `patch`, `tar`, developer text tools and the earlier #53 slices are installed | Ordinary session in its mounts and bounded runtime. Consult each manual and [declared divergences](divergences.tsv); installation, historical utility trials and current all-option semantics remain distinct. | Existing portable-source toolbox; #53/#148. Prefer reuse, not a native rewrite. |
+| Invoke a command over paths or an explicit environment | `xargs` and `env` are installed and use shared [spawn custody](../cports/spawn/absd_spawn.h) | Existing accounted spawn profile and inherited cwd/stdio/environment; sequential children, at most 32 arguments after argv[0], bounded environment and 8 KiB startup record. Oversized spawn records or unavailable accounting refuse rather than silently skipping work. | Existing #230 and dev-userland lane. Latest retained native packet is **NOT SENT**; accepted offline apparatus is not native acceptance. Earlier apparatus failures remain failures. |
+| Run build recipes | Installed pdpmake uses the [shared accounted child path](../cports/pdpmake/README.md); `cc` is private and optional | Existing accounted profile, selected shell and declared adapter bounds. Host planning/mock checks are not native recipe execution. Parallel/recursive/archive assumptions must follow the documented supported profile. | #230/#197 and the same native env/xargs/make occurrence; do not duplicate that lane. |
+| Inspect and configure the network | `interfaces`, `ifconfig`, `netstat`, `net-status` are installed; `route` is not in this catalog | Existing observer/configuration rights only. Retained network facts are not current reachability; missing carrier/speed/counters stay unknown. No arbitrary sockets, packet capture, `nc`/`dig`/`curl` or native outgoing client is implied. | absd-coord #158, #156; ordinary bounded network access absd-coord #225. |
+| Edit, script and use larger portable applications | `ed` exists; `awk`, a visual editor, `gzip`, `jq`, `git` and `rsync` are not in this default catalog. Lua/SQLite have C-port inputs but no ordinary catalog entries. | Ordinary bounded application profile if selected. A port campaign is not `/bin` installation, UTF-8 handling is not a general locale/collation profile, and an old unresolved symbol is not automatically a missing native primitive. | Useful portable toolbox remains a product outcome under Userland U1/#148/absd-utils#2; #133 terminal/shell, #197/#230 build work. |
+
+The current `sysinfo` reader accepts only its declared partial response, with
+all other used sources present. It does not turn status 1 into a successful
+complete observation. The dedicated env/xargs/make campaign's separated
+product/apparatus packet was accepted offline after provenance refusals; its
+latest retained checkpoint has no successful new native case counts. Do not
+turn those failures or a NOT SENT packet into a utility pass.
+
+### Pinned headless subset and acceptance sketches
+
+Use the accepted merge74 pair above for a new baseline task observation;
+a merge75 observation must retain that candidate's separate identity and
+unaccepted disposition. The initial headless subset is: identify boot/release
+and available resource facts; inspect an allowed process/service and its recent
+failure; create, search and copy files in the session's own directory; read a
+long manual; and explain a refused network operation within its existing
+grant. The operator matrix already observes selected command discovery,
+manual/file, log and recovery tasks. Resource pressure, full holder coverage,
+interactive paging and new native spawn-tool cases need their own observations.
+
+These are falsifiable sketches for the existing selected rows, not reports
+that the tests ran or permission to launch them:
+
+- Record the exact boot and selected release before and after an ordinary
+  file/manual/log task. A known available fact must agree with its actual
+  source. A missing measurement must remain unknown; no zero CPU%, pressure
+  or globally complete holder result may replace it. A refused capacity query
+  must retain its documented diagnostic and status.
+- Compare an already authorized observation with the same query from a caller
+  lacking its required read grant. The latter must refuse without acquiring
+  authority. Do not broaden a session's grant simply to make a toolbox check
+  green; a pending observer-policy choice stays pending with its owner.
+- Where the existing lifecycle fixture supplies a known process/service
+  generation, retain its boot/incarnation, end or restart it through its
+  authorized owner, and compare the successor. A stale or recycled identifier
+  must not identify the successor or revive fenced rights. Lost observation
+  is unknown, not proof that stop, recovery or revocation completed. If the
+  selected interface lacks that observation, record the missing capability
+  under #134/#162/#163 rather than invent a query.
+- For an existing bounded network workload, compare its allowed peer/port
+  with a denied peer/port and revoked or expired grant. Distinguish refusal,
+  missing listener, link failure and stale retained state only where observed;
+  no general `curl`, raw sockets or new endpoint authority is presumed. #225
+  and #158 own the mechanism and interface evidence.
+- For the selected pager, use input longer than its page budget, advance,
+  quit and interrupt, then verify a usable prompt. Redirected output must be
+  byte-exact without keyboard reads; a missing file must fail. Backtracking
+  is outside this forward-only profile. Native env/xargs/make task outcomes
+  remain with their existing frozen occurrence and accounting checks.
+
+For each selected vertical, plan a Linux control with the same task inputs
+and comparable permitted scope; compare the operator answer, bytes and status,
+not command spelling or Linux implementation details. File/search/copy tasks
+compare exact fixture bytes and expected success or failure. Manual/pager tasks
+compare the selected text, advance/quit/error behavior and prompt recovery;
+ABSD's declared rendering and forward-only limits remain explicit differences.
+Process/service tasks compare a known permitted generation, denied observation,
+restart and stale-identity outcomes; a Linux PID or procfs result does not
+supply an absent native incarnation or grant query. Network tasks compare
+permitted, denied and revoked peer/port outcomes within each declared policy,
+not general socket equivalence. Unsupported native observations remain UNKNOWN.
+These controls are acceptance sketches, not executed comparisons or a new gate.
+
+Record each observation's source snapshot/sample time and declared coverage
+and sampling interval where available. Otherwise mark those fields UNKNOWN.
+A one-shot answer does not establish an interval: unobserved transitions
+between samples, unseen actors and unsampled resource peaks remain unknown.
+Do not equate counters from different reset epochs or coverage scopes, or
+infer measured pressure from an unavailable sample. No sampler or complete
+system-wide observation is added by this plan.
+
+### What completes this inventory
+
+absd-coord #53 can complete its
+planning deliverable when this maintained matrix, pinned headless subset,
+observer/refusal sketches and existing-owner reconciliation are accepted.
+That is not graduation of the ordinary userland. The useful BSD/portable plus
+ABSD-native product remains visibly owned by Userland U1,
+absd-coord #148 and
+[absd-utils #2](https://github.com/unpingable/absd-utils/issues/2), with
+absd-coord #76 owning references,
+#133 shell/terminal, #230 accounted spawn/build workflows, #197 private native
+C, #225 application network access and #158 familiar network operations.
+Missing directory-space/holder views, locales and useful absent portable tools
+remain outcomes to select through those owners, not implicitly rejected work.
+Hardware inventory remains with #171 and its device owners, later tracing
+with #161, time with #42, and installation-manifest views with #28/#61/#150.
+
+Native procfs, mandatory Linux compatibility, ambient inspection bypass and
+a universal mutable query tree are not prerequisites. Keep the owner-selected
+native boundaries and conventional upstream flags. No universal option parser,
+new CLI framework, blanket JSON requirement, package manager, new implementation
+lane or release gate is created by this update.
+
+## Historical observations — November 5, 2026 (preserved)
+
+Canonical task inventory for absd-coord #53; observed 2026-11-05. This is
 an ordinary SSH toolbox inventory, not NetBSD parity or qualification.
 
 Source inspection uses platform `0c4750bcbdf9740a8075b984fa9525978aeaa01d`
@@ -36,7 +190,7 @@ Evidence retained by the integration steward and the producing lanes:
 
 - `toolbox-53-20261105/image-MANIFEST` and `image-contents.json`: read-only
   image declaration and independent filesystem read; all 51 actual release
-  binaries match their declared hashes. Acquired over established staging_host SSH.
+  binaries match their declared hashes. Acquired over established Servo SSH.
 - `operability-148-20261104/operator-trial149-evidence/`: actual interactive,
   reconnect and restart SSH transcripts and final black-box findings.
 - `operability-148-20261104/offline-diagnostics01.json`: actual device-down

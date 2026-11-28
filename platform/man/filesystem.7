@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd September 27, 2026
+.Dd November 20, 2026
 .Dt FILESYSTEM 7
 .Os ABSD
 .Sh NAME
@@ -72,6 +72,37 @@ reported, before the channel goes quiet.
 The channel is not bound again until that is done.
 Binding the channel to a new session discards whatever predates the new
 binding, so no request of an earlier session runs under a later one.
+.Ss When a client or its channel fails
+In the accounted profile a session process that ends, however it ends, is
+cleaned up while the server keeps running.
+The kernel records the end, and the server then does four things in order:
+it closes the process's channel, closes and commits its open files, removes
+its scratch directory, and gives the kernel back the channel's reservation.
+If closing, committing, or removing fails, the server keeps the channel and
+the reservation instead of guessing; nothing later in that order happens.
+.Pp
+The SSH server's own control channel has a second, standby channel, given
+to it at boot.
+The control channel stops being served when its framing is lost: a frame
+that fails its check, or a reply that cannot be written.
+The SSH server's own request may also go unanswered.
+In each case the SSH server can move its control channel onto the standby
+in place.
+Its open files and mounts stay as they were.
+The server's answer names the last control request it ran and gives that
+request's reply.
+It also lists which requests were never run, so a timed-out request is
+settled as either done or not done, never guessed.
+Nothing sent on the old channel runs afterwards.
+The old channel becomes the new standby once both directions are empty.
+The console shows
+.Ql FSD CONTROL FENCED ,
+.Ql FSD REBIND ,
+and
+.Ql FSD RECYCLE
+lines.
+Only the holder of the standby can move the control channel, and only the
+holder's own channel moves.
 .Ss Objects
 Files and directories, nothing else.
 There are no owners, groups, permission bits, symbolic or hard links,
@@ -106,12 +137,47 @@ use, flushes the disk, writes the superblock that selects it, and flushes
 again.
 That superblock write is the moment the change becomes durable.
 .Pp
+The server writes a commit a few kilobytes at a time between other
+requests, so one session's commit does not stop the others.
 Creating, removing, and renaming (files and directories) are committed
-before the request returns.
+before the request is answered: the answer waits for the commit.
+.Pp
+What a session can rely on:
+.Bl -tag -width Ds
+.It Visibility
+Sessions may see a change to the namespace before it is durable.
+.It Durability
+Every durable state is the state after a prefix of the server's
+serialized history of operations.
+The serialized order is the order the server establishes as it serves
+requests one at a time, not the order in which sessions running at the same
+time sent them.
+.It Observation
+Seeing
+.Pa /x
+does not guarantee that
+.Pa /x
+is in a later durable state: a later request may remove it before it is
+committed.
+.It Acknowledgment
+A reply that reports success for an operation promising durability is
+never sent before the commit that makes its promised state durable.
+.It Crash recovery
+Changes not yet committed may disappear; recovery keeps the durable
+prefix.
+.El
+.Pp
+This is not POSIX semantics.
+It resembles a buffered filesystem, but the prefix guarantee is this
+filesystem's own contract.
+.Pp
 File data is committed when the file is closed, when
 .Nm sync
 is run, when the session ends, and at most about 200 ms after a write that
 was not otherwise committed.
+Opening a non-empty file with truncation is a write: the shortened file is
+committed by the same events.
+Truncating a file that is already empty changes nothing and commits nothing.
 .Nm sync
 returns once everything the server has accepted, from every session, is
 committed and flushed;
@@ -129,8 +195,24 @@ The second was enforced by a model of the device on the host and in the
 guest; no real power was cut and no real drive's flush was tested.
 .Pp
 Under either model, after a crash the namespace is the one of the last
-commit: a rename is never half done, and a committed file is whole.
-Data written but not yet committed may be partly present or absent.
+commit: a rename is never half done.
+File data is written in place. A later unsynced overwrite can replace some
+of a previously synced file's bytes before any new metadata commit;
+recovery may show mixed old and new sectors. Syncing earlier bytes does
+not protect them from subsequent in-place writes.
+.Pp
+To replace a whole file safely, create a fresh file in the same directory,
+write all its bytes, sync it, then rename it over the destination.
+With a previously synced destination, recovery exposes the complete old
+or complete new file under these device laws. This requires space for both
+versions and directory mutation authority. Existing open readers retain
+the old object. A crash may leave the private temporary; an error from
+publication is uncertain and must not be treated as success.
+.Xr cp 1 ,
+.Xr ed 1
+saves, and configuration publishing use this protocol.
+Arbitrary writes, shell redirection, and append streams retain their own
+in-place behavior; the protocol is not a transaction with concurrent writers.
 File contents carry no checksum: corruption of file data on the disk is
 not detected.
 .Ss Refusal and recovery
@@ -185,6 +267,32 @@ Every commit writes the whole metadata image, so its cost grows with the
 number of objects, and the number of objects is bounded by a 64 KiB record
 budget
 .Pq Dq storage full .
+The server answers one request at a time and does at most one step of a
+commit (8 KiB of the image, one flush, or the superblock) between two
+requests.
+Only configuration changes still hold every session for a whole commit.
+Setting up and tearing down a session's lease wait for their commit like
+other requests: the kernel is told a lease is ready, or that its effects are
+settled, only once those effects are durable.
+A request whose dispatch took 20 ticks or more (about 20 ms), from taking
+the whole request to building its reply and so excluding the transfers,
+and likewise one commit step, is printed on the console as
+.Ql FSD SLOW REQUEST client=N op=N ticks=N commit=yes|no suppressed=N ,
+where
+.Ql client=fsd
+names a commit step
+.Pq Ql op=commit-begin , commit-write , commit-flush , commit-super , commit-done , flush
+and
+.Ql commit=yes
+means a metadata image was written.
+A reply held for its commit that went out 20 ticks or more after its
+request was served is printed the same way with
+.Ql commit=yes held=yes
+and the wait as
+.Ql ticks .
+At most eight such lines are printed per 1000 ticks;
+.Ql suppressed
+counts the ones held back since the previous line.
 .Nm df
 counts data blocks only.
 There are no quotas: every session shares the space.

@@ -1,7 +1,8 @@
 # Bounded readable waits
 
 `wait_readable(handles_ptr, count, timeout_ticks)` is supported syscall `0x7fa8`,
-additive to ABI 1. `KERNEL_ABI` remains 1 and kernel-log read remains `0x7fc0`.
+introduced as an additive ABI 1 call and retained in ABI 2. `KERNEL_ABI` is
+currently 2; kernel-log read remains `0x7fc0`.
 The number was checked against intended kernel `10c3a43a` before promotion.
 The common ABI constants are `WAIT_READABLE_MAX = 11` and
 `WAIT_READABLE_POLL = u64::MAX`; absd-user, platform runtime and C kit expose
@@ -109,3 +110,15 @@ ACTIVE is false; bootstrap runs alone with interrupts disabled, and
 assertions require BSP identity and disabled interrupts. This audit does not
 claim that an inactive lock assertion itself proves serialization, nor that
 host tests prove physical SMP behavior. No new unguarded wake caller was found.
+
+## Physical keyboard consumer
+
+A current caller-owned keyboard READ lease participates in the same complete
+set validation, readiness mask and timeout rules; a claim-only control view
+is not readable. A live keyboard member of an indefinite wait retains input
+liveness, like Console. Invalid, stale or failed-source members confer no
+such liveness. See [KEYBOARD.md](KEYBOARD.md) for the source/host integration
+contract and [MWM-INPUT.md](MWM-INPUT.md) for the init-selected consumer.
+The current two-client fixture retains its actual finite scenario deadlines
+and explicit pixel-acknowledgment pauses; it does not establish native
+indefinite input-wait behavior or independent local recovery.

@@ -8,32 +8,53 @@ image (cports-matrix.py IMAGE_BYTES). The image carries ssh_absd's
 deployment, /bin/{mkdir,cp,rm,cat,ls,df,sysinfo}, the nine sbase ports at
 /bin/<name> from <platform>/ports/<name> (each refused unless its digest is
 userland/PORTS.tsv's SHA256), and the fixtures of scripts/check-userland.py
-(FIXTURES, imported from it, never copied) at /home/operator/userland/
-fixtures/, written by the fixture importer and read back byte for byte by
-the host's own reader (bin.dat included). Its empty `dir/` is made by one
-`mkdir` session after the boot.
+(FIXTURES at /home/operator/userland/fixtures and MAKE_FIXTURES at
+/home/operator/userland/make-fixtures, imported, never copied). Both are read
+back byte for byte by the host's own reader (bin.dat included). The shared
+fixtures' empty `dir/` is made by one `mkdir` session after the boot.
+`/bin/sh` is a byte-identical alias of the selected `/bin/absd-sh`, using
+operator_image.ALIASES.
+
+--profile is required. `accounted` runs the ordinary host-pin table on the
+experimental accounted, one-vCPU served profile. `default` runs only
+default-spawn-refusal on the ordinary one-vCPU profile: `env sh -c 'echo
+child-ran; exit 7'` must return 126 with empty stdout and the exact
+process-accounting refusal, twice. Importer ISOs always use the default
+build profile; only the SSH-serving ISO uses the selected profile. The
+accounted SSH ISO reads init's accepted startup set and selects `net fsd
+served`; the default keeps `net fsd`. Accounted storage accepts zero
+pre-minted session slots; the legacy default still requires
+ssh_absd.FILE_SERVER_SLOTS. The expected serial manifest names the SSH boot
+before startup, so a failed boot cannot become an unlisted log. Accounted
+session reclaim waits use CASE_TIMEOUT (300 seconds); default waits remain 60.
+The actual record is always required. Accounted sessions also print their
+close-to-RECLAIMED latency in milliseconds, with maximum and full distribution.
 
 A case (a row of userland/cases.tsv: ID UTILITY STDIN ARGS) runs in a fresh
 directory: one session `cp -r fixtures run` in /home/operator/userland, then
-the host reader must find exactly FIXTURES' bytes below `run/` and `run/dir`
+only make cases copy MAKE_FIXTURES into that directory; the host reader must
+find exactly the case's expected bytes below `run/` and `run/dir`
 a directory; then one SSH exec session through absd-sh,
-`cd /home/operator/userland/run; "UTILITY" "ARG"...` (bare name: absd-sh
-runs it from /bin; ARGS split with shlex, every word double-quoted as the
-cports harness quotes, so `$`, `;`, `{}` and `\\` reach the utility as
-cases.tsv gives them), the STDIN fixture's bytes on the session's stdin
-(empty for `-`). The utility must be the shell's only child; for a non-zero
+`unset HOME PATH PWD TMPDIR TERM COLUMNS LINES; cd /home/operator/userland/run; "UTILITY" "ARG"...`.
+The builtin establishes the host cases' empty environment after the session's documented bounded
+initialization (SPEC A20), without adding a process. A startup `printenv` probe checks that clearing
+through the same `cd` sequence as the cases; only a native run establishes the shell's actual semantics.
+The bare utility name runs from /bin. ARGS is split with shlex and every word double-quoted as the
+cports harness quotes, so `$`, `;`, `{}` and `\\` reach the utility as cases.tsv gives them.
+The STDIN fixture's bytes are the session's stdin (empty for `-`). The utility must be the
+shell's only child; for a non-zero
 status absd-sh's own last stderr line `absd-sh: UTILITY: exit status N` is
 required and removed (the cports rule). The files below `run/` are then
 read with the host reader and the result is formatted by check-userland's
 format_result, the function the host pins were made with: status, stdout,
 stderr and the "--- files" section. Finally `rm -r run`.
 
-MTIMES: ABSD has no modification times (st_mtime is 0, C-INTERFACE.md 11),
-so none is set in the guest. The cases that need MTIMES (test-newer,
+MTIMES: C now observes whole-second V2 mtimes (0 unknown), but this runner
+does not set fixture times in the guest. Cases needing MTIMES (test-newer,
 find-newer) and find-mtime are rows of userland/divergences.tsv: the ABSD
 build refuses -nt/-ot and the time primaries before any file is compared,
-so the times cannot change their outcome. If a row leaves divergences.tsv
-(R3 lands), this runner must set the times first; it refuses to start when
+so observed file times cannot change these refusal outcomes. If a row leaves divergences.tsv
+(timestamp comparison is admitted), this runner must set the times first; it refuses to start when
 a case naming older.txt with -nt/-ot/-newer is not a divergence.
 
 Judging (no normalizer; byte-exact):
@@ -105,7 +126,7 @@ RESOURCES <ID> :: ...; USERLAND INTERRUPT OK <util> ms=; USERLAND DEMO ...;
 USERLAND NOT_RUN <item> reason=...; USERLAND PINS PROVENANCE ...; last line
 ABSD USERLAND GUEST OK cases= agree= diverge= defects=0 demo=ok|not_run
 notrun=<list|none> (with defects: ABSD USERLAND GUEST DEFECTS ..., exit 1)."""
-import argparse, hashlib, pathlib, re, shlex, subprocess, sys, time
+import argparse, hashlib, os, pathlib, re, shlex, subprocess, sys, time
 here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
 import ssh_absd  # noqa: E402
@@ -122,13 +143,14 @@ cm = load("cports-matrix")
 ck, sm = cm.ck, cm.sm
 cu = load("check-userland")
 cmds = load("cmds-matrix")
-FIXTURES, MTIMES = cu.FIXTURES, cu.MTIMES
+FIXTURES, MTIMES, MAKE_FIXTURES = cu.FIXTURES, cu.MTIMES, cu.MAKE_FIXTURES
 FAILED = (cm.sm.Failed, ck.sm.Failed, cmds.sm.Failed, ssh_absd.Failed)
 
 REPO = here.parent
 HOME = "/home/operator"
 BASE = f"{HOME}/userland"
 TEMPLATE = f"{BASE}/fixtures"
+MAKE_TEMPLATE = f"{BASE}/make-fixtures"
 RUN = f"{BASE}/run"
 # Directories a case's working directory holds besides FIXTURES' files.
 FIXTURE_DIRS = ["dir"]
@@ -156,6 +178,41 @@ class Case:
         self.allowed, self.removed, self.outputs, self.retained = set(), [], [], []
 
 
+def configure_profile(target, profile):
+    sm.require(profile in {"accounted", "default"}, f"unknown userland profile {profile!r}")
+    words = shlex.split(target.qemu)
+    sm.require(not any(word == "-smp" or word.startswith("-smp=") for word in words),
+               "the userland profile owns QEMU's CPU count; remove -smp")
+    os.environ["ABSD_FSD_ACCOUNTED"] = "1" if profile == "accounted" else "0"
+    target.fsd_accounted = os.environ["ABSD_FSD_ACCOUNTED"]
+    target.fsd_slots = 0 if profile == "accounted" else ssh_absd.FILE_SERVER_SLOTS
+    target.qemu = f"{target.qemu} -smp 1"
+
+
+def accounted_served_options(kernel):
+    source = (kernel / "user/src/bin/init.rs").read_text()
+    match = re.search(r"fn accounted_bootstrap\b.*?\bmatches!\(\s*mode,(.*?)\)", source, re.S)
+    sm.require(match is not None, "accounted init has no startup-mode admission set")
+    accepted = set(re.findall(r"INIT_MODE_[A-Z_]+", match.group(1)))
+    sm.require("INIT_MODE_SERVED_FSD" in accepted and "INIT_MODE_DURABLE_FSD" not in accepted,
+               f"accounted init does not accept the served FSD boot: {sorted(accepted)}")
+    return "net fsd served"
+
+
+def reclaim_timeout(profile):
+    return CASE_TIMEOUT if profile == "accounted" else 60
+
+
+def default_refusal_case():
+    return Case("default-spawn-refusal", "env", "-", ["sh", "-c", "echo child-ran; exit 7"])
+
+
+def default_refusal_pin():
+    stderr = (b"/bin/env: sh: cannot run commands here: process accounting is not enabled "
+              b"(accounted FSD profile required)\n")
+    return cu.format_result(126, b"", stderr, dict(FIXTURES))
+
+
 def table_rows(path):
     return [line.split("\t") for line in path.read_text().splitlines() if line.strip() and not line.startswith("#")]
 
@@ -176,19 +233,37 @@ def load_cases(path):
     return cases
 
 
+def decode_divergence_stderr(text):
+    decoded = []
+    index = 0
+    while index < len(text):
+        if text[index] != "\\":
+            decoded.append(text[index])
+            index += 1
+            continue
+        sm.require(index + 1 < len(text), f"trailing divergence escape at byte {index}")
+        escape = text[index + 1]
+        sm.require(escape in ("\\", "n", "t"), f"unknown divergence escape \\{escape}")
+        decoded.append({"\\": "\\", "n": "\n", "t": "\t"}[escape])
+        index += 2
+    return "".join(decoded)
+
+
 def load_divergences(path):
     out = {}
     for f in table_rows(path):
         sm.require(len(f) == 4, f"bad divergence row {f!r}")
         name, status, stderr, reason = f
-        out[name] = (int(status), stderr, reason)
+        out[name] = (int(status), decode_divergence_stderr(stderr), reason)
     return out
 
 
-def predicted(status, stderr):
-    """A divergences.tsv row as result bytes: its status, empty stdout, its
-    stderr line, and (FIXTURES unchanged) no files section."""
-    return cu.format_result(status, b"", stderr.encode() + b"\n", dict(FIXTURES))
+def predicted(status, stderr, make=False):
+    """A divergences.tsv row as result bytes: status, stdout and its stderr."""
+    after = dict(FIXTURES)
+    if make:
+        after.update(MAKE_FIXTURES)
+    return cu.format_result(status, b"", stderr.encode() + b"\n", after)
 
 
 def parse_pin(data, directories=False):
@@ -238,6 +313,12 @@ def od_bytes(text):
     return bytes(data)
 
 
+def default_refusal_marker(defects):
+    if defects:
+        return None
+    return "USERLAND DEFAULT REFUSAL OK case=default-spawn-refusal status=126 repeats=2 child=not-started"
+
+
 def summary(n, counts, demo, notrun):
     word = "OK" if counts["defect"] == 0 else "DEFECTS"
     line = (f"ABSD USERLAND GUEST {word} cases={n} agree={counts['agree']} diverge={counts['diverge']} "
@@ -246,6 +327,19 @@ def summary(n, counts, demo, notrun):
 
 
 class UserlandTarget(cm.CportsTarget):
+    def setup(self, work, authorized):
+        os.environ["ABSD_FSD_ACCOUNTED"] = "0"
+        return super().setup(work, authorized)
+
+    def start(self, *args, **kwargs):
+        os.environ["ABSD_FSD_ACCOUNTED"] = self.fsd_accounted
+        return super().start(*args, **kwargs)
+
+    def sshd_iso(self, regenerate=False):
+        server = self.root / ("absd-fsd-regenerate.elf" if regenerate else "absd-fsd.elf")
+        options = accounted_served_options(self.kernel) if self.fsd_accounted == "1" else "net fsd"
+        return self.iso(0, self.root / "sshd.elf", options=options, server=server)
+
     def product_files(self):
         # The parent calls this at consumption, including after construction.
         # Both the target tree's seal/table and this harness's pins constrain
@@ -271,6 +365,11 @@ class UserlandTarget(cm.CportsTarget):
         have = {path for path, _ in files}
         files += [(f"/bin/{name}", (self.root / "commands" / name).read_bytes()) for name in EXTRA
                   if f"/bin/{name}" not in have]
+        installed = dict(files)
+        for alias, target in oi.ALIASES.items():
+            if f"/bin/{target}" in installed:
+                files = [entry for entry in files if entry[0] != f"/bin/{alias}"]
+                files.append((f"/bin/{alias}", installed[f"/bin/{target}"]))
         return files
 
 
@@ -281,10 +380,15 @@ class UserlandMatrix(cm.CportsMatrix):
 
     def __init__(self, target, work, args):
         self.repo = REPO
+        self.profile = args.profile
+        configure_profile(target, self.profile)
+        self.reclaim_timeout = reclaim_timeout(self.profile)
+        self.reclaim_latencies = []
         self.pins = pathlib.Path(args.pins).resolve()
         self.load_tables(args.only)
         target.product_files()  # early refusal; files() revalidates at use
-        target.case_files = [(f"{TEMPLATE}/{n}", d) for n, d in FIXTURES.items()]
+        target.case_files = ([(f"{TEMPLATE}/{n}", d) for n, d in FIXTURES.items()]
+                             + [(f"{MAKE_TEMPLATE}/{n}", d) for n, d in MAKE_FIXTURES.items()])
         sm.Matrix.__init__(self, target, work)
 
     def load_tables(self, only=None):
@@ -292,7 +396,12 @@ class UserlandMatrix(cm.CportsMatrix):
         names = {c.name for c in every}
         for c in every:
             sm.require(c.util in utils(), f"{c.name}: {c.util} is not a port")
-        self.cases = [c for c in every if not only or any(c.name.startswith(p) for p in only)]
+        if self.profile == "default":
+            sm.require(only is None, "the default profile runs only default-spawn-refusal, not --only")
+            self.cases = [default_refusal_case()]
+            names.add(self.cases[0].name)
+        else:
+            self.cases = [c for c in every if not only or any(c.name.startswith(p) for p in only)]
         sm.require(self.cases, f"no case matches --only {only}")
         self.divergences = load_divergences(REPO / "userland" / "divergences.tsv")
         sm.require(set(self.divergences) <= names, f"divergences.tsv names no case: {set(self.divergences) - names}")
@@ -301,7 +410,7 @@ class UserlandMatrix(cm.CportsMatrix):
             pin = self.expected / c.name
             sm.require(pin.is_file(), f"no pin {pin}")
             if c.name in self.divergences:
-                sm.require(predicted(*self.divergences[c.name][:2]) != pin.read_bytes(),
+                sm.require(predicted(*self.divergences[c.name][:2], make=c.util == "make") != pin.read_bytes(),
                            f"{c.name}: the divergence predicts the host pin itself")
             elif {"-nt", "-ot", "-newer", "-mtime", "-atime", "-ctime"} & set(c.args):
                 sm.require(False, f"{c.name} uses file times and is not a divergence: this runner sets no times")
@@ -327,6 +436,28 @@ class UserlandMatrix(cm.CportsMatrix):
     def run_text(self, cwd, words):
         return f"cd {cwd}; " + " ".join(ck.quote(w) for w in words)
 
+    @staticmethod
+    def empty_environment(text):
+        return "unset HOME PATH PWD TMPDIR TERM COLUMNS LINES; " + text
+
+    def record_serial_boot(self, phase, number):
+        sm.require(phase in {"import", "sshd"} and type(number) is int and number > 0,
+                   f"bad serial boot identity {phase} {number}")
+        with (self.work / "expected-serial-logs.txt").open("a") as stream:
+            stream.write(f"matrix/{phase}-{number:03d}.serial.log\n")
+
+    def start_served(self):
+        self.record_serial_boot("sshd", self.t.boots + 1)
+        return self.t.start(fresh=True)
+
+    def check_environment(self):
+        probe = Case("environment", "-", "-", [])
+        self.fresh_dir(probe)
+        rc, out, err, _, _ = self.shell_ssh(self.empty_environment(self.run_text(RUN, ["printenv"])))
+        self.check("the case environment is empty after clearing the documented session variables (SPEC A20)",
+                   (rc, out, err) == (0, b"", b""), f"{rc} {out!r} {err!r}")
+        self.remove_dir(probe)
+
     def plain(self, cwd, words, what):
         rc, out, err, _, pids = self.shell_ssh(self.run_text(cwd, words), timeout=CASE_TIMEOUT)
         self.check(what, rc == 0 and out == b"" and err == b"" and len(pids) == 1, f"rc={rc} {out!r} {err!r} {pids}")
@@ -342,18 +473,25 @@ class UserlandMatrix(cm.CportsMatrix):
         self.plain(BASE, ["mkdir", *[f"fixtures/{d}" for d in FIXTURE_DIRS]], "the fixtures' empty directories made")
         self.check("the imported fixtures are FIXTURES byte for byte (bin.dat included)",
                    self.below(TEMPLATE) == FIXTURES, str(sorted(self.below(TEMPLATE))))
+        self.check("the imported make fixtures are MAKE_FIXTURES byte for byte",
+                   self.below(MAKE_TEMPLATE) == MAKE_FIXTURES, str(sorted(self.below(MAKE_TEMPLATE))))
 
     def fresh_dir(self, case):
         self.check(f"{case.name}: no {RUN} left from before", RUN not in self.objects())
         self.plain(BASE, ["cp", "-r", "fixtures", "run"], f"{case.name}: fresh directory copied from the fixtures")
         if case.util == "rmdir":
             self.plain(BASE, ["mkdir", "-p", "run/empty-tree/child"], f"{case.name}: nested empty directories made")
+        expected = dict(FIXTURES)
+        if case.util == "make":
+            self.plain(MAKE_TEMPLATE, ["cp", *sorted(MAKE_FIXTURES), RUN],
+                       f"{case.name}: make fixtures copied into the case directory")
+            expected.update(MAKE_FIXTURES)
         objects = self.objects()
         got = self.below(RUN)
-        self.check(f"{case.name}: the fresh directory holds FIXTURES byte for byte (bin.dat included) and its "
-                   f"empty directories", got == FIXTURES and all(objects.get(f"{RUN}/{d}", (0, False))[1]
+        self.check(f"{case.name}: the fresh directory holds its expected fixtures (bin.dat included) and empty "
+                   f"directories", got == expected and all(objects.get(f"{RUN}/{d}", (0, False))[1]
                                                                 for d in FIXTURE_DIRS),
-                   f"differ={sorted(n for n in set(got) | set(FIXTURES) if got.get(n) != FIXTURES.get(n))}")
+                   f"differ={sorted(n for n in set(got) | set(expected) if got.get(n) != expected.get(n))}")
         case.allowed |= self.names_below(RUN)
 
     def remove_dir(self, case):
@@ -373,8 +511,8 @@ class UserlandMatrix(cm.CportsMatrix):
         """Fresh directory, the case's session, its files, removal: the result bytes."""
         self.fresh_dir(case)
         stdin = b"" if case.stdin == "-" else FIXTURES[case.stdin]
-        rc, out, err, shell, pids = self.shell_ssh(self.run_text(RUN, [case.util, *case.args]), stdin=stdin,
-                                                   timeout=CASE_TIMEOUT)
+        rc, out, err, shell, pids = self.shell_ssh(self.empty_environment(self.run_text(RUN, [case.util, *case.args])),
+                                                   stdin=stdin, timeout=CASE_TIMEOUT)
         self.check(f"{case.name}: {case.util} ran as the shell's only child", len(pids) == 1,
                    f"shell={shell} children={pids}")
         err = self.strip_status(case.name, case.util, rc, err)
@@ -401,9 +539,11 @@ class UserlandMatrix(cm.CportsMatrix):
     # -- judging ---------------------------------------------------------------------
 
     def want(self, case):
+        if case.name == "default-spawn-refusal":
+            return default_refusal_pin(), "the default-profile process-accounting refusal contract"
         if case.name in self.divergences:
             status, stderr, _ = self.divergences[case.name]
-            return predicted(status, stderr), "its divergences.tsv row"
+            return predicted(status, stderr, make=case.util == "make"), "its divergences.tsv row"
         return (self.expected / case.name).read_bytes(), f"userland/expected/{case.name}"
 
     def judge(self, case, got, again):
@@ -542,39 +682,51 @@ class UserlandMatrix(cm.CportsMatrix):
 
     def provenance_line(self):
         pin = [f for f in table_rows(REPO / "userland" / "PIN") if f[0] == "sbase"][0]
-        return (f"USERLAND PINS PROVENANCE expected=userland/expected pins={len(list(self.expected.iterdir()))} "
+        line = (f"USERLAND PINS PROVENANCE expected=userland/expected pins={len(list(self.expected.iterdir()))} "
                 f"from the Linux REFERENCE build (gcc, glibc) of {pin[0]} {pin[1]} sha256={pin[3]} (userland/PIN) "
                 f"with argv[0]=/bin/<name> (D-21); "
-                f"divergences=userland/divergences.tsv rows={len(self.divergences)} (ABSD predictions)")
+                f"divergences=userland/divergences.tsv rows={len(self.divergences)} (ABSD predictions); "
+                f"profile={self.profile}")
+        if self.profile == "default":
+            line += "; default-spawn-refusal is the harness's process-accounting contract, not a Linux host pin"
+        return line
 
     def run(self):
         t = self.t
         started = time.monotonic()
+        print(f"USERLAND PROFILE name={self.profile} fsd_accounted={os.environ['ABSD_FSD_ACCOUNTED']} smp=1", flush=True)
         ssh_absd.IMAGE_BYTES = cm.IMAGE_BYTES
         ssh_absd.DEVICE_SECTORS = ssh_absd.IMAGE_BYTES // 512
         authorized = (self.op.with_suffix(".pub")).read_text()
         imported = t.files(authorized)
+        (self.work / "expected-serial-logs.txt").unlink(missing_ok=True)
         t.setup(self.work, authorized)
+        for number in range(1, t.boots + 1):
+            self.record_serial_boot("import", number)
         print(f"USERLAND IMPORT files={len(imported)} bytes={sum(len(d) for _, d in imported)} boots={t.boots}", flush=True)
-        first = t.start(fresh=True)
+        first = self.start_served()
         self.client = sm.Client(self.work, t.port)
         self.client.trust(first["public"])
         self.host_key = first["public"]
         self.steps, self.limited, self.highwater, self.restart_round = 0, set(), [], 1
-        rc, out, err, _, _ = self.shell_ssh('"printenv"')
-        self.check("the session's environment is empty, as the host cases' (SPEC A20)", (rc, out, err) == (0, b"", b""),
-                   f"{rc} {out!r} {err!r}")
         self.make_template()
+        self.check_environment()
         counts = self.run_cases()
         notrun = []
-        done = self.interrupts()
-        for util in utils():
-            if util not in done:
-                print(f"USERLAND NOT_RUN interrupt-{util} reason={NO_INTERRUPT.get(util, 'no case')}", flush=True)
-                notrun.append(f"interrupt-{util}")
-        print(f"USERLAND NOT_RUN exhaustion reason={EXHAUSTION_REASON}", flush=True)
-        notrun.append("exhaustion")
-        self.demo()
+        if self.profile == "default":
+            marker = default_refusal_marker(counts["defect"])
+            if marker is not None:
+                print(marker, flush=True)
+            notrun += ["accounted-host-pins", "interrupts", "demo", "exhaustion"]
+        else:
+            done = self.interrupts()
+            for util in utils():
+                if util not in done:
+                    print(f"USERLAND NOT_RUN interrupt-{util} reason={NO_INTERRUPT.get(util, 'no case')}", flush=True)
+                    notrun.append(f"interrupt-{util}")
+            print(f"USERLAND NOT_RUN exhaustion reason={EXHAUSTION_REASON}", flush=True)
+            notrun.append("exhaustion")
+            self.demo()
         for item, reason in OWED:
             print(f"USERLAND NOT_RUN {item} reason={reason}", flush=True)
             notrun.append(item)
@@ -584,7 +736,7 @@ class UserlandMatrix(cm.CportsMatrix):
         print(f"USERLAND RESOURCES OK cases={len(self.cases)} highwater={len(self.highwater)} steps={self.steps} "
               f"seconds={time.monotonic() - started:.0f}", flush=True)
         print(self.provenance_line(), flush=True)
-        line, status = summary(len(self.cases), counts, "ok", notrun)
+        line, status = summary(len(self.cases), counts, "not_run" if self.profile == "default" else "ok", notrun)
         print(line, flush=True)
         return status
 
@@ -594,6 +746,7 @@ def main():
     ap.add_argument("--work", required=True)
     ap.add_argument("--pins", help="where a DEFECT's result is written (default <work>/pins)")
     ap.add_argument("--only", action="append", help="run only cases whose ID starts with this prefix")
+    ap.add_argument("--profile", required=True, choices=("accounted", "default"))
     argv = sys.argv[1:]
     print("USERLAND ARGS " + " ".join(sys.argv), flush=True)
     rest = []

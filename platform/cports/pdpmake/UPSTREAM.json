@@ -1,0 +1,51 @@
+{
+  "archive_sha256": "037c0bdd2183d3a0009b3b421a98b9ec43cbc7dedeaaefeded646d1ed26d72d7",
+  "source_bill": {
+    "check.c": {
+      "sha256": "a80a8b2167e6b7f1360a2892c0cdc30604cff14ac4b7b541d71fff85018a7156",
+      "bytes": 1298
+    },
+    "input.c": {
+      "sha256": "96842053991cabd291327dde3416570a768de870dd8bc2a27f5640758a0e39de",
+      "bytes": 32833
+    },
+    "macro.c": {
+      "sha256": "b9b65d896c84f31eff227214fc494d8fb47880cb8f3b262271bc261b99b13dd8",
+      "bytes": 2809
+    },
+    "main.c": {
+      "sha256": "9baec16a0ee6e0f350dc8bba410ac02593c0f661bcc2ec8471ecb83656ed2869",
+      "bytes": 16438
+    },
+    "make.c": {
+      "sha256": "018882bc29b41ec60119ea1617a49d0535eacf1f6ceeff8fc652a760ac1f889d",
+      "bytes": 12729
+    },
+    "modtime.c": {
+      "sha256": "8e8aac34ca6a71cf7921e928a4dea352afb0db249107b81714c355ed2df15e9b",
+      "bytes": 3872
+    },
+    "rules.c": {
+      "sha256": "114ca8217d88eeca965427af7676119e60f9e12d87a2df9eece6328448ca03ef",
+      "bytes": 6720
+    },
+    "target.c": {
+      "sha256": "1c130e2f7bf3c4b583073c65779eab28b22868b70289489004736cd4fc64020a",
+      "bytes": 8324
+    },
+    "utils.c": {
+      "sha256": "23d2191d4a4967432097c3772269bbff37eef2af3a50464f82a291475f115f34",
+      "bytes": 3352
+    },
+    "make.h": {
+      "sha256": "bd7e04ef64dc2c065e5fa92995a8136a3f944033a7011212eaf0237f4f838f43",
+      "bytes": 10866
+    },
+    "LICENSE": {
+      "sha256": "a93429663f93ed6f965be077984f481bfc1ea4d7382729a17eb2f345620f81de",
+      "bytes": 721
+    }
+  },
+  "excluded": "Entire upstream testsuite; no GPL BusyBox harness copied or used",
+  "licence": "Exact public-domain dedication in upstream/LICENSE; no assumed standard SPDX identifier"
+}

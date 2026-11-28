@@ -48,6 +48,16 @@ pub enum Backend {
     Nvme,
     /// AHCI port stop and restart only: no COMRESET, no HBA reset.
     Ahci,
+    /// A boot module in RAM (`block-module`, src/ram_block.rs): fresh from
+    /// the boot medium every boot, so no earlier generation's command can
+    /// land in it. Nothing is retired, so nothing is claimed: the file
+    /// server sees `fence=none` and its first-boot path, which is what a
+    /// fresh image is.
+    Ram,
+    /// virtio-blk (#232): the probe resets the device (status 0 read back)
+    /// before building its queue, which says nothing about a command the
+    /// host's backing service may still hold, like NVMe's disable.
+    Virtio,
 }
 
 /// The classification, with the word the console line and the file server
@@ -120,10 +130,10 @@ pub fn classify(
         Declaration::Invalid => Fence::NotEstablished(Reason::InvalidDeclaration),
         Declaration::External => Fence::NotEstablished(Reason::ExternalUnverified),
         Declaration::Controller => match backend {
-            Backend::Nvme if controller_disabled => {
+            Backend::Nvme | Backend::Virtio if controller_disabled => {
                 Fence::NotEstablished(Reason::BackendUnverified)
             }
-            Backend::Nvme | Backend::Ata | Backend::Ahci => {
+            Backend::Nvme | Backend::Ata | Backend::Ahci | Backend::Ram | Backend::Virtio => {
                 Fence::NotEstablished(Reason::NoControllerReset)
             }
         },
@@ -153,7 +163,13 @@ mod tests {
 
     #[test]
     fn declarations_never_establish_an_external_fence() {
-        for backend in [Backend::Ata, Backend::Nvme, Backend::Ahci] {
+        for backend in [
+            Backend::Ata,
+            Backend::Nvme,
+            Backend::Ahci,
+            Backend::Ram,
+            Backend::Virtio,
+        ] {
             assert_eq!(
                 classify(backend, true, Declaration::None, true),
                 Fence::NotEstablished(Reason::NotDeclared)
@@ -189,6 +205,23 @@ mod tests {
         );
     }
 
+    /// A RAM module has no controller and no predecessor; it claims nothing.
+    #[test]
+    fn a_ram_module_claims_no_fence() {
+        assert_eq!(
+            classify(Backend::Ram, true, Declaration::None, false),
+            Fence::NotEstablished(Reason::NotDeclared)
+        );
+        assert_eq!(
+            classify(Backend::Ram, true, Declaration::Controller, false),
+            Fence::NotEstablished(Reason::NoControllerReset)
+        );
+        assert_eq!(
+            classify(Backend::Ram, false, Declaration::Controller, false),
+            Fence::NotEstablished(Reason::ReadOnly)
+        );
+    }
+
     #[test]
     fn a_read_only_device_has_nothing_to_fence() {
         for declaration in [
@@ -205,7 +238,13 @@ mod tests {
 
     #[test]
     fn every_current_backend_and_declaration_forwards_no_fence() {
-        for backend in [Backend::Ata, Backend::Nvme, Backend::Ahci] {
+        for backend in [
+            Backend::Ata,
+            Backend::Nvme,
+            Backend::Ahci,
+            Backend::Ram,
+            Backend::Virtio,
+        ] {
             for declaration in [
                 Declaration::None,
                 Declaration::Controller,

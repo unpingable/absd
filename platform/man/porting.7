@@ -1,4 +1,4 @@
-.Dd November 5, 2026
+.Dd November 11, 2026
 .Dt PORTING 7
 .Os ABSD
 .Sh NAME
@@ -20,7 +20,10 @@ and
 Development runs on an Ubuntu 24.04 x86-64 host using the matching staged
 SDK and host clang/LLVM prerequisites.
 There is no compiler, assembler, linker, development-header or library
-installation in the operator image.
+installation in the ordinary operator image.
+The separate private native C development image adds a resident
+.Xr cc 1
+on ABSD; that route is described there, not here.
 No tested general Rust application recipe is supplied here.
 The SDK is a local engineering candidate: full archive/header licence
 qualification and public distribution remain owner-held.
@@ -127,8 +130,7 @@ deb92457144cbe7ea1a12e768bfba2e9c83a6fb9.
 Its independent Ubuntu 24.04 write/build/upload/run/edit/rerun workflow
 recorded eight exact Linux/guest comparisons across C and C++0, with
 historical C++0 checked separately.
-See the engineering handoff
-.No "#121 local SDK candidate evidence" .
+The engineering handoff for that evidence is tracked as absd-coord #121.
 This is evidence for those programs and that pair, not a rerun of this
 manual or a public SDK distribution acceptance.
 .Sh SEE ALSO

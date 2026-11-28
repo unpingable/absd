@@ -1,0 +1,319 @@
+"""https-fetch notice selection on the document fixtures; no build."""
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import provenance as pv
+import release_record
+import test_document_notices as document
+
+builder, digest = document.builder, document.digest
+
+PAYLOAD = b'\x7fELFlocal fetch fixture'
+
+
+class FetchNotices(unittest.TestCase):
+    def setUp(self):
+        # The document test's repository, stage, registry and toolchain, then
+        # the same lock built as the fetch application.
+        doc = self.doc = document.DocumentNotices('restore_env')
+        doc.setUp()
+        self.addCleanup(doc.doCleanups)
+        r = self.repo = doc.repo
+        r.write('tls/Cargo.toml', (r.root/'tls/Cargo.toml').read_text()
+                + '[[bin]]\nname="https_fetch"\npath="src/bin/https_fetch.rs"\n')
+        r.write('tls/src/bin/https_fetch.rs', 'fn main() {}\n')
+        r.write('.gitignore', '.staged-sysroot/\n/https-fetch.elf\n')
+        r.commit('fetch fixture inputs')
+        self.binary = r.root/'https-fetch.elf'
+        self.binary.write_bytes(PAYLOAD)
+        self.deps = doc.deps
+        old = self.deps/'https_document-0123456789abcdef.d'
+        (self.deps/'https_fetch-0123456789abcdef.d').write_text(
+            old.read_text().replace('src/bin/https_document.rs', 'src/bin/https_fetch.rs'))
+        old.unlink()
+        self.build = dict(doc.build)
+        self.build.update({
+            'outputs': {'https_fetch': {'path': str(self.binary), 'sha256': digest(PAYLOAD), 'bytes': len(PAYLOAD)}},
+            'source_revision': r.git('rev-parse', 'HEAD').strip(), 'source_tree': r.git('rev-parse', 'HEAD^{tree}').strip(),
+            'application': {'schema': 'absd-https-fetch-build/1', 'fixture_selectors': False},
+            'cargo_lock_sha256': digest((r.root/'tls/Cargo.lock').read_bytes()),
+            'root_der': None, 'service_selectors': None, 'reused_client_sha256': None})
+        self.receipt = Path(doc.temp.name)/'fetch-build.json'
+        self.manifest = Path(doc.temp.name)/'MANIFEST'
+        self.installed = release_record.physical('/bin/https-fetch', 'fixture-b')
+        self.lines = ['platform ' + r.git('rev-parse', 'HEAD').strip(), 'release fixture-b', f'file {digest(PAYLOAD)} {self.installed}',
+                      f'file {"0" * 64} /etc/hostname']
+        self.bind()
+
+    def bind(self):
+        self.build['application']['target_dep_info'] = builder.document_dep_info(self.deps, 'https_fetch')
+        self.receipt.write_text(json.dumps(self.build))
+        self.manifest.write_text('\n'.join(self.lines) + '\n')
+
+    def records(self):
+        rec = pv.Records(self.repo.root)
+        rec.config['fetch_application'] = {
+            'artifact': 'fetch-image', 'base': 'image', 'binary': 'https-fetch.elf', 'installed': '/bin/https-fetch',
+            'unit': {'name': 'https-fetch', 'lock': 'tls/Cargo.lock', 'manifest_dir': 'tls', 'package': 'doc', 'features': []}}
+        return rec
+
+    def select(self, rec=None):
+        return pv.fetch_artifact(rec or self.records(), self.manifest, self.receipt, self.deps)
+
+    def test_selected_inventory_binds_image_receipt_and_closure_and_keeps_the_default(self):
+        rec = self.records()
+        base = rec.config['artifact'][0]
+        before = pv.render(pv.inventory(rec, base)[0])
+        binding = self.select(rec)
+        self.assertEqual(binding['schema'], 'absd-fetch-notice-composition/1')
+        self.assertEqual((binding['binary'], binding['sha256'], binding['bytes']),
+                         (self.installed, digest(PAYLOAD), len(PAYLOAD)))
+        self.assertEqual(binding['image_manifest_sha256'], digest(self.manifest.read_bytes()))
+        self.assertEqual(binding['target_compiled_registry_packages'], ['liba-1.0.0', 'libinner-1.0.0'])
+        self.assertEqual(pv.render(pv.inventory(rec, base)[0]), before)
+        out = Path(self.doc.temp.name)/'notices'
+        pv.notices(rec, 'fetch-image', out, quiet=True)
+        self.assertIn('https-fetch\tfixture-b\tfirst-party', (out/'inventory.tsv').read_text())
+        self.assertEqual((out/'licenses/liba-1.0.0/LICENSE-MIT').read_text(),
+                         (self.repo.registry/'liba-1.0.0/LICENSE-MIT').read_text())
+
+    def test_image_without_these_bytes_or_with_a_malformed_manifest_refuses(self):
+        for lines in (self.lines[:2] + self.lines[3:],
+                      ['platform ' + '0' * 40] + self.lines[1:],
+                      self.lines[1:],
+                      self.lines[:2] + [f'file {"1" * 64} {self.installed}'],
+                      self.lines[:1] + ['release other'] + self.lines[2:],
+                      self.lines + ['release fixture-b'],
+                      self.lines + ['file short']):
+            with self.subTest(lines=lines):
+                self.manifest.write_text('\n'.join(lines) + '\n')
+                with self.assertRaises(pv.Problem):
+                    self.select()
+
+    def test_changed_binary_dirty_tree_or_other_receipt_refuses(self):
+        self.binary.write_bytes(b'\x7fELFchanged')
+        with self.assertRaisesRegex(pv.Problem, 'identity differs'):
+            self.select()
+        self.binary.write_bytes(PAYLOAD)
+        (self.repo.root/'tls/src/lib.rs').write_text('// changed\n')
+        with self.assertRaisesRegex(pv.Problem, 'identity differs'):
+            self.select()
+        self.repo.git('checkout', '--', 'tls/src/lib.rs')
+        self.select()
+        for key, value in (('cargo_lock_sha256', '0' * 64), ('target_sha256', '0' * 64), ('source_revision', '0' * 40),
+                           ('root_der', {}), ('service_selectors', {}), ('tracked_dirty', True),
+                           ('application', {'schema': 'absd-https-document-build/1', 'fixture_selectors': False}),
+                           ('application', {'schema': 'absd-https-fetch-build/1', 'fixture_selectors': True})):
+            with self.subTest(key=key):
+                self.receipt.write_text(json.dumps({**self.build, key: value}))
+                with self.assertRaises(pv.Problem):
+                    self.select()
+
+    def test_document_build_of_the_same_lock_is_not_a_fetch_build(self):
+        (self.deps/'https_fetch-0123456789abcdef.d').rename(self.deps/'https_document-0123456789abcdef.d')
+        self.build['application']['target_dep_info'] = builder.document_dep_info(self.deps)
+        self.receipt.write_text(json.dumps(self.build))
+        with self.assertRaisesRegex(pv.Problem, 'no https_fetch binary'):
+            self.select()
+
+    def test_changed_ring_stage_or_extra_compiled_crate_refuses(self):
+        path = self.deps/'https_fetch-0123456789abcdef.d'
+        path.write_text(path.read_text() + ' /cargo/registry/src/registry/extra-1.0/src/lib.rs')
+        self.bind()
+        with self.assertRaisesRegex(pv.Problem, 'fetch target compiler closure differs'):
+            self.select()
+        (self.doc.stage/'ring/LICENSE').write_text('changed')
+        with self.assertRaisesRegex(pv.Problem, 'fetch patched ring stage'):
+            self.select()
+
+    def test_proc_macro_declaration_names_the_currently_pinned_staged_std(self):
+        # 695d88eef moved the staged std and left this pin behind, which
+        # refused every real document or fetch notice run.
+        spec = importlib.util.spec_from_file_location('staged_std', Path(__file__).with_name('staged_std.py'))
+        staged_std = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(staged_std)
+        self.assertEqual(pv.DOCUMENT_PROC_MACRO_DECLARATION['std_sha256'], staged_std.PINNED['sha256'])
+
+    def test_bundle_is_a_superset_of_the_base_image_bundle(self):
+        r = self.repo
+        (r.root/'provenance.toml').write_text((r.root/'provenance.toml').read_text() + (
+            '\n[[files]]\npath = "patches/ring-absd.patch"\nclass = "adapted"\norigin = "ring fixture"\n'
+            'upstream-license = "ISC"\nlicense = "ISC"\nin-artifacts = ["image"]\n'
+            'binary-actions = ["say that ring was patched"]\n'))
+        r.write('NOTICES.txt', 'member notice\n== ACKNOWLEDGEMENTS\nThis product includes a fixture.\n\n')
+        r.commit('base image declarations')
+        self.build.update(source_revision=r.git('rev-parse', 'HEAD').strip(),
+                          source_tree=r.git('rev-parse', 'HEAD^{tree}').strip())
+        self.lines[0] = 'platform ' + self.build['source_revision']
+        self.bind()
+        rec = self.records()
+        rec.config.setdefault('licence_policy', {}).setdefault('member_table', []).append(
+            {'path': 'members.tsv', 'artifact': 'image', 'name': 'libc', 'version': '1', 'notice': 'NOTICES.txt'})
+        self.select(rec)
+        tmp = Path(self.doc.temp.name)
+        pv.notices(rec, 'image', tmp/'base', quiet=True)
+        pv.notices(rec, 'fetch-image', tmp/'fetch', quiet=True)
+        base, fetch = (tmp/'base/NOTICES.md').read_text(), (tmp/'fetch/NOTICES.md').read_text()
+        for expected in ('say that ring was patched', 'This product includes a fixture.', 'members.tsv'):
+            self.assertIn(expected, base)
+            self.assertIn(expected, fetch)
+        base_files = {p.relative_to(tmp/'base').as_posix() for p in (tmp/'base/licenses').rglob('*') if p.is_file()}
+        fetch_files = {p.relative_to(tmp/'fetch').as_posix() for p in (tmp/'fetch/licenses').rglob('*') if p.is_file()}
+        self.assertTrue(base_files and base_files <= fetch_files, sorted(base_files - fetch_files))
+        components = lambda d: {tuple(line.split('\t')[:2]) for line in (d/'inventory.tsv').read_text().splitlines()[1:]}
+        self.assertTrue(components(tmp/'base') <= components(tmp/'fetch'))
+
+    def test_missing_text_of_a_client_crate_refuses_even_when_the_base_lacks_it_too(self):
+        text = lambda name: f'{name} (MIT): no licence text found in its source; obtain it from upstream'
+        missing = [text('liba 1.0.0'), text('port 2.0.0'), text('fresh 3.0.0')]
+        base = [text('liba 1.0.0'), text('port 2.0.0')]
+        refused, recorded = pv.fetch_missing_texts(missing, base, [('liba', '1.0.0'), ('doc', '0.1.0')])
+        self.assertEqual(refused, [text('liba 1.0.0'), text('fresh 3.0.0')])
+        self.assertEqual(recorded, [text('port 2.0.0')])
+        # A longer name or another version of a client crate is not that crate.
+        other = [text('liba-extra 1.0.0'), text('liba 1.0.1')]
+        self.assertEqual(pv.fetch_missing_texts(other, other, [('liba', '1.0.0')]), ([], sorted(other)))
+
+    def smoltcp_tree(self):
+        """A registry source, the pinned patch and the stage they make."""
+        root = Path(self.doc.temp.name)/'smoltcp-case'
+        upstream = root/'registry/smoltcp-0.14.0'
+        (upstream/'src').mkdir(parents=True)
+        (upstream/'Cargo.toml').write_text('[package]\nname="smoltcp"\nversion="0.14.0"\n')
+        (upstream/'src/lib.rs').write_text('pub fn isn() -> u32 { 0 }\n')
+        (upstream/'.cargo-ok').write_text('')
+        patch = ('--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n'
+                 '-pub fn isn() -> u32 { 0 }\n+pub fn isn() -> u32 { 1 }\n')
+        tree = root/'platform'
+        for name in ('patches', 'scripts', 'tls/tree', '.staged-smoltcp/smoltcp/src'):
+            (tree/name).mkdir(parents=True)
+        (tree/'patches/smoltcp-0.14-absd-isn.patch').write_text(patch)
+        (tree/'scripts/stage-smoltcp.sh').write_text('patch_expected=' + digest(patch.encode()) + '\n')
+        stage = tree/'.staged-smoltcp/smoltcp'
+        (stage/'Cargo.toml').write_text((upstream/'Cargo.toml').read_text())
+        (stage/'src/lib.rs').write_text('pub fn isn() -> u32 { 1 }\n')
+        (tree/'tls/Cargo.toml').write_text('[patch.crates-io]\nsmoltcp = { path = "tree/smoltcp" }\n')
+        (tree/'tls/tree/smoltcp').symlink_to('../../.staged-smoltcp/smoltcp')
+        return tree, stage, [root/'registry']
+
+    def test_staged_smoltcp_counts_only_as_the_pinned_source_with_the_pinned_patch(self):
+        tree, stage, registry = self.smoltcp_tree()
+        self.assertEqual(pv.document_smoltcp_stage(tree, registry), stage)
+        self.assertEqual(pv.document_smoltcp_source_markers(tree, stage), [str(stage) + '/', 'tree/smoltcp/'])
+        self.assertIsNone(pv.document_smoltcp_stage(self.repo.root, registry))
+        (stage/'src/extra.rs').write_text('// not in the archive\n')
+        with self.assertRaisesRegex(pv.Problem, 'differs from its pinned registry source'):
+            pv.document_smoltcp_stage(tree, registry)
+        (stage/'src/extra.rs').unlink()
+        (stage/'src/lib.rs').write_text('pub fn isn() -> u32 { 0 }\n')
+        with self.assertRaisesRegex(pv.Problem, 'differs from its pinned registry source'):
+            pv.document_smoltcp_stage(tree, registry)
+        (stage/'src/lib.rs').write_text('pub fn isn() -> u32 { 1 }\n')
+        with self.assertRaisesRegex(pv.Problem, 'not expanded'):
+            pv.document_smoltcp_stage(tree, [])
+        (tree/'scripts/stage-smoltcp.sh').write_text('patch_expected=' + '0' * 64 + '\n')
+        with self.assertRaisesRegex(pv.Problem, 'patch differs from its pin'):
+            pv.document_smoltcp_stage(tree, registry)
+        (tree/'tls/tree/smoltcp').unlink()
+        self.assertEqual(pv.document_smoltcp_source_markers(tree, stage), [str(stage) + '/'])
+
+    def tree_crate(self, name='net'):
+        root = self.repo.root
+        (root/name).mkdir()
+        (root/name/'Cargo.toml').write_text(f'[package]\nname="absd-{name}"\nversion="0.1.0"\n')
+        row = {'component': 'absd-' + name, 'version': '0.1.0', 'use': 'linked', 'origin': 'first-party', 'source': name}
+        dep = self.deps/f'absd_{name}-1111111111111111.d'
+        dep.write_text(f'tree/{name}/src/lib.rs')
+        closure = lambda: pv.document_path_closure([row], [dep], root, Path('/absent'), binary='https_fetch')
+        return root/name, root/'tls/tree'/name, dep, closure
+
+    def test_tree_link_spelling_names_a_crate_only_through_its_own_link(self):
+        source, link, dep, closure = self.tree_crate()
+        root = self.repo.root
+        # No link: the relative spelling names nothing.
+        self.assertIsNone(pv.document_tree_link_marker(root, source))
+        with self.assertRaisesRegex(pv.Problem, 'source path differs'):
+            closure()
+        link.symlink_to('../../net')
+        self.assertEqual(pv.document_tree_link_marker(root, source), 'tree/net/')
+        self.assertEqual(closure()[0]['dep_info'], [dep.name])
+        # A longer path ending in the same spelling is another file.
+        dep.write_text('/elsewhere/tree/net/src/lib.rs')
+        with self.assertRaisesRegex(pv.Problem, 'source path differs'):
+            closure()
+        dep.write_text('tree/net/src/lib.rs')
+        # Retargeted outside its row: a byte-identical copy, then another crate.
+        copy = Path(self.doc.temp.name)/'copy-of-net'
+        copy.mkdir()
+        (copy/'Cargo.toml').write_bytes((source/'Cargo.toml').read_bytes())
+        other = root/'fs'
+        other.mkdir()
+        (other/'Cargo.toml').write_text('[package]\nname="absd-fs"\nversion="0.1.0"\n')
+        for target in (copy, '../../fs'):
+            link.unlink()
+            link.symlink_to(target)
+            self.assertIsNone(pv.document_tree_link_marker(root, source))
+            with self.assertRaisesRegex(pv.Problem, 'source path differs'):
+                closure()
+        # A real directory in place of the link is not the link.
+        link.unlink()
+        link.mkdir()
+        self.assertIsNone(pv.document_tree_link_marker(root, source))
+        with self.assertRaisesRegex(pv.Problem, 'source path differs'):
+            closure()
+
+    def test_stage_links_resolve_to_this_tree_or_refuse(self):
+        spec = importlib.util.spec_from_file_location('tls_stage', Path(__file__).with_name('stage-native-tls-fixture.py'))
+        stager = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stager)
+        root = (Path(self.doc.temp.name)/'linked').resolve()
+        for crate in stager.TREE_CRATES:
+            (root/crate).mkdir(parents=True)
+            (root/crate/'Cargo.toml').write_text('[package]\n')
+        (root/'tls').mkdir()
+        stager.link_tree(root)
+        for crate in stager.TREE_CRATES:
+            self.assertEqual((root/'tls/tree'/crate).resolve(), root/crate)
+        # A link with other text is replaced; a correct one is kept.
+        (root/'tls/tree/net').unlink()
+        (root/'tls/tree/net').symlink_to('../../fs')
+        stager.link_tree(root)
+        self.assertEqual((root/'tls/tree/net').readlink(), Path('../../net'))
+        # A real directory, a crate that is itself a link, a missing crate.
+        (root/'tls/tree/net').unlink()
+        (root/'tls/tree/net').mkdir()
+        with self.assertRaisesRegex(SystemExit, 'not the expected link'):
+            stager.link_tree(root)
+        (root/'tls/tree/net').rmdir()
+        (root/'fs').rename(root/'fs-real')
+        (root/'fs').symlink_to('fs-real')
+        with self.assertRaisesRegex(SystemExit, 'does not resolve'):
+            stager.link_tree(root)
+        (root/'fs').unlink()
+        with self.assertRaisesRegex(SystemExit, 'does not resolve'):
+            stager.link_tree(root)
+        (root/'fs-real').rename(root/'fs')
+        stager.link_tree(root)
+        # tls/tree itself a symlink: the links would be made somewhere else.
+        outside = Path(self.doc.temp.name)/'outside'
+        outside.mkdir()
+        (root/'tls/tree').rename(root/'tls/tree-real')
+        (root/'tls/tree').symlink_to(outside)
+        with self.assertRaisesRegex(SystemExit, 'tls/tree is a symlink'):
+            stager.link_tree(root)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertIsNone(pv.document_tree_link_marker(root, root/'net'))
+
+    def test_command_needs_all_three_fetch_inputs_and_the_fetch_artifact(self):
+        for argv in (['notices', 'operator-image-fetch', '--out', 'x'],
+                     ['notices', 'operator-image', '--fetch-deps', 'x', '--out', 'x']):
+            with self.subTest(argv=argv):
+                self.assertEqual(pv.main(argv), 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -2,6 +2,9 @@
 """Actual init/bootstrap/request composition. Substitute only kernel resource/I/O endpoints."""
 import argparse,hashlib,json,subprocess,sys,tempfile
 from pathlib import Path
+
+# Isolated callers omit the script directory; trust only this local directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from logd_callsite_test import check as check_callsite
 ROOT=Path(__file__).resolve().parents[1]
 def block(s,marker):
@@ -29,8 +32,13 @@ def main():
  buffer=lib[lib.index('pub struct LineBuffer {'):lib.index('\nimpl Console {',lib.index('pub struct LineBuffer {'))]
  code=code.replace('EMITTER',producer).replace('ACTUAL_BUFFER',buffer)
  code = code.replace('use std::fmt::Write;', '#[path=' + json.dumps(str(ROOT/'user/src/console_lines.rs')) + '] mod console_lines;\nuse std::fmt::Write;', 1)
+ local = (ROOT/'user/src/local_console.rs').read_text()
+ ownership = 'mod local_console { use core::sync::atomic::{AtomicBool, Ordering};\n'
+ ownership += local[local.index('static STARTUP_CAPTURE_CLOSED:'):local.index('\n', local.index('static STARTUP_CAPTURE_CLOSED:'))] + '\n'
+ ownership += block(local, 'pub fn startup_capture_closed()') + '\n}\n'
+ code = code.replace('use std::fmt::Write;', ownership + 'use std::fmt::Write;', 1)
  (work/'main.rs').write_text(code)
- sources=['user/src/console_lines.rs','user/src/bin/init.rs','user/src/lib.rs','user/src/logd_policy.rs','user/src/worker_console.rs','src/frame_admission.rs','src/object.rs','abi/src/program.rs','abi/src/syscall.rs','tests/fixtures/logd_admission.rs.in', 'scripts/test-logd-admission.py','scripts/logd_callsite_test.py','tests/fixtures/logd_callsite.rs.in']
+ sources=['user/src/local_console.rs','user/src/format_deadline.rs','user/src/console_lines.rs','user/src/bin/init.rs','user/src/lib.rs','user/src/logd_policy.rs','user/src/worker_console.rs','src/frame_admission.rs','src/object.rs','abi/src/program.rs','abi/src/syscall.rs','tests/fixtures/logd_admission.rs.in', 'scripts/test-logd-admission.py','scripts/logd_callsite_test.py','tests/fixtures/logd_callsite.rs.in']
  (work/'SOURCE.json').write_text(json.dumps({'scope':__doc__,'source_revision':subprocess.check_output(['git','-C',str(ROOT),'rev-parse','HEAD'],text=True).strip(),'producer_sha256':hashlib.sha256(producer.encode()).hexdigest(),'producer_path':str(args.producer),'files':{s:hashlib.sha256((ROOT/s).read_bytes()).hexdigest()for s in sources}},indent=2)+'\n')
  subprocess.run(['rustc','+1.95.0','--edition=2024','-A','warnings','-C','debuginfo=0',str(work/'main.rs'),'-o',str(work/'proof')],check=True)
  for scenario in ['normal','fragmented','historical-stderr','initial-refusal','pressure','identity-unknown']:

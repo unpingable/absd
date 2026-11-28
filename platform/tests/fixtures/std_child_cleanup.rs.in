@@ -1,0 +1,49 @@
+//! Patch-derived methods; I/O is a forbidden boundary, runtime hooks controlled.
+#![allow(dead_code)]
+use std::{cell::{Cell,RefCell},io};
+const IMAGE_CHILD:u64=1<<63;
+thread_local!{
+ static EVENTS:RefCell<Vec<(char,u64)>>=const{RefCell::new(Vec::new())};
+ static END:Cell<i64>=const{Cell::new(0)};
+ static WAIT:Cell<i64>=const{Cell::new(0)};
+}
+fn unsupported(message:&str)->io::Error{io::Error::new(io::ErrorKind::Unsupported,message)}
+fn error(code:i64)->io::Error{io::Error::from_raw_os_error(-code as i32)}
+unsafe fn __absd_std_process_end_intent(token:u64)->i64{EVENTS.with(|e|e.borrow_mut().push(('I',token)));END.with(Cell::get)}
+unsafe fn __absd_std_process_kill(token:u64)->i64{EVENTS.with(|e|e.borrow_mut().push(('S',token)));0}
+unsafe fn __absd_std_process_wait_outcome_pc(token:u64,nonblocking:u64,value:*mut i64,record:*mut[u64;5])->i64{
+ assert_eq!(nonblocking,1);EVENTS.with(|e|e.borrow_mut().push(('W',token)));
+ let result=WAIT.with(Cell::get);if result>0{unsafe{*value=0;*record=[91,0,0,0,0];}}result
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]struct ExitStatus(i64,i64,[u64;5]);
+impl ExitStatus{fn from_outcome(tag:i64,value:i64,record:[u64;5])->Self{Self(tag,value,record)}}
+struct Process{slot:u64,status:Option<ExitStatus>}
+impl Process{
+ fn pump(&mut self,_:u64)->io::Result<()>{panic!("stream pump would block during cleanup")}
+ fn drain_to_end(&mut self)->io::Result<()>{panic!("retained writer prevents cleanup EOF")}
+ @METHODS@
+}
+fn process()->Process{EVENTS.with(|e|e.borrow_mut().clear());END.with(|v|v.set(0));WAIT.with(|v|v.set(0));Process{slot:IMAGE_CHILD|71,status:None}}
+#[test]fn ordinary_try_wait_demonstrates_the_stream_dependency(){
+ let mut child=process();assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||child.try_wait())).is_err());
+ assert!(EVENTS.with(|e|e.borrow().is_empty()));
+}
+#[test]fn end_intent_and_pending_reap_never_touch_streams(){
+ let mut child=process();child.request_end().unwrap();assert_eq!(child.try_reap().unwrap(),None);
+ assert_eq!(EVENTS.with(|e|e.borrow().clone()),[('I',IMAGE_CHILD|71),('W',IMAGE_CHILD|71)]);
+}
+#[test]fn terminal_reap_is_cached_without_drain_or_second_kernel_reap(){
+ let mut child=process();WAIT.with(|v|v.set(1));let expected=Some(ExitStatus(1,0,[91,0,0,0,0]));
+ assert_eq!(child.try_reap().unwrap(),expected);assert_eq!(child.try_reap().unwrap(),expected);child.request_end().unwrap();
+ assert_eq!(EVENTS.with(|e|e.borrow().clone()),[('W',IMAGE_CHILD|71)]);
+}
+#[test]fn refusal_preserves_the_child_and_has_no_sync_fallback(){
+ let mut child=process();END.with(|v|v.set(-22));assert!(child.request_end().is_err());
+ WAIT.with(|v|v.set(-14));assert!(child.try_reap().is_err());assert!(child.status.is_none());
+ assert!(EVENTS.with(|e|e.borrow().iter().all(|event|event.0!='S')));
+ WAIT.with(|v|v.set(1));assert!(child.try_reap().unwrap().is_some());
+}
+#[test]fn broker_children_refuse_before_any_owned_kernel_operation(){
+ let mut child=process();child.slot=7;assert!(child.request_end().is_err());assert!(child.try_reap().is_err());
+ assert!(EVENTS.with(|e|e.borrow().is_empty()));
+}

@@ -1,10 +1,10 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd September 27, 2026
+.Dd November 7, 2026
 .Dt MAN 1
 .Os ABSD
 .Sh NAME
 .Nm man
-.Nd print manual pages
+.Nd read manual pages with a bounded native pager
 .Sh SYNOPSIS
 .Nm
 .Op Ar section
@@ -30,11 +30,20 @@ contains
 .Ar word ,
 ignoring ASCII case.
 .Pp
-The pages are plain text.
-They are written in mdoc, the BSD manual page macro language, and rendered on the build host, with a pinned GNU groff, when the system
-image is built; ABSD itself has no roff formatter and no pager.
-The page is copied to standard output unchanged; to read part of a long
-page, pipe it through
+The pages are plain text, written in mdoc and rendered on the build host
+with a pinned GNU groff; ABSD itself has no roff formatter.
+Interactive output uses a bounded shared pager: Space advances a page,
+Enter advances a line, and q exits successfully.
+The default 20-line prompt says the display size is unknown, not measured.
+Unsupported bytes are rendered as
+.Ql . .
+Page selection and missing-page errors happen before keyboard acquisition.
+.Pp
+Redirected, pipe and non-PTY output streams unchanged with no prompt or
+keyboard reads. The
+.Fl k
+index output also streams. To read part of a long page noninteractively,
+pipe it through
 .Nm head
 or
 .Nm tail ,
@@ -96,4 +105,5 @@ for example under
 .Ql nofs man intro .
 .El
 .Sh SEE ALSO
-.Xr intro 1
+.Xr intro 1 ,
+.Xr more 1

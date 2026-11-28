@@ -10,7 +10,7 @@ use std::{
 };
 #[path = "../../src/sh_input.rs"]
 mod input;
-#[path = "../../ssh/src/paste.rs"]
+#[path = "../../ssh/terminal/src/paste.rs"]
 #[allow(dead_code)]
 mod paste;
 

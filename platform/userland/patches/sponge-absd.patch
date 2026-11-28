@@ -1,0 +1,39 @@
+ABSD per-port patch for sbase 0.1 sponge (userland/README.md).
+
+Upstream stages stdin in /tmp, which is a read-only ancestor on ABSD.
+Create scratch in the writable working directory on both builds. Check
+unlink before reading stdin and check close before reporting output
+success. Preserve the upstream order: drain stdin before opening output.
+
+--- a/sponge.c
++++ b/sponge.c
+@@ -14,7 +14,7 @@
+ int
+ main(int argc, char *argv[])
+ {
+-	char tmp[] = "/tmp/sponge-XXXXXX";
++	char tmp[] = ".sponge-XXXXXX";
+ 	int fd, tmpfd;
+ 
+ 	ARGBEGIN {
+@@ -26,8 +26,9 @@
+ 		usage();
+ 
+ 	if ((tmpfd = mkstemp(tmp)) < 0)
+-		eprintf("mkstemp:");
+-	unlink(tmp);
++		eprintf("mkstemp in working directory:");
++	if (unlink(tmp) < 0)
++		eprintf("unlink %s:", tmp);
+ 	if (concat(0, "<stdin>", tmpfd, "<tmpfile>") < 0)
+ 		return 1;
+ 	if (lseek(tmpfd, 0, SEEK_SET) < 0)
+@@ -37,6 +38,8 @@
+ 		eprintf("creat %s:", argv[0]);
+ 	if (concat(tmpfd, "<tmpfile>", fd, argv[0]) < 0)
+ 		return 1;
++	if (close(fd) < 0)
++		eprintf("close %s:", argv[0]);
+ 
+ 	return 0;
+ }

@@ -10,6 +10,26 @@ runs. Time is unavailable until scheduler startup, after boot timer reset and
 calibration; no wall clock is inferred. Sequences order completed captures,
 not cross-CPU causality or the start of fragmented lines.
 
+**Sequence (consumer promise, K1).** A record's sequence is assigned when the
+record is committed: at its newline for streamed text, at the call for
+`emit`, at the explicit flush for a partial line. Committed records take
+consecutive sequences from 1, one each, never reused in a boot. A byte or an
+`emit` that fails to commit (the ring was busy) takes no sequence. It is
+counted in `producer_dropped`, and a lost byte marks its line LOSS=16. So of two records
+from one boot, the one with the smaller sequence was committed first, and a
+consumer may rely on that. The sequence states commit order only: not the
+order of the events the records describe, not when a fragmented line began,
+and not the order bytes reached the UART. A reader that sees `lost` 0 on
+each read and `producer_dropped` unchanged across its reads has every record
+committed in that range.
+Evidence (informative): `sequence_is_assigned_at_commit_consecutively` and
+`a_lost_byte_takes_no_sequence_and_marks_its_line` in `src/kernel_log_tests.rs`
+are single-threaded examples, not a proof. Wrap and overwritten-sequence
+accounting are covered by `independent_cursors_and_wraparound_report_exact_loss`.
+Untorn records under concurrent writers are covered by
+`concurrent_writers_readers_never_publish_torn_records`. That test does not
+check sequence order across threads.
+
 Kernel `serial::byte_out` retains streamed diagnostics before display. Existing
 fragmented print calls remain serialized by their existing BKL/BSP ownership.
 A newline commits one record; excess bytes are discarded until newline and the
@@ -162,10 +182,23 @@ Experimental syscall `0x7fc2(console, frame, 0)` now has its concrete logging
 consumer. It accepts up to 256-byte service chunks only from the actual root
 init role (PID1, direct kernel parent and INIT image), with Console WRITE.
 The live role/object/right is checked before user-memory access. Frame296 is
-little-endian u64 version=1, PID, service (1 sshd, 2 fsd, 3 logd), stream
+little-endian u64 version=1, PID, service (1 sshd, 2 fsd, 3 logd, 4 svcmgr), stream
 (1 stdout, 2 stderr, 3 lifecycle), length and zero-padded payload256. Init
 asserts the supervised child's identity; payload bytes cannot choose attribution.
-The kernel assigns service.sshd/service.fsd/service.logd and a PID/stream prefix.
+The kernel assigns service.sshd/service.fsd/service.logd/service.svcmgr and a
+PID/stream prefix. A `service.*` source attests that root init appended the
+record and named that service: no service can write one itself, and payload
+bytes cannot choose it. The PID is init's assertion; the kernel checks the init
+role, not the PID's process. Init and the kernel ship in one image, so init
+never writes a service number its kernel refuses. Init never discards a refused
+append: an attempted record that was not written is reported once per
+(service, code) on its console as
+`init: service append refused service=N code=C`. A pair is marked reported
+only after that console write succeeds, so a failed write is counted and the
+pair is reported again on its next refusal; past 16 distinct pairs every
+refusal is reported (`user/src/service_append.rs`,
+`scripts/test-service-append-refusal.py`). A busy ring (-11) is also counted
+in `producer_dropped`.
 The supervised collector and private FSD channel own persistence and admission;
 the kernel ring remains volatile. Init retains a separate read grant for repeated logd spawn, legacy local
 collection and guarded FSD finalization. The ordinary

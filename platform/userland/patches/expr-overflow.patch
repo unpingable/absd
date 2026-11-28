@@ -1,0 +1,51 @@
+ABSD per-port patch for sbase 0.1 expr (userland/README.md, "Patches").
+
+Failure: upstream expr computes +, -, * and / on long long without a range
+check. Signed overflow is undefined behaviour in C; in practice the result
+wraps, so `expr 9223372036854775807 + 1` prints a negative number with exit
+status 0: a wrong answer reported as success. LLONG_MIN / -1 and
+LLONG_MIN % -1 trap on x86-64.
+
+Change: +, - and * use the compiler's checked-arithmetic builtins and refuse
+an out-of-range result with "integer overflow" and status 2 (expr's
+existing error status, as for division by zero). LLONG_MIN / -1 is refused
+the same way; any value % -1 is 0, the mathematically exact remainder.
+Applied to both builds (ABSD and the reference), so both run the same source.
+
+Preserved: every in-range result, the operand parser, comparisons, string
+matching and all other diagnostics are upstream's.
+
+--- a/expr.c
++++ b/expr.c
+@@ -41,6 +41,12 @@
+ 	enprintf(2, "division by zero\n");
+ }
+ 
++static void
++eoverflow(void)
++{
++	enprintf(2, "integer overflow\n");
++}
++
+ static int
+ valcmp(struct val *a, struct val *b)
+ {
+@@ -135,11 +141,13 @@
+ 	case LE : ret.num = (valcmp(a, b) <= 0); break;
+ 	case NE : ret.num = (valcmp(a, b) != 0); break;
+ 
+-	case '+': tonum(a); tonum(b);           ret.num = a->num + b->num; break;
+-	case '-': tonum(a); tonum(b);           ret.num = a->num - b->num; break;
+-	case '*': tonum(a); tonum(b);           ret.num = a->num * b->num; break;
+-	case '/': tonum(a); tonum(b); ezero(b); ret.num = a->num / b->num; break;
+-	case '%': tonum(a); tonum(b); ezero(b); ret.num = a->num % b->num; break;
++	/* ABSD (userland/patches/expr-overflow.patch): a result outside long
++	   long is refused (status 2), never wrapped. */
++	case '+': tonum(a); tonum(b);           if (__builtin_add_overflow(a->num, b->num, &ret.num)) eoverflow(); break;
++	case '-': tonum(a); tonum(b);           if (__builtin_sub_overflow(a->num, b->num, &ret.num)) eoverflow(); break;
++	case '*': tonum(a); tonum(b);           if (__builtin_mul_overflow(a->num, b->num, &ret.num)) eoverflow(); break;
++	case '/': tonum(a); tonum(b); ezero(b); if (a->num == LLONG_MIN && b->num == -1) eoverflow(); ret.num = a->num / b->num; break;
++	case '%': tonum(a); tonum(b); ezero(b); ret.num = (b->num == -1) ? 0 : a->num % b->num; break;
+ 
+ 	case ':': match(a, b, &ret); break;
+ 	}

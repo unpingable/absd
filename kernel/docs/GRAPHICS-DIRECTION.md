@@ -1,6 +1,6 @@
 # ABSD graphics direction
 
-Disposition: **G0 accepted; G1 component source integrated in private `latest`, whole-G1 runtime acceptance open; later gates remain `CAPTURED_AND_DEFERRED`**.
+Disposition: **G0/G1 and successor components are integrated in private `latest`; the opt-in slice-4 interactive session has source implementation, with its native acceptance pending**. Later replacement, pointer, full desktop and hardware claims remain separately owned.
 
 Class P4 of `docs/MATURITY-BACKLOG.md`: architecturally worth preserving, but
 implementation stays below the U1 items (survivability, install, update,
@@ -9,17 +9,18 @@ Constellation work (U2), and below the stable application/platform interface
 work. No current release milestone depends on graphics.
 
 This note records a direction, not a general implementation plan. The bounded
-G0 contract/reference review in coordination record #127 is complete; its artifacts are
+G0 contract/reference review in absd-coord #127 is complete; its artifacts are
 in [`mwm-g0-20261103/`](mwm-g0-20261103/README.md). The separately accepted
-G1 exception in coordination record #128 now has an experimental copied-frame kernel
+G1 exception in absd-coord #128 now has an experimental copied-frame kernel
 interface, standalone MWM, and independent offline oracle, documented in
 [`MWM-G1-PRESENTATION.md`](MWM-G1-PRESENTATION.md). It remains feature-gated.
 The component and its ordinary exact-pair health checks are integrated in
-private `latest`; whole-G1 pixel acceptance and the corrected observer's final
-execution review remain open. It establishes no supported interface, production
-compositor, benchmark result, or admission of #129–#132. Where this note says
-"do not decide" or "do not design", that remains the instruction outside the
-accepted G0/G1 exceptions.
+private `latest`. The later #60 admission selected a substantive interactive
+session lane; `docs/MWM-SESSION.md` owns that slice's current build, operation
+and evidence status. It establishes no supported interface, production
+compositor, benchmark result, compositor-replacement claim or full #129–#132
+acceptance. Where this note says "do not decide" or "do not design", that
+remains the instruction outside the accepted graphics experiments.
 
 ## What this note is not
 

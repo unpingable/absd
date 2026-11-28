@@ -10,7 +10,7 @@ A process is an address space, a table of handles
 .Pq Xr handles 7 ,
 a PID, a parent, and exactly one task: there are no threads.
 PIDs are not reused within a boot; process table slots are.
-The served profile has 32 slots in the whole system.
+The served profile has 64 slots in the whole system.
 The kernel capacity query reports the actual bound to
 .Xr ps 1
 and
@@ -51,7 +51,9 @@ outcome and frees its slot (reaping), or kill it: the child ends at once,
 wherever it was blocked, and everything it held is released.
 A process ends in one of three ways: it exits with a status, it faults
 (the kernel records the vector and address), or it is killed.
-In a shell, a fault or kill is reported as status 128.
+The parent's wait returns those facts; a shell prints the fault (see
+.Xr absd-sh 1 )
+and reports a fault or kill as status 128.
 .Pp
 There are no signals.
 Nothing interrupts a process from outside except its parent's kill.
@@ -79,6 +81,13 @@ cannot start programs, and a
 without shell syntax gets none either.
 The tree is at most two deep: the SSH server holds a kill right on the
 shell, the shell on each of its commands.
+.Pp
+A silent foreground command does not consume the session's idle timeout.
+The idle clock restarts when its exit is observed or the shell returns to
+waiting for input; a shell left at its prompt still times out.
+SFTP instead retains the traffic-based idle limit.
+A vanished peer with a silent live command may hold its slot until the
+command ends; no separate peer-liveness probe is provided.
 .Pp
 When the session ends (the client disconnects, its idle timeout passes, or
 the system is going down),
@@ -162,7 +171,7 @@ See
 .Sx Replacement is not recovery
 and
 .Xr shutdown 8 .
-The current served profile has 32 process slots. Init, the file server,
+The current served profile has 64 process slots. Init, the file server,
 the session service and the log collector consume four when all are present;
 each shell and each running pipeline command consumes another.
 .Pp

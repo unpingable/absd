@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Real constructor boundaries with failed imports, without guest substitution."""
 import pathlib
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
 import operator_image as operator
 import storage_fence_state as guard
 

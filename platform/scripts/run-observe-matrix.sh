@@ -39,7 +39,9 @@ rm -rf "${work:?}"
 mkdir -p "$work"
 # The family library's own tests, and its Linux build (roles by argv[0]).
 (cd "$stage" && env -u RUSTFLAGS cargo test --offline --locked --target x86_64-unknown-linux-gnu \
-    --target-dir "$work/host" -p pulse-absd-frame-pressure 2>&1) | grep -E '^test result' | tee "$work/host-tests.txt"
+    --target-dir "$work/host" -p pulse-absd-frame-pressure > "$work/host-test.log" 2>&1) || \
+    { cat "$work/host-test.log" >&2; exit 1; }
+grep -E '^test result' "$work/host-test.log" | tee "$work/host-tests.txt"
 grep -q 'test result: ok. [1-9]' "$work/host-tests.txt"
 # (`! grep` would not stop `set -e`.)
 if grep -q 'FAILED' "$work/host-tests.txt"; then exit 1; fi
@@ -47,7 +49,7 @@ if grep -q 'FAILED' "$work/host-tests.txt"; then exit 1; fi
     --target-dir "$work/host" -p pulse-absd-frame-pressure --bin pulse-absd-frame-pressure)
 (cd "$root/tools/pulse-frame-pressure-reference" && env -u RUSTFLAGS cargo build --release --locked --offline \
     --target x86_64-unknown-linux-gnu --target-dir "$work/reference-target")
-python3 "$root/scripts/observe-matrix.py" --root "$root" --kernel "$kernel" \
+python3 -I "$root/scripts/observe-matrix.py" --root "$root" --kernel "$kernel" \
     ${old_kernel:+--old-kernel "$old_kernel"} \
     --importer "$root/fixture-import.elf" --cycle "$root/pulse-frame-pressure-cycle.elf" \
     --resolver "$root/pulse-frame-pressure-resolver-test.elf" \

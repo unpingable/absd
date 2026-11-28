@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 5, 2026
+.Dd November 7, 2026
 .Dt ED 1
 .Os ABSD
 .Sh NAME
@@ -34,7 +34,7 @@ reads commands a line at a time from standard input, so it works there,
 and as
 .Ql ed FILE < script .
 .Pp
-Every editing command, undo, reads and writes, the
+Editing commands, undo, reads, the
 .Ql \&?
 convention and the exit status are upstream's.
 Errors are
@@ -45,6 +45,22 @@ with the reason after
 .Ic H ) .
 .Fl p Ar string
 sets a prompt; without it there is none.
+.Pp
+Saves write a fresh
+.Pa .ed-save-XXXXXX
+sibling, flush and sync it, close it, then publish it with replacing rename.
+An existing destination stays intact until publication; existing open readers
+retain its old object. Saving needs writable parent-directory authority and
+space for both versions. Read-only and non-regular destinations are refused.
+Writing through a symbolic link is no longer supported; a symbolic-link
+destination is refused instead of following it.
+Existing permission bits are retained; a new file is writable (0644).
+A failed save keeps the modified buffer. A failed rename is uncertain and
+reported, never retried. A crash or forced exit can leave the private sibling.
+With a previously synced destination, recovery exposes complete old or new
+bytes under the qualified device law described in
+.Xr filesystem 7 .
+This does not make arbitrary in-place writes atomic.
 .Pp
 What a person must know on ABSD:
 .Bl -bullet
@@ -158,6 +174,24 @@ int main(void) { return 0; }
 29
 * q
 .Ed
+.Pp
+After
+.Ic q ,
+wait for the actual
+.Ql absd$
+shell prompt before typing or pasting shell commands.
+.Nm
+can read ahead from its standard input; lines sent with
+.Ic q
+can be consumed by the editor before it exits.
+For example, wait for the shell prompt before reading the saved file:
+.Bd -literal -offset indent
+absd$ cat hello.c
+int main(void) { return 0; }
+.Ed
+.Pp
+See the SSH terminal editing and history guidance in
+.Xr absd-sh 1 .
 .Pp
 Apply a script from the host:
 .Bd -literal -offset indent

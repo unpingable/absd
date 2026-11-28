@@ -1,0 +1,92 @@
+.Dd November 17, 2026
+.Dt JOIN 1
+.Os ABSD
+.Sh NAME
+.Nm join
+.Nd join lines of two sorted files on a common field
+.Sh SYNOPSIS
+.Nm
+.Op Fl 1 Ar field
+.Op Fl 2 Ar field
+.Op Fl o Ar list
+.Op Fl e Ar string
+.Op Fl a Ar fileno | Fl v Ar fileno
+.Op Fl t Ar delim
+.Ar file1
+.Ar file2
+.Sh DESCRIPTION
+For each pair of lines, one from each file, with equal join fields, print
+the join field, the other fields of the
+.Ar file1
+line, then the other fields of the
+.Ar file2
+line.
+Equal keys repeated in both files give every combination.
+Both files must be sorted in byte order on their join fields
+.Pq Ql sort -k1,1 ;
+unsorted input is not detected, and its output is meaningless.
+A dash names standard input.
+.Pp
+Fields are separated by runs of blanks, and leading blanks are ignored;
+output fields are separated by one space.
+With
+.Fl t ,
+.Ar delim
+alone separates fields, both on input and on output, and empty fields count.
+.Bl -tag -width Ds
+.It Fl 1 Ar field , Fl 2 Ar field
+Join on this field (counting from 1) of
+.Ar file1
+or
+.Ar file2 .
+The default is the first field.
+.It Fl a Ar fileno
+Also print each line of file 1 or 2 that has no pair.
+It may be given twice.
+.It Fl v Ar fileno
+Print only the lines of file 1 or 2 that have no pair.
+.It Fl o Ar list
+Print the comma- or blank-separated fields of
+.Ar list
+instead:
+.Ql 0
+is the join field and
+.Ar n Ns . Ns Ar m
+is field
+.Ar m
+of file
+.Ar n .
+The list applies to unpaired lines too.
+.It Fl e Ar string
+With
+.Fl o ,
+print
+.Ar string
+for a field that is missing, including every field of the other file on an
+unpaired line.
+A field that is present but empty is printed empty.
+.El
+.Sh EXIT STATUS
+Zero on success, nonzero on input, output or usage errors.
+.Sh EXAMPLES
+Compare two build manifests
+.Pq path, then digest
+and show what changed, appeared or disappeared:
+.Bd -literal -offset indent
+sort -k1,1 round1.sha > a; sort -k1,1 round2.sha > b
+join -a 1 -a 2 -e - -o 0,1.2,2.2 a b
+.Ed
+.Sh SEE ALSO
+.Xr comm 1 ,
+.Xr sort 1 ,
+.Xr sbase 7
+.Sh STANDARDS
+POSIX
+.Nm ,
+with
+.Fl e
+replacing missing fields only.
+ABSD carries one patch (key order, unpaired lines at end of input,
+.Fl o
+on unpaired lines, output separators and memory); see
+.Pa userland/README.md .

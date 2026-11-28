@@ -1,7 +1,11 @@
 //! Pure wire conformance only; real transport names are checked by native builds.
+// Shared module included by several harnesses; this one does not use the item.
+#[allow(dead_code)]
 unsafe fn syscall3(_: u64, _: u64, _: u64, _: u64) -> i64 {
     panic!("transport must not execute in host wire test")
 }
+// Shared module included by several harnesses; this one does not use the item.
+#[allow(dead_code)]
 fn clock_owner_handle() -> u64 {
     0
 }
@@ -148,4 +152,36 @@ fn actual_status_explains_before_floor_rtc_without_making_unknown_time_valid() {
     let line = i.status(Ok(946_684_800)).to_string();
     assert!(line.contains("source=operator-asserted known=true"));
     assert!(line.contains("raw_rtc_bootstrap=before-build-floor"));
+}
+
+// The Python host test feeds these actual Status renderings into the matrix's
+// own expect_match method and its inline date --status assertion.
+#[test]
+fn matrix_status_samples() {
+    let b = hex(include_str!("fixtures/civil-info-v1.hex"));
+    let cold = clock::decode(b.as_slice().try_into().unwrap()).unwrap();
+    let raw = clock::MIN_RTC_UNIX_SECONDS;
+    let emit = |name: &str, info: clock::Info, rtc| {
+        println!("\nMATRIX_STATUS\t{name}\t{}", info.status(rtc));
+    };
+    emit("cold", cold, Ok(raw));
+    emit("cold_raw_next_second", cold, Ok(raw + 1));
+    let mut fractional = cold;
+    fractional.unix_ns = Some(raw * clock::NS + clock::NS / 2);
+    emit("cold_fractional", fractional, Ok(raw));
+    let mut unknown = cold;
+    unknown.flags = 0;
+    unknown.source = 0;
+    unknown.unix_ns = None;
+    unknown.age_ticks = u64::MAX;
+    unknown.generation = 0;
+    emit("unknown", unknown, Ok(raw));
+    let mut stale = cold;
+    stale.flags |= 2;
+    emit("stale_rtc", stale, Ok(raw));
+    stale.source = clock::SNTP_UNAUTHENTICATED;
+    stale.peer_port = 123;
+    emit("stale_sntp", stale, Ok(raw));
+    emit("raw_unavailable", cold, Err(-5));
+    emit("raw_before_floor", cold, Ok(raw - 1));
 }

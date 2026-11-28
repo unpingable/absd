@@ -50,6 +50,6 @@ rm -rf "${work:?}"
 mkdir -p "$(dirname "$work")"
 # The matrix creates $work itself (it must not exist yet); mark it on the way out.
 trap 'absd_mark_work "$work"' EXIT
-python3 "$root/scripts/storage-fence-matrix.py" --work "$work" --kernel "$kernel" --platform "$root" \
+python3 -I "$root/scripts/storage-fence-matrix.py" --work "$work" --kernel "$kernel" --platform "$root" \
     --qemu "$qemu" --sshd-controls "$out/sshd-controls.elf" "$@"
 printf '%s\n' "ABSD STORAGE FENCE OK accel=${ABSD_FENCE_ACCEL:-tcg}"

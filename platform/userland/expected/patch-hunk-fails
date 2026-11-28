@@ -1,0 +1,6 @@
+status 1
+--- stdout
+patching pt-old.c
+--- stderr
+Hunk #2 FAILED at 6.
+/bin/patch: "pt-old.c" not changed: a hunk failed

@@ -304,21 +304,142 @@ fn idle_health_publishing_does_not_commit_or_rewrite_the_sample() {
 fn compatibility_projection_does_not_join_lifecycle_or_process_instances() {
     let mut view = absd_fsd::log::LegacyProjection::default();
     assert!(view.push(b"pid=4 stream=stderr old tail").is_empty());
-    assert!(
-        view.push(b"pid=4 stream=lifecycle ended status=0")
-            .is_empty()
-    );
+    // The instance ended: its unfinished line is final, and marked.
     assert_eq!(
-        view.push(b"pid=5 stream=stdout new\n"),
-        vec![
-            b"pid=4 stream=stderr partial: old tail".to_vec(),
-            b"new".to_vec()
-        ]
+        view.push(b"pid=4 stream=lifecycle ended status=0"),
+        vec![b"pid=4 stream=stderr partial: old tail".to_vec()]
     );
+    assert_eq!(view.push(b"pid=5 stream=stdout new\n"), vec![b"new".to_vec()]);
     assert_eq!(
         view.push(b"pid=5 stream=stderr error\n"),
         vec![b"error".to_vec()]
     );
+    // Another pid's end, or a non-ending lifecycle record, keeps a line.
+    assert!(view.push(b"pid=5 stream=stdout half").is_empty());
+    assert!(view.push(b"pid=6 stream=lifecycle ended status=1").is_empty());
+    assert!(view.push(b"pid=5 stream=lifecycle started").is_empty());
+    assert_eq!(view.push(b"pid=5 stream=stdout  done\n"), vec![b"half done".to_vec()]);
+}
+
+/// The 2026-11-12 operator boot: sshd's stdout and stderr chunks
+/// interleaved mid-line. Each line must come out whole, with no `partial:`.
+#[test]
+fn compatibility_projection_keeps_interleaved_stdout_and_stderr_lines_whole() {
+    let mut view = absd_fsd::log::LegacyProjection::default();
+    let mut lines = Vec::new();
+    for chunk in [
+        b"pid=3 stream=stdout SSH STORAGE VIA FILE SERVER OK block=none control=/ssh:ro,/bin:ro,/etc:ro,/var/log:rw,/var/log/j".as_slice(),
+        b"pid=3 stream=stderr sshd: clock: SNTP enabled=false\n",
+        b"pid=3 stream=stderr sshd: host key 256 SHA256:dhqdmbDkpubn5Xte",
+        b"pid=3 stream=stderr ", // an empty chunk changes nothing
+        b"pid=3 stream=stdout ournal:ro,/var/log/journal-health:ro,/var/state:ro slots=18\n",
+        b"pid=3 stream=stdout SSH ENTROPY OK s",
+        b"pid=3 stream=stdout ource=rdrand\n",
+        b"pid=3 stream=stderr O4e8jvA0kqbW5rE+OHtTEppuQLI (ED25519)\n",
+    ] {
+        lines.extend(view.push(chunk));
+    }
+    let lines: Vec<String> = lines.into_iter().map(|l| String::from_utf8(l).unwrap()).collect();
+    assert_eq!(
+        lines,
+        [
+            "sshd: clock: SNTP enabled=false",
+            "SSH STORAGE VIA FILE SERVER OK block=none control=/ssh:ro,/bin:ro,/etc:ro,/var/log:rw,/var/log/journal:ro,/var/log/journal-health:ro,/var/state:ro slots=18",
+            "SSH ENTROPY OK source=rdrand",
+            "sshd: host key 256 SHA256:dhqdmbDkpubn5XteO4e8jvA0kqbW5rE+OHtTEppuQLI (ED25519)",
+        ]
+    );
+}
+
+/// Several writers' streams cut at arbitrary points and interleaved: every
+/// writer's bytes come back exactly, line by line, none lost or repeated.
+#[test]
+fn compatibility_projection_conserves_every_writers_bytes_when_interleaved() {
+    let writers: [(u64, &str); 3] = [(3, "stdout"), (3, "stderr"), (9, "stdout")];
+    let streams: Vec<Vec<u8>> = (0..3)
+        .map(|w| {
+            (0..40)
+                .flat_map(|n| format!("writer {w} line {n} {}\n", "x".repeat((n * 7 + w * 3) % 50)).into_bytes())
+                .collect()
+        })
+        .collect();
+    let mut offsets = [0usize; 3];
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut view = absd_fsd::log::LegacyProjection::default();
+    let mut got: Vec<Vec<u8>> = vec![Vec::new(); 3];
+    let mut owner: std::collections::VecDeque<usize> = Default::default();
+    while offsets.iter().zip(&streams).any(|(o, s)| *o < s.len()) {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let w = (seed % 3) as usize;
+        if offsets[w] >= streams[w].len() {
+            continue;
+        }
+        let take = 1 + (seed >> 8) as usize % 37;
+        let end = (offsets[w] + take).min(streams[w].len());
+        let body = &streams[w][offsets[w]..end];
+        offsets[w] = end;
+        let (pid, stream) = writers[w];
+        let mut chunk = format!("pid={pid} stream={stream} ").into_bytes();
+        chunk.extend_from_slice(body);
+        owner.extend(std::iter::repeat_n(w, body.iter().filter(|b| **b == b'\n').count()));
+        for line in view.push(&chunk) {
+            assert!(!line.windows(8).any(|x| x == b"partial:"), "{}", String::from_utf8_lossy(&line));
+            let w = owner.pop_front().unwrap();
+            got[w].extend_from_slice(&line);
+            got[w].push(b'\n');
+        }
+    }
+    assert!(owner.is_empty());
+    assert_eq!(got, streams);
+    assert!(view.push(b"pid=3 stream=lifecycle ended status=0").is_empty());
+    assert!(view.push(b"pid=9 stream=lifecycle ended status=0").is_empty());
+}
+
+/// Records the journal suppressed are gone from every view; the projection
+/// must not join a line across them (the 2026-11-12 native run showed
+/// `SSHSSH SESSION CHILD ...`). It cuts every pending line and says so.
+#[test]
+fn compatibility_projection_marks_lines_cut_by_suppressed_records() {
+    let mut view = absd_fsd::log::LegacyProjection::default();
+    assert!(view.push(b"pid=3 stream=stdout SSH").is_empty());
+    assert!(view.push(b"pid=3 stream=stderr half").is_empty());
+    assert_eq!(
+        view.gap(3),
+        vec![
+            b"pid=3 stream=stdout partial: SSH".to_vec(),
+            b"pid=3 stream=stderr partial: half".to_vec(),
+            b"journal suppressed 3 records here; lines above may be incomplete".to_vec(),
+        ]
+    );
+    assert_eq!(
+        view.push(b"pid=3 stream=stdout SSH SESSION CHILD pid=23\n"),
+        vec![b"SSH SESSION CHILD pid=23".to_vec()]
+    );
+}
+
+#[test]
+fn compatibility_projection_bounds_pending_lines_and_marks_what_it_cuts() {
+    use absd_fsd::log::{PENDING_LINE, PENDING_WRITERS};
+    let mut view = absd_fsd::log::LegacyProjection::default();
+    // The per-line bound is unchanged: emitted unmarked, the rest continues.
+    let long = vec![b'a'; PENDING_LINE + 5];
+    let mut chunk = b"pid=2 stream=stdout ".to_vec();
+    chunk.extend_from_slice(&long);
+    chunk.push(b'\n');
+    assert_eq!(view.push(&chunk), vec![vec![b'a'; PENDING_LINE], vec![b'a'; 5]]);
+    // A writer beyond the bound first emits the oldest pending line, marked.
+    for pid in 1..=PENDING_WRITERS as u64 {
+        assert!(view.push(format!("pid={pid} stream=stderr w{pid}").as_bytes()).is_empty());
+    }
+    assert_eq!(
+        view.push(b"pid=99 stream=stdout late"),
+        vec![b"pid=1 stream=stderr partial: w1".to_vec()]
+    );
+    // Writer 2's line was not cut and still completes whole.
+    assert_eq!(view.push(b"pid=2 stream=stderr  end\n"), vec![b"w2 end".to_vec()]);
+    assert_eq!(view.push(b"pid=99 stream=stdout r\n"), vec![b"later".to_vec()]);
 }
 
 #[test]
@@ -384,4 +505,24 @@ fn only_unacknowledged_memory_evictions_count_as_unconfirmed_sink_loss() {
     assert_eq!(j.sink_lost, j.evicted);
     assert!(j.pending() > 0);
     assert!(j.memory_bytes() <= MEMORY_LIMIT / 4);
+}
+
+#[test]
+fn service_manager_records_keep_a_reserved_slot_when_typed_labels_fill_the_rest() {
+    use absd_fsd::journal::{MAX_SOURCES, RESERVED_SOURCES};
+    assert!(RESERVED_SOURCES.contains(&"service.svcmgr"));
+    let mut journal = Journal::new(*b"0123456789abcdef0123456789abcdef");
+    // Typed labels take every shared slot first, and more are refused.
+    let admitted = (0..MAX_SOURCES * 2)
+        .filter(|number| {
+            journal
+                .capture(1, &format!("typed{number}"), 6, None, 0, b"typed record")
+                .is_some()
+        })
+        .count();
+    assert_eq!(admitted, MAX_SOURCES - RESERVED_SOURCES.len());
+    let record = journal
+        .capture(2, "service.svcmgr", 5, Some(9), 0, b"pid=1 stream=lifecycle event=start")
+        .expect("the service manager's record is admitted");
+    assert_eq!(record.source, "service.svcmgr");
 }

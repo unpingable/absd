@@ -2,7 +2,6 @@
 //! ACCEPT consume the owner's existing endpoint; packets never mint grants.
 use super::*;
 use crate::datagram::channel::Pipe;
-use alloc::vec;
 
 pub const VERSION: u8 = 3;
 pub const LISTEN: u8 = 32;
@@ -19,6 +18,7 @@ pub struct Grant {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(feature = "smoltcp")]
 pub(crate) struct Filter {
     local: [u8; 4],
     port: u16,
@@ -45,6 +45,7 @@ pub struct PeerRefusal {
 /// not decide admission: callers invoke it only after `ingress` returned false.
 /// IPv4 options/fragments, bad lengths/checksums/TCP options, wrong local IP,
 /// and an observed clock/link/expiry fault produce no peer-refusal record.
+#[cfg(feature = "smoltcp")]
 pub(crate) fn peer_refusal(
     frame: &[u8],
     filters: &[Option<Filter>; MAX_ENDPOINTS],
@@ -96,6 +97,7 @@ pub(crate) fn peer_refusal(
 /// Restrict only reserved server ports. Other listeners/outbound flows keep
 /// their existing policy. IPv4 fragments are unsupported by this engine;
 /// a truncated header cannot form a valid TCP SYN or consume a listen slot.
+#[cfg(feature = "smoltcp")]
 pub(crate) fn ingress(frame: &[u8], filters: &[Option<Filter>; MAX_ENDPOINTS]) -> bool {
     if frame.len() < 34 || frame[12..14] != [8, 0] || frame[14] >> 4 != 4 || frame[23] != 6 {
         return true;
@@ -119,6 +121,7 @@ pub(crate) fn ingress(frame: &[u8], filters: &[Option<Filter>; MAX_ENDPOINTS]) -
 }
 
 /// A sticky observed fence. Recovery cannot revive an old flow.
+#[cfg(feature = "smoltcp")]
 pub(crate) fn observe(filters: &mut [Option<Filter>; MAX_ENDPOINTS], now: u64) {
     for r in filters.iter_mut().flatten() {
         if r.fault.is_none() {
@@ -133,6 +136,7 @@ pub(crate) fn observe(filters: &mut [Option<Filter>; MAX_ENDPOINTS], now: u64) {
         r.last_ms = now;
     }
 }
+#[cfg(feature = "smoltcp")]
 pub(crate) fn observe_link(
     filters: &mut [Option<Filter>; MAX_ENDPOINTS],
     reading: Option<LinkReading>,
@@ -151,6 +155,7 @@ pub(crate) fn observe_link(
 }
 /// A returned I/O refusal is an observed boundary even when the next link
 /// status read looks healthy. Latch before Interface can dispatch another TX.
+#[cfg(feature = "smoltcp")]
 pub(crate) fn observe_error(filters: &mut [Option<Filter>; MAX_ENDPOINTS], code: i64) {
     let error = if code == NIC_NO_CARRIER {
         Error::LinkDown
@@ -161,6 +166,7 @@ pub(crate) fn observe_error(filters: &mut [Option<Filter>; MAX_ENDPOINTS], code:
         rule.fault.get_or_insert(error);
     }
 }
+#[cfg(feature = "smoltcp")]
 pub(crate) fn egress(frame: &[u8], filters: &[Option<Filter>; MAX_ENDPOINTS]) -> bool {
     if frame.len() < 54 || frame[12..14] != [8, 0] || frame[14] != 0x45 || frame[23] != 6 {
         return true;
@@ -178,6 +184,7 @@ pub(crate) fn egress(frame: &[u8], filters: &[Option<Filter>; MAX_ENDPOINTS]) ->
         })
 }
 
+#[cfg(feature = "smoltcp")]
 impl<L: Link> Stack<L> {
     pub fn stream_server_grant(&mut self, grant: Grant) -> Result<Endpoint, Error> {
         let mask = u32::MAX << (32 - self.config.prefix_len);
@@ -211,10 +218,7 @@ impl<L: Link> Stack<L> {
         if !e.inbound || e.started.is_some() {
             return Err(Error::Invalid);
         }
-        let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; BUFFER_BYTES]),
-            tcp::SocketBuffer::new(vec![0; BUFFER_BYTES]),
-        );
+        let mut socket = self.tcp_socket(BUFFER_BYTES, BUFFER_BYTES);
         socket.set_timeout(None);
         socket
             .listen((self.config.address, e.grant.local_port))
@@ -338,13 +342,43 @@ impl<L: Link> Stack<L> {
     }
 }
 
+/// The inbound grant's engine side, beside the outbound contract
+/// ([`super::Service`], which also carries LISTEN and ACCEPT): construction
+/// with its exact-peer filter, the strict channel's authority recheck, and
+/// the software discard. Implemented by `Stack` and the ABSD engine.
+pub trait Service: super::Service {
+    fn stream_server_grant(&mut self, grant: Grant) -> Result<Endpoint, Error>;
+    /// Whether the endpoint still has authority (live or acknowledging its
+    /// terminal operation, no fault, link up, clock monotonic, within its
+    /// deadlines); refreshes its clock when it has, discards it when not.
+    fn stream_server_authorized(&mut self, endpoint: Endpoint, terminal_ack: bool) -> bool;
+    /// Immediate software discard; no terminal reset is retained.
+    fn stream_server_discard(&mut self, endpoint: Endpoint);
+}
+
+#[cfg(feature = "smoltcp")]
+impl<L: Link> Service for Stack<L> {
+    #[inline(always)]
+    fn stream_server_grant(&mut self, grant: Grant) -> Result<Endpoint, Error> {
+        Stack::stream_server_grant(self, grant)
+    }
+    #[inline(always)]
+    fn stream_server_authorized(&mut self, endpoint: Endpoint, terminal_ack: bool) -> bool {
+        Stack::stream_server_authorized(self, endpoint, terminal_ack)
+    }
+    #[inline(always)]
+    fn stream_server_discard(&mut self, endpoint: Endpoint) {
+        Stack::stream_server_discard(self, endpoint)
+    }
+}
+
 /// Typed v3/family4 session, with one implicit owner-issued endpoint.
 pub struct Session {
     inner: super::Session,
     terminal_ack: bool,
 }
 impl Session {
-    pub fn grant<L: Link>(stack: &mut Stack<L>, grant: Grant) -> Result<Self, Error> {
+    pub fn grant<S: Service + ?Sized>(stack: &mut S, grant: Grant) -> Result<Self, Error> {
         Ok(Self {
             inner: super::Session {
                 endpoint: stack.stream_server_grant(grant)?,
@@ -355,9 +389,9 @@ impl Session {
             terminal_ack: false,
         })
     }
-    pub fn request<L: Link>(
+    pub fn request<S: super::Service + ?Sized>(
         &mut self,
-        stack: &mut Stack<L>,
+        stack: &mut S,
         bytes: &[u8],
         reply: &mut [u8; crate::datagram::MAX_MESSAGE],
     ) -> usize {
@@ -369,44 +403,53 @@ impl Session {
         }
         n
     }
-    pub fn revoke<L: Link>(&mut self, stack: &mut Stack<L>) {
+    pub fn revoke<S: super::Service + ?Sized>(&mut self, stack: &mut S) {
         self.inner.revoke(stack)
     }
+    /// The engine reference this session serves (no authority of its own:
+    /// the engine validates it on every call).
+    pub fn endpoint(&self) -> Endpoint {
+        self.inner.endpoint
+    }
 }
-impl channel::Handler for Session {
-    fn request<L: Link>(
+impl<S: Service + ?Sized> channel::Handler<S> for Session {
+    fn request(
         &mut self,
-        stack: &mut Stack<L>,
+        stack: &mut S,
         bytes: &[u8],
         reply: &mut [u8; crate::datagram::MAX_MESSAGE],
     ) -> usize {
         self.request(stack, bytes, reply)
     }
-    fn revoke<L: Link>(&mut self, stack: &mut Stack<L>) {
+    fn revoke(&mut self, stack: &mut S) {
         self.revoke(stack)
     }
-    fn authorized<L: Link>(&mut self, stack: &mut Stack<L>) -> bool {
+    fn authorized(&mut self, stack: &mut S) -> bool {
         stack.stream_server_authorized(self.inner.endpoint, self.terminal_ack)
     }
-    fn fence<L: Link>(&mut self, stack: &mut Stack<L>) {
+    fn fence(&mut self, stack: &mut S) {
         stack.stream_server_discard(self.inner.endpoint);
     }
 }
 pub struct Channel(channel::Channel<Session>);
 impl Channel {
-    pub fn grant<L: Link>(stack: &mut Stack<L>, grant: Grant) -> Result<Self, Error> {
+    pub fn grant<S: Service + ?Sized>(stack: &mut S, grant: Grant) -> Result<Self, Error> {
         Ok(Self(
             channel::Channel::new(Session::grant(stack, grant)?).strict(),
         ))
     }
-    pub fn poll<L: Link, P: Pipe>(&mut self, stack: &mut Stack<L>, pipe: &mut P) -> bool {
+    pub fn poll<S: Service + ?Sized, P: Pipe>(&mut self, stack: &mut S, pipe: &mut P) -> bool {
         self.0.poll(stack, pipe)
     }
-    pub fn revoke<L: Link>(&mut self, stack: &mut Stack<L>) {
+    pub fn revoke<S: Service + ?Sized>(&mut self, stack: &mut S) {
         self.0.revoke(stack)
     }
     pub fn live(&self) -> bool {
         self.0.live()
+    }
+    /// The engine reference this channel serves (no authority of its own).
+    pub fn endpoint(&self) -> Endpoint {
+        self.0.session().endpoint()
     }
 }
 pub struct Client<P: Pipe>(super::Client<P>, bool);

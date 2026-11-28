@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded operator-attested writable recovery on the host (coordination record #63;
+"""Bounded operator-attested writable recovery on the host (absd-coord #63;
 docs/WRITABLE-ENTRY.md "Operator-authorized resume", OPERATOR-RUNBOOK.md 9a).
 
 The act (`release.py recover`) binds one explicit, recorded operator
@@ -53,6 +53,7 @@ here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
 import absd_fs  # noqa: E402
 import operator_geometry  # noqa: E402
+import release_record as rr
 import storage_fence_state as guard  # noqa: E402
 from e1000_rx import wait_rx_setup, RxSetupFailed  # noqa: E402
 
@@ -66,7 +67,7 @@ DEVICE_SECTORS = IMAGE_BYTES // 512
 
 def image_sectors(path):
     """The device sectors of the disk at `path`, from its own size. Reads
-    use the disk's geometry, never the creation size (coordination record #28: a
+    use the disk's geometry, never the creation size (absd-coord #28: a
     64 MiB disk stays readable); the layout descriptor check then binds it
     (absd_image.parse_layout refuses a descriptor written for another
     size, so a truncated or padded image still fails closed)."""
@@ -207,7 +208,7 @@ def open_image(path):
         if st.st_nlink != 1:
             raise Refused("image_linked", f"{path} has {st.st_nlink} links; the image must be one exclusively named file")
         if not operator_geometry.is_writable_size(st.st_size):
-            raise Refused("image_size", f"{path} is {st.st_size} bytes, not a supported writable profile (128m or 2g)")
+            raise Refused("image_size", f"{path} is {st.st_size} bytes, not a supported writable profile (128m, 512m or 2g)")
         kind = fs_type(fd)
         if kind in NON_LOCAL:
             raise Refused("image_not_local", f"{path} is on {NON_LOCAL[kind]} (statfs type {kind:#x}); S-R1 needs a local filesystem")
@@ -509,8 +510,9 @@ def read_disk(image):
                     "parsed": guard.parse_resume(files[guard.RESUME_PATH])}
     selected_release = None
     data = files.get("/absd/selected")
-    if data is not None and data.endswith(b"\n"):
-        selected_release = data[:-1].decode(errors="replace")
+    if data is not None:
+        try:selected_release=rr.parse_selected(data)
+        except rr.Malformed:pass
     newest = sorted(((record.get("mtime") or 0, path) for path, record in records.items()
                      if path.startswith("/home/operator/") and not record["dir"]), reverse=True)[:5]
     return {"fs_id": selected["fs_id"], "seq": selected["seq"], "image": digest,

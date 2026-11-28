@@ -21,7 +21,8 @@ rm -rf "$stage"
 mkdir -p "$stage"
 absd_stage_input NQ-NG "$nq" "$commit" "$tree" "$stage"
 # The patch must not touch any input of the profile digest.
-if git apply --numstat "$patch" | awk '{print $3}' |
+patch_stats=$(git apply --numstat "$patch") || exit 1
+if printf '%s\n' "$patch_stats" | awk '{print $3}' |
     grep -E '(^|/)Cargo\.(toml|lock)$|^rust-toolchain\.toml$|^crates/nq-(profiles|protocol)/'; then
     echo "nq-absd.patch touches a profile-digest input" >&2
     exit 1
@@ -30,7 +31,8 @@ fi
     GIT_CEILING_DIRECTORIES=$(dirname "$stage") git apply --check "$patch" &&
     GIT_CEILING_DIRECTORIES=$(dirname "$stage") git apply "$patch" &&
     GIT_CEILING_DIRECTORIES=$(dirname "$stage") git apply --reverse --check "$patch")
-test -z "$(find "$stage" \( -name '*.rej' -o -name '*.orig' \) -print -quit)"
+rejected=$(find "$stage" \( -name '*.rej' -o -name '*.orig' \) -print -quit) || exit 1
+test -z "$rejected"
 test -f "$stage/crates/nq-core/src/platform.rs"
 ln -s "$root" "$stage/absd-platform"
 mkdir "$stage/absd-nq"
@@ -38,7 +40,7 @@ cp "$root/nq/Cargo.toml" "$stage/absd-nq/Cargo.toml"
 cp "$root/pins/nq-absd.Cargo.lock" "$stage/absd-nq/Cargo.lock"
 # Every registry package the ABSD build resolves is a version NQ's own lock
 # pins: the consumer lock changes the graph's shape, never a version.
-python3 - "$stage/Cargo.lock" "$stage/absd-nq/Cargo.lock" <<'PY'
+python3 -I - "$stage/Cargo.lock" "$stage/absd-nq/Cargo.lock" <<'PY'
 import sys, tomllib
 nq = {}
 for package in tomllib.load(open(sys.argv[1], "rb"))["package"]:

@@ -1,0 +1,5 @@
+about to read 0x10 at pc {pc}
+--
+absd-sh: /bin/fault: fault: page fault reading 0x10 (not permitted, error 0x5) at pc {pc}, vector 14
+--
+status=128

@@ -33,8 +33,8 @@ class Tests(unittest.TestCase):
             events.append(("sysinfo",))
             return "memory: fixture", "kernel: 4 process slots, 66 handles, 27 pipes, 1 cells"
         matrix.sysinfo = sysinfo
-        matrix.fsd_capacity = lambda: (1, 0, 20)
-        matrix.fsd_peak = lambda: 20
+        matrix.t.serial = lambda: ('FSD CAPACITY boot=' + 'a'*32 +
+            ' settled_releases=0 fs_objects=1 rotated_logs=0 bound=0 opens=1 draining=0 heap_pages_peak=20\n')
         return matrix, events
 
     def test_exact_reclamation_precedes_measurement(self):
@@ -65,7 +65,7 @@ class Tests(unittest.TestCase):
         self.assertNotIn("quiescent", census)
 
     def test_fenced_cut_never_restarts(self):
-        # Under the owner's storage fence (coordination record #63 (b)) the cut's
+        # Under the owner's storage fence (absd-coord #63 (b)) the cut's
         # image is refused, never reopened writable: no start, no census.
         with tempfile.TemporaryDirectory() as directory:
             matrix = cm.CportsMatrix.__new__(cm.CportsMatrix)

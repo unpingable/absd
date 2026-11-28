@@ -5,10 +5,16 @@ edition = "2024"
 description = "Native IPv4, IPv6 datagrams and TCP over the kernel's NIC frame calls"
 
 [features]
-dhcpv4 = ["smoltcp/socket-dhcpv4"]
+# The reference engine (`Stack`, over smoltcp) and everything built on it.
+# Without it the crate is the engine-neutral contract: the Link, the grant,
+# session and channel types, the service traits, DNS and appnet, which an
+# engine such as absd-netstack serves (#156 N4).
+default = ["smoltcp"]
+smoltcp = ["dep:smoltcp"]
+dhcpv4 = ["smoltcp", "smoltcp/socket-dhcpv4"]
 
 [dependencies]
-smoltcp = { version = "=0.14.0", default-features = false, features = [
+smoltcp = { version = "=0.14.0", optional = true, default-features = false, features = [
     "alloc",
     "medium-ethernet",
     "proto-ipv4",

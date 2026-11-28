@@ -1,0 +1,3 @@
+status 0
+--- stdout
+arg=item0000 stdin=arg=item0030 stdin=arg=item0060 stdin=arg=item0090 stdin=arg=item0120 stdin=arg=item0150 stdin=arg=item0180 stdin=arg=item0210 stdin=arg=item0240 stdin=arg=item0270 stdin=arg=item0300 stdin=arg=item0330 stdin=arg=item0360 stdin=arg=item0390 stdin=arg=item0420 stdin=arg=item0450 stdin=arg=item0480 stdin=arg=item0510 stdin=arg=item0540 stdin=arg=item0570 stdin=arg=item0600 stdin=arg=item0630 stdin=arg=item0660 stdin=arg=item0690 stdin=arg=item0720 stdin=arg=item0750 stdin=arg=item0780 stdin=arg=item0810 stdin=arg=item0840 stdin=arg=item0870 stdin=arg=item0900 stdin=arg=item0930 stdin=arg=item0960 stdin=arg=item0990 stdin=--- stderr

@@ -1,0 +1,150 @@
+KLOG early retention active (Rust console start; boot scoped)
+MULTIBOOT INFO at=0x0000000000b3ac50 bytes=2192 map=first-gib tags=read-validated klog=last-128-records
+DMA INHERITED bdf=00:02.0 vendor:device=1234:1111 bme=1 class=0x030000 command=0x0007 containment=uncontained
+DMA INHERITED total=1
+ABSD KERNEL BOOT
+boot protocol: multiboot2
+multiboot info: 0x0000000000b3ac50
+multiboot bytes: 0x0000000000000890
+FRAMEBUFFER PROBE !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~
+FRAMEBUFFER CONSOLE OK width=1024 height=768 pitch=4096 bpp=32 rgb=16:8,8:8,0:8 columns=128 rows=59 scale=1 probe_row=4 cells=112 address=0x00000000fd000000
+IDT BREAKPOINT OK
+FRAMES TRACKED usable=65407 limit=268435456 clipped=0 bound=68719476736 table=builtin direct_map_pages=0
+usable memory regions: 0x0000000000000002
+free frames: 62703
+allocated frame 0: 0x0000000000aef000
+allocated frame 1: 0x0000000000af0000
+FRAME OWNER CHECK OK
+paging probe pml4 index: 0x0000000000000100
+paging entry frame: 0x0000000000aef000
+PAGE MAP OK
+TIMER OK ticks=5
+TIMER CALIBRATION tsc_per_tick=3311574 min=3311452 max=3311991 samples=5 ticks=100 tsc_hz=3312078277 virtualized=yes cpuid15=absent cpuid16=absent invariant=no
+HEAP OK
+ATA DMA pci=0x0000000000000000:0x0000000000000001.0x0000000000000001 id=0x0000000070108086 bar4=0x000000000000c040 identify-udma=0x000000000000203f primary compatibility static-prdt admitted
+BLOCK DEVICE OK sectors=262144
+BLOCK BACKEND ata access=read-write
+STORAGE FENCE fence=none reason=not_declared
+E1000 HANDOFF command=0103 rctl=00000000 tctl=00000000 decision=reset outcome=stopped
+NIC CONTROLLER pci=00:03.0 vendor=8086 device=100e mac=52:54:00:12:34:56
+NIC LINK up
+NETWORK LINK OK rx_descriptors=32 tx_descriptors=16 buffer_bytes=2048
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN ABORTED pid=1 parent=0 program=init reason=abandoned
+SPAWN OK pid=1 parent=0 program=init
+SPAWN EXHAUSTION frames_per_process=55
+SPAWN EXHAUSTION OK
+SPAWN OK pid=1 parent=0 program=init
+PROCESS MODEL OK
+KLOG userspace handoff retained early message
+USER INIT STARTED
+SERVED INIT ADMISSION mode=headroom headroom=15 total=70 growth=5 margin=10 ram_mib=256 record_sha256=d9ebc76f0dbd975491fd514b7efa8752ae9bcfeed3620c894aec3fc268a7af92
+SPAWN OK pid=2 parent=1 program=file-server
+USER PREEMPT pid=1 -> pid=2
+USER PREEMPT pid=2 -> pid=1
+USER PREEMPT pid=1 -> pid=2
+USER PREEMPT pid=2 -> pid=1
+USER PREEMPT pid=1 -> pid=2
+USER PREEMPT pid=2 -> pid=1
+USER PREEMPT pid=1 -> pid=2
+USER PREEMPT pid=2 -> pid=1
+FILE SERVER START pid=2 channels=2
+SPAWN OK pid=3 parent=1 program=external-workload
+ATA DMA first-complete read
+SPAWN OK pid=4 parent=1 program=logd
+EXTERNAL OUTPUT BEGIN encoding=hex
+DURABLE WORKER GENERATION generation=1 pid=3
+ATA DMA first-complete write
+FSD HOST KEY GENERATED path=/ssh/host_ed25519_seed
+FSD SWEEP scratch_removed=0
+RELEASE OK release=dev
+FSD RECOVERY seq=1 streak=0 previous=none
+FSD STORAGE FENCE fence=none previous=none assessed=none
+FSD READY channels=50 slots=48 fs_seq=1196 formatted=false fs_objects=277
+EXTERNAL OUTPUT CHUNK offset=0000000000000000 data=5353482052454c45415345204f4b2072656c656173653d646576206673645f70726f746f636f6c3d330a
+FSD CAPACITY boot=3c5b8ca471b4583639735fb498223ff2 settled_releases=0 fs_objects=277 rotated_logs=0 bound=0 opens=0 logger_opens=0 draining=0 heap_pages_peak=28 heap_free_pages=0
+EXTERNAL OUTPUT CHUNK offset=000000000000002a data=636c6f636b3a20534e545020656e61626c65643d66616c736520736f757263653d756e61757468656e746963617465642d657374696d61746520696e74657276616c5f733d33363030206d6178696d756d5f737465705f733d3836343030206d
+EXTERNAL OUTPUT CHUNK offset=000000000000008a data=6178696d756d5f6167655f733d32313630303b20544c5320706f6c69637920756e6368616e6765640a
+EXTERNAL OUTPUT CHUNK offset=00000000000000b3 data=737368643a206e6574776f726b2031302e302e322e31352f323420676174657761792031302e302e322e3220286275696c742d696e2064656661756c74732c206e6f202f6574632f6e6574776f726b2e636f6e66290a
+FSD STATS phase=ready heap_pages=28 heap_peak_pages=48 heap_free_pages=0 commits=25 image_bytes=650752 superblock_sectors=25 timing=none data_blocks=16318 free_blocks=13120 fs_objects=277
+sshd: network 10.0.2.15/24 gateway 10.0.2.2 (built-in defaults, no /etc/network.conf)
+sshd: port 22, at most 4 connections, login grace 30 s, idle timeout 1800 s, 6 authentication tries (built-in defaults, no /etc/sshd.conf)
+EXTERNAL OUTPUT CHUNK offset=0000000000000109 data=737368643a20706f72742032322c206174206d6f7374203420636f6e6e656374696f6e732c206c6f67696e20677261636520333020732c2069646c652074696d656f7574203138303020732c20362061757468656e7469636174696f6e207472
+EXTERNAL OUTPUT CHUNK offset=0000000000000169 data=69657320286275696c742d696e2064656661756c74732c206e6f202f6574632f737368642e636f6e66290a
+EXTERNAL OUTPUT CHUNK offset=0000000000000194 data=5353482053544f52414745205649412046494c4520534552564552204f4b20626c6f636b3d6e6f6e6520636f6e74726f6c3d2f7373683a726f2c2f62696e3a726f2c2f6574633a726f2c2f7661722f6c6f673a72772c2f7661722f6c6f672f6a
+EXTERNAL OUTPUT CHUNK offset=00000000000001f4 data=6f75726e616c3a726f2c2f7661722f6c6f672f6a6f75726e616c2d6865616c74683a726f2c2f7661722f73746174653a726f2c2f7661722f73746174652f66616374733a727720736c6f74733d300a
+EXTERNAL OUTPUT CHUNK offset=0000000000000243 data=53534820484f5354204b4559204c4f41444544207373682d65643235353139204141414143334e7a6143316c5a4449314e5445354141414149487759665475734343775049775536493541584952477a57547653484a784970736d53746b356b
+EXTERNAL OUTPUT CHUNK offset=00000000000002a3 data=6b39645a205348413235363a4a4e514e2f4857354455726c6a785438616c447056355447745333613758435530714a76534677776643630a
+EXTERNAL OUTPUT CHUNK offset=00000000000002db data=737368643a20686f7374206b657920323536205348413235363a4a4e514e2f4857354455726c6a785438616c447056355447745333613758435530714a7653467777664363202845443235353139290a
+EXTERNAL OUTPUT CHUNK offset=000000000000032b data=53534820454e54524f5059204f4b20736f757263653d726472616e640a
+EXTERNAL OUTPUT CHUNK offset=0000000000000348 data=737368643a207365727669636520646961676e6f73746963733a206c6f6773202d75207373686420287374646f75742f73746465727220636170747572656420627920696e6974290a
+sshd: host key 256 SHA256:JNQN/HW5DUrljxT8alDpV5TGtS3a7XCU0qJvSFwwfCc (ED25519)
+sshd: host key ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHwYfTusCCwPIwU6I5AXIRGzWTvSHJxIpsmStk5kk9dZ
+EXTERNAL OUTPUT CHUNK offset=0000000000000391 data=737368643a20686f7374206b6579207373682d65643235353139204141414143334e7a6143316c5a4449314e5445354141414149487759665475734343775049775536493541584952477a57547653484a784970736d53746b356b6b39645a0a
+LOGD READY boot=3c5b8ca471b4583639735fb498223ff2 journal boot=3c5b8ca471b4583639735fb498223ff2 collector_pid=Some(4) sample_ticks=1089 counter_scope=collector_generation pending=0 persistence=written written=1 flushed=0 supp [console limit; continued]
+ressed=0 rotations=0 memory_evicted=0 sink_lost=0 kernel_lost=0 kernel_producer_dropped=0 partial_tail_bytes=0 error=None
+EXTERNAL OUTPUT CHUNK offset=00000000000003f1 data=535348205245434f564552592073747265616b3d300a
+EXTERNAL OUTPUT CHUNK offset=0000000000000407 data=535348204e4554206c696e6b3d75702064697361626c65643d302072785f6d69737365643d30206c696e6b5f6572726f72733d300a
+LOGD COLLECTED boot=3c5b8ca471b4583639735fb498223ff2 written=9 flushed=9
+EXTERNAL OUTPUT CHUNK offset=000000000000043c data=535348204c495354454e494e4720706f72743d323220617574686f72697a65645f6b6579733d3120707265617574685f7065725f736f757263653d320a
+USER EXIT pid=4 status=75
+journal boot=3c5b8ca471b4583639735fb498223ff2 collector_pid=Some(4) sample_ticks=1318 counter_scope=collector_generation pending=4 persistence=unconfirmed written=13 flushed=9 suppressed=0 rotations=0 memory_evicted=0 sink_l [console limit; continued]
+ost=0 kernel_lost=0 kernel_producer_dropped=0 partial_tail_bytes=0 error=Some(Device(-110))
+LOGD TRANSIENT attachment outcome unknown or handle quota exhausted; exact generation must be reaped before LOGGER_BEGIN
+logd: generation ended. service=logd generation=1 error="child outcome" code=75 next_backoff_ticks=1000
+EXTERNAL OUTPUT CHUNK offset=0000000000000479 data=53455256454420434150414349545920626f6f743d33633562386361343731623435383336333937333566623439383232336666322061636365707465645f7265636c61696d65643d3020736c6f74733d3020706f6f6c3d30206e65745f736f
+EXTERNAL OUTPUT CHUNK offset=00000000000004d9 data=636b6574733d34206e65745f636c6f73696e673d302070726f6365737365733d332068616e646c65733d33382070697065733d392063656c6c733d34206672616d65733d36393520686561705f70616765735f7065616b3d313333206c696e6b
+EXTERNAL OUTPUT CHUNK offset=0000000000000539 data=3d757020686561705f667265655f70616765733d302066735f736574746c656d656e743d756e6f627365727665640a

@@ -15,6 +15,13 @@ pub struct Collector {
     legacy_lines: absd_fsd::log::LegacyProjection,
     notice_kernel: Option<u64>,
     notice_tick: Option<u64>,
+    // Only this generation's contiguous post-recovery records may earn
+    // projection credit. Persisted history is never replayed implicitly.
+    projection_boot: [u8; 32],
+    projection_start: Option<u64>,
+    projection_through: u64,
+    projection_pending: bool,
+    projection_broken: bool,
 }
 impl Collector {
     pub fn new<S: Store>(fs: &mut S, boot: [u8; 32]) -> Self {
@@ -55,6 +62,7 @@ impl Collector {
                 let _ = fs.close(h);
             }
         }
+        let projection_start = started.then_some(journal.written);
         let mut collector = Self {
             journal,
             cursor,
@@ -66,6 +74,11 @@ impl Collector {
             legacy_lines: Default::default(),
             notice_kernel: None,
             notice_tick: None,
+            projection_boot: boot,
+            projection_start,
+            projection_through: projection_start.unwrap_or(0),
+            projection_pending: false,
+            projection_broken: false,
         };
         if started {
             collector.event(
@@ -87,21 +100,29 @@ impl Collector {
         let Ok(Some(record)) = self.journal.flush_one(fs, absd_runtime::ticks()) else {
             return;
         };
+        if self.projection_through.checked_add(1) != Some(record.sequence) {
+            self.projection_broken = true;
+        }
         if record.source != "service.sshd" {
+            self.projection_through = record.sequence;
             return;
         }
+        let mut lines = Vec::new();
         let message = if record.flags & absd_fsd::journal::SUPPRESSED != 0 {
-            record
+            let (marker, rest) = record
                 .message
                 .split_once("] ")
-                .map_or(record.message.as_str(), |(_, rest)| rest)
+                .unwrap_or(("", record.message.as_str()));
+            let dropped = marker.strip_prefix("[suppressed=").and_then(|n| n.parse().ok()).unwrap_or(0);
+            lines = self.legacy_lines.gap(dropped);
+            rest
         } else {
             &record.message
         };
-        let Some(bytes) = absd_fsd::journal::decode_text(message) else {
-            return;
-        };
-        for text in self.legacy_lines.push(&bytes) {
+        if let Some(bytes) = absd_fsd::journal::decode_text(message) {
+            lines.extend(self.legacy_lines.push(&bytes));
+        }
+        for text in lines {
             let text = String::from_utf8_lossy(&text);
             let text = text.strip_prefix("sshd: ").unwrap_or(&text);
             let line = absd_fsd::log::line(absd_runtime::wall_clock_seconds().ok(), "sshd", text);
@@ -109,6 +130,10 @@ impl Collector {
                 .legacy
                 .append(fs, absd_runtime::wall_clock_seconds().ok(), &line);
         }
+        // All synchronous legacy append attempts for this record returned.
+        // A failed append is still an attempt: the original reader judges it.
+        self.projection_through = record.sequence;
+        self.projection_pending = true;
     }
     /// At most eight records per loop pass; a flood cannot monopolize FSD.
     pub fn poll<S: Store>(&mut self, fs: &mut S) -> bool {
@@ -129,6 +154,8 @@ impl Collector {
                 .map(|n| Cursor::at(n.saturating_add(1)))
                 .unwrap_or_default();
             self.started = true;
+            self.projection_start = Some(self.journal.written);
+            self.projection_through = self.journal.written;
             self.event(
                 fs,
                 b"collector started after storage recovery; per-generation counters",
@@ -213,6 +240,28 @@ impl Collector {
             self.announced_error = unhealthy;
         }
         health_written || self.journal.written != written_before
+    }
+    /// Complete this generation's own projection attempts with a sync.
+    /// Only sshd progress triggers output: logd output is itself journaled
+    /// and must not feed an endless stream of completion notices.
+    pub fn projection_completion_notice<S: Store>(&mut self, fs: &mut S) -> Option<String> {
+        let start = self.projection_start?;
+        if !self.projection_pending || self.projection_broken
+            || self.journal.sink_error.is_some() || self.journal.sink_lost != 0
+        {
+            return None;
+        }
+        self.journal.sync(fs).ok()?;
+        if self.projection_through > self.journal.flushed {
+            return None;
+        }
+        let notice = format!(
+            "LOGD PROJECTED boot={} collector_pid={} recovered_start={} attempted_through={}\n",
+            std::str::from_utf8(&self.projection_boot).ok()?,
+            self.journal.collector_pid?, start, self.projection_through,
+        );
+        self.projection_pending = false;
+        Some(notice)
     }
     /// Credit requires this generation to acquire a kernel record and have
     /// its ordered append covered by a successful sync, not merely open old history.

@@ -11,8 +11,13 @@
 .Nm sshd
 reads
 .Nm
-once, when it starts, through the file server; changing the file takes
-effect at the next boot.
+at startup through the file server. On a generation-managed image, the
+authenticated
+.Nm config
+builtin validates and trials a complete selected profile; see
+.Xr config 8 .
+Editing a legacy physical file does not replace the selected generation.
+Use generation-aware halted reconfiguration for offline changes.
 It is not OpenSSH's
 .Pa sshd_config :
 the keywords differ and there are only these.
@@ -31,9 +36,14 @@ Default 22.
 Connections served at once, authenticated or not, 1 to 4.
 Default 4.
 Each connection has one session.
-Four is what the kernel's tables serve: 48 pipes, of which the file server
-channels and the server's own streams take 24 and each shell session
-without a terminal 5 (a fifth such session would be refused its shell).
+Remote admission is bounded to four sessions independently of the two reserved
+local-console sessions. Each ordinary shell needs one file-server channel and
+two spares; failed or still-held bindings do not become free merely because
+the configured limit changes. A live
+.Xr config 8
+trial that changes this limit ends existing remote sessions and their
+supervised commands before recreating the listener. Local-console sessions
+keep their independent reservation.
 .It Cm login-grace-time Ar seconds
 How long a connection may take to authenticate before it is dropped,
 1 to 3600.
@@ -41,6 +51,13 @@ Default 30.
 .It Cm idle-timeout Ar seconds
 How long a connection may pass with no traffic in either direction and no
 output from its command before it is closed, 1 to 604800.
+A live foreground command is not idle, even when silent.
+The idle interval restarts when its exit is observed or the shell returns
+to waiting for input; an idle primary or continuation prompt still expires.
+The SFTP subsystem uses the traffic-only rule: each transfer refreshes its
+idle interval, but an abandoned idle file-manager session still expires.
+A silent command whose peer disappears may hold its slot until the command
+ends: the server has no separate peer-liveness probe.
 Default 1800.
 .It Cm max-auth-tries Ar number
 Refused authentication attempts before the connection is dropped, 1 to
@@ -61,26 +78,43 @@ takes no new one.
 A further client's TCP handshake is still completed by the network stack,
 up to the listener's backlog (which equals
 .Cm max-connections ),
-but a connection over the limit is refused at the transport boundary at
-once: reset with no banner and no session slot, with
+but a connection over the limit receives an SSH identification followed by
+an explicit disconnect with reason code 12:
+.Ql Too many SSH connections (limit 4); close an existing session and retry .
+The number in the message is the configured limit.
+No SSH session slot or file-server binding is allocated, and
 .Ql SSH GLOBAL REFUSED
-recorded on the console.
+is recorded on the console.
 Stock
 .Nm ssh
-reports the reset and exits with status 255 rather than waiting out its
-.Cm ConnectTimeout .
+shows the readable reason and exits with status 255.
+.Pp
+The global-refusal path accepts at most one excess connection per event-loop
+pass and retains at most one additional closing socket.
+While any socket close is outstanding, further excess peers remain in the
+existing bounded listener backlog; no new queue is created.
+The refusal sends FIN after its message and has a two-second close deadline,
+including when a peer never acknowledges or sends its FIN.
+Unknown peers or failure to queue the complete message retain the transport
+abort path.
+This is a refusal diagnostic, not reserved administrative access or a larger
+connection allowance.
 .Pp
 A source address holds at most two unauthenticated connections at once;
-further pre-authentication connections from the same source are refused
-the same way, with
+further pre-authentication connections from the same source receive an SSH
+identification followed by an explicit disconnect:
+.Ql Too many unauthenticated connections from this source (limit 2) .
+The server sends FIN after that message, without creating a session slot, with
 .Ql SSH PREAUTH REFUSED ... reason=source-limit
 on the console.
+If the peer does not complete the close within two seconds, the server
+resets the connection and releases its TCP buffers on the next poll.
 Authenticated sessions do not consume that allowance, but still count
 against
 .Cm max-connections .
 .Pp
-Separately, every session needs a file server channel; there are ten.
-Four connections take at most four channels and their commands' spares,
+Separately, every shell session needs a file-server channel plus its command
+spares. Local-console reservations are independent of remote admission,
 and a session whose shell ends its commands leaves none held when it ends
 .Pq Xr absd-sh 1 .
 A command left running because the server had to kill its shell
@@ -95,6 +129,131 @@ and exits with status 255; a command is not started, and the client gets
 .Dq sshd: NAME: no free file server slot
 and status 126.
 The channels come back as those commands end.
+.Ss Management access
+Keys in
+.Pa /ssh/admin_keys
+(same format as
+.Pa /ssh/authorized_keys ;
+absent means no management login) authenticate as the management class.
+The class is bound only when the key's signature is verified, never by
+offering a key or by user name or source address.
+A key in both files is a management key.
+.Pp
+Besides the
+.Cm max-connections
+ordinary sessions, one management session is always available: ordinary
+sessions cannot take it.
+A fifth ordinary login is refused with
+.Dq sshd: ordinary session capacity is full (N); end a session, or use a management key for recovery
+and status 126; a second management login is refused likewise.
+Neither starts a program.
+.Pp
+Before authentication no connection's class is known.
+A connection keeps its socket for 5 seconds to authenticate.
+When every socket is held, the next connection waiting in the listener
+backlog replaces the oldest unauthenticated connection that has had its
+5 seconds
+.Pq Ql SSH PREAUTH EVICTED ;
+until then waiting connections keep their order in the backlog.
+Only when every socket is authenticated is a new connection refused,
+with the readable global refusal.
+The per-source limit of 2 unauthenticated connections still applies, with
+the same rule: a source at its limit replaces its own oldest unauthenticated
+connection that has had its 5 seconds.
+This protects a management login against connections that stall or log
+in as ordinary users; it does not claim resistance to an unbounded
+connection flood that overflows the listener backlog.
+.Pp
+A management session starts no program, shell or file-server binding.
+Its commands are answered by sshd itself:
+.Bl -tag -width "reclaim ID INCARNATION"
+.It Cm status
+connections by class, session-start state and endings in progress.
+.It Cm sessions
+every connection: id, incarnation, class, state, age and its program.
+.It Cm reclaim Ar id Ar incarnation
+end exactly that connection.
+A different incarnation, the management session itself, or another
+management session is refused.
+Success means its end was requested: the child is ended through END and
+its resources are released as the session retires.
+.It Cm fsd-rebind
+only while session starts are held fenced or unreconciled (see
+.Sx Session start ) :
+replace sshd's file-server channel with its standby, in place, and settle
+the held request from the file server's record.
+Refused otherwise, and when no standby is left.
+.El
+Any other command, or a shell, prints the command list and ends with
+status 126.
+.Ss Session start
+In the accounted profile a session's program is loaded while the server
+keeps serving: other sessions and new connections are not held while one
+session's program is read from the file server.
+The request is accepted at once; input typed meanwhile is kept, up to
+4096 bytes, and given to the program when it starts.
+One session starts at a time: another request meanwhile is refused with
+.Dq sshd: NAME: another session is starting; try again shortly
+and status 126.
+A start that fails after it was accepted, including one that does not
+finish within 10000 ticks, prints
+.Dq sshd: NAME: REASON
+on standard error and the session ends with status 126; a shell or
+subsystem request has already succeeded by then.
+Ctrl-C on a terminal, or closing the session, cancels a start.
+The client is told
+.Dq session start cancelled ,
+.Dq session start cancelled; its retirement is in progress ,
+or, when a file-server request is still unanswered,
+.Dq session start cancelled; outcome uncertain: the file server has not answered ,
+and the session ends with status 130.
+Until such a request is answered, further sessions are refused with
+.Dq sshd: NAME: the file server has not answered an earlier session start; new sessions are refused until it does ;
+existing sessions and management sessions keep working, and
+.Cm status
+shows
+.Dq held unreconciled for MS ms .
+The hold is never lifted by time.
+It is lifted by the file server's answer, or by an administrator's
+.Cm fsd-rebind .
+If the file-server channel failed during a start, new sessions are refused,
+and
+.Cm status
+shows
+.Dq held fenced for MS ms .
+That hold is lifted by
+.Cm fsd-rebind .
+.Pp
+.Cm fsd-rebind
+moves sshd's file-server channel onto its standby in place.
+Existing sessions and sshd's open files are untouched.
+The file server reports exactly whether the held request ran.
+If it did and left a reservation, new sessions stay refused while the file
+server still holds that reservation:
+.Cm status
+shows
+.Dq held settling for MS ms .
+If the report contradicts sshd's own record, sessions stay refused until
+sshd restarts
+.Pq Dq held contradicted .
+.Ss Terminal cancellation
+At an interactive shell prompt, Ctrl-C discards the unfinished input line.
+Further input can be entered in the same session, including with a shell
+that has no ABSD session-control channel.
+A partial trailing line from the interrupted input remains discarded through
+its line ending.
+Bytes typed after Ctrl-C, or after a paste recovery's
+.Dq input recovered
+line, and before the shell's fresh prompt are discarded.
+When input resumes the terminal prints
+.Dq terminal: discarded N bytes typed while input was cancelled; enter them again ,
+ahead of the prompt; nothing is printed when no byte was discarded.
+If the session ends first, the count is printed after the session's last
+output, with
+.Dq the session ended before input resumed
+in place of the request to enter the bytes again, and is logged; a
+connection that ends without an orderly end only logs it.
+A paste refusal still requires the displayed recovery procedure.
 .Sh DIAGNOSTICS
 At every start
 .Nm sshd
@@ -111,7 +270,9 @@ a keyword twice, a missing or extra value, a value out of range, a byte
 that is not printable ASCII, more than 4096 bytes) is refused: the console
 names the file, the line, and the reason,
 .Nm sshd
-does not start, and the boot fails.
+does not start remote service.
+If a local terminal is available, the local console remains available for
+recovery; otherwise startup fails.
 No default replaces a value the operator wrote.
 See
 .Xr afterboot 8

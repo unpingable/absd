@@ -11,8 +11,10 @@ The release manifest declares local QEMU with TCG and the primary IDE master.
 Actual qualification is specific to the release and its execution receipts. KVM with IDE has the known #74 deadline limitation; its results do
 not transfer from the TCG qualification. KVM with one NVMe namespace needs
 separate qualification before it is claimed. No physical machine is claimed. Everything here runs on the build
-host against a halted disk image, operator-driven. Nothing on the machine
-updates, rolls back, or falls back by itself.
+host against a halted disk image, operator-driven. Release installation, selection, and release rollback are operator-driven.
+The separate on-box network/SSH-port trial described below automatically reverts
+an unconfirmed transport configuration; it does not change the selected software
+release. Immediate `config apply` has no timed rollback.
 
 The local-enabled operator image also provides [managed local login and read-only kernel maintenance](LOCAL-CONSOLE.md), including enrollment and recovery without Ethernet.
 
@@ -144,10 +146,198 @@ into place (release.py:556-585; RELEASE.md:201-207). Before it touches the
 disk it builds A's selection cache in a temporary directory under `OUT`
 and moves it to `OUT/releases/<A>/` once the install is verified
 (release.py:568-583, 344-375).
-For a larger fresh image, add `--disk-profile 2g` to the install command:
-this creates a 2 GiB device with a 1 GiB filesystem region. The default
+For a larger fresh image, add `--disk-profile 512m` or `--disk-profile 2g`
+to the install command: these create a 512 MiB device with a 256 MiB
+filesystem region, or a 2 GiB device with a 1 GiB region. The default
 `128m` profile has a 64 MiB filesystem region. Metadata and installed files
 consume part of that space. This does not resize an existing image.
+The first format-import boot has a fixed ten-minute init deadline, selected
+by `ABSD_FORMAT_IMPORT=1` when building its kernel image; later importer boots
+retain the ordinary two-minute deadline. Formatting scans the whole device
+before writing, so a lost descriptor cannot turn surviving data into a blank
+filesystem. The existing 900-second host boot timeout still applies. Build
+with a kernel supporting this dedicated format profile; an older kernel
+retains its shorter deadline and can fail the 2 GiB scan.
+
+### Private native C development image
+
+This image adds a resident compiler (`/bin/cc`, cc(1)) so that C programs
+are edited, compiled, run and rebuilt on ABSD itself. It is private
+development material, not a published toolchain: the Picolibc #121
+distribution HOLD remains in force, and the image carries
+`/share/absd-clang/NOT-FOR-PUBLICATION`.
+
+**Inputs.** A directory holding exactly the pinned
+`relink/BUILT-FROM`, `relink/bin/{cc1-fe-o0,llc,lld}.stripped` and
+`guest/share.tar` (KERNEL_ABI 2 builds; older materials are refused).
+`scripts/native_c.py` verifies every file against its pinned hash before
+adding it to `system_files`; nothing is extracted on the host. There is no
+public download of these materials.
+
+**Obtain and check the matching set before an image build.** Native C
+compilation works in the project's development environment. The five pinned
+files are private inputs, not outputs of the ordinary platform build. An
+authorized external developer requests the files named by **their checked-out**
+`scripts/native_c.py` from the project maintainer through an approved private
+transfer method. Ask for the matching provenance record with the files, then
+run the preflight below to verify every pinned digest. Do not substitute a
+different kit. Do not publish the private image or materials; #121's
+HOLD remains in force.
+
+An independent public newcomer cannot currently reproduce native C compilation
+from public downloads alone. Public distribution and reproducibility of the
+required materials remain an open objective. The private request path does
+not complete that objective.
+
+From the platform source directory, run this preflight on the build host (no
+QEMU, image build or host extraction):
+
+```sh
+export ABSD_PROFILE=core  # repeat in each new shell, including another host
+MAT=/absolute/path/to/native-c-materials
+python3 - "$MAT" <<'PY_CHECK_NATIVE_C'
+from pathlib import Path
+import sys
+sys.path.insert(0, "scripts")
+import native_c
+files = native_c.files(Path.cwd(), Path(sys.argv[1]))
+print(f"NATIVE C MATERIALS OK files={len(files)}")
+PY_CHECK_NATIVE_C
+```
+
+This uses the production loader: it checks all five pins, archive paths and
+required notices from this platform revision. When relocating inputs, copy the
+five files' contents (dereference symlinks, for example with `cp -L`), preserving
+the `relink/` and `guest/` layout, then run the same check on the receiving host.
+`pinned native C digest mismatch` names the member that does not match this
+checkout; it can mean an ABI-1 set, mixed generations or changed bytes. Obtain
+the matching provenance-bound set and retry the check. Do not edit the pins,
+accept a mixed set or rebuild arbitrary latest sources to bypass the refusal.
+Reproducing a new toolchain set and advancing its pins is a separate reviewed
+source/build change; the ordinary image command does neither.
+
+**Where the variable applies.** `ABSD_NATIVE_C_TOOLCHAIN` is read when the
+release tree or image is *built*, not when it is installed. `release.py
+install` copies an already verified tree and cannot add a missing compiler;
+it only chooses the fresh disk size. Use either route:
+
+```sh
+# Direct operator image (platform already built: ABSD_SKIP_BUILD=1)
+ABSD_NATIVE_C_TOOLCHAIN=/absolute/path/to/native-c-materials \
+ABSD_KERNEL_RUN=/absolute/path/to/disposable-paired-kernel ABSD_SKIP_BUILD=1 \
+    scripts/build-operator-image.sh --disk-profile 512m \
+    --authorized-keys /absolute/path/to/operator-key.pub /absolute/path/to/OUT
+# The importer boots run plain qemu-system-x86_64 (TCG) unless ABSD_QEMU says
+# otherwise; on a KVM host add ABSD_QEMU="qemu-system-x86_64 -accel kvm"
+# (the 512m native import took 61 minutes with KVM on 2026-11-11).
+
+# Release route: the variable on build, the profile on install
+ABSD_NATIVE_C_TOOLCHAIN=/absolute/path/to/native-c-materials \
+    python3 -I scripts/release.py build --kernel KA --id dev --authorized-keys KEY.pub A
+```
+
+then `python3 -I scripts/release.py install --release A --kernel KA --target OUT --target-identity lab-1 --disk-profile 512m`.
+
+**Disk profile.** The composition needs `--disk-profile 512m` or `2g`; the
+128 MiB default cannot hold it (the toolchain is about 80 MB; the 128m
+filesystem region is 64 MiB). Both larger profiles
+have built with the toolchain and passed the import and successor-headroom
+checks. All added bytes participate in the existing import, digest, manifest
+and headroom checks. Without the variable the image is unchanged, including
+its manual and `whatis` entry (no cc(1)).
+
+**Guest RAM.** The launcher default, `-m 256M`, is a boot floor
+(RELEASE.md); the launcher refuses less. On 2026-11-11 (kernel c26b955,
+platform 585e4bb2, 512m attached image) a single-file compile succeeded at
+256 MiB, 512 MiB, 1 GiB and 2 GiB under KVM (about 9-12 s each). Larger or
+multi-file builds below 2 GiB have not been measured, so 2 GiB remains the
+comfortable configuration:
+
+```sh
+ABSD_QEMU="qemu-system-x86_64 -accel kvm" \
+ABSD_GUEST_RAM=2G scripts/boot-operator.sh OUT 2222
+```
+
+Run that launcher on the admitted QEMU host with working `/dev/kvm` access;
+`ABSD_QEMU` controls both importer boots and this launch. From a client use the
+existing authenticated SSH access path to the execution host; `OUT` and
+forwarded port 2222 belong to that host and are not automatically accessible
+from the client.
+
+Under TCG (omit `ABSD_QEMU` above) the same image booted and its first
+single-file compile took about 66 s.
+`cc1` is about 33 MB, within the 60 MiB spawn image cap.
+
+**Use.** Inside absd-sh, use `cc hello.c -o hello` from a writable directory, then
+`./hello`. The shell finds the installed `/bin/cc` script through its fixed
+`/bin` lookup and interprets it while retaining authority to spawn the three
+compiler stages. `PATH` does not configure this lookup. A plain SSH exec
+request such as `ssh HOST cc /home/operator/hello.c -o /home/operator/hello`
+also selects absd-sh; exec requests start in `/`, so use absolute file paths
+or an explicit `cd` in a shell command.
+Edit with `ed hello.c` and repeat the compile command. A compiler error returns
+the failing stage's nonzero status and preserves the previous executable.
+After a clean power-off and reboot of an attached disk, the source, the executable
+and the toolchain are still there: rerun the executable and compile again without
+transferring tools (observed with the ABI 2 toolchain on 2026-11-11, below). See `cc(1)` for the deliberately small command interface.
+
+**What has been observed natively** (QEMU, KVM, one vCPU): compile, run,
+`ed` edit, rebuild, a syntax error that preserved the previous executable,
+clean reboot, rerun and recompile with `/bin/cc` on a 2g attached disk
+(#197, before the ABI 2 toolchain); multi-file `-I`/`-D` compile, link and
+run (ABI 2 toolchain); bare `cc` compile, run, error-preserve and one-shot
+`ssh HOST cc ...` (#200). With the ABI 2 toolchain on 2026-11-11 (kernel
+c26b955, platform 585e4bb2): an interactive `ssh -tt` session with bare `cc`,
+error-preserve and attached `-Iinc -DNAME=VAL`; reboot persistence across a
+real ACPI power-off (source, executable, `/bin/cc` and toolchain hashes
+unchanged); single-file compiles at 256 MiB to 2 GiB; and TCG. Not observed:
+larger builds below 2 GiB, physical hardware, more than one CPU.
+
+For a small project with declarations in `include/pair.h`:
+
+```sh
+cd /home/operator
+cc -I include -D ANSWER=42 main.c pair.c -o pair
+./pair
+cc -I include -c main.c
+cc -I include -D ANSWER=42 -c pair.c -o pair.o
+cc main.o pair.o -o pair
+```
+
+`-c` accepts one `.c` input and defaults to its basename with `.o` in the
+current directory. Linking accepts ordered `.c` and `.o` inputs, including
+mixtures, and requires `-o PROGRAM`. Repeated `-I DIR` and `-D NAME[=VAL]`
+apply to every source; the attached forms `-IDIR` and `-DNAME[=VAL]` are accepted too.
+Other options are refused with a usage line. Quote paths and values containing
+spaces or shell metacharacters; empty arguments and newlines are unsupported.
+An output cannot alias a named input. Scratch files live beside the output;
+the old executable or object is replaced only when all required stages
+succeed. A compiler error preserves it, including an error in a later source.
+Do not change input/output paths concurrently.
+
+Interruption boundary. `cc` writes every intermediate inside its scratch
+directory and publishes the result with one rename, so an interrupted compile
+(Ctrl-C, a killed session, a killed `make`) leaves the output name holding the
+previous file or the complete new one, never a partial file. That holds for
+this `cc` workflow only. A recipe that writes its target in place (`>`, `cp`,
+a ported program using `fopen`) can leave a partial file with a fresh time,
+which `make` then treats as up to date: ABSD gives a process no interruption
+notice, so `make` cannot remove it. The guarantee also rests on the file
+server's rename atomicity and whole-write semantics, which are host-tested
+but not observed under a real kill (see `FILESYSTEM.md`). File-system
+durability across a crash or a kill is not established.
+
+The scratch directory is `OUTPUT.cc-PID`, PID being the shell running `cc`,
+with a `-N` suffix when that name is taken. An interrupted compile leaves it
+behind. A later `cc` whose shell has the same PID, which is common after a
+reboot because PIDs restart, removes it when it holds only `cc` intermediates
+(`N.bc` and `N.o` with a decimal `N`, and `program`) and reuses the name. Any
+other entry, including any name starting with a dot, makes that `cc` leave the
+directory whole and take the next suffix, so stale scratch never blocks a build.
+`cc` never removes a scratch directory under another PID, since that compile may
+still be running. Remove those by hand when no build is running. Changing the
+scratch path while `cc` inspects or reclaims it (for example replacing it with a
+link) is not covered: the check and the removal are separate steps.
 
 Success prints one `release: importer boot <i>/<n> step <s>: <k> files`
 line per boot (release.py:305), then
@@ -236,9 +426,14 @@ uncertain OPEN/CLOSE or logger handshake, or exhausted logger handles, ends the
 collector with transient status 75; init reaps that child before retrying the
 attachment. The new handshake retires prior-generation handles. Four successful
 replacements following actual crashes are permitted per boot; transient exits
-neither add to nor refund that count. Ordinary RPCs allow 100 ticks; COMMIT and
-the attachment handshake allow 1000 ticks within the unchanged 4000-tick pass
-and 1000-tick shutdown deadlines. Shutdown immediately retries pending backoff
+neither add to nor refund that count. Ordinary RPCs allow 100 ticks; CLOSE,
+COMMIT and the attachment handshake allow 1000 ticks within the unchanged 4000-tick pass
+and 1000-tick shutdown deadlines. FSD serves one request at a time, so at boot an
+ordinary request can wait behind sshd's commits: a reply later than 100 ticks is
+collected on the same exchange (private or legacy channel) until 1000 ticks after the request
+(`LOGD LATE REPLY opcode=... waited_ticks=... settled=yes` on the console). A reply
+still missing then, or a broken exchange (such as a reply for another request), is an
+uncertain outcome. Shutdown immediately retries pending backoff
 once and stops on no progress. The logger's pre-main VERSION request is also
 bounded to 1000 ticks; only its transport timeout requests transient reattachment.
 Unproductive attempts retry after 1, 2, 4, 8, 16, 30, then 60 seconds, with 60
@@ -269,6 +464,37 @@ retained queries validate the protocol before any filesystem request and
 refuse with status 104 on failed negotiation. See [logs(1)](../man/logs.1) for exact retention, escaping, rate
 suppression and flush limitations; abrupt power loss can lose unflushed records.
 
+sshd's per-connection lines are operator diagnostics, not a versioned
+interface: their text can change with a release, so a consumer must be bound to
+the release it reads. They are service output, not kernel records, and are not
+authenticated as spawn events (see `ps(1)`). At this release they read:
+
+- `sshd: conn N: authenticated`
+- `sshd: conn N: exec "TEXT"`, or `sshd: conn N: exec "TEXT" refused: ERROR`
+- `SSH SESSION CHILD pid=P spawn_right=... argv0=PATH fs_mode=accounted spares=[] control=...`
+  in the accounted profile, or
+  `SSH SESSION CHILD pid=P spawn_right=... argv0=PATH fs_slot=S spares=[...] control=...`
+  otherwise
+- `sshd: conn N: session child exited: Code(K)`, `Fault(vector V)` or `Abnormal`
+- `sshd: conn N: end: REASON`
+
+The placeholders (`TEXT`, `ERROR`, `PATH`, `REASON` and the numbers) have no
+specified grammar. Read the source of the release you are bound to; do not infer
+a parser from these examples.
+
+`conn N` ties a connection's own `sshd: conn N:` lines together, and `pid=P`
+names the child in its own line. No field joins the two: the child line has no
+connection number and the connection lines have no child PID. While connections
+overlap, these records give no dependable join between `conn N` and a child
+`pid=P`, so do not derive one, by position or any other way.
+
+Nothing promises the order of these lines against kernel records such as
+`SPAWN OK` or `USER EXIT`, which travel in a different stream. sshd's stdout and
+stderr are separate streams (`Code(0)` is on stdout, every other exit form on
+stderr), and a line can arrive split across log records. Reassemble
+newline-complete lines per stream before matching, and never evaluate a partial
+line. Treat a missing line as unknown rather than as an outcome.
+
 
 `logs -b -1` and explicit boot identities require a retained identity; an
 unavailable selection fails instead of silently selecting the current boot.
@@ -297,8 +523,13 @@ release's image) and `OUT/absd-operator.img`, the console in
 (scripts/boot-operator.sh:25).
 
 SSH readiness means the console shows `RELEASE OK release=<id>` and the listener
-record, and the pre-ready window is over (RELEASE.md:279). From a second
-terminal:
+record, and the pre-ready window is over (RELEASE.md:279).
+Before reading the authorized keys, sshd completes the boot-console
+announcements on its file-server channel. A refused or unresolved
+announcement reports `startup FSD console notice failed (CODE)` in
+the service output before startup falls back or exits.
+
+From a second terminal:
 
 ```sh
 grep -a 'RELEASE OK release=' OUT/console.log
@@ -315,7 +546,7 @@ echo "[127.0.0.1]:2222 ssh-ed25519 AAAA…" > known_hosts
 ssh -p 2222 -i KEY -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=yes operator@127.0.0.1 release
 ```
 
-`release` prints `release=<id> kernel_abi=1 fsd_protocol=2 fs_format=2
+`release` prints `release=<id> kernel_abi=1 fsd_protocol=3 fs_format=2
 app_abi=1`: the file server's own answer for the id, protocol and format
 (src/bin/release.rs:1-9, 21-29; RELEASE.md:57-68); the four numbers are
 `IDENTITY` (scripts/release_record.py:34). The id must be the one you
@@ -325,8 +556,13 @@ selected. Then halt:
 ssh -p 2222 -i KEY -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=yes operator@127.0.0.1 shutdown
 ```
 
-`boot-operator.sh` prints `boot-operator: the machine halted` and exits 0
-(scripts/boot-operator.sh:33). Any other status is printed and returned; 7
+`boot-operator.sh` prints `boot-operator: the machine powered off (ACPI S5)`
+and exits 0: the operator ISO boots `net fsd served acpi-poweroff`
+(scripts/operator_image.py OPERATOR_OPTIONS), so the orderly end enters S5
+and QEMU exits 0 with `ACPI S5 POWEROFF ...` as the console's last line. A
+halt-only ISO (`build-operator-image.sh --no-acpi-poweroff`, or a release
+ISO built by release.py) prints `boot-operator: the machine halted` (QEMU
+debug-exit status 3) instead. Any other status is printed and returned; 7
 is a boot that failed before readiness (scripts/boot-operator.sh:34; table
 in section 9).
 
@@ -859,7 +1095,10 @@ supervisor, retaining the recovery lock. The supervisor records HUP, INT or
 TERM as interruption intent, stops and reaps its exact QEMU child, then runs
 the existing recovery classification under that lock. Interruption chooses
 status 130 when latched as the child wait returns, including when QEMU's own
-signal handler exits 0. A guest halt (child status 3) keeps wrapper status 0.
+signal handler exits 0. A guest halt (child status 3) keeps wrapper status 0, as
+does an ACPI S5 power-off (child status 0 and the kernel's `ACPI S5 POWEROFF`
+line, with no failure or distress marker, in this launch's latest boot); a bare
+status 0 is reported as a QEMU status, never as a power-off.
 Once selected, the outcome survives later cleanup or classification signals.
 This attended console/SSH launcher handles HUP even when its caller ignored
 HUP (including `nohup`); `nohup` does not detach this supervisor from hangup
@@ -894,7 +1133,7 @@ ssh -p 2222 -i KEY -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=ye
 #   recovery: previous=failed streak=1 ...  (truthful; the streak clears only by a clean shutdown)
 #   check your own data now; then keep working, or halt:
 ssh -p 2222 -i KEY -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=yes operator@127.0.0.1 shutdown
-#   Terminal A prints "boot-operator: the machine halted" and exits 0
+#   Terminal A prints "boot-operator: the machine powered off (ACPI S5)" (a halt-only ISO: "the machine halted") and exits 0
 python3 -I scripts/release.py recover --target OUT --status
 #   state=none last=consumed <id> <time> witness=yes
 ```
@@ -1022,8 +1261,8 @@ and do not clear history to make migration proceed.
 ## 11. Limits
 
 - **Image size.** Fresh operator images default to 128 MiB; explicit
-  `--disk-profile 2g` selects 2 GiB. Their filesystem regions are 64 MiB
-  and 1 GiB. Each must hold the installed
+  `--disk-profile 512m` or `2g` selects 512 MiB or 2 GiB. Their filesystem
+  regions are 64 MiB, 256 MiB and 1 GiB. Each must hold the installed
   release and a staged successor of the same composition
   (docs/RELEASE.md, "Operator image size"). A 64 MiB disk from an earlier
   release (RC1) is read at its own size: `status`, `backup` and a plain
@@ -1091,15 +1330,21 @@ and do not clear history to make migration proceed.
   NVMe install, rollback after power loss, or restore onto a named machine
   class is qualified (RELEASE.md:9-13, 381-385). Nothing here is a
   procedure for a physical machine.
-- **On-box configuration write.** `/etc` is read-only to sessions;
-  configuration changes are host-side, on the halted machine: section 13
-  for a target this runbook installed. `build-operator-image.sh
-  --reconfigure` (man/afterboot.8, Configuration) is for
-  build-operator-image.sh outputs only and refuses an operator directory
-  of `release.py` before writing (scripts/operator_image.py:356-404).
-- **Key rotation.** There is no on-box host-key or authorized-key
-  rotation; a new host key comes only from the regenerate image on the
-  host (`restore --clone`, release.py:992-1041; RELEASE.md:391).
+- **General configuration editing.** Ordinary session access to `/etc` remains
+  read-only. The authenticated owner-mediated `config` command supports timed
+  network/SSH-port trials and immediate Apply of network, SSH service,
+  authorized-key and hostname settings; see
+  [on-box trials and local cold repair](#on-box-configuration-trials-and-local-cold-repair)
+  and [config(8)](../man/config.8). Other configuration, including startup-only
+  `/etc/time.conf`, still needs halted-machine preparation. Section 13 covers
+  host-side changes for targets this runbook installed; `build-operator-image.sh
+  --reconfigure` is only for that builder's outputs and refuses release targets.
+- **Host-key rotation.** On-box host-key regeneration is unsupported. A new host
+  key comes from the host's regenerate image through `restore --clone`
+  (RELEASE.md, Backup and restore). Selected authorized-key rotation uses explicit
+  immediate `config apply`, which has no timed rollback. Keep a working
+  authenticated session and local recovery available until a new session verifies
+  the selected keys. Timed authorized-key trials are unsupported.
 - **Complete previous-boot cause.** `logs --list-boots` and `logs -b -1 -u init`
   can expose retained init/service evidence over an authenticated session.
   Retention gaps, failed persistence and final fault output can still leave
@@ -1272,7 +1517,7 @@ read-ahead. `terminal-size` reports the SSH client's current PTY dimensions;
 reported as unknown, not assumed. This is line-mode input, not raw terminal
 or full-screen editor support.
 
-## build_host access to the enrolled local console
+## Remote access to the enrolled local console
 
 The explicit launcher `--local-only --console` path boots the existing ISO and
 disk with no emulated NIC. It does not read the malformed network address to
@@ -1280,15 +1525,15 @@ construct a host port forward. The default launch remains the normal NIC and
 file-console path. `--local-only` requires `--console`; an unattended file log
 alone is not an interactive repair path.
 
-From the **client**, use the existing authenticated SSH connection to build_host and
-allocate a terminal (replace both paths with their locations on build_host):
+From the **client**, set `ABSD_VM_HOST` to the authenticated SSH destination
+for the VM host and replace both example paths with their locations there.
 
 ```sh
-ssh -tt build_host 'cd /path/to/platform && scripts/boot-operator.sh --local-only --console /path/to/OUT'
+ssh -tt "$ABSD_VM_HOST" 'cd /path/to/platform && scripts/boot-operator.sh --local-only --console /path/to/OUT'
 ```
 
-The launcher and emulator run on **build_host**. The serial terminal is carried by
-that SSH session; no public console listener or build_host-local URL is created.
+The launcher and emulator run on the **VM host**. The SSH session carries
+the serial terminal without a public console listener.
 Use the existing [local token login](LOCAL-CONSOLE.md). QEMU stdio has signals
 disabled, so control bytes, including Ctrl-C, reach the guest shell rather
 than stopping the launcher. The same UART output is kept
@@ -1297,18 +1542,23 @@ runs the existing exit classification; the disk recovery lock remains held by
 the launcher for its lifetime.
 
 Inside the **guest**, the enrolled shell can inspect diagnostics and prepare
-replacement files under `/home/operator`. This slice has no live configuration
-trial commands. For startup-only configuration repair, halt the guest with
-`shutdown -p now`, wait for the launcher to finish, preserve the console and
-back up the stopped image, then follow [offline site reconfiguration](#13-change-the-site-configuration).
+replacement files under `/home/operator`. Use the authenticated `config` builtin
+and [config(8)](../man/config.8) for complete-profile validation and explicit
+Apply. When runtime networking is unavailable, local Apply records
+`explicit-local-next-boot`; no live activation or timed rollback is claimed,
+and no confirmation is needed. A local transport Try remains provisional and
+must be confirmed separately. For the no-NIC profile, halt with
+`shutdown -p now`, wait for the launcher to finish, preserve the console, and
+relaunch normally after the durable selection is observed. Halted repair follows
+[offline site reconfiguration](#13-change-the-site-configuration).
 A storage-fence refusal instead follows section 9a; the no-NIC profile does not
 clear a guard or authorize writes.
 
-After offline repair, launch normally on **build_host**, through the client SSH
+After offline repair, launch normally on the **VM host** through the client SSH
 terminal:
 
 ```sh
-ssh -tt build_host 'cd /path/to/platform && scripts/boot-operator.sh --console /path/to/OUT'
+ssh -tt "$ABSD_VM_HOST" 'cd /path/to/platform && scripts/boot-operator.sh --console /path/to/OUT'
 ```
 
 This restores the ordinary emulated NIC and retains the UART console. A reboot
@@ -1316,7 +1566,7 @@ inside the `--local-only` emulator keeps its no-NIC hardware profile; halt and
 relaunch normally to restore the device. Neither route rebuilds the image.
 Verify actual new SSH authentication and the intended endpoint before treating
 network recovery as successful. Keep both paths bound to the exact installed
-release and current resource admission; this example grants no build_host guest slot.
+release and the VM host's resource admission.
 
 ## Files over the operator SSH endpoint
 
@@ -1327,3 +1577,75 @@ login key and host key pinning as SSH. Relative SFTP paths start in
 size and metadata limits; legacy `scp -O` and preservation options are not
 served. The non-PTY `ssh ... cat` route remains available. A disconnect may
 leave a partial upload; compare independent hashes after a transfer.
+## On-box configuration trials and local cold repair
+
+Same-target destructive `release.py install --replace`, migration, replacement
+restore and `absd-try create --replace` refuse managed configuration and any
+unknown, malformed or unreadable source state before replacement. They cannot
+reset a confirmed key revocation to release defaults. Retain that directory and
+its image for recovery; use a fresh target directory for installation or a
+verified pinned recovery-point restore. A fresh restore copies that point's own
+authority; it does not merge revocations made after the point was captured.
+There is no force flag to erase this boundary. A positively validated legacy
+unmanaged target may still use the existing replacement commands.
+
+The authenticated shell's `config` builtin has a separate, bounded scope from
+release installation. Its canonical operator reference is [config(8)](../man/config.8).
+For network or SSH-port changes only, run `config show`, prepare a candidate
+file in the operator home directory, then `config check COMPONENT FILE` and
+`config try REV COMPONENT FILE SECONDS`. Remote confirmation requires a new
+authenticated connection accepted under the pending configuration generation,
+using the candidate address and port with the unchanged admitted keys. Run
+`config show` there and `config confirm ID` before the monotonic deadline.
+Keep the local token-authenticated console available when changing reachability.
+Network and port transitions drain the existing remote transport before
+activation. SSH allows the initiating session a bounded interval to deliver
+the reply and exit status. If the connection fails, inspect `config show`
+from the local console before taking further action. The trial clock keeps
+running during the drain. Revocation of descendants and delegated effects
+is outside the scope of the transport transition.
+
+Authorized keys, hostname and non-port SSH authentication/admission policy are
+Apply-only. Use `config apply REV COMPONENT FILE [COMPONENT FILE ...]` with
+one through four distinct components; every input and the complete profile must
+validate before persistence. Apply selects a confirmed generation immediately;
+it has no confirmation deadline or automatic rollback. Existing authenticated
+sessions, their children and admitted effects retain their authority for
+key/hostname/service-policy Apply. Connection-capacity Apply refreshes the
+listener backlog without ending accepted sockets. Keep a working authenticated
+session and local recovery available until a new session verifies the selected
+policy. Network/port Apply drains the transport too, but has no timed rollback.
+
+Disconnecting does not stop the monotonic confirmation deadline. An unconfirmed
+trial reverts; an admitted reboot selects the prior confirmed files before
+external service. `config rollback ID` cancels only the matching pending trial;
+restoring earlier contents after Apply requires a new validated explicit Apply
+with the current revision. An UNKNOWN confirmation or Apply outcome must
+reconcile its actual selector: do not blindly restore revoked keys. Read the
+observed runtime and storage fields in
+`config show`; persisted selection alone does not prove working networking.
+
+With no NIC or malformed startup network settings, token-authenticated local
+login can explicitly Apply one through four replacements for NEXT BOOT. The
+owner records `explicit-local-next-boot` and still reports observed runtime
+unavailable. This durable Apply needs no Confirm and has no timed rollback. Then
+use the ordinary authenticated `reboot` command, except that the no-NIC emulator
+profile requires halt and normal relaunch to restore its NIC. Every component must validate;
+if several are invalid, a single-component replacement is refused and identifies
+them all. No candidate bypasses storage errors or UNKNOWN state.
+
+Offline `release.py reconfigure` and operator-image reconfiguration use the same
+configuration selector as FSD and the boot endpoint resolver. On a managed disk
+they reserve a fresh ID, stage the four complete inputs, and select the generation
+last. An interrupted prefix keeps the confirmed boot selection. A pending trial
+or unretired orphan stage refuses offline replacement; boot known-good recovery
+once before retrying. Physical legacy `/etc` copies are not the selected profile.
+Other filesystem paths retain the offline tool's ordinary per-file semantics.
+
+Managed profiles retain a required-reader fence in `/absd/selected`.
+Current release selection and rollback require protocol 3, preserve the fence,
+and refuse a pre-fence cached selection. Select with the matching release and
+kernel once to construct its fenced cache. Managed migration and replacement
+restore over an existing managed target refuse until an authority-preserving
+conversion exists; retain that machine's current image and authority. See the
+[reader requirement](RELEASE.md#managed-configuration-reader-requirement).

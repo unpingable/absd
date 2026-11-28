@@ -1,7 +1,7 @@
 //! Host tests over synthetic IVRS tables.
 //!
 //! `syn()` is structurally representative of the firmware table the
-//! backend targets (owner decision 4 on coordination record#111): one IOMMU
+//! backend targets (owner decision 4 on absd-coord#111): one IOMMU
 //! described by 10h, 11h and 40h blocks; a flat range with an alias range
 //! covering one whole bus over its tail and one ID past its end; a
 //! reserved all-zero entry; an HPET and two IOAPIC specials, two sharing a

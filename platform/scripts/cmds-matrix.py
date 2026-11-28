@@ -63,6 +63,7 @@ import time
 here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
 import absd_fs  # noqa: E402
+import sysinfo_text
 import ssh_absd  # noqa: E402
 import mtime_reference  # noqa: E402
 import importlib.util  # noqa: E402
@@ -115,10 +116,14 @@ class CmdsTarget(ssh_absd.AbsdTarget):
                  if f[0] not in {f"/bin/{n}" for n in NATIVE} | {"/bin/sh"}]
         # The superclass selects the matrix's shell. Reuse those exact bytes,
         # including an alternate fixture shell, rather than reopening a product.
-        files += [("/bin/sh", data) for path, data in files if path == "/bin/absd-sh"]
         files += [(f"/bin/{name}", (self.root / "commands" / name).read_bytes()) for name in NATIVE]
         files += [(f"/bin/{name}", (self.root / "ports" / name).read_bytes()) for name in PORTS]
         files += [(f"/bin/{name}", cports[name]) for name in SBASE]
+        installed = dict(files)
+        for alias, target in oi.ALIASES.items():
+            if f"/bin/{target}" in installed:
+                files = [entry for entry in files if entry[0] != f"/bin/{alias}"]
+                files.append((f"/bin/{alias}", installed[f"/bin/{target}"]))
         files += list(FIXTURES.items())
         return files
 
@@ -161,6 +166,36 @@ class CmdsMatrix(sm.Matrix):
         m = re.fullmatch(pattern, got.decode(errors="replace"), re.S)
         self.check(name or line, m is not None, f"got {got!r} want /{pattern}/")
         return m
+
+    def expect_sysinfo(self, shell, command="sysinfo", *, file_server=True):
+        shown = shell.run(command)
+        lines = shown.splitlines(keepends=True)
+        rc = 0
+        marker = b"absd-sh: sysinfo: exit status "
+        if lines and lines[-1].startswith(marker):
+            try:
+                rc = int(lines.pop()[len(marker):].strip())
+            except ValueError:
+                rc = None
+        # Interactive stdout/stderr share this stream. Only the one terminal
+        # status marker above is expected; diagnostics are not extra fields.
+        diagnostic = any(line.partition(b":")[0].strip() in (b"sysinfo", b"absd-sh") for line in lines)
+        reading = None if diagnostic else sysinfo_text.read(rc, b"".join(lines), b"", file_server=file_server)
+        self.check(command + ": valid sysinfo sources and status", reading is not None, repr(shown))
+        return reading
+
+    def expect_net_status(self, boot):
+        rc, out, err = self.ssh("/bin/net-status")
+        lines = out.splitlines()
+        lifetime = re.compile(rb"lifetime: boot:" + re.escape(boot.encode()) + rb"/recovery:[1-9][0-9]*")
+        self.check("net-status is a boot/recovery-bound effective IPv4 sample",
+                   rc == 0 and not err
+                   and out.startswith(b"network: retained owner sample (record_for_current_boot)\n")
+                   and any(lifetime.fullmatch(line) for line in lines)
+                   and b"effective at sample: 10.0.2.15/24 gateway=10.0.2.2" in lines
+                   and b"IPv4 routes at sample: connected=10.0.2.0/24 default=10.0.2.2" in lines
+                   and b"configuration input: built-in defaults port=22" in lines,
+                   f"{rc} {out!r} {err!r}")
 
     def device(self):
         return self.t.tree()
@@ -319,7 +354,7 @@ class CmdsMatrix(sm.Matrix):
                    f"{shown} vs {before:.0f}")
         self.expect_match(sh, "date +%s", r"\d{10}\n")
         self.expect(sh, "date -s 12:00", b"date: usage: date [-u] [+%s] [--status] (use shell clock set EPOCH for authorized changes)\nabsd-sh: date: exit status 2\n")
-        self.expect_match(sh, "date --status", r"source=rtc-unverified known=true stale=false age_ticks=\d+ generation=1 utc_uncertainty=unknown last_attempt_tick=\d+ last_error=0 last_attempt_source=rtc-unverified last_success_rtt_ms=0 peer=none attempt_peer=none boot_only=yes\n")
+        self.expect_match(sh, "date --status", r"source=rtc-unverified known=true synchronization=unsynchronized stale=false age_ticks=\d+ generation=1 utc_uncertainty=unknown last_attempt_tick=\d+ last_error=0 last_attempt_source=rtc-unverified last_success_tick=\d+ last_success_rtt_ms=0 peer=none attempt_peer=none raw_rtc_seconds=\d+ civil_minus_raw_rtc_ns=-?\d+ raw_rtc_error=0 rtc_bootstrap_floor_seconds=1767225600 raw_rtc_bootstrap=not-before-build-floor rtc_comparison=adjacent-second-samples\n")
         self.expect_match(sh, "uptime", r"up \d+ days \d\d:\d\d:\d\d, \d+ ticks since boot, boot [0-9a-f]{32}\n")
         # The ports: unmodified uutils 0.12.0.
         self.expect(sh, "basename /home/operator/notes.txt .txt", b"notes\n")
@@ -528,19 +563,15 @@ class CmdsMatrix(sm.Matrix):
         self.check("df in an exec session too", rc == 0 and out.startswith(b"Filesystem"), f"{rc} {out!r} {err!r}")
         # sysinfo: every line a live answer, checked against the kernel's
         # own accounting and the host's reading of the image.
-        m = self.expect_match(sh, "sysinfo",
-                              r"release: ([a-z0-9.-]+) \(kernel_abi \d+, fsd_protocol \d+, fs_format \d+, app_abi \d+\)\n"
-                              r"boot: ([0-9a-f]{32}), up \d+ days \d\d:\d\d:\d\d \(\d+ ticks\)\n"
-                              r"memory: (\d+) KiB free, (\d+) KiB allocated \((\d+) \+ (\d+) frames of 4096 bytes\)\n"
-                              r"kernel: (\d+) process slots, (\d+) handles, (\d+) pipes, (\d+) cells\n"
-                              r"filesystem: absd:([0-9a-f]{16}), (\d+) KiB, (\d+) KiB used \((\d+)%\), (\d+) KiB free, "
-                              r"commit (\d+)\n")
-        release, boot, free_k, alloc_k, free_f, alloc_f = m.group(1), m.group(2), *map(int, m.groups()[2:6])
-        slots, handles, pipes, cells = map(int, m.groups()[6:10])
-        fs_id, total_k, used_k, _, avail_k, commit = m.groups()[10:16]
-        self.check("sysinfo: KiB follow the frames", free_k == free_f * 4 and alloc_k == alloc_f * 4, m.group(0))
+        reading = self.expect_sysinfo(sh)
+        release, boot = reading["release"]["id"], reading["boot"]["id"]
+        mem, kernel, fs = reading["memory"], reading["kernel"], reading["filesystem"]
+        free_k, alloc_k, free_f, alloc_f = (mem[k] for k in ("free_kib", "allocated_kib", "free_frames", "allocated_frames"))
+        slots, handles, pipes, cells = (kernel[k] for k in ("process_slots", "handles", "pipes", "cells"))
+        fs_id, total_k, used_k, avail_k, commit = fs["id"], str(fs["total_kib"]), fs["used_kib"], fs["free_kib"], fs["commit"]
+        self.check("sysinfo: KiB follow the frames", free_k == free_f * 4 and alloc_k == alloc_f * 4, repr(reading))
         self.check("sysinfo: the kernel has a shell, sshd, fsd, init and sysinfo running", slots >= 5 and handles > 0
-                   and pipes > 0, m.group(0))
+                   and pipes > 0, repr(reading))
         up = self.expect_match(sh, "uptime", r"up .*, boot ([0-9a-f]{32})\n")
         self.check("sysinfo: the boot is uptime's", up.group(1) == boot)
         rel = self.expect_match(sh, "release", r"release=([a-z0-9.-]+) .*\n")
@@ -552,13 +583,11 @@ class CmdsMatrix(sm.Matrix):
         self.check("sysinfo: the filesystem line is df's",
                    (fs_id, total_k) == (df_id, df_total) and int(used_k) + int(avail_k) == int(total_k)
                    and abs(int(used_k) - int(df_used)) <= 4 and int(df_commit) >= int(commit),
-                   f"{m.groups()[10:]} vs {df_line.groups()}")
+                   f"{fs} vs {df_line.groups()}")
         self.expect(sh, "sysinfo -v", b"sysinfo: usage: sysinfo\nabsd-sh: sysinfo: exit status 2\n")
-        got = self.expect_match(sh, "nofs sysinfo", r"release: no file server serves this process\nboot: .*\nmemory: .*\n"
-                                r"kernel: .*\nfilesystem: no file server channel\nabsd-sh: sysinfo: exit status 1\n",
-                                "nofs sysinfo: the kernel lines still, the file server lines refused, status 1")
+        self.expect_sysinfo(sh, "nofs sysinfo", file_server=False)
         rc, out, err = self.ssh("/bin/sysinfo")
-        self.check("sysinfo in an exec session too", rc == 0 and out.startswith(b"release: ") and err == b"",
+        self.check("sysinfo in an exec session too", sysinfo_text.read(rc, out, err) is not None,
                    f"{rc} {out!r} {err!r}")
         # health: this boot's recovery line from the file server's log, the
         # same boot and release as sysinfo's, the configuration files sshd
@@ -582,12 +611,7 @@ class CmdsMatrix(sm.Matrix):
         rc, out, err = self.ssh("/bin/health")
         self.check("health in an exec session too", rc == 0 and out.startswith(b"release: ") and err == b"",
                    f"{rc} {out!r} {err!r}")
-        rc, out, err = self.ssh("/bin/net-status")
-        self.check("net-status is a boot/recovery-bound retained static sample", rc == 0 and err == b""
-                   and out.startswith(b"network: retained owner sample (record_for_current_boot)\n")
-                   and f"lifetime: boot:{boot}/recovery:".encode() in out
-                   and b"configured: 10.0.2.15/24 gateway=10.0.2.2 port=22 origin=built-in defaults\n" in out,
-                   f"{rc} {out!r} {err!r}")
+        self.expect_net_status(boot)
         self.expect(sh, "net-status -v", b"net-status: usage: net-status\nabsd-sh: net-status: exit status 2\n")
         self.expect(sh, "nofs net-status", b"net-status: unavailable (fsd_absent)\nabsd-sh: net-status: exit status 1\n")
         rc, out, err = self.ssh("/bin/health --json")
@@ -721,7 +745,7 @@ def host_check(root=None, image_list=True):
     need(NATIVE == oi.NATIVE, f"NATIVE differs from scripts/operator_image.py's: {oi.NATIVE}")
     builtins = shell_builtins(root)
     for name in SBASE:
-        need(name not in NATIVE + ["absd-sh", "sh"], f"{name}: a native command has the name")
+        need(name not in NATIVE + ["absd-sh"] + list(oi.ALIASES), f"{name}: a native command has the name")
         need(name not in PORTS, f"{name}: a Rust port has the name")
         need(name not in builtins, f"{name}: an absd-sh builtin has the name ({sorted(builtins)})")
         need(name not in ABSENT + ["ps"], f"{name}: deliberately not provided (ABSENT)")
@@ -752,7 +776,7 @@ def host_check(root=None, image_list=True):
     whatis = root / "manpages" / "whatis"
     if whatis.is_file():
         index = whatis.read_text()
-        for page in [f"{n}(1)" for n in SBASE] + ["sbase(7)", "toybox(7)"]:
+        for page in [f"{n}(1)" for n in SBASE] + ["sbase(7)", "toybox(7)", "pdpmake(7)"]:
             need(re.search(rf"^{re.escape(page)} - ", index, re.M) is not None, f"manpages/whatis lacks {page}")
         rendered = " ".join((root / "manpages" / "cat7" / "sbase.0").read_text().split())
         for line in licence_lines((root / "userland" / "sbase.LICENSE").read_text()):
@@ -760,7 +784,11 @@ def host_check(root=None, image_list=True):
         rendered = " ".join((root / "manpages" / "cat7" / "toybox.0").read_text().split())
         for line in licence_lines((root / "userland" / "diff" / "LICENSE").read_text()):
             need(line in rendered, f"the rendered toybox(7) lacks the licence line {line!r}")
+        rendered = " ".join((root / "manpages" / "cat7" / "pdpmake.0").read_text().split())
+        for line in licence_lines((root / "cports" / "pdpmake" / "upstream" / "LICENSE").read_text()):
+            need(line in rendered, f"the rendered pdpmake(7) lacks the licence line {line!r}")
     need((root / "man" / "toybox.7").is_file(), "man/toybox.7 missing")
+    need((root / "man" / "pdpmake.7").is_file(), "man/pdpmake.7 missing")
     print(f"COMMAND SBASE EXPECTED OK names={','.join(SBASE)}" + ("" if image_list else " image_list=not-checked"),
           flush=True)
 

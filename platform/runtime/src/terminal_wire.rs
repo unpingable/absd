@@ -6,19 +6,27 @@ pub struct Size {
     pub rows: u32,
     pub source: u8,
 }
+// Unused in the Linux host build; used on ABSD or by other includers of this file.
+#[allow(dead_code)]
 pub const LOCAL: u8 = 1;
 pub const SSH: u8 = 2;
 const LIMIT: u32 = 0xff_ffff;
 impl Size {
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
     pub const fn local_fixed() -> Self { Self { columns: 80, rows: 25, source: LOCAL } }
     pub fn bounded(self) -> Self {
         Self { columns: if self.columns <= LIMIT { self.columns } else { 0 }, rows: if self.rows <= LIMIT { self.rows } else { 0 }, source: self.source }
     }
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
     pub fn encode(self) -> u64 {
         let columns = if self.columns <= LIMIT { self.columns } else { 0 };
         let rows = if self.rows <= LIMIT { self.rows } else { 0 };
         (1u64 << 56) | ((self.source as u64) << 48) | ((rows as u64) << 24) | columns as u64
     }
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
     pub fn decode(value: u64) -> Option<Self> {
         let source = (value >> 48) as u8;
         if value >> 56 != 1 || !matches!(source, LOCAL | SSH) { return None; }

@@ -1,4 +1,4 @@
-#![feature(restricted_std)]
+#![feature(restricted_std, random)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::{ErrorKind, Read, Write};
@@ -33,6 +33,12 @@ fn unsupported(error: std::io::Error) {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     absd_runtime::link_anchor();
+
+    use std::random::RandomSource;
+    let mut random = [0u8; 17];
+    std::random::DefaultRandomSource.fill_bytes(&mut []);
+    std::random::DefaultRandomSource.fill_bytes(&mut random);
+    std::hint::black_box(random);
 
     let args: Vec<String> = std::env::args().collect();
     assert_eq!(args, ["absd-std-probe"]);
@@ -90,6 +96,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, 9)).unwrap_err(),
     );
     assert!(std::env::var_os("ABSD_UNSET").is_none());
+    // Ordinary target std calls exercise the PAL, not the host test adapter.
+    let paths: Vec<_> = std::env::split_paths(":/bin::relative:").collect();
+    assert_eq!(paths, ["", "/bin", "", "relative", ""].map(std::path::PathBuf::from));
+    assert!(std::env::join_paths(paths).is_err()); // Still unsupported on ABSD.
     // The working directory is the runtime's: `/` without a startup record.
     assert_eq!(std::env::current_dir()?, std::path::Path::new("/"));
     assert!(std::process::id() > 1);
@@ -106,7 +116,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::io::stdout().write_all(report.as_bytes())?;
     eprintln!("ABSD STD STDERR OK");
     println!("ABSD STD HEAP OK bytes={} reuse=ok", large.len());
-    println!("ABSD STD UNSUPPORTED OK thread fs=ledger-only net random=panic");
+    println!("ABSD STD UNSUPPORTED OK thread fs=ledger-only net");
     println!("ABSD STD PROCESS OK bare=refused unmounted=not-found cwd=/");
     println!("ABSD STD PROBE OK");
     Ok(())

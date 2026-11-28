@@ -18,6 +18,8 @@ class Launcher(unittest.TestCase):
         self.root=Path(self.temp.name);scripts=self.root/'scripts';scripts.mkdir()
         shutil.copyfile(ROOT/'scripts/boot-operator.sh',scripts/'boot-operator.sh')
         shutil.copyfile(ROOT/'scripts/boot_operator_supervisor.py',scripts/'boot_operator_supervisor.py')
+        # The supervisor's real S5 end classifier (stdlib only).
+        shutil.copyfile(ROOT/'scripts/operator_boot_binding.py',scripts/'operator_boot_binding.py')
         self.launcher=scripts/'boot-operator.sh';self.launcher.chmod(0o700)
         self.out=self.root/'machine with space';self.out.mkdir()
         (self.out/'absd-operator.iso').write_bytes(b'fixture ISO');(self.out/'absd-operator.img').write_bytes(b'fixture disk')

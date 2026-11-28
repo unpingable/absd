@@ -77,7 +77,16 @@ impl LogFile {
         }
         let flags = OpenFlags { read: false, write: true, create: true, create_new: false, truncate: false };
         let handle = fs.open(&self.path, flags)?;
-        self.size = fs.fstat(handle)?.size;
+        // The handle is not kept until its size is known, so it goes back
+        // now. Over the logger channel a close that cannot be delivered
+        // marks the attachment for LOGGER_BEGIN, which retires it.
+        self.size = match fs.fstat(handle) {
+            Ok(attr) => attr.size,
+            Err(error) => {
+                let _ = fs.close(handle);
+                return Err(error);
+            }
+        };
         self.handle = Some(handle);
         Ok(handle)
     }
@@ -219,12 +228,49 @@ fn parse_recovery(rest: &str) -> Option<Generation> {
 
 /// Line-oriented compatibility view of trusted kernel service chunks. The J1
 /// journal remains authoritative for PID/stream metadata and exact bytes.
+///
+/// Each writer, one (pid, stream), has its own pending line, so stdout and
+/// stderr chunks that interleave each still come out as whole lines. Memory
+/// is bounded twice. A line reaching [`PENDING_LINE`] bytes without a newline
+/// is emitted at that point, unmarked, and the rest of it continues as the
+/// next line, exactly as before. At most [`PENDING_WRITERS`] writers may have
+/// a line pending at once: a further writer first emits the oldest pending
+/// line as a marked `partial:` record. A pid's `lifecycle ended` record does
+/// the same for that pid's pending lines. No byte is dropped or repeated.
+///
+/// When the journal suppressed records of this source (its rate bound), the
+/// bytes they carried are gone from every view; [`LegacyProjection::gap`]
+/// then ends every pending line as `partial:` and says how many records are
+/// missing, so no line is silently joined across the gap.
 #[derive(Default)]
 pub struct LegacyProjection {
-    key: Option<(u64, u8)>,
-    pending: Vec<u8>,
+    /// Writers with a line in progress, oldest first; never an empty line.
+    pending: Vec<((u64, u8), Vec<u8>)>,
 }
+/// Bytes of one pending line before it is emitted without a newline.
+pub const PENDING_LINE: usize = 400;
+/// Writers that may have a line pending at the same time.
+pub const PENDING_WRITERS: usize = 8;
 impl LegacyProjection {
+    fn partial(((pid, kind), mut text): ((u64, u8), Vec<u8>)) -> Vec<u8> {
+        let mut line = format!(
+            "pid={pid} stream={} partial: ",
+            if kind == 1 { "stdout" } else { "stderr" }
+        )
+        .into_bytes();
+        line.append(&mut text);
+        line
+    }
+    /// The journal suppressed `dropped` records of this source before the
+    /// next one: the lines in progress are cut there.
+    pub fn gap(&mut self, dropped: u64) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = core::mem::take(&mut self.pending)
+            .into_iter()
+            .map(Self::partial)
+            .collect();
+        out.push(format!("journal suppressed {dropped} records here; lines above may be incomplete").into_bytes());
+        out
+    }
     pub fn push(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         let Some(rest) = chunk.strip_prefix(b"pid=") else {
@@ -246,29 +292,35 @@ impl LegacyProjection {
         } else if let Some(body) = rest.strip_prefix(b"stream=stderr ") {
             (2, body)
         } else {
+            // The process instance ended: its unfinished lines are final.
+            if rest.starts_with(b"stream=lifecycle ended") {
+                let (ended, kept) = core::mem::take(&mut self.pending)
+                    .into_iter()
+                    .partition(|((owner, _), _)| *owner == pid);
+                self.pending = kept;
+                out.extend(ended.into_iter().map(Self::partial));
+            }
             return out;
         };
-        if self.key != Some((pid, stream)) {
-            if !self.pending.is_empty() {
-                if let Some((old, kind)) = self.key {
-                    let mut line = format!(
-                        "pid={old} stream={} partial: ",
-                        if kind == 1 { "stdout" } else { "stderr" }
-                    )
-                    .into_bytes();
-                    line.append(&mut self.pending);
-                    out.push(line);
-                }
-            }
-            self.key = Some((pid, stream));
-        }
+        let key = (pid, stream);
+        let mut line = match self.pending.iter().position(|(k, _)| *k == key) {
+            Some(at) => self.pending.remove(at).1,
+            None => Vec::new(),
+        };
         for &b in body.iter().take(MAX_LINE) {
-            if b == b'\n' || self.pending.len() >= 400 {
-                out.push(core::mem::take(&mut self.pending));
+            if b == b'\n' || line.len() >= PENDING_LINE {
+                out.push(core::mem::take(&mut line));
             }
             if b != b'\n' {
-                self.pending.push(b);
+                line.push(b);
             }
+        }
+        if !line.is_empty() {
+            if self.pending.len() >= PENDING_WRITERS {
+                let oldest = self.pending.remove(0);
+                out.push(Self::partial(oldest));
+            }
+            self.pending.push((key, line));
         }
         out
     }

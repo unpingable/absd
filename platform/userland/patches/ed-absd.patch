@@ -24,17 +24,64 @@ this system" (no spawn right). (2) and (3) apply to both builds, so the
 host reference pins exactly what ABSD must do.
 
 Preserved: every editing command, the buffer and undo behaviour, file
-reads and writes, the "?" error convention and the exit status (1 after
+reads, the "?" error convention and the exit status (1 after
 any error). The scratch file is still removed on q, Q and end of input.
 On Linux the reference behaves as upstream except that, with TMPDIR
 unset, the scratch file lives in the working directory, and that ! is
-refused. No adapter or kit change. dowrite's `sh ? pclose(fp) : fclose(fp)`
-arms stay; `sh` is never set now, so the optimised build drops pclose (an -O0
-build would still name it; the adapter defines it, -1/ECHILD).
+refused. No adapter or kit change. The save path no longer uses popen or pclose.
+
+
+Safe saves (#198): write a fresh .ed-save-XXXXXX sibling, flush, fsync,
+close, then replacing rename. ABSD rename commits the namespace. Any error
+keeps the modified buffer and cleans only the save's own sibling; an
+uncertain rename is reported, never retried. Open readers retain the old
+object. Saving needs parent-directory write authority and space for both
+versions. Read-only and non-regular destinations are refused. Existing
+permission bits are retained; newly saved files are 0644. No general
+in-place atomicity promise is added. A crash or forced process exit may
+leave the private sibling. Host tests cover the same save protocol;
+physical-device power loss remains outside that host evidence.
 
 --- a/ed.c
 +++ b/ed.c
-@@ -376,17 +376,28 @@
+@@ -5,6 +5,7 @@
+ #include <unistd.h>
+ 
+ #include <ctype.h>
++#include <errno.h>
+ #include <limits.h>
+ #include <setjmp.h>
+ #include <signal.h>
+@@ -75,9 +76,28 @@
+ 
+ static void undo(void);
+ 
++/* A save owns only this fresh sibling, never the published destination. */
++static FILE *savefp;
++static char savepath[FILENAME_MAX];
++
++static void
++abortwrite(void)
++{
++	if (savefp) {
++		fclose(savefp);
++		savefp = NULL;
++	}
++	if (*savepath) {
++		unlink(savepath);
++		*savepath = '\0';
++	}
++}
++
++
+ static void
+ error(char *msg)
+ {
++	abortwrite();
+ 	exstatus = 1;
+ 	lasterr = msg;
+ 	puts("?");
+@@ -376,17 +396,28 @@
  {
  	int r, k;
  	char *dir;
@@ -66,21 +113,103 @@ build would still name it; the adapter defines it, -1/ECHILD).
  	if ((k = makeline(NULL, NULL)))
  		error("input/output error in scratch file");
  	relink(k, k, k, k);
-@@ -761,10 +772,9 @@
- 	}
- 
- 	if(fname[0] == '!') {
+@@ -749,44 +780,64 @@
+ static void
+ dowrite(const char *fname, int trunc)
+ {
+-	size_t bytecount = 0;
+-	int i, r, line;
+-	FILE *aux;
+-	static int sh;
+-	static FILE *fp;
+-
+-	if (fp) {
+-		sh ? pclose(fp) : fclose(fp);
+-		fp = NULL;
+-	}
+-
+-	if(fname[0] == '!') {
 -		sh = 1;
 -		fname++;
 -		if((fp = popen(fname, "w")) == NULL)
 -			error("bad exec");
-+		/* ABSD (userland/patches/ed-absd.patch): w !cmd is refused
-+		   like !cmd: no spawn right (CPA-003). Both builds. */
+-	} else {
+-		sh = 0;
+-		if ((fp = fopen(fname, "w")) == NULL)
+-			error("cannot open input file");
+-	}
+-
++	size_t bytecount = 0, prefix;
++	int i, r, fd, line;
++	mode_t mode = 0644;
++	struct stat st;
++	const char *slash;
++	char temporary[FILENAME_MAX];
++
++	(void)trunc;
++	abortwrite();
++	if (fname[0] == '!')
 +		error("shell commands are not supported on this system");
- 	} else {
- 		sh = 0;
- 		if ((fp = fopen(fname, "w")) == NULL)
-@@ -1091,11 +1101,11 @@
++	if (lstat(fname, &st) == 0) {
++		if (!S_ISREG(st.st_mode))
++			error("save requires a regular file");
++		if (!(st.st_mode & 0222))
++			error("destination is read-only");
++		mode = st.st_mode & 0777;
++	} else if (errno != ENOENT) {
++		error("cannot inspect output file");
++	}
++	/* Same directory: rename never crosses a filesystem or view boundary.
++	   mkstemp owns a new object even when old save temporaries remain. */
++	slash = strrchr(fname, '/');
++	prefix = slash ? (size_t)(slash - fname) + 1 : 0;
++	r = snprintf(temporary, sizeof(temporary), "%.*s.ed-save-XXXXXX",
++	             (int)prefix, fname);
++	if (r < 0 || (size_t)r >= sizeof(temporary))
++		error("output filename too long");
++	if ((fd = mkstemp(temporary)) < 0)
++		error("cannot create output temporary");
++	strcpy(savepath, temporary);
++	if ((savefp = fdopen(fd, "w")) == NULL) {
++		close(fd);
++		error("cannot open output temporary");
++	}
++	if (fchmod(fd, mode) < 0)
++		error("cannot set output permissions");
+ 	line = curln;
+ 	for (i = line1; i <= line2; ++i) {
+ 		chksignals();
+-
+ 		gettxt(i);
++		if (fwrite(text.str, 1, text.siz - 1, savefp) != text.siz - 1)
++			error("input/output error");
+ 		bytecount += text.siz - 1;
+-		fwrite(text.str, 1, text.siz - 1, fp);
+-	}
+-
+-	curln = line2;
+-
+-	aux = fp;
+-	fp = NULL;
+-	r = sh ? pclose(aux) : fclose(aux);
++	}
++	r = fflush(savefp);
++	if (!r)
++		r = fsync(fileno(savefp));
++	if (fclose(savefp))
++		r = -1;
++	savefp = NULL;
+ 	if (r)
+ 		error("input/output error");
++	/* ABSD rename commits the namespace. An error is uncertain: never
++	   retry publication or touch fname while cleaning our temporary. */
++	if (rename(savepath, fname) < 0)
++		error("cannot publish output file");
++	*savepath = '\0';
+ 	strcpy(savfname, fname);
+ 	modflag = 0;
+ 	curln = line;
+@@ -1091,11 +1142,11 @@
  	}
  	addchar('\0', &cmd);
  
@@ -97,7 +226,7 @@ build would still name it; the adapter defines it, -1/ECHILD).
  }
  
  static void
-@@ -1632,6 +1642,7 @@
+@@ -1632,6 +1683,7 @@
  		usage();
  
  	if (!setjmp(savesp)) {
@@ -105,7 +234,7 @@ build would still name it; the adapter defines it, -1/ECHILD).
  		sigaction(SIGINT,
  		          &(struct sigaction) {.sa_handler = sigintr},
  		          NULL);
-@@ -1641,6 +1652,12 @@
+@@ -1641,6 +1693,12 @@
  		sigaction(SIGQUIT,
  		          &(struct sigaction) {.sa_handler = SIG_IGN},
  		          NULL);

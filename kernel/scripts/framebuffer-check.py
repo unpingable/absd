@@ -2,7 +2,8 @@
 """Host oracle for the framebuffer console.
 
 Boots an ISO under QEMU with an HMP monitor socket, waits for a serial
-marker, takes QEMU screendumps, and requires the whole screen to be exactly
+marker, waits for the single vCPU to be halted with interrupts disabled,
+pauses/confirms the VM, captures one preserved frame, and requires it to be exactly
 what the serial stream implies: the host replays the serial bytes through
 its own model of the console (8x13 cells, deferred wrap, a ring of rows
 with a blank row kept ahead of the cursor, failure colours from the first
@@ -16,6 +17,8 @@ kernel's own rasterizer is not used.
 """
 
 import argparse
+import hashlib
+import json
 import importlib.util
 import os
 import pathlib
@@ -203,15 +206,81 @@ def monitor(path, command):
         client.connect(path)
         buffer = b""
         while b"(qemu) " not in buffer:
-            buffer += client.recv(4096)
+            chunk = client.recv(4096)
+            if not chunk:
+                raise RuntimeError("monitor closed before prompt")
+            buffer += chunk
         client.sendall(command.encode() + b"\n")
         buffer = b""
         while b"(qemu) " not in buffer:
             chunk = client.recv(4096)
             if not chunk:
-                break
+                if command == "quit":
+                    return buffer
+                raise RuntimeError(f"monitor closed during {command!r}")
             buffer += chunk
+        if re.search(rb"(?im)^(?:Error:|unknown command:|invalid parameter|Could not |failed to )", buffer):
+            raise RuntimeError(f"monitor command {command!r} failed: {buffer!r}")
         return buffer
+
+
+def terminal_cpu(registers):
+    """x86 exit_qemu ends with cli/hlt after the final synchronous draw.
+
+    The serial marker alone precedes that draw. HLT with IF clear is the
+    producer boundary on these single-vCPU, halt-on-exit gates; a timer
+    wait (HLT with IF set) cannot satisfy it. No new guest protocol.
+    """
+    flags = re.findall(rb"\b(?:RFL|RFLAGS|EFL|EFLAGS)=([0-9a-fA-F]+)\b", registers)
+    halted = re.findall(rb"\bHLT=([0-9]+)\b", registers)
+    return len(flags) == 1 and not int(flags[0], 16) & 0x200 and halted == [b"1"]
+
+
+def capture_final(sock, screen, serial_path, halt_code, qemu, deadline):
+    """Exact-final-frame contract: one pixel verdict, no convergence retry."""
+    sequence = 0
+    while time.monotonic() < deadline:
+        if qemu.poll() is not None:
+            fail(f"INDETERMINATE: QEMU ended before terminal CPU observation: {qemu.returncode}")
+        registers = monitor(sock, "info registers")
+        record = pathlib.Path(str(screen) + f".registers-{sequence:04d}")
+        record.write_bytes(registers)
+        sequence += 1
+        if terminal_cpu(registers):
+            break
+        time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+    else:
+        fail("INDETERMINATE: terminal cli/hlt boundary not observed")
+    monitor(sock, "stop")
+    status = monitor(sock, "info status")
+    pathlib.Path(str(screen) + ".status").write_bytes(status)
+    if not re.search(rb"VM status: paused(?:\s|$)", status):
+        fail(f"INDETERMINATE: VM not confirmed stopped: {status!r}")
+    registers = monitor(sock, "info registers")
+    pathlib.Path(str(screen) + ".stopped-registers").write_bytes(registers)
+    if not terminal_cpu(registers):
+        fail("INDETERMINATE: terminal CPU boundary changed before capture")
+    # No pixel check runs before the producer boundary; a stable bad frame
+    # fails exactly once and stays on disk even if later pixels improve.
+    # Read the paired serial transcript only after the same producer
+    # boundary. The initial --until marker can precede a fault-line suffix.
+    serial = pathlib.Path(serial_path).read_bytes()
+    pathlib.Path(str(screen) + ".serial").write_bytes(serial)
+    serial_digest = hashlib.sha256(serial).hexdigest()
+    pathlib.Path(str(screen) + ".serial.sha256").write_text(serial_digest + "\n")
+    monitor(sock, f"screendump {screen}")
+    if not pathlib.Path(screen).exists():
+        fail("INDETERMINATE: no current screendump")
+    digest = hashlib.sha256(pathlib.Path(screen).read_bytes()).hexdigest()
+    pathlib.Path(str(screen) + ".sha256").write_text(digest + "\n")
+    if time.monotonic() >= deadline:
+        fail("INDETERMINATE: capture exceeded absolute deadline")
+    ok, reason = check(read_ppm(screen), serial, halt_code)
+    pathlib.Path(str(screen) + ".verdict.json").write_text(json.dumps(
+        dict(contract="exact-final-frame", sha256=digest, serial_sha256=serial_digest, ok=ok, reason=reason), sort_keys=True))
+    if not ok:
+        fail(reason)
+    print(f"FRAMEBUFFER SCREEN OK {reason} screen={screen} sha256={digest}")
 
 
 def main():
@@ -231,7 +300,10 @@ def main():
     for stale in (log, pathlib.Path(sock), pathlib.Path(args.screen)):
         if stale.exists():
             stale.unlink()
-    command = args.qemu.split() + [
+    qemu_words = args.qemu.split()
+    if any(word == "-smp" or word.startswith("-smp=") for word in qemu_words):
+        fail("single-vCPU framebuffer contract refuses a supplied -smp option")
+    command = qemu_words + ["-smp", "1",
         "-cdrom", args.iso, "-display", "none", "-serial", f"file:{log}",
         "-monitor", f"unix:{sock},server=on,wait=off",
         "-no-reboot", "-no-shutdown", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
@@ -250,19 +322,7 @@ def main():
             if log.exists() and marker in log.read_bytes():
                 break
             time.sleep(0.2)
-        # The halt notice is drawn after the last serial byte; retry the
-        # screendump until the screen settles or the deadline passes.
-        reason = "no screendump"
-        while time.monotonic() < deadline:
-            monitor(sock, f"screendump {args.screen}")
-            if os.path.exists(args.screen):
-                ok, reason = check(read_ppm(args.screen), log.read_bytes(), args.halt_code)
-                if ok:
-                    print(f"FRAMEBUFFER SCREEN OK {reason} screen={args.screen}")
-                    break
-            time.sleep(0.5)
-        else:
-            fail(reason)
+        capture_final(sock, args.screen, log, args.halt_code, qemu, deadline)
     finally:
         if qemu.poll() is None:
             try:

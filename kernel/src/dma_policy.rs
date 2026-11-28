@@ -33,7 +33,7 @@
 //! uncontained.
 //!
 //! A `dma-contain` boot (src/amdvi_hw/contain.rs) is also `Enforced`, and
-//! every arm passes [`contain_gate`] first.
+//! every arm passes [`contain_gate`] first; docs/hardware/IGNER-CONTAINMENT.md.
 //!
 //! Physical-support blocker (UNESTABLISHED, recorded 2026-10-31): the seam
 //! mediates new Bus Master Enable sets only. Controlling future grants does
@@ -359,8 +359,8 @@ pub struct Declaration {
 }
 
 // `environments` is a label and confines nothing. Of the `Assumed(VmTrusted)`
-// declarations only RTL8125 is structurally confined (a
-// `VmEnvelopeObserved` token). Without a seam-level requirement, `e1000`
+// declarations only RTL8125 and virtio-blk (#232) are structurally confined
+// (a `VmEnvelopeObserved` token). Without a seam-level requirement, `e1000`
 // (8086:100e) and `virtio-sound` (1af4:1059) would arm on bare metal if the
 // matching function were present; `ata-bmide` (8086:7010) is refused on
 // bare metal by its own driver (`ata::dma_probe` requires the CPUID
@@ -408,12 +408,12 @@ pub const AHCI: Declaration = Declaration {
     witness: Witness::None,
 };
 /// The AHCI block backend (src/ahci_block.rs): one declared SATA disk. Its
-/// physical target is hardware_fixture's FCH SATA controller (#123), where AMD-Vi
+/// physical target is igner's FCH SATA controller (#123), where AMD-Vi
 /// containment is the next slice; until then it is uncontained.
 pub const AHCI_BLOCK: Declaration = Declaration {
     owner: "ahci",
     state: State::Unavailable(Unavailability::NoBackend),
-    environments: "qemu hardware_fixture",
+    environments: "qemu igner",
     witness: Witness::None,
 };
 pub const I219: Declaration = Declaration {
@@ -444,11 +444,23 @@ pub const RTL8125: Declaration = Declaration {
 pub const RTL8125_CONTAINED: Declaration = Declaration {
     owner: "rtl8125",
     state: State::Unavailable(Unavailability::NoBackend),
-    environments: "hardware_fixture reference_host-vfio",
+    environments: "igner larry-vfio",
     witness: Witness::ContainMode,
 };
 
-pub const DECLARATIONS: [&Declaration; 9] = [
+/// virtio-blk (#232, src/virtio_blk_pci.rs): a QEMU/KVM paravirtual disk.
+/// Like RTL8125 it arms only with a [`VmEnvelopeObserved`] token, so a
+/// matching function on bare metal never gets bus mastering (the #232
+/// authority condition; without it this would widen the bare-metal arming
+/// hole the comment above describes for e1000 and virtio-sound).
+pub const VIRTIO_BLK: Declaration = Declaration {
+    owner: "virtio-blk",
+    state: State::Assumed(Assumption::VmTrusted),
+    environments: "qemu",
+    witness: Witness::VmEnvelopeObserved,
+};
+
+pub const DECLARATIONS: [&Declaration; 10] = [
     &E1000,
     &VIRTIO_SOUND,
     &ATA_BMIDE,
@@ -458,6 +470,7 @@ pub const DECLARATIONS: [&Declaration; 9] = [
     &AHCI_BLOCK,
     &I219,
     &RTL8125,
+    &VIRTIO_BLK,
 ];
 
 /// A bounded record of distinct items (the inherited bus masters, #111

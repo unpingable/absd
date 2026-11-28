@@ -1,0 +1,4 @@
+status 1
+--- stdout
+--- stderr
+/bin/unexpand: tablist must be ascending

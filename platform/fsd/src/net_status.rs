@@ -27,11 +27,22 @@ pub enum Listener {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ipv4Source {
+    /// The v1 publisher copied parsed configuration rather than reading the engine.
+    Requested,
+    /// Installed address and default route read by the NIC owner during the sample.
+    Engine,
+    /// The owner could not establish an unambiguous IPv4 binding.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Record {
     pub boot: [u8; 32],
     pub recovery: u64,
     pub start: u64,
     pub end: u64,
+    pub ipv4_source: Ipv4Source,
     pub address: [u8; 4],
     pub prefix: u8,
     pub gateway: Option<[u8; 4]>,
@@ -59,9 +70,14 @@ impl Record {
                 .boot
                 .iter()
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
-            || !(1..=30).contains(&self.prefix)
             || (self.carrier == Carrier::Unknown) != self.disabled.is_none()
         {
+            return false;
+        }
+        if self.ipv4_source == Ipv4Source::Unknown {
+            return self.address == [0; 4] && self.prefix == 0 && self.gateway.is_none();
+        }
+        if !(1..=30).contains(&self.prefix) {
             return false;
         }
         // The exact static startup parser's usable-host and on-link rules.
@@ -80,12 +96,32 @@ impl Record {
         })
     }
 
+    /// The connected subnet implied by an observed address and prefix.
+    /// A retained requested profile cannot establish an installed route.
+    pub fn connected_network(&self) -> Option<[u8; 4]> {
+        if self.ipv4_source != Ipv4Source::Engine || !(1..=30).contains(&self.prefix) {
+            return None;
+        }
+        let mask = u32::MAX << (32 - self.prefix);
+        Some((u32::from_be_bytes(self.address) & mask).to_be_bytes())
+    }
+
     pub fn encode(&self) -> Option<[u8; BYTES]> {
         if !self.valid() {
             return None;
         }
         let mut out = [0u8; BYTES];
-        out[..8].copy_from_slice(b"ABSDNET1");
+        match self.ipv4_source {
+            Ipv4Source::Requested => out[..8].copy_from_slice(b"ABSDNET1"),
+            Ipv4Source::Engine | Ipv4Source::Unknown => {
+                out[..8].copy_from_slice(b"ABSDNET2");
+                out[80] = if self.ipv4_source == Ipv4Source::Engine {
+                    1
+                } else {
+                    2
+                };
+            }
+        }
         out[8..40].copy_from_slice(&self.boot);
         for (offset, value) in [(40, self.recovery), (48, self.start), (56, self.end)] {
             out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
@@ -123,8 +159,13 @@ impl Record {
 
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         let bytes: &[u8; BYTES] = bytes.try_into().ok()?;
-        if &bytes[..8] != b"ABSDNET1"
-            || bytes[80..CHECK].iter().any(|&b| b != 0)
+        let ipv4_source = match (&bytes[..8], bytes[80]) {
+            (b"ABSDNET1", 0) => Ipv4Source::Requested,
+            (b"ABSDNET2", 1) => Ipv4Source::Engine,
+            (b"ABSDNET2", 2) => Ipv4Source::Unknown,
+            _ => return None,
+        };
+        if bytes[81..CHECK].iter().any(|&b| b != 0)
             || check(&bytes[..CHECK]).to_le_bytes() != bytes[CHECK..]
         {
             return None;
@@ -141,6 +182,7 @@ impl Record {
             recovery: u64_at(40),
             start: u64_at(48),
             end: u64_at(56),
+            ipv4_source,
             address: bytes[64..68].try_into().expect("fixed address"),
             prefix: bytes[68],
             gateway,
@@ -283,12 +325,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ipv4_evidence_keeps_legacy_engine_and_unknown_distinct() {
+        let mut sample = record();
+        assert_eq!(&sample.encode().unwrap()[..8], b"ABSDNET1");
+        assert_eq!(Record::parse(&sample.encode().unwrap()), Some(sample));
+        assert_eq!(sample.connected_network(), None);
+        sample.ipv4_source = Ipv4Source::Engine;
+        assert_eq!(&sample.encode().unwrap()[..8], b"ABSDNET2");
+        assert_eq!(Record::parse(&sample.encode().unwrap()), Some(sample));
+        assert_eq!(sample.connected_network(), Some([10, 0, 2, 0]));
+        sample.ipv4_source = Ipv4Source::Unknown;
+        assert_eq!(sample.encode(), None);
+        sample.address = [0; 4];
+        sample.prefix = 0;
+        sample.gateway = None;
+        assert_eq!(Record::parse(&sample.encode().unwrap()), Some(sample));
+        assert_eq!(sample.connected_network(), None);
+    }
+
     fn record() -> Record {
         Record {
             boot: *b"0123456789abcdef0123456789abcdef",
             recovery: 7,
             start: 1000,
             end: 1001,
+            ipv4_source: Ipv4Source::Requested,
             address: [10, 0, 2, 15],
             prefix: 24,
             gateway: Some([10, 0, 2, 2]),

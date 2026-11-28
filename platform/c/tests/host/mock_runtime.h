@@ -1,6 +1,7 @@
 #ifndef MOCK_RUNTIME_H
 #define MOCK_RUNTIME_H
 #include <stddef.h>
+#include <stdint.h>
 /* Host stand-in for the __absd_std_* hooks (c/tests/host/mock_runtime.c). */
 size_t mock_live_bytes(void);        /* bytes currently allocated through the hooks */
 void mock_fail_next_alloc(int n);     /* make the next n allocations fail */
@@ -14,4 +15,6 @@ void mock_fail_next_fstat(int n);   /* make the next n __absd_std_fs_fstat calls
 void mock_next_fstat_kind(unsigned kind);  /* the next __absd_std_fs_fstat reports this kind */
 int mock_open_handles(void);         /* host files the fs hooks hold open */
 int mock_lock_calls(void);           /* __absd_std_fs_lock calls so far */
+void mock_v2_stat_error(int64_t error); /* one-shot path hook refusal */
+void mock_v2_mtime(uint64_t seconds); /* whole UTC seconds,0 unknown */
 #endif

@@ -1,0 +1,193 @@
+#!/bin/absd-sh
+# Three resident native tools; this shell retains authority to sequence them.
+refuse() {
+    echo "cc: $1" >&2
+    echo 'usage: cc [-Idir | -I dir] [-Dname[=val] | -D name[=val]] -c SOURCE.c [-o OBJECT.o]' >&2
+    echo '       cc [-Idir | -I dir] [-Dname[=val] | -D name[=val]] INPUT.c|INPUT.o ... -o PROGRAM' >&2
+    exit 2
+}
+validate_definition() {
+    name=$(printf '%s\n' "$1" | sed 's/=.*//')
+    case "$name" in ''|[0-9]*|*[!a-zA-Z0-9_]*) refuse 'invalid macro name' ;; esac
+}
+compile_only=0
+inputs=0
+sources=0
+output=
+need=
+for arg in "$@"; do
+    case "$arg" in ''|*'
+'*) refuse 'empty arguments and newlines are unsupported' ;; esac
+    case "$need" in
+        -o) output=$arg; need=; continue ;;
+        -I) need=; continue ;;
+        -D)
+            validate_definition "$arg"
+            need=
+            continue ;;
+    esac
+    case "$arg" in
+        -c)
+            if test "$compile_only" -eq 1; then refuse 'duplicate -c'; fi
+            compile_only=1 ;;
+        -o)
+            if test -n "$output"; then refuse 'duplicate -o'; fi
+            need=-o ;;
+        -I|-D) need=$arg ;;
+        -I?*) ;;
+        -D?*) validate_definition "$(printf '%s\n' "$arg" | sed 's/^-D//')" ;;
+        -*) refuse "unsupported option: $arg" ;;
+        *.c) inputs=$((inputs + 1)); sources=$((sources + 1)); only_source=$arg ;;
+        *.o) inputs=$((inputs + 1)) ;;
+        *) refuse "expected .c or .o input: $arg" ;;
+    esac
+done
+if test -n "$need"; then refuse "missing argument for $need"; fi
+if test "$inputs" -eq 0; then refuse 'no input files'; fi
+if test "$compile_only" -eq 1; then
+    if test "$inputs" -ne 1 || test "$sources" -ne 1; then
+        refuse '-c requires exactly one .c input'
+    fi
+    if test -z "$output"; then
+        # absd-sh has no parameter suffix removal; use the resident sed.
+        output=$(printf '%s\n' "$only_source" | sed 's|.*/||; s/\.c$/.o/')
+        if test -z "$output"; then refuse 'could not derive object name'; fi
+    fi
+elif test -z "$output"; then
+    refuse 'linking requires -o PROGRAM'
+fi
+case "$output" in /*|./*|../*) ;; *) output=./$output ;; esac
+if test -d "$output"; then refuse 'output must be a file'; fi
+# Complete validation before creating scratch or invoking a compiler stage.
+need=
+for input in "$@"; do
+    if test -n "$need"; then need=; continue; fi
+    case "$input" in -o|-I|-D) need=yes; continue ;; -c|-I?*|-D?*) continue ;; esac
+    case "$input" in /*|./*|../*) ;; *) input=./$input ;; esac
+    if test ! -f "$input"; then refuse "input is not a file: $input"; fi
+    if test "$input" = "$output" || test "$input" -ef "$output"; then
+        refuse 'input and output must differ'
+    fi
+done
+C=${ABSD_CC_ROOT:-/share/absd-clang}
+# Workspace. mkdir creates the name atomically or fails; the first attempt is the only cost of a normal
+# compile. Names start OUTPUT.cc-PID with this shell's pid. absd-sh runs this script inside the invoking
+# shell, one script at a time, so no running cc holds a workspace under this pid: an existing one is residue
+# from an earlier holder of the pid, such as a build interrupted in an earlier boot (pids restart at boot).
+# Residue that holds only cc intermediates (INDEX.bc, INDEX.o, program; no dot entries) is removed and its
+# name reused. Anything else under the name is left alone and the next suffix is tried. Workspaces under other
+# pids are never touched: their owner may be running. Changing the scratch path while cc inspects or reclaims
+# it is not covered (the check and the removal are separate steps).
+only_intermediates() {
+    # Exactly the names cc writes: INDEX.bc and INDEX.o with a decimal INDEX, and program.
+    # Any other name, including any dot entry, makes the directory foreign.
+    foreign=0
+    for entry in "$1"/*; do
+        case "$entry" in
+            "$1/*") ;;
+            "$1"/*[!0-9]*.bc|"$1"/*[!0-9]*.o) foreign=1 ;;
+            "$1"/[0-9]*.bc|"$1"/[0-9]*.o|"$1/program") ;;
+            *) foreign=1 ;;
+        esac
+    done
+    # absd-sh globbing never yields dot entries, so list them with find. Anything but a
+    # bare "ok" is foreign: a dot entry, a failed find, or an error message (the installed
+    # find reports an unreadable directory on stderr and still exits 0).
+    if test "$foreign" -eq 0; then
+        base=$(basename "$1")
+        dots=$(find "$1" ! -name "$base" -prune -name '.*' -print 2>&1 && echo ok)
+        if test "$dots" != ok; then foreign=1; fi
+    fi
+    test "$foreign" -eq 0
+}
+work=$output.cc-$$
+attempt=0
+while :; do
+    if mkdir "$work" 2>/dev/null; then break; fi
+    if test ! -e "$work" && test ! -L "$work"; then
+        # Not a collision: try once more unsilenced, so a persistent error is reported.
+        if mkdir "$work"; then break; fi
+        exit 1
+    fi
+    if test -d "$work" && test ! -L "$work" && only_intermediates "$work"; then
+        rm -f "$work/"*.bc "$work/"*.o "$work/program"
+        if rmdir "$work" 2>/dev/null && mkdir "$work" 2>/dev/null; then break; fi
+    fi
+    attempt=$((attempt + 1))
+    if test "$attempt" -gt 16; then
+        echo "cc: no free workspace name for $output" >&2
+        exit 1
+    fi
+    work=$output.cc-$$-$attempt
+done
+compile_one() {
+    # The for list is a snapshot. Append only frontend options, then discard
+    # the original argv; every value stays a separate, quoted argument.
+    original=$#
+    option=
+    for word in "$@"; do
+        case "$option" in
+            skip) option=; continue ;;
+            -I|-D) ;;
+            *)
+                case "$word" in
+                    -I|-D) option=$word; continue ;;
+                    -I?*) option=-I; word=$(printf '%s\n' "$word" | sed 's/^-I//') ;;
+                    -D?*) option=-D; word=$(printf '%s\n' "$word" | sed 's/^-D//') ;;
+                    -o) option=skip; continue ;;
+                    *) continue ;;
+                esac ;;
+        esac
+        # LLVM expands @files before parsing options, even operands.
+        # Both spellings share the guard after separating option and operand.
+        if test "$option" = -I; then
+            case "$word" in @*) word=./$word ;; esac
+        fi
+        set -- "$@" "$option" "$word"
+        option=
+    done
+    shift "$original"
+    "$C/bin/cc1-fe-o0" "@$C/cc1.rsp" -resource-dir "$C/lib/clang/18" -isystem "$C/include" -isystem "$C/lib/clang/18/include" "$@" -x c "$input" -o "$work/$index.bc" &&
+    "$C/bin/llc" -O0 -filetype=obj -mtriple=x86_64-unknown-none-elf -code-model=large -relocation-model=static -mcpu=x86-64 -mattr=-avx -function-sections -data-sections "$work/$index.bc" -o "$work/$index.o"
+}
+status=0
+index=0
+need=
+for input in "$@"; do
+    if test -n "$need"; then need=; continue; fi
+    case "$input" in -o|-I|-D) need=yes; continue ;; -c|-I?*|-D?*|*.o) continue ;; esac
+    case "$input" in /*|./*|../*) ;; *) input=./$input ;; esac
+    index=$((index + 1))
+    if compile_one "$@"; then :; else status=$?; break; fi
+done
+if test "$status" -eq 0; then
+    if test "$compile_only" -eq 1; then
+        product=$work/1.o
+    else
+        original=$#
+        index=0
+        need=
+        for input in "$@"; do
+            if test -n "$need"; then need=; continue; fi
+            case "$input" in -o|-I|-D) need=yes; continue ;; -c|-I?*|-D?*) continue ;; esac
+            case "$input" in
+                *.c) index=$((index + 1)); set -- "$@" "$work/$index.o" ;;
+                *.o)
+                    case "$input" in /*|./*|../*) ;; *) input=./$input ;; esac
+                    set -- "$@" "$input" ;;
+            esac
+        done
+        shift "$original"
+        product=$work/program
+        if "$C/bin/lld" -flavor ld.lld -static -no-pie --gc-sections -T "$C/absd-c.ld" -o "$product" "$C/lib/crt0.o" "$@" --start-group "$C/lib/libabs.a" "$C/lib/libc.a" "$C/lib/libm.a" "$C/lib/libabs_builtins.a" "$C/lib/libclang_rt.builtins-x86_64.a" --end-group; then :; else status=$?; fi
+    fi
+    if test "$status" -eq 0; then
+        if mv "$product" "$output"; then :; else
+            status=$?
+            echo "cc: could not install $output" >&2
+        fi
+    fi
+fi
+rm -f "$work/"*.bc "$work/"*.o "$work/program"
+rmdir "$work"
+exit "$status"

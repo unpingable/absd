@@ -9,7 +9,7 @@ this occurrence. The native NIC owner itself is the actual API consumer.
 
 All new host, build and native execution is UNRUN at this source freeze.
 The source task runs no product imports, compiler, tests, guest or provider
-operations on build_host. Root owns a separately committed independent Linux peer,
+operations. A separate artifact holds the Linux peer,
 full-capture oracle and controls. Source readiness is not acceptance.
 
 ## Finite input and observation contract

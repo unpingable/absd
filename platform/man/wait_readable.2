@@ -4,7 +4,7 @@
 .Os ABSD
 .Sh NAME
 .Nm wait_readable
-.Nd wait for readable Pipe or Console handles
+.Nd wait for readable Pipe, Console, or keyboard READ handles
 .Sh SYNOPSIS
 .In absd/syscall.h
 .Ft int64_t
@@ -13,11 +13,15 @@
 The kernel copies one through eleven full handle values from readable user
 memory and returns a positional readiness mask.
 Bit zero corresponds to the first handle; duplicate handles have separate bits.
-Every member must name a current Pipe or Console and hold READ rights.
+Every member must name a current Pipe, Console, or keyboard READ object and hold READ rights.
+No WAIT right is required.
 The entire set is validated before any readiness is returned.
 .Pp
 A Pipe is ready when it contains bytes or has no writers, including empty EOF.
 A Console is ready when input is buffered.
+A keyboard READ object is ready when a whole event record is queued.
+Keyboard admin and claim-control views are not readable; see
+.Xr keyboard 2 .
 Readiness consumes no bytes and does not promise that a subsequent read will
 succeed or avoid blocking: another reader may consume the input first.
 .Pp
@@ -49,7 +53,7 @@ accept a slice of u64 handles and return a Result containing the mask or error.
 .It \-1
 A member lacks READ rights.
 .It \-9
-A member is invalid, stale, or not a Pipe or Console.
+A member is invalid, stale, or not a Pipe, Console, or keyboard READ object.
 .It \-14
 The handle array is not readable user memory.
 .It \-22
@@ -75,4 +79,5 @@ FSD serving startup refuses an unsupported kernel with
 .Ql FSD FAILED kernel lacks wait_readable
 and exits 3 before writable startup; it does not fall back to polling.
 .Sh SEE ALSO
+.Xr keyboard 2 ,
 .Xr handles 7

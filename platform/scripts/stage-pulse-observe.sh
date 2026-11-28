@@ -29,7 +29,8 @@ absd_stage_input Pulse "$pulse" "$commit" "$tree" "$stage"
 # re-create the copy's source), so check the other way: the platform patch
 # still reverses, and the copied crate exists beside the untouched original.
 test -f "$stage/crates/pulse-nq-load-support/src/platform.rs"
-test -z "$(find "$stage" \( -name '*.rej' -o -name '*.orig' \) -print -quit)"
+rejected=$(find "$stage" \( -name '*.rej' -o -name '*.orig' \) -print -quit) || exit 1
+test -z "$rejected"
 test -f "$stage/crates/pulse-absd-frame-pressure/src/platform.rs"
 # The family's pinned identities are the digests of the documents here.
 for document in question profile threshold-policy; do

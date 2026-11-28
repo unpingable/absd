@@ -142,6 +142,9 @@ impl<L: Link> Link for Guarded<L> {
     fn mac(&self) -> [u8; 6] {
         self.inner.mac()
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        self.inner.fill_entropy(bytes)
+    }
     fn now_ms(&self) -> u64 {
         self.inner.now_ms()
     }
@@ -439,11 +442,10 @@ impl<L: Link> Owner<L> {
     }
     /// Drop local queues immediately; already submitted effects are unknown.
     pub fn fence(&mut self) {
-        if let Some(e) = self.entry.take() {
-            if let Some(h) = e.handle {
+        if let Some(e) = self.entry.take()
+            && let Some(h) = e.handle {
                 self.stack.sockets.remove(h);
             }
-        }
         self.stack.port.rx_length = None;
         self.boundary.borrow_mut().active = false;
     }
@@ -686,9 +688,9 @@ pub fn transact<P: Pipe>(
     if reply[0] != VERSION || reply[1] != request[1] || reply[3] != 0 || reply[44..] != [0; 4] {
         return Err(-22);
     }
-    if (reply[2] != 0 && (!(1..=13).contains(&reply[2]) || reply[4..44] != [0; 40]))
-        || (reply[2] == 0 && request[1] != OBSERVE && reply[4..44] != [0; 40])
-    {
+    let bad_kind = reply[2] != 0 && !(1..=13).contains(&reply[2]);
+    let stray_body = reply[4..44] != [0; 40];
+    if bad_kind || (stray_body && (reply[2] != 0 || request[1] != OBSERVE)) {
         return Err(-22);
     }
     Ok(reply)

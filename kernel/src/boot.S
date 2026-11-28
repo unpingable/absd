@@ -43,8 +43,12 @@ pml4:
     .skip 4096
 pdpt:
     .skip 4096
+.global boot_directories
+boot_directories:
 pd:
-    .skip 4096
+    /* One low directory and three sparse high ones for Multiboot info.
+       whole_ram may fill these exact directories without clearing them. */
+    .skip 4 * 4096
 
 .section .text
 .code32
@@ -64,9 +68,12 @@ multiboot_entry:
     test $0x100, %eax               /* BSP flag */
     jz .Lrefuse_ap
 .Lbsp_guard_done:
+    require_nx
     mov $stack_top, %esp
 
-    /* Identity map the first GiB with 2 MiB pages. */
+    /* pd spans four directories; index 0 must stay the low directory:
+       early_boot/whole_ram derive the high directory as pd + gib*4096.
+       Identity map the first GiB with 2 MiB pages. */
     mov $pdpt, %eax
     or $0x3, %eax
     mov %eax, pml4
@@ -83,6 +90,29 @@ multiboot_entry:
     cmp $512, %ecx
     jne 1b
 
+    /* Multiboot2 guarantees an 8-byte-aligned EBX below 4 GiB. Map its
+       header page before the first Rust read, without mapping MMIO holes
+       elsewhere. The complete size is validated/mapped by early_boot. */
+    test $7, %edi
+    jnz .Lrefuse_ap
+    mov %edi, %ecx
+    shr $30, %ecx
+    jz .Linfo_header_mapped         /* first GiB already present */
+    mov %ecx, %edx
+    shl $12, %edx
+    add $pd, %edx
+    mov %edx, %eax
+    or $0x3, %eax
+    mov %eax, pdpt(,%ecx,8)
+    mov %edi, %ecx
+    shr $21, %ecx
+    and $511, %ecx
+    mov %edi, %eax
+    and $0xffe00000, %eax
+    or $0x83, %eax
+    mov %eax, (%edx,%ecx,8)
+    movl $0x80000000, 4(%edx,%ecx,8) /* NX, write-back RAM */
+.Linfo_header_mapped:
     mov $pml4, %eax
     mov %eax, %cr3
     mov %cr4, %eax
@@ -244,7 +274,22 @@ page_fault_stub:
     subq $8, %rsp
     call bsp_kernel_leave
     addq $8, %rsp
-    addq $120, %rsp                  /* discard saved GPRs, keep error */
+    /* Restore the user's GPRs so exception_common spills them (#231). */
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rax
     pushq $14
     jmp exception_common
 
@@ -321,11 +366,39 @@ exception_stub_table:
 exception_common:
     nway_epoch 24
     cld
+    testb $3, 24(%rsp)               /* CS */
+    jz 2f
+    /* Ring 3 (#231): spill the user's GPRs before anything clobbers them,
+       in the syscall/preemption frame order, then copy them and the iret
+       frame into this CPU's crash frame in ExecutionContext order. After the
+       pushes: GPRs 0..120, vector 120, error 128, RIP 136, CS 144,
+       RFLAGS 152, RSP 160, SS 168. */
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    leaq BSP_CPU_LOCAL+{cpu_crash_frame}(%rip), %rdi
+    movq %rsp, %rsi
+    movl $15, %ecx
+    rep movsq
+    leaq 136(%rsp), %rsi
+    movl $5, %ecx
+    rep movsq
+    addq $120, %rsp
     movq (%rsp), %rdi                /* vector */
     movq 8(%rsp), %rsi               /* error code */
     movq 16(%rsp), %rdx              /* faulting RIP */
-    testb $3, 24(%rsp)               /* CS */
-    jz 2f
     movq %rdi, %r12
     movq %rsi, %r13
     movq %rdx, %r14
@@ -340,6 +413,9 @@ exception_common:
     call user_exception
     hlt
 2:
+    movq (%rsp), %rdi                /* vector */
+    movq 8(%rsp), %rsi               /* error code */
+    movq 16(%rsp), %rdx              /* faulting RIP */
     leaq BSP_CPU_LOCAL+{cpu_report_stack_top}(%rip), %rsp
     call kernel_exception_report
     hlt
@@ -638,5 +714,6 @@ enter_cpu_switch:
     ud2
 
 .purgem nway_epoch
+.purgem require_nx
 
 .purgem ap_local

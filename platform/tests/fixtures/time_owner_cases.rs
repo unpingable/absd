@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use super::*;
+    use absd_net::Stack;
     use crate::{GRANT, NOW, REQUESTS, SAMPLE};
     use std::sync::atomic::Ordering::Relaxed;
     #[test]
@@ -29,6 +30,11 @@ mod tests {
             crate::boot_millis()
         }
         fn pause(&self, _: u64) {}
+        fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+            // PREDICTABLE: this host test link has no entropy source.
+            bytes.fill(0x5a);
+            Ok(())
+        }
     }
     #[test]
     fn real_service_rearms_on_carrier_rise_and_preserves_manual_cancellation() {
@@ -136,6 +142,11 @@ mod tests {
             crate::boot_millis()
         }
         fn pause(&self, _: u64) {}
+        fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+            // PREDICTABLE: this host test link has no entropy source.
+            bytes.fill(0x5a);
+            Ok(())
+        }
     }
     fn exercise(
         initial: Option<(u64, u32)>,
@@ -346,4 +357,38 @@ mod tests {
             0,
         );
     }
+    fn configured_service()->Service {
+        NOW.store(0,Relaxed);GRANT.store(1,Relaxed);REQUESTS.lock().unwrap().clear();
+        REQUEST.store(false,Relaxed);MANUAL_RESET.store(false,Relaxed);
+        *SAMPLE.lock().unwrap()=None;
+        Service::new(crate::etc::Time{enabled:true,server:Some([10,0,2,2]),interval_seconds:60,..crate::etc::Time::DEFAULT})
+    }
+    #[test]
+    fn configuration_target_retires_live_time_endpoint_before_real_stack_reconfigure() {
+        let mut service=configured_service();let mut stack=Stack::open(Link,absd_net::Config::qemu_user()).unwrap();
+        service.poll(&mut stack,true);assert!(stack.configuration_busy());
+        service.configuration_transition(&mut stack,Some(2));assert!(!stack.configuration_busy());
+        let old=stack.config();stack.reconfigure_ipv4(absd_net::Config{address:[10,0,2,17].into(),..old}).unwrap();
+        assert_eq!(stack.config().address,absd_net::Ipv4Address::new(10,0,2,17));
+    }
+    #[test]
+    fn configuration_trial_clear_then_restore_retires_new_time_query_again() {
+        let mut service=configured_service();let mut stack=Stack::open(Link,absd_net::Config::qemu_user()).unwrap();
+        service.poll(&mut stack,true);service.configuration_transition(&mut stack,Some(1));
+        service.configuration_transition(&mut stack,None);NOW.store(100,Relaxed);operator("sync").unwrap();service.poll(&mut stack,true);
+        assert!(stack.configuration_busy());service.configuration_transition(&mut stack,Some(1));assert!(!stack.configuration_busy());
+        assert_eq!(REQUESTS.lock().unwrap().iter().filter(|request|request[4]==2).count(),2);
+        let old=stack.config();stack.reconfigure_ipv4(absd_net::Config{address:[10,0,2,15].into(),..old}).unwrap();
+    }
+    #[test]
+    fn configuration_repeated_target_keeps_unrelated_socket_and_original_retry_due() {
+        let mut service=configured_service();let mut stack=Stack::open(Link,absd_net::Config::qemu_user()).unwrap();service.poll(&mut stack,true);
+        let other=stack.datagram_bind(absd_net::datagram::Grant{local_port:50001,peer:absd_net::datagram::Address{ip:[10,0,2,2],port:40123}}).unwrap();
+        NOW.store(100,Relaxed);service.configuration_transition(&mut stack,Some(1));assert!(stack.configuration_busy());
+        stack.datagram_close(other).unwrap();assert!(!stack.configuration_busy());
+        NOW.store(30000,Relaxed);service.configuration_transition(&mut stack,Some(1));assert_eq!(REQUESTS.lock().unwrap().iter().filter(|request|request[4]==2).count(),1);
+        service.configuration_transition(&mut stack,None);NOW.store(60100,Relaxed);service.poll(&mut stack,true);assert!(stack.configuration_busy());
+        service.configuration_transition(&mut stack,Some(1));assert!(!stack.configuration_busy());
+    }
+
 }

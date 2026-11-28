@@ -1,0 +1,32 @@
+KLOG early retention active (Rust console start; boot scoped)
+MULTIBOOT INFO at=0x00000000010e2850 bytes=2640 map=first-gib tags=read-validated klog=last-128-records
+DMA INHERITED bdf=00:04.0 vendor:device=1b36:0010 bme=1 class=0x010802 command=0x0107 containment=uncontained
+DMA INHERITED bdf=00:05.0 vendor:device=1b36:000d bme=1 class=0x0c0330 command=0x0107 containment=uncontained
+DMA INHERITED total=2
+ABSD KERNEL BOOT
+boot protocol: multiboot2
+multiboot info: 0x00000000010e2850
+multiboot bytes: 0x0000000000000a50
+FRAMEBUFFER PROBE !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~
+FRAMEBUFFER CONSOLE OK width=1024 height=768 pitch=4096 bpp=32 rgb=16:8,8:8,0:8 columns=128 rows=59 scale=1 probe_row=4 cells=112 address=0x00000000fd000000
+IDT BREAKPOINT OK
+FRAMES TRACKED usable=523679 limit=2145386496 clipped=1929216 bound=68719476736 table=boot direct_map_pages=511
+usable memory regions: 0x0000000000000003
+free frames: 521651
+allocated frame 0: 0x000000000084b000
+allocated frame 1: 0x000000000084c000
+FRAME OWNER CHECK OK
+paging probe pml4 index: 0x0000000000000100
+paging entry frame: 0x000000000084b000
+PAGE MAP OK
+TIMER OK ticks=5
+TIMER CALIBRATION tsc_per_tick=3311527 min=3310582 max=3311812 samples=5 ticks=100 tsc_hz=3312031269 virtualized=yes cpuid15=absent cpuid16=absent invariant=no
+HEAP OK
+NVME INTERRUPT ADMISSION pci=00:04.0 msi=None msix=Some((false, false)) decision=Ok(Intms) outcome=admitted
+NVME CONTROLLER pci=00:04.0 vendor=1b36 device=0010 version=00010400 vwc=1 serial=absd model=QEMU NVMe Ctrl
+NVME NAMESPACE nsid=1 lba_bytes=512 sectors=4096 access=read-only
+NVME READ OK lba=0 fnv1a=0x7da144b97d054b25
+BLOCK DEVICE OK sectors=4096
+BLOCK BACKEND nvme access=read-only
+STORAGE FENCE fence=none reason=read_only
+INIT PROFILE REFUSED startup mode

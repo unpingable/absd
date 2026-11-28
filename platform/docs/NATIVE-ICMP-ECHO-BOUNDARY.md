@@ -67,7 +67,7 @@ plus kernel `2775bbaf6c1b8ebbaec66579b39d1fd78d71e57b` (tree
 `e3822e288d37e49a4efff2e30e35178d4c895c944ce43b4b690179565c6d51d2`.
 The resource operator records canonical archives, authentic toolchain/std,
 locked offline dependencies, source before/after and the actual build logs.
-No compiler, guest or tests run on build_host for this source task.
+The source handoff ran no compiler, guest, or tests.
 
 Run both net host variants with fresh targets, locked offline JSON output,
 single-thread harnesses and actual harness retention:

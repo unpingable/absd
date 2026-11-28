@@ -414,6 +414,9 @@ impl<L: Link> Link for Guarded<L> {
     fn mac(&self) -> [u8; 6] {
         self.link.borrow().mac()
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        self.link.borrow_mut().fill_entropy(bytes)
+    }
     fn now_ms(&self) -> u64 {
         self.link.borrow().now_ms()
     }

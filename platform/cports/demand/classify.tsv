@@ -11,7 +11,7 @@ write	KIT-FIVE	descriptor table, 256-byte transfers looped
 lseek	KIT-FIVE	userspace position; ESPIPE on pipes (zlib gz_open probes it on stdin)
 fsync	KIT-FIVE	__absd_std_fs_sync; returns after the file server's commit (FILESYSTEM.md operation contract)
 ftruncate	KIT-FIVE	__absd_std_fs_set_len
-fstat	KIT-FIVE	__absd_std_fs_fstat through the kit's absd_stat_from_attr (R7 accepted); st_mtime 0 until R3 (deferred)
+fstat	KIT-FIVE	__absd_std_fs_fstat_v2 through absd_stat_from_attr_v2; whole UTC seconds,0 unknown; EOVERFLOW for unrepresentable time
 unlink	KIT-FIVE	__absd_std_fs_unlink
 malloc	KIT-FIVE	allocation adapter over __absd_std_alloc
 free	KIT-FIVE	allocation adapter
@@ -25,7 +25,7 @@ isatty	KIT-FIVE	0 with ENOTTY for every descriptor (no terminals)
 raise	KIT-FIVE	_exit(128+sig); overrides Picolibc's libos fallback (catalog CPA-005)
 getentropy	KIT-FIVE	RDRAND
 # --- ADAPTER: userspace over existing hooks (ADAPTER-DESIGN.md).
-stat	ADAPTER	__absd_std_fs_stat through the kit's absd_stat_from_attr (R7); st_mtime 0 until R3 (deferred)
+stat	ADAPTER	__absd_std_fs_stat_v2 through absd_stat_from_attr_v2; whole UTC seconds,0 unknown; EOVERFLOW for unrepresentable time
 lstat	ADAPTER	== stat: the platform has exactly two object kinds, file and directory (A13 invariant, ADAPTER-DESIGN.md 6.2)
 readlink	ADAPTER	EINVAL for every existing path (nothing is a symlink); ENOENT when absent
 realpath	ADAPTER	__absd_std_fs_canonical after cwd resolution; not in Picolibc

@@ -1,87 +1,62 @@
-# How a source release is made
+# Developer Preview 3 source and media
 
-ABSD is developed in separate repositories, one per component. This
-repository is assembled from them. Its `main` branch moves only when a
-release is made, and each release is one commit.
+The assembly tool uses the exact commits and filters in its configuration.
+It writes a source manifest containing the original and exported tree IDs
+and generates a source inventory from each component's provenance data.
+A successful reproducibility check compares two independently assembled
+source trees. Binary reproduction is a separate check.
 
-## What a release is
+The assembly report records component pins, private material findings,
+source readiness, and linked-input notice coverage. A release needs every
+one of them clear. The export excludes the other-project inputs for the
+full integration profile. The adjacent Utils tree keeps the exact runtime
+source, Cargo inputs, tests and manual pages. The build checks that
+curated tree against the pinned original commit and the source manifest.
 
-A release is the tree produced by the assembly tool (`tools/assemble.py`,
-with `tools/assembly.toml`) from:
+For the QEMU operator/core medium, construct and validate the
+operator ISO, enrollment ISO and credential-free blank disk. Bind each
+to the same kernel, platform and Utils identities and to the exact build
+inputs. Run the linked-input notices check for those bytes and include
+the corresponding source required by the boot components. The generated
+source inventory does not cover links made by a later build.
 
-- one exact commit of each component, named in `SOURCE-MANIFEST.toml`;
-- the list of files left out of each component, also in the manifest;
-- any explicit public-source sanitation edits, with input/output file
-  hashes, exact line preconditions and reasons;
-- the files written for this repository (this file, the top-level README,
-  `tools/`, `docs/README.md`).
+## Rebuild the boot ISOs
 
-No other component changes are made. For each component the manifest records the Git tree
-id of its directory here, so anyone can confirm what they have:
+Follow the [core Platform build](README.md#build-the-core-platform-and-ssh-server)
+in one extraction of the source archive. Set `REBUILT_PLATFORM` to that
+extraction's `platform/` directory. It supplies `sshd.elf`, `absd-fsd.elf`,
+`absd-logd.elf`, `fixture-import.elf` and `absd-enroll.elf`.
 
-    git rev-parse HEAD:kernel        # equals the manifest's kernel `tree`
+With the pinned kernel and stock host GRUB tools available, run the media
+builder from a second, pristine extraction. Set `FRESH_MEDIA` to an unused
+output path. Use `-` for a fresh build.
 
-For `kernel/` and `platform/` it differs from the development commit's tree
-by the excluded files, which are development records (campaign logs,
-review transcripts, receipts recorded on the development host) and, in the
-platform, the patches and manifests that carry other projects' source for
-the extended integration profile, and by the recorded sanitation edits.
-When edits exist, `filtered_tree` names the unchanged subset before them;
-`tree` names the final public component. An input, line or output hash
-mismatch refuses the assembly. The removed private text is not copied
-into the public instructions. See `docs/PREVIEW2-SOURCE.md` for this candidate's
-specific changes and reconstruction limits.
+```sh
+python3 -I -B tools/build-preview3-source-media.py . \
+    "$REBUILT_PLATFORM" - "$FRESH_MEDIA"
+```
 
-Assembling the same configuration twice gives the same tree. That is a
-statement about source. Whether builds of that source are bit-for-bit
-reproducible is a separate question; see the README for what was measured.
+The wrapper records the source tuple, the five supplied ELF digests, the
+embedded kernel catalog and both ISO digests in `REBUILT-MEDIA.json`. Supply
+an existing same-tuple media reference in place of `-` to compare the new
+artifacts with its exact worker and ISO digests.
 
-## What is checked before a release
+`RELEASE-SET.json` in a staged release set binds the kit, the source
+archive and the notice archives to the source tuple. It records no
+rehearsal. A rehearsal of an earlier kit does not cover a rebuilt one.
 
-The assembly tool reports six things separately and a release needs all of
-them:
+To compare your output, set `REHEARSED_KIT` to the verified, extracted kit
+and run both checks.
 
-1. **Pins.** The effective public build recipe names the exact component
-   pair assembled. A stale development default is disclosed separately;
-   this check is not evidence that qualification ran on the public tree.
-2. **Private material.** No development-machine paths, host names, private
-   addresses, internal tracker identifiers or credentials in the tree, apart
-   from findings accepted in the configuration with a written reason.
-3. **Source readiness.** Each component's own `scripts/provenance.py report
-   --require source` must pass: licences, notices and known obligations.
-4. **Reproducible assembly.**
-5. **Linked-input notices.** The configured checker must run against the
-   exact base archive named by `ABSD_RC1_BASE_NOTICES`, with a successful
-   structured receipt. Missing input, missing notice coverage or a failed
-   checker keeps publication readiness from clearing. The receipt is
-   separate from the component source-readiness reports.
-6. **Nothing held.** The configuration lists reasons a release is held that
-   no check can see; the list must be empty.
+```sh
+cmp "$REHEARSED_KIT/operator.iso" "$FRESH_MEDIA/operator.iso" &&
+  cmp "$REHEARSED_KIT/enroll.iso" "$FRESH_MEDIA/enroll.iso"
+```
 
-For Preview 2 using the bound C-build inputs, the linked-input
-notice check in `docs/PREVIEW2-SOURCE.md` is also required before preparing
-release media/notices. It augments the Cargo inventory with the C kit,
-upstream driver notices and retained per-file notices. Input fingerprints
-that change require a fresh inventory audit; an old pass never clears them.
+Both checks must succeed to reuse the ISO portion of the rehearsal evidence.
+Rehearse a different media set separately.
 
-Those six say the tree is what it claims to be and safe to publish. They
-say nothing about whether it works. That is qualification: the assembled
-tree is built, booted and tested from a clean clone in a clean environment,
-following only the README. Whatever part of that was not run on a release
-is listed in its manifest under `not_run` and at the top of its README, and
-is never described as passed.
-
-A tree that has not passed carries a file named `NOT-FOR-PUBLICATION.md`
-saying why, from the first moment of its assembly. The tool commits only
-the tree its last build produced, and never commits one that has not
-passed to `main`.
-
-## Promoting development work
-
-A change reaches a release by being accepted in its component's development
-repository under that repository's own checks, and then by a later release
-naming a later commit. There is no synchronisation between releases and no
-partial update of one file.
-
-Releases are identified by an id in the manifest and a tag of the same name.
-Release artifacts are identified by digest; they are not signed.
+Rehearse the quickstart against that complete asset set before a
+release. Record what was run, including the exact QEMU profile and the
+operator's clean restart. The native compiler and host SDK are not part
+of this release.

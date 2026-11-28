@@ -18,6 +18,12 @@ pub enum State {
     Backoff,
     Exhausted,
     Stopped,
+    /// An operator stop (absd-coord #134) was dispatched to the live
+    /// generation; its end is the operator's, not a crash.
+    Stopping,
+    /// Ended by an operator stop: no automatic replacement until an
+    /// operator start.
+    Held,
 }
 pub struct Policy {
     pub state: State,
@@ -73,6 +79,12 @@ impl Policy {
     /// Called only after reaping the exact previous child identity.
     pub fn ended(&mut self, now: u64, status: i64) {
         if self.state == State::Stopped {
+            return;
+        }
+        if self.state == State::Stopping {
+            // Whatever the status, an operator-requested end schedules no
+            // replacement; `operator_start` later clears any crash charge.
+            self.state = State::Held;
             return;
         }
         assert_eq!(self.state, State::Running);
@@ -136,6 +148,26 @@ impl Policy {
     }
     pub fn stop(&mut self) {
         self.state = State::Stopped;
+    }
+    /// An operator stop of the live generation. True once the generation
+    /// is (or already was) marked as ending on the operator's request.
+    pub fn operator_stop(&mut self) -> bool {
+        if self.state == State::Running {
+            self.state = State::Stopping;
+        }
+        self.state == State::Stopping
+    }
+    /// An operator start after an operator stop or an exhausted crash
+    /// budget: due at once, never charged as a crash replacement, and the
+    /// crash history (`restarts`) is kept, so it is not refunded.
+    pub fn operator_start(&mut self, now: u64) -> bool {
+        if !matches!(self.state, State::Held | State::Exhausted) {
+            return false;
+        }
+        self.crash_replacement = false;
+        self.state = State::Backoff;
+        self.due = now;
+        true
     }
 }
 #[cfg(test)]
@@ -510,5 +542,68 @@ mod sustained_tests {
             assert!(p.begin(p.due));
             p.spawned();
         }
+    }
+}
+
+#[cfg(test)]
+mod operator_tests {
+    use super::*;
+    fn running(now: u64) -> Policy {
+        let mut p = Policy::new();
+        assert!(p.begin(now));
+        p.spawned();
+        p
+    }
+    #[test]
+    fn an_operator_end_is_held_uncharged_whatever_its_status() {
+        for status in [0, 3, -1, -1014, REATTACH_EXIT_STATUS] {
+            let mut p = running(0);
+            assert!(p.operator_stop());
+            assert!(p.operator_stop(), "idempotent while the generation ends");
+            p.ended(10, status);
+            assert_eq!(p.state, State::Held, "status {status}");
+            assert!(!p.begin(u64::MAX), "no automatic replacement");
+            assert!(p.operator_start(20));
+            assert!(p.begin(20));
+            p.spawned();
+            assert_eq!(p.restarts, 0, "status {status}");
+        }
+    }
+    #[test]
+    fn operator_stop_needs_a_running_generation_and_start_a_held_or_exhausted_one() {
+        let mut p = Policy::new();
+        assert!(!p.operator_stop());
+        assert!(!p.operator_start(0));
+        let mut p = running(0);
+        assert!(!p.operator_start(0), "no second live generation");
+        p.ended(1, -1);
+        assert_eq!(p.state, State::Backoff);
+        assert!(!p.operator_stop(), "nothing live to stop");
+        assert!(!p.operator_start(1), "an automatic restart is already due");
+        let mut p = running(0);
+        p.stop();
+        assert!(
+            !p.operator_stop() && !p.operator_start(0),
+            "terminal stop is final"
+        );
+    }
+    #[test]
+    fn an_operator_start_after_exhaustion_keeps_the_crash_history() {
+        let mut p = running(0);
+        let mut now = 0;
+        for _ in 0..4 {
+            p.ended(now, -1);
+            now = p.due;
+            assert!(p.begin(now));
+            p.spawned();
+        }
+        p.ended(now, -1);
+        assert_eq!(p.state, State::Exhausted);
+        assert!(p.operator_start(now));
+        assert!(p.begin(now));
+        p.spawned();
+        assert_eq!(p.restarts, MAX_RESTARTS);
+        p.ended(now, -1);
+        assert_eq!(p.state, State::Exhausted);
     }
 }

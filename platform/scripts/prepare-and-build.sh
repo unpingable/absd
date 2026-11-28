@@ -15,7 +15,7 @@ stage=$root/.staged-sysroot
 # Optional source/output binding. A failed build leaves only .pending;
 # success is published only after every production step below returns zero.
 if [ -n "${ABSD_BUILD_RECEIPT:-}" ]; then
-    python3 "$root/scripts/operator_build_receipt.py" begin "$root" "$ABSD_BUILD_RECEIPT" "$toolchain"
+    python3 -I "$root/scripts/operator_build_receipt.py" begin "$root" "$ABSD_BUILD_RECEIPT" "$toolchain"
 fi
 
 # Cargo's build-std fingerprints do not reliably notice replacement of a
@@ -38,6 +38,8 @@ fi
 # absd-sqlite crate and absd-runtime define. SQLITE_OS_OTHER makes SQLite use
 # only the VFS that absd-sqlite registers.
 clang_include=$(clang -print-resource-dir)/include
+
+"$root/scripts/stage-utils.sh"
 
 # Source paths remapped so the programs do not depend on the checkout path
 # (scripts/inputs.sh, absd_rust_remap); exported for build-ssh.sh too.
@@ -71,19 +73,26 @@ cp "$root/target/x86_64-unknown-absd/release/broker_echo" "$root/broker-echo.elf
 # into the guest filesystem through init's pipe.
 rm -rf "$root/commands"
 mkdir -p "$root/commands"
-for command in echo pwd ls cat printenv uname mkdir rm mv cp head tail wc sha256sum stat df sync man date uptime release sysinfo health net-status terminal-size ps interfaces dmesg logs; do
+for command in echo pwd ls cat printenv uname mkdir rm mv cp head tail wc sha256sum stat df sync man more date uptime release sysinfo health net-status terminal-size ps interfaces ifconfig netstat dmesg effects logs owe hinv alibi; do
     llvm-strip-18 -o "$root/commands/$command" "$root/target/x86_64-unknown-absd/release/$command"
 done
 llvm-strip-18 -o "$root/exec-probe.elf" "$root/target/x86_64-unknown-absd/release/exec_probe"
 # The file server matrix's session probe, installed as /bin/fsd-probe.
 llvm-strip-18 -o "$root/fsd-probe.elf" "$root/target/x86_64-unknown-absd/release/fsd_probe"
+cp "$root/target/x86_64-unknown-absd/release/maintenance-inspector" "$root/maintenance-inspector.elf"
 # The shell, installed as /bin/absd-sh, the worker that starts it, and the
 # shell matrix's helper command /bin/sh-probe.
 llvm-strip-18 -o "$root/commands/absd-sh" "$root/target/x86_64-unknown-absd/release/absd_sh"
 cp "$root/commands/absd-sh" "$root/commands/sh"
+cp "$root/commands/alibi" "$root/commands/why"
 llvm-strip-18 -o "$root/commands/sh-probe" "$root/target/x86_64-unknown-absd/release/sh_probe"
 cp "$root/target/x86_64-unknown-absd/release/sh_launch" "$root/sh-launch.elf"
 cp "$root/target/x86_64-unknown-absd/release/netd_probe" "$root/netd-probe.elf"
+# #225 first-slice client (`net fetch URL [FILE]`). Built and staged for the
+# wire runbook; not installed in /bin until the owner admits it to the image.
+llvm-strip-18 -o "$root/net-fetch.elf" "$root/target/x86_64-unknown-absd/release/fetch"
+# The #225 wire test's framing probe (not a command; never installed).
+llvm-strip-18 -o "$root/appnet-probe.elf" "$root/target/x86_64-unknown-absd/release/appnet_probe"
 # The compatibility probe's worker (scripts/run-compat-probe.sh).
 cp "$root/target/x86_64-unknown-absd/release/compat_launch" "$root/compat-launch.elf"
 # The extended integration programs (other projects' code on ABSD) are
@@ -98,7 +107,7 @@ fi
 # Explicit application opt-in; no fixture trust or time is compiled into it.
 case "${ABSD_HTTPS_DOCUMENT:-0}" in
     0) ;;
-    1) python3 "$root/scripts/build-native-tls-fixture.py" --document-app \
+    1) python3 -I "$root/scripts/build-native-tls-fixture.py" --document-app \
         --stage "${ABSD_TLS_STAGE:?set an owned external ring stage}" \
         --cargo-home "${CARGO_HOME:?set an isolated public Cargo home}" \
         --receipt "${ABSD_HTTPS_DOCUMENT_RECEIPT:?set a fresh build receipt}" ;;
@@ -108,5 +117,5 @@ esac
 "$root/scripts/render-man.sh"
 
 if [ -n "${ABSD_BUILD_RECEIPT:-}" ]; then
-    python3 "$root/scripts/operator_build_receipt.py" finish "$root" "$ABSD_BUILD_RECEIPT"
+    python3 -I "$root/scripts/operator_build_receipt.py" finish "$root" "$ABSD_BUILD_RECEIPT"
 fi

@@ -1,10 +1,12 @@
 #!/bin/sh
+boot_iso_tool=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/boot_iso.py
 # Retain default guards and reject incomplete preemptive admission modes.
 set -eu
 prototype=${1:?qualified ELF}
 production=${2:?production ELF}
 out=${3:?new output directory}
-sh scripts/smp-user-controls.sh "$prototype" "$production" "$out"
+test_kernel=${4:?explicit test-init kernel required for SMP lifecycle controls}
+sh scripts/smp-user-controls.sh "$prototype" "$production" "$out" "$test_kernel"
 one() {
     name=$1
     kernel=$2
@@ -16,9 +18,9 @@ one() {
     cp "$kernel" "$case_dir/iso/boot/absd-kernel"
     printf '%s\n' 'set timeout=0' 'menuentry "ABSD preemptive admission refusal" {' \
         "  multiboot2 /boot/absd-kernel $options" '  boot' '}' > "$case_dir/iso/boot/grub/grub.cfg"
-    grub-mkrescue -o "$case_dir/boot.iso" "$case_dir/iso" > "$case_dir/iso.log" 2>&1
+    python3 -I "$boot_iso_tool" -o "$case_dir/boot.iso" "$case_dir/iso" > "$case_dir/iso.log" 2>&1
     status=0
-    python3 scripts/smp-user-qemu.py "$case_dir" > "$case_dir/runner.log" 2>&1 || status=$?
+    python3 -I scripts/smp-user-qemu.py "$case_dir" > "$case_dir/runner.log" 2>&1 || status=$?
     test "$status" -eq 7
     grep -Fq "$marker" "$case_dir/serial.log"
     if grep -q '^ABSD BOOT OK$' "$case_dir/serial.log"; then exit 1; fi

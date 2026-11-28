@@ -98,7 +98,12 @@ class Regeneration(unittest.TestCase):
         text = source("ssh/src/fsd_server.rs")
         start = text.index("{", text.index("fn main()")) + 1
         end = text.index("    let qualification =", start)
-        prologue = text[start:end]
+        # Host-key argument/finalization controls consume the real startup
+        # blocks. Issuer/ready admission is independently exercised by the
+        # paired kernel bootstrap gate, not by this standalone key fixture.
+        issuer = text.index("    // Init installs", start)
+        probe = text.index("    match absd_runtime::wait_readable", issuer)
+        prologue = text[start:issuer] + text[probe:end]
         helper = (ROOT / "ssh/src/fsd_regenerate_mode.rs").read_text()
         # The guest dependency is a tiny local module in this host probe.
         helper = "\n".join(line for line in helper.splitlines() if not line.startswith("//!"))
@@ -144,7 +149,9 @@ class Regeneration(unittest.TestCase):
             argv = ["rustc", "--edition=2024", "-A", "warnings", str(file), "-o", str(binary)]
             if feature:
                 argv += ["--cfg", 'feature="regenerate-host-key"']
-            subprocess.run(argv, check=True, capture_output=True)
+            result = subprocess.run(argv, capture_output=True, text=True)
+            if result.returncode:
+                raise RuntimeError(result.stdout + result.stderr)
             cls.binaries[feature] = binary
 
     @classmethod
@@ -227,11 +234,12 @@ import json,pathlib,sys
 r=pathlib.Path.cwd();args=sys.argv[1:]
 features=args[args.index('--features')+1] if '--features' in args else ''
 with (r/'build-calls.jsonl').open('a') as f:f.write(json.dumps({'features':features,'args':args})+'\\n')
-out=r/'target/x86_64-unknown-absd/release';out.mkdir(parents=True,exist_ok=True)
+target=pathlib.Path(args[args.index('--target-dir')+1]) if '--target-dir' in args else r/'target'
+out=target/'x86_64-unknown-absd/release';out.mkdir(parents=True,exist_ok=True)
 names=[args[i+1] for i,arg in enumerate(args[:-1]) if arg=='--bin']
 assert names, 'build script did not request any binaries'
 for name in names:
-    if name=='absd-sftp': (out/name).write_bytes((r.parent/'worker.elf').read_bytes())
+    if name=='absd-sftp': (out/name).write_bytes((pathlib.Path(__file__).resolve().parent.parent/'worker.elf').read_bytes())
     else: (out/name).write_text(features+':'+name)
 ''')
             cargo.chmod(0o755)
@@ -244,10 +252,16 @@ for name in names:
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             calls = [json.loads(line) for line in (root / "ssh/build-calls.jsonl").read_text().splitlines()]
-            self.assertEqual([x["features"] for x in calls], ["", "regenerate-host-key"])
+            self.assertEqual([x["features"] for x in calls], ["smoltcp", "smoltcp regenerate-host-key"])
+            for call in calls:
+                self.assertNotIn("absd-sftp", call["args"])
+            # The sftp worker builds once, from its own package in the root workspace.
+            sftp_calls = [json.loads(line) for line in (root / "build-calls.jsonl").read_text().splitlines()]
+            self.assertEqual(len(sftp_calls), 1)
+            self.assertEqual(sftp_calls[0]["args"][sftp_calls[0]["args"].index("-p") + 1], "absd-sftp")
             for name in ("sshd", "sshtest", "absd-fsd", "absd-enroll"):
-                self.assertEqual((root / (name + ".elf")).read_text(), ":" + name)
-            self.assertEqual((root / "absd-fsd-regenerate.elf").read_text(), "regenerate-host-key:absd-fsd")
+                self.assertEqual((root / (name + ".elf")).read_text(), "smoltcp:" + name)
+            self.assertEqual((root / "absd-fsd-regenerate.elf").read_text(), "smoltcp regenerate-host-key:absd-fsd")
             self.assertEqual((root / "absd-sftp.elf").read_bytes(), worker.read_bytes())
             self.assertEqual((root / "commands/absd-sftp").read_bytes(), worker.read_bytes())
             # The actual packaging gate must reject a malformed worker.

@@ -80,6 +80,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
@@ -128,12 +129,12 @@ class ServedTarget(ssh_absd.AbsdTarget):
     if storage_fence == "none":
         storage_fence = None
 
-    def iso(self, step, worker, input_bytes=b"", options="", server=""):
+    def iso(self, step, worker, input_bytes=b"", options="", server="", release=False):
         if self.storage_fence and "served" in options.split():
             options += f" storage-fence={self.storage_fence}"
         input_path = self.work / f"input-{hashlib.sha256(input_bytes).hexdigest()}.bin"
         input_path.write_bytes(input_bytes)
-        subprocess.run([*kernel_make(), "--no-print-directory", "-C", str(self.kernel), "durable-iso",
+        subprocess.run([*kernel_make(release=release), "--no-print-directory", "-C", str(self.kernel), "durable-iso",
                         f"DURABLE_STEP={step}", f"EXTERNAL_USER_ELF={worker}", f"EXTERNAL_INPUT={input_path}",
                         "EXTERNAL_READER_ELF=", "EXTERNAL_READER_INPUT=", f"DURABLE_OPTIONS={options}",
                         f"FILE_SERVER_ELF={server}", f"NET_WAIT_TICKS={DEADLINE_TICKS}",
@@ -141,10 +142,10 @@ class ServedTarget(ssh_absd.AbsdTarget):
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         return self.kernel / "build" / "durable" / f"absd-durable-{step}.iso"
 
-    def sshd_iso(self, regenerate=False):
+    def sshd_iso(self, regenerate=False, release=False):
         server = self.root / ("absd-fsd-regenerate.elf" if regenerate else "absd-fsd.elf")
         options = "net fsd served" if self.served else "net fsd"
-        return self.iso(0, self.root / "sshd.elf", options=options, server=server)
+        return self.iso(0, self.root / "sshd.elf", options=options, server=server, release=release)
 
     def files(self, authorized):
         # A real program on sshd's own /ssh mount (the DIRECT PATH check).
@@ -205,6 +206,64 @@ class Qmp:
 
 
 class ServedMatrix(sm.Matrix):
+    def prepare_writer_path(self, path, timeout=120):
+        """Create and acknowledge the unique empty file before child spawns.
+
+        A successful spawn does not acknowledge shell redirection. This
+        command's completion does, followed by one explicit empty-file read.
+        Missing files and other errors never count as receipts.
+        """
+        producer = self.t.proc
+        identity = (producer.pid, self.t.boots)
+        deadline = time.monotonic() + timeout
+        for sequence, command in enumerate((f"cat > {path}", f"cat {path}")):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise sm.Indeterminate("INDETERMINATE: writer path creation deadline")
+            rc, out, err = self.ssh(command, stdin=b"", timeout=remaining)
+            receipt = self.work / f"writer-create-{pathlib.Path(path).name}-{sequence:04d}"
+            pathlib.Path(str(receipt) + ".stdout").write_bytes(out)
+            pathlib.Path(str(receipt) + ".stderr").write_bytes(err)
+            pathlib.Path(str(receipt) + ".identity").write_text(f"target={identity} rc={rc} path={path}\n")
+            if time.monotonic() >= deadline:
+                raise sm.Indeterminate("INDETERMINATE: writer path acknowledgement after deadline")
+            sm.require(self.t.proc is producer and producer.poll() is None
+                       and (producer.pid, self.t.boots) == identity,
+                       "writer path creation crossed boot/process identity")
+            sm.require(rc == 0 and out == b"", f"writer path not created empty: rc={rc} out={out!r} err={err!r}")
+
+    def await_writer_receipt(self, path, payload, timeout=120):
+        """Wait for FSD's accepted bytes, then judge shutdown exactly once.
+
+        The caller creates a unique path this execution. Reads may expose
+        prefixes while cat writes; any other bytes are a failure, never
+        retried. This is an acceptance barrier, not a durability assertion.
+        """
+        producer = self.t.proc
+        identity = (producer.pid, self.t.boots)
+        deadline = time.monotonic() + timeout
+        sequence = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise sm.Indeterminate("INDETERMINATE: writer bytes not acknowledged before shutdown")
+            rc, out, err = self.ssh(f"cat {path}", timeout=remaining)
+            receipt = self.work / f"writer-receipt-{pathlib.Path(path).name}-{sequence:04d}"
+            pathlib.Path(str(receipt) + ".stdout").write_bytes(out)
+            pathlib.Path(str(receipt) + ".stderr").write_bytes(err)
+            pathlib.Path(str(receipt) + ".identity").write_text(f"target={identity} rc={rc} path={path}\n")
+            sequence += 1
+            sm.require(self.t.proc is producer and producer.poll() is None
+                       and (producer.pid, self.t.boots) == identity,
+                       "writer receipt crossed boot/process identity")
+            sm.require(rc == 0 and payload.startswith(out),
+                       f"writer receipt differs: rc={rc} bytes={out!r} err={err!r}")
+            if time.monotonic() >= deadline:
+                raise sm.Indeterminate("INDETERMINATE: writer receipt arrived after absolute deadline")
+            if out == payload:
+                return
+            time.sleep(min(0.01, max(0, deadline - time.monotonic())))
+
     def ticks(self):
         rc, out, err = self.ssh("/bin/sshtest ticks")
         m = re.fullmatch(rb"ticks (\d+)\n", out)
@@ -305,8 +364,10 @@ class ServedMatrix(sm.Matrix):
 
         # -- ORDERLY SHUTDOWN ----------------------------------------------
         # A shell writing a file from its input, the input still open.
+        inflight = "/home/operator/inflight-" + uuid.uuid4().hex + ".txt"
+        self.prepare_writer_path(inflight)
         spawned = t.spawn_count()
-        writer = self.shell_popen(b"cat > /home/operator/inflight.txt\n")
+        writer = self.shell_popen(f"cat > {inflight}\n".encode())
         t.await_spawns(spawned, 2)
         payload = b"".join(b"inflight line %03d %s\n" % (i, b"x" * (i % 37)) for i in range(120))
         writer.stdin.write(payload)
@@ -319,7 +380,9 @@ class ServedMatrix(sm.Matrix):
         forever = subprocess.Popen(self.client.base(self.op) + ["/bin/sshtest sleep 600000"],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         t.await_spawns(spawned, 1)
-        time.sleep(3)  # the writer's bytes reach cat and the file server
+        self.await_writer_receipt(inflight, payload)
+        self.check("the acknowledged writer input remains open at shutdown",
+                   writer.poll() is None and not writer.stdin.closed, f"writer={writer.poll()}")
         rc, out, err = self.ssh("shutdown")
         self.check("`shutdown` is answered and ends with status 0",
                    rc == 0 and b"going down for halt" in out, f"rc={rc} {out!r} {err!r}")
@@ -352,8 +415,8 @@ class ServedMatrix(sm.Matrix):
                    serial[-800:])
         tree = t.tree()
         self.check("the host reads every byte the writer sent before the shutdown",
-                   tree.get("/home/operator/inflight.txt") == payload,
-                   f"{len(tree.get('/home/operator/inflight.txt') or b'')} of {len(payload)} bytes")
+                   tree.get(inflight) == payload,
+                   f"{len(tree.get(inflight) or b'')} of {len(payload)} bytes")
         self.mark("ORDERLY SHUTDOWN OK")
 
         # -- LEFTOVER REBOOT ------------------------------------------------
@@ -376,7 +439,7 @@ class ServedMatrix(sm.Matrix):
                    and re.search(r"DURABLE status=0 frames=0 processes=0 cells=0 pipes=0 ", serial) is not None,
                    f"status={status} {serial[-1500:]}")
         self.check("the image still mounts and holds the earlier file",
-                   t.tree().get("/home/operator/inflight.txt") == payload)
+                   t.tree().get(inflight) == payload)
         self.mark("LEFTOVER REBOOT OK")
 
         # -- REBOOT --------------------------------------------------------
@@ -471,10 +534,13 @@ class ServedMatrix(sm.Matrix):
 
         Normal launchers cannot request this size through served_qemu.
         Keep the bypass local to this negative case, never a runner option.
+        The probe image uses the release kernel feature set, the one users
+        boot: the development set's E24 headroom lowers the boot minimum
+        below 128M (owner E24 decision, 2026-11-10), the release set does not.
         """
         t = self.t
         t.served = True
-        iso = t.sshd_iso()
+        iso = t.sshd_iso(release=True)
         log = t.work / "ram-below-minimum.serial.log"
         # served_qemu normalizes -m to the final two words. Replace it only
         # here so an inherited larger -m/env cannot mask the refusal probe.

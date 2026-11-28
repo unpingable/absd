@@ -1,0 +1,700 @@
+//! Actual kill/end-intent, Created Attach/ABORT and issuer paths; CPU/VM effects are trace
+//! boundaries. This fixture proves no hardware departure or native scheduling.
+#![allow(dead_code,unused_imports,static_mut_refs)]
+use absd_kernel::{handle::{HandleError,Object,Transfer,RIGHT_KILL,RIGHT_READ,RIGHT_WAIT,RIGHT_WRITE},process::{ProcessTable,ProcessState,SpawnBinding,WaitKind,TransferWait,MAX_PROCESSES},syscall::*};
+use absd_kernel::arch::ExecutionState;
+use std::sync::atomic::{AtomicBool,AtomicU64,AtomicUsize,Ordering};
+static mut TABLE:Option<Box<ProcessTable>>=None;
+static mut PIPES:absd_kernel::object::PipeTable=absd_kernel::object::PipeTable::new();
+static EMPTY_PIPES:absd_kernel::object::PipeTable=absd_kernel::object::PipeTable::new();
+unsafe fn pipes()->&'static mut absd_kernel::object::PipeTable{unsafe{&mut *core::ptr::addr_of_mut!(PIPES)}}
+static mut STATS:Stats=Stats{kills:0,exits:0,faults:0,wait_refusals:0,pipe_reads:0,pipe_writes:0,pipe_waits:0,pointer_refusals:0,pipe_refusals:0};
+struct Stats{kills:u64,exits:u64,faults:u64,wait_refusals:u64,pipe_reads:u64,pipe_writes:u64,pipe_waits:u64,pointer_refusals:u64,pipe_refusals:u64}
+const USER_STACK_TOP:u64=absd_kernel::layout::USER_STACK_TOP;
+static mut STACK_PAGE:[u8;4096]=[0;4096];
+static STACK_WRITABLE:AtomicBool=AtomicBool::new(true);
+static STACK_COPY_FAIL:AtomicBool=AtomicBool::new(false);
+static PUBLISHED:AtomicUsize=AtomicUsize::new(0);
+static NOW:AtomicU64=AtomicU64::new(100);
+static GATE:AtomicBool=AtomicBool::new(false);
+static TERMINATED:AtomicUsize=AtomicUsize::new(0);
+static SIGNALLED:AtomicUsize=AtomicUsize::new(0);
+unsafe fn table()->&'static mut ProcessTable{unsafe{TABLE.as_mut().unwrap()}}
+unsafe fn release_object(object:Object,rights:u8){unsafe{syscalls::release_object(object,rights)}}
+unsafe fn retain_object(object:Object,rights:u8){
+ let Object::Pipe(id)=object else{panic!("unexpected authority retained")};
+ unsafe{pipes()}.retain(id,rights & RIGHT_READ != 0,rights & RIGHT_WRITE != 0).unwrap();
+}
+
+unsafe fn stats()->&'static mut Stats{unsafe{&mut *core::ptr::addr_of_mut!(STATS)}}
+fn now()->u64{NOW.load(Ordering::Relaxed)}
+unsafe fn count_handle_refusal(_:u64){}
+fn deadline(ticks:u64)->Option<u64>{NOW.load(Ordering::Relaxed).checked_add(ticks)}
+fn debug_assert_interrupts_disabled(){}
+mod cpu{pub fn current()->usize{0}pub fn id()->u8{0}}
+mod serial{pub fn write(_:&str){}pub fn decimal(_:u64){}}
+mod smp_leaf_measure{
+ pub const STATUS:usize=0;pub const FROM_USER:usize=1;pub const WRITE:usize=2;pub const READ:usize=3;pub const TO_USER:usize=4;
+ pub struct Scope;impl Scope{pub fn begin(_:usize)->Self{Self}pub fn finish(self,_:usize){}}
+}
+unsafe fn check_user_range(_: &absd_kernel::process::AddressSpace,address:u64,_:usize,_:bool)->Result<(),()>{if address==0 || ((USER_STACK_TOP-4096..USER_STACK_TOP).contains(&address) && !STACK_WRITABLE.load(Ordering::Relaxed)){Err(())}else{Ok(())}}
+
+mod modern_smp{pub fn before_stop(_: &mut absd_kernel::process::Process){}}
+mod smp_nway{pub fn requires_running_stop(_:usize,_:usize)->bool{super::GATE.load(super::Ordering::Relaxed)}}
+mod kernel_lock{
+ pub fn assert_current_owner(){}
+ pub fn signal_remote_stop(_:usize,_:u64,_:absd_kernel::process::CpuClaim){
+  assert!(super::syscalls::issuer_closed(),"stop signalled before issuer fence");
+  super::SIGNALLED.fetch_add(1,super::Ordering::Relaxed);
+ }
+}
+#[derive(Debug,PartialEq)]enum WaitOutcome{Done(i64),Blocked}
+unsafe fn handle_error(error:HandleError)->i64{match error{HandleError::Invalid=>ERROR_BAD_HANDLE,HandleError::Rights=>ERROR_RIGHTS,HandleError::Full=>ERROR_TOO_MANY_HANDLES}}
+unsafe fn terminate(_:usize){assert!(syscalls::issuer_closed(),"cleanup entered before issuer fence");TERMINATED.fetch_add(1,Ordering::Relaxed);}
+unsafe fn copy_from_user(_: &absd_kernel::process::AddressSpace, address:u64, out:&mut [u8])->Result<(),()>{
+ if address==0{return Err(());}unsafe{std::ptr::copy_nonoverlapping(address as *const u8,out.as_mut_ptr(),out.len());}Ok(())
+}
+unsafe fn copy_to_user(_: &absd_kernel::process::AddressSpace, address:u64, bytes:&[u8])->Result<(),()>{
+ if address==0{return Err(());}
+ if (USER_STACK_TOP-4096..USER_STACK_TOP).contains(&address){
+  if STACK_COPY_FAIL.load(Ordering::Relaxed){return Err(());}
+  let offset=(address-(USER_STACK_TOP-4096)) as usize;
+  unsafe{STACK_PAGE[offset..offset+bytes.len()].copy_from_slice(bytes);}return Ok(());
+ }
+ unsafe{std::ptr::copy_nonoverlapping(bytes.as_ptr(),address as *mut u8,bytes.len());}Ok(())
+}
+mod vm { pub unsafe fn frames()->&'static mut () { static mut FRAMES:()=(); unsafe{&mut *std::ptr::addr_of_mut!(FRAMES)} } }
+unsafe fn release_resources(_: &mut (), process: &mut absd_kernel::process::Process, _: &mut Option<absd_kernel::keyboard_control::Authority>) {
+ if let Some(account)=process.escrow_account {
+  if process.pid==account.root {assert!(syscalls::account_state(account).is_err(),"Created root resources released before account fence");}
+  else {assert!(syscalls::account_state(account).is_ok(),"inherited abort closed parent account");}
+ }
+}
+mod sched{
+ use super::*;
+ pub unsafe fn activate_spawn(pid:u64){
+  let t=unsafe{table()};assert!(t.can_publish(pid));let child=t.slot_of(pid).unwrap();let parent=t.slot_of(t.entries[child].parent).unwrap();
+  assert!(t.entries[parent].handles.has_process(pid));
+  t.entries[child].state=ProcessState::Runnable;PUBLISHED.fetch_add(1,Ordering::Relaxed);
+ }
+
+ // #231: stands in for the serial writer; each abort writes one record.
+ pub static ABORTED_RECORDS:core::sync::atomic::AtomicUsize=core::sync::atomic::AtomicUsize::new(0);
+ pub(crate) unsafe fn record_spawn_aborted(index:usize,_reason:absd_kernel::process::SpawnAbort){
+  let entry=&unsafe{table()}.entries[index];assert_eq!(entry.state,ProcessState::Created);
+  // The real kernel writer asserts this and zero owned frames: resources returned first.
+  assert_eq!(entry.handles.live_count(),0,"SPAWN ABORTED with live handles");ABORTED_RECORDS.fetch_add(1,Ordering::Relaxed);
+ }
+ @ABORT_SPAWN@
+ @END_TRACE_EDGE@
+ @DISCARD_UNPUBLISHED@
+ /// The real abort_spawn writes exactly one SPAWN ABORTED record.
+ pub unsafe fn abort_once(pid:u64){
+  let before=ABORTED_RECORDS.load(Ordering::Relaxed);unsafe{abort_spawn(pid,absd_kernel::process::SpawnAbort::Abandoned)};
+  assert_eq!(ABORTED_RECORDS.load(Ordering::Relaxed),before+1,"abort_spawn must write one SPAWN ABORTED");
+ }
+
+ pub mod staged {
+  use super::*;
+  use absd_kernel::staged_spawn::{Slot,Stage};
+  struct Construction { pair:Option<absd_kernel::handle::ReservedPipePair>,saved_pair:Option<absd_kernel::handle::ReservedPipePair>,ordinary_count:usize,attached:bool,redeemed:bool,reservation:Option<absd_kernel::fsd_escrow::ConstructionReservation> }
+  struct Unpublished { pid:u64,flags:u64,construction:Option<Construction>,crash:absd_kernel::syscall::CrashRequest }
+  @UNPUBLISHED_DROP@
+  @PUBLISH_UNPUBLISHED@
+  unsafe fn synchronize_image(_: &Unpublished){}
+  static mut STAGING:[Slot<Unpublished>;MAX_PROCESSES]=[const{Slot::new()};MAX_PROCESSES];
+  @STAGED_SLOT@
+  @TAKE_STAGE@
+  pub fn clear_all(){for current in 0..MAX_PROCESSES {unsafe{slot(current)}.clear();}}
+  pub fn abort_owned(current:usize,arg0:u64)->Result<i64,i64>{
+   let arg1=0;
+   use crate::sched::staged;
+   match SYS_SPAWN_ABORT { @ABORT_ARM@ _=>Err(ERROR_INVALID) }
+  }
+
+  @FSD_TARGET@
+  @ALLOCATION_ACCOUNT@
+  @ATTACH_STAGE@
+  @WITH_LOADED_RESERVATION@
+  @RESERVED_TARGET@
+  @COMMIT_RESERVATION@
+  @INSTALL_RESERVED@
+  @COMPLETE_STAGE@
+  pub fn store(current:usize,pid:u64,token:u64,reservation:absd_kernel::fsd_escrow::ConstructionReservation){
+   store_unattached(current,pid,token,reservation,1);
+   set_attached(current,token,true);
+  }
+  pub fn store_unattached(current:usize,pid:u64,token:u64,reservation:absd_kernel::fsd_escrow::ConstructionReservation,count:usize){
+   let child=unsafe{table()}.slot_of(pid).unwrap();
+   let pair=Some(unsafe{table()}.entries[child].handles.reserve_fsd_pair().unwrap());
+   unsafe{slot(current)}.put(Stage::new(token,1,Unpublished{pid,flags:0,crash:absd_kernel::syscall::CrashRequest::Off,construction:Some(Construction{pair,saved_pair:pair,ordinary_count:count,attached:false,redeemed:false,reservation:Some(reservation)})}).unwrap());
+  }
+  pub fn store_nofs(current:usize,pid:u64,token:u64,reservation:absd_kernel::fsd_escrow::ConstructionReservation){
+   unsafe{slot(current)}.put(Stage::new(token,1,Unpublished{pid,flags:absd_kernel::syscall::SPAWN_NO_FSD,crash:absd_kernel::syscall::CrashRequest::Off,construction:Some(Construction{pair:None,saved_pair:None,ordinary_count:1,attached:true,redeemed:false,reservation:Some(reservation)})}).unwrap());
+   finish_load(current,token);
+  }
+  pub fn completes(current:usize,token:u64)->bool {
+   let stage=unsafe{slot(current)}.take(token).unwrap();
+   unsafe{complete(current,stage)}.is_ok()
+  }
+  pub fn set_flags(current:usize,token:u64,flags:u64){unsafe{slot(current)}.get_mut(token).unwrap().resource.flags=flags;}
+  pub fn set_fsd(current:usize,token:u64,value:bool){let state=unsafe{slot(current)}.get_mut(token).unwrap().resource.construction.as_mut().unwrap();state.pair=if value{state.saved_pair}else{None};}
+  pub fn set_attached(current:usize,token:u64,value:bool){unsafe{slot(current)}.get_mut(token).unwrap().resource.construction.as_mut().unwrap().attached=value;}
+  pub fn finish_load(current:usize,token:u64){
+   let stage=unsafe{slot(current)}.take(token).unwrap().load(0,1,|_|Ok(())).unwrap();
+   unsafe{slot(current)}.put(stage);
+  }
+ }
+
+ pub unsafe fn progress_bound_ends(){panic!("end intent must not drain or reap")}
+ @BEGIN_BOUND_END@
+}
+mod syscalls{
+ use super::*;
+ pub const STOP_OBSERVE_TICKS:u64=1000;
+ pub(crate) fn boot_identity()->Option<[u8;16]>{Some([0;16])}
+ #[path="@ISSUER_ADAPTER@"]mod fsd_escrow;
+ pub(crate) unsafe fn release_object(object:Object,rights:u8){
+  let Object::Pipe(id)=object else{panic!("unexpected released object")};
+  unsafe{pipes()}.release(id,rights & RIGHT_READ != 0,rights & RIGHT_WRITE != 0).unwrap();
+ }
+ @FENCE_WRAPPER@
+ @SYSCALL_KILL@
+
+ use absd_kernel::object::{PipeId,PipeStatus};
+ @TRY_PIPE_TRANSFER@
+ @PIPE_OPERATION@
+ @PIPE_POLL@
+ @SYSCALL_TRANSFER@
+ unsafe fn wake_pipe_waiters(_:PipeId,_:PipeStatus){}
+ unsafe fn syscall_read(_:usize,_:u64,_:u64,_:u64,_:u64)->WaitOutcome{panic!("timed read outside poll fixture")}
+ unsafe fn syscall_write(_:usize,_:u64,_:u64,_:u64,_:u64)->WaitOutcome{panic!("timed write outside poll fixture")}
+ pub fn poll(current:usize,handle:u64,bytes:&mut[u8],direction:u64)->WaitOutcome{
+  transfer(current,handle,bytes,direction,0)
+ }
+ pub fn transfer(current:usize,handle:u64,bytes:&mut[u8],direction:u64,timeout:u64)->WaitOutcome{
+  let request=[bytes.as_mut_ptr()as u64,bytes.len()as u64,timeout];
+  unsafe{syscall_transfer(current,handle,request.as_ptr()as u64,direction)}
+ }
+ pub fn poll_query(current:usize,handle:u64,record:u64)->WaitOutcome{
+  unsafe{syscall_transfer(current,handle,record,TRANSFER_POLL_QUERY)}
+ }
+ pub fn issuer_identity()->absd_kernel::fsd_escrow::IssuerIdentity{unsafe{fsd_escrow::state()}.current_issuer().unwrap()}
+ pub fn issuer_closed()->bool{unsafe{fsd_escrow::state()}.current_issuer().is_err()}
+ pub fn constructor_closed()->bool{unsafe{fsd_escrow::state()}.current_constructor().is_err()}
+ pub fn reset(){unsafe{*fsd_escrow::state()=absd_kernel::fsd_escrow::EscrowTable::new();}}
+ pub fn mint(init:usize,console:u64,child:u64)->i64{unsafe{fsd_escrow::mint(init,console,child,0)}}
+ pub fn mint_version(init:usize,console:u64,child:u64,version:u64)->i64{unsafe{fsd_escrow::mint(init,console,child,version)}}
+ pub fn bootstrap_pipe(current:usize,console:u64,class:u64,version:u64)->i64{unsafe{fsd_escrow::bootstrap_pipe(current,console,class,version)}}
+ pub fn hello(current:usize,handle:u64)->i64{unsafe{fsd_escrow::hello(current,handle,0,0)}}
+ pub fn construction_pipe(current:usize,token:u64,class:u64,reserved:u64)->i64{unsafe{fsd_escrow::construction_pipe(current,token,class,reserved)}}
+ pub fn account_mode(current:usize)->i64{unsafe{fsd_escrow::account_mode(current,0,0,0)}}
+ pub fn account_reserved(current:usize)->i64{unsafe{fsd_escrow::account_mode(current,1,0,0)}}
+
+ pub fn enroll(init:usize,console:u64,child:u64)->i64{unsafe{fsd_escrow::enroll_constructor(init,console,child,0)}}
+ pub fn associate(current:usize,target:usize){absd_kernel::fsd_enrollment::associate_created_account(unsafe{table()},unsafe{fsd_escrow::state()},current,target,absd_kernel::fsd_escrow::Origin::Local).unwrap();}
+ pub fn account_state(account:absd_kernel::fsd_escrow::AccountRef)->Result<(),absd_kernel::fsd_escrow::Error>{unsafe{fsd_escrow::state()}.validate_live_account(account)}
+ pub(crate) unsafe fn fsd_legacy_spawn_allowed(current:usize)->bool{unsafe{fsd_escrow::legacy_spawn_allowed(current)}}
+ pub(crate) unsafe fn fsd_construction_live(target:absd_kernel::fsd_escrow::TargetIdentity)->Result<(),i64>{unsafe{fsd_escrow::construction_live(target)}}
+ pub(crate) unsafe fn fsd_construction_discard(target:absd_kernel::fsd_escrow::TargetIdentity){unsafe{fsd_escrow::construction_discard(target)}}
+ pub(crate) unsafe fn retire_fsd_accounts()->usize{unsafe{fsd_escrow::retire_accounts()}}
+ pub fn constructed(current:usize,pid:u64,token:u64)->absd_kernel::fsd_escrow::ConstructionReservation{
+  constructed_flags(current,pid,token,SPAWN_PARENT_BOUND_V1|SPAWN_FSD_ROOT_LOCAL)
+ }
+ pub fn constructed_flags(current:usize,pid:u64,token:u64,flags:u64)->absd_kernel::fsd_escrow::ConstructionReservation{
+  unsafe{fsd_escrow::construction_preflight(current,flags)}.unwrap();
+  unsafe{fsd_escrow::construction_created(current,pid,flags,token)}.unwrap().unwrap()
+ }
+ pub fn prepare_stored(current:usize,issuer:u64,constructor:u64,token:u64)->Result<absd_kernel::fsd_escrow::ReservationRef,i64>{
+  let digest=[3u8;32];let mut result=[0u64;4];
+  let request=[constructor,token,0,0,0,3,digest.as_ptr() as u64,result.as_mut_ptr() as u64];
+  let rc=unsafe{fsd_escrow::prepare(current,issuer,request.as_ptr() as u64,0)};
+  if rc<0{return Err(rc);}assert_eq!(rc,0x465344500001);
+  Ok(absd_kernel::fsd_escrow::ReservationRef{slot:result[0] as u8,issue:result[1]})
+ }
+ pub fn prepare_request(current:usize,issuer:u64,request:&[u64;8],reserved:u64)->i64{unsafe{fsd_escrow::prepare(current,issuer,request.as_ptr() as u64,reserved)}}
+ pub fn finish_request(current:usize,issuer:u64,request:&[u64;8],reserved:u64)->i64{unsafe{fsd_escrow::finish(current,issuer,request.as_ptr() as u64,reserved)}}
+ pub fn split_pipe(current:usize,combined:u64)->[u64;2]{
+  let held=unsafe{table()}.entries[current].handles.lookup(combined).unwrap();let Object::Pipe(id)=held.object else{panic!("pipe")};
+  let (read,_)=unsafe{table()}.entries[current].handles.duplicate(combined,RIGHT_READ).unwrap();unsafe{pipes()}.retain(id,true,false).unwrap();
+  let (write,_)=unsafe{table()}.entries[current].handles.duplicate(combined,RIGHT_WRITE).unwrap();unsafe{pipes()}.retain(id,false,true).unwrap();
+  let held=unsafe{table()}.entries[current].handles.close(combined).unwrap();unsafe{release_object(held.object,held.rights)};[read,write]
+ }
+ pub fn cancel_r(current:usize,issuer:u64,key:absd_kernel::fsd_escrow::ReservationRef)->i64{unsafe{fsd_escrow::cancel(current,issuer,u64::from(key.slot),key.issue)}}
+ pub fn fence_r(current:usize,issuer:u64,key:absd_kernel::fsd_escrow::ReservationRef)->i64{unsafe{fsd_escrow::fence(current,issuer,u64::from(key.slot),key.issue)}}
+ pub fn retire_r(current:usize,issuer:u64,key:absd_kernel::fsd_escrow::ReservationRef,settled:u64)->i64{let request=[u64::from(key.slot),key.issue,settled];unsafe{fsd_escrow::retire(current,issuer,request.as_ptr() as u64,0)}}
+ pub fn status_raw(current:usize,issuer:u64,row:u64,output:u64)->i64{unsafe{fsd_escrow::status(current,issuer,row,output)}}
+ pub fn commit_r(current:usize,token:u64,key:absd_kernel::fsd_escrow::ReservationRef)->i64{unsafe{fsd_escrow::commit_r(current,token,u64::from(key.slot),key.issue)}}
+ pub fn issuer_pipe_raw(current:usize,issuer:u64,row:u64,issue:u64)->i64{unsafe{fsd_escrow::pipe(current,issuer,row,issue)}}
+ pub fn issuer_pipe(current:usize,issuer:u64,key:absd_kernel::fsd_escrow::ReservationRef)->i64{
+  issuer_pipe_raw(current,issuer,u64::from(key.slot),key.issue)
+ }
+ pub fn root_lease(reservation:&mut absd_kernel::fsd_escrow::ConstructionReservation)->(absd_kernel::fsd_escrow::IssuerIdentity,absd_kernel::fsd_escrow::ReservationRef,[PipeId;2]){
+  let issuer=unsafe{fsd_escrow::state()}.current_issuer().unwrap();
+  let root=unsafe{fsd_escrow::state()}.current_constructor().unwrap();
+  let key=unsafe{fsd_escrow::state()}.prepare(issuer,absd_kernel::fsd_escrow::SourceRef::Root(root,absd_kernel::fsd_escrow::Origin::Local),reservation,1,[0;32],100).unwrap();
+  let charge=absd_kernel::object::PipeCharge{ reservation: Some(key),class:absd_kernel::object::PipeClass::Fsd,account:Some(reservation.target().account)};
+  let a=unsafe{pipes()}.create_charged(RIGHT_READ,charge).unwrap();
+  let b=unsafe{pipes()}.create_charged(RIGHT_WRITE,charge).unwrap();
+  unsafe{pipes()}.retain(a,false,true).unwrap();unsafe{pipes()}.retain(b,true,false).unwrap();
+  let pair=[fsd_escrow::End{pipe:a,rights:RIGHT_WRITE},fsd_escrow::End{pipe:b,rights:RIGHT_READ}];
+  unsafe{fsd_escrow::state()}.finish(issuer,key,reservation.target(),[0;32],100,||Ok(pair)).unwrap();
+  (issuer,key,[a,b])
+ }
+ pub fn settle(issuer:absd_kernel::fsd_escrow::IssuerIdentity,key:absd_kernel::fsd_escrow::ReservationRef,settled:bool)->Result<(),absd_kernel::fsd_escrow::Error>{
+  unsafe{fsd_escrow::state()}.retire(issuer,key,settled,|view|Ok(unsafe{pipes()}.lease_live(view.target.account,view.reference)==0))
+ }
+ pub fn target(current:usize,issuer:u64,constructor:u64,token:u64,output:u64)->i64{
+  let request=[constructor,token,output];unsafe{fsd_escrow::target(current,issuer,request.as_ptr()as u64,0)}
+ }
+ pub fn kill(current:usize,handle:u64,mode:u64)->WaitOutcome{unsafe{syscall_kill(current,handle,mode,0)}}
+}
+fn setup()->(usize,usize,u64,u64,u64){setup_profile(false)}
+fn setup_profile(profile:bool)->(usize,usize,u64,u64,u64){
+ if unsafe{TABLE.is_some()}{sched::staged::clear_all();}
+ unsafe{TABLE=Some(Box::new(ProcessTable::new()));}
+ syscalls::reset();unsafe{std::ptr::copy_nonoverlapping(&EMPTY_PIPES,pipes(),1);}
+ STACK_WRITABLE.store(true,Ordering::Relaxed);STACK_COPY_FAIL.store(false,Ordering::Relaxed);PUBLISHED.store(0,Ordering::Relaxed);
+ GATE.store(false,Ordering::Relaxed);TERMINATED.store(0,Ordering::Relaxed);SIGNALLED.store(0,Ordering::Relaxed);NOW.store(100,Ordering::Relaxed);
+ let t=unsafe{table()};let init=t.claim(0,absd_kernel::program::INIT as usize).unwrap();
+ assert_eq!(init,0);t.entries[init].state=ProcessState::Running;t.entries[init].may_spawn=true;
+ let console=t.entries[init].handles.insert(Object::Console,RIGHT_WRITE).unwrap();
+ let fsd=t.claim(1,absd_kernel::program::FILE_SERVER as usize).unwrap();t.entries[fsd].state=ProcessState::Waiting;
+ let pid=t.entries[fsd].pid;let child=t.entries[init].handles.insert(Object::Process(pid),RIGHT_KILL|RIGHT_WAIT).unwrap();
+ let version=absd_kernel::syscall::FSD_BOOTSTRAP_V1 as u64;
+ if profile{
+  assert_eq!(syscalls::mint_version(init,0,0,version),absd_kernel::syscall::FSD_BOOTSTRAP_V1);
+  assert!(syscalls::bootstrap_pipe(init,console,0,version+1)<0);assert!(syscalls::bootstrap_pipe(fsd,console,0,version)<0);assert_eq!(unsafe{pipes()}.live(),0);
+  for class in [1,1,0]{assert!(syscalls::bootstrap_pipe(init,console,class,version)>0);}
+  let unknown=unsafe{pipes()}.create(RIGHT_WRITE).unwrap();assert!(syscalls::mint_version(init,console,child,version)<0);
+  assert!(syscalls::issuer_closed(),"failed classification must not install issuer");unsafe{pipes()}.release(unknown,false,true).unwrap();
+ }
+ let issuer=if profile{syscalls::mint_version(init,console,child,version)}else{syscalls::mint(init,console,child)};assert!(issuer>0);
+ if profile{
+  assert!(unsafe{pipes()}.profile_active());assert!(unsafe{pipes()}.create(RIGHT_WRITE).is_err());
+  assert!(syscalls::bootstrap_pipe(init,console,1,version)<0);assert!(syscalls::bootstrap_pipe(init,console,0,version)>0);
+ }
+ assert_eq!(syscalls::hello(fsd,issuer as u64),FSD_ISSUER_V1);
+ (init,fsd,console,child,issuer as u64)
+}
+fn main(){
+ let _=setup_profile(true);println!("PASS actual bootstrap: negotiated classes, real init Console, complete census, atomic issuer/profile enable and no anonymous fallback");
+ for closing in 0..4 {
+  let (init,fsd,console,_,_)=setup();
+  let sshd=unsafe{table()}.claim(1,absd_kernel::program::EXTERNAL_WORKLOAD as usize).unwrap();unsafe{table()}.entries[sshd].state=ProcessState::Runnable; // a constructor runs (record contract 3)
+  unsafe{table()}.entries[sshd].may_spawn=true;
+  let constructor=unsafe{table()}.entries[sshd].pid;
+  let child=unsafe{table()}.entries[init].handles.insert(Object::Process(constructor),RIGHT_KILL).unwrap();
+  assert_eq!(syscalls::enroll(init,console,child),FSD_CONSTRUCTOR_V1);
+  let root=unsafe{table()}.claim_with_binding(constructor,absd_kernel::program::IMAGE as usize,u64::MAX-1,SpawnBinding::ParentBoundV1).unwrap();
+  let pid=unsafe{table()}.entries[root].pid;
+  let reservation=syscalls::constructed_flags(sshd,pid,701,SPAWN_PARENT_BOUND_V1|SPAWN_FSD_ROOT_LOCAL|absd_kernel::syscall::SPAWN_NO_FSD);
+  sched::staged::store_nofs(sshd,pid,701,reservation);
+  match closing{1=>unsafe{syscalls::fence_fsd_process(fsd)},2=>unsafe{syscalls::fence_fsd_process(root)},3=>unsafe{syscalls::fence_fsd_process(sshd)},_=>{}}
+  assert_eq!(sched::staged::completes(sshd,701),closing==0,"NoFs final admission must revalidate issuer/account/root-constructor liveness");
+ }
+ println!("PASS actual NoFs final admission: live-account control and issuer/account/root-constructor closure refusal; cache sync is a host boundary");
+
+ let(init,fsd,console,child,issuer)=setup();
+ assert_eq!(syscalls::kill(init,0,2),WaitOutcome::Done(KILL_END_INTENT_V1));
+ assert_eq!(syscalls::kill(init,console,0),WaitOutcome::Done(ERROR_BAD_HANDLE));
+ assert_eq!(syscalls::kill(init,child,1),WaitOutcome::Done(ERROR_INVALID));
+ GATE.store(true,Ordering::Relaxed);
+ assert_eq!(syscalls::kill(init,child,0),WaitOutcome::Done(ERROR_AGAIN));
+ assert_eq!(syscalls::hello(fsd,issuer),FSD_ISSUER_V1);
+ GATE.store(false,Ordering::Relaxed);
+ assert_eq!(syscalls::kill(init,child,0),WaitOutcome::Done(0));
+ assert_eq!(TERMINATED.load(Ordering::Relaxed),1);
+ println!("PASS rejected requests preserve issuer; admitted ordinary kill fences before cleanup");
+ let(init,fsd,_,child,_)=setup();
+ unsafe{let p=&mut table().entries[fsd];p.state=ProcessState::Running;p.cpu_owner=Some(absd_kernel::process::CpuClaim{cpu:1,epoch:1});}
+ assert_eq!(syscalls::kill(init,child,0),WaitOutcome::Blocked);
+ assert_eq!(SIGNALLED.load(Ordering::Relaxed),1);assert_eq!(TERMINATED.load(Ordering::Relaxed),0);
+ println!("PASS remote stop fences before signalling; no CPU departure is simulated");
+ let(init,_,console,_,_)=setup();
+ let t=unsafe{table()};let sshd=t.claim(1,absd_kernel::program::EXTERNAL_WORKLOAD as usize).unwrap();t.entries[sshd].state=ProcessState::Runnable;t.entries[sshd].may_spawn=true;
+ let pid=t.entries[sshd].pid;let child=t.entries[init].handles.insert(Object::Process(pid),RIGHT_KILL).unwrap();
+ assert_eq!(syscalls::enroll(init,console,child),FSD_CONSTRUCTOR_V1);
+ let target=unsafe{table()}.claim_with_binding(pid,absd_kernel::program::IMAGE as usize,u64::MAX-1,SpawnBinding::ParentBoundV1).unwrap();syscalls::associate(sshd,target);
+ assert_eq!(syscalls::kill(init,child,1),WaitOutcome::Done(0));
+ assert!(syscalls::constructor_closed());assert!(!syscalls::issuer_closed());
+ let until=unsafe{table()}.entries[sshd].pending_end.unwrap().deadline;
+ NOW.store(900,Ordering::Relaxed);assert_eq!(syscalls::kill(init,child,1),WaitOutcome::Done(0));
+ assert_eq!(unsafe{table()}.entries[sshd].pending_end.unwrap().deadline,until);
+ assert_eq!(TERMINATED.load(Ordering::Relaxed),0);
+ println!("PASS actual bound end-intent fences constructor/account, retains first deadline, never drains");
+ let(init,fsd,console,_,issuer)=setup();
+ let sshd=unsafe{table()}.claim(1,absd_kernel::program::EXTERNAL_WORKLOAD as usize).unwrap();unsafe{table()}.entries[sshd].state=ProcessState::Runnable; // a constructor runs (record contract 3)
+ let constructor=unsafe{table()}.entries[sshd].pid;unsafe{table()}.entries[sshd].may_spawn=true;
+ let child=unsafe{table()}.entries[init].handles.insert(Object::Process(constructor),RIGHT_KILL).unwrap();
+ assert_eq!(syscalls::enroll(init,console,child),FSD_CONSTRUCTOR_V1);
+ let target=unsafe{table()}.claim_with_binding(constructor,absd_kernel::program::IMAGE as usize,u64::MAX-1,SpawnBinding::ParentBoundV1).unwrap();
+ let pid=unsafe{table()}.entries[target].pid;
+ let reservation=syscalls::constructed(sshd,pid,71);let expected=reservation.target().to_bytes();
+ assert_eq!(syscalls::account_mode(init),0);
+ assert_eq!(syscalls::account_reserved(init),ERROR_INVALID);
+ assert_eq!(syscalls::account_mode(target),FSD_ACCOUNT_V1);
+ sched::staged::store(sshd,pid,71,reservation);
+ assert_eq!(syscalls::construction_pipe(sshd,71,0,0),ERROR_INVALID);
+ sched::staged::set_attached(sshd,71,false);
+ assert_eq!(syscalls::construction_pipe(init,71,0,0),ERROR_INVALID);
+ assert_eq!(syscalls::construction_pipe(sshd,72,0,0),ERROR_INVALID);
+ assert_eq!(syscalls::construction_pipe(sshd,71,5,0),ERROR_INVALID);
+ assert_eq!(syscalls::construction_pipe(sshd,71,0,1),ERROR_INVALID);
+ let allocated=syscalls::construction_pipe(sshd,71,1,0);assert!(allocated>0);
+ let owned=unsafe{table()}.entries[sshd].handles.lookup(allocated as u64).unwrap();
+ let Object::Pipe(physical)=owned.object else{panic!("not a pipe")};
+ let charge=unsafe{pipes()}.charge_of(physical).unwrap().unwrap();
+ assert_eq!(charge.class,absd_kernel::object::PipeClass::Startup);
+ assert_eq!(charge.account,unsafe{table()}.entries[target].escrow_account);
+ assert_eq!(syscalls::construction_pipe(sshd,71,1,0),ERROR_NO_MEMORY);
+
+ // A zero-right final reference still owns the exclusive startup charge.
+ unsafe{pipes()}.retain(physical,false,false).unwrap();
+ unsafe{table()}.entries[sshd].handles.close(allocated as u64).unwrap();
+ assert!(unsafe{pipes()}.release(physical,true,true).unwrap().is_some());
+ assert_eq!(syscalls::construction_pipe(sshd,71,1,0),ERROR_NO_MEMORY);
+ assert!(unsafe{pipes()}.release(physical,false,false).unwrap().is_none());
+ assert!(syscalls::construction_pipe(sshd,71,1,0)>0);
+ // Exhaust only the caller's handle slots: physical account charge must not move.
+ let account=unsafe{table()}.entries[target].escrow_account.unwrap();
+ let before=unsafe{pipes()}.account_live(account);
+ let mut filler=Vec::new();
+ while unsafe{table()}.entries[sshd].handles.has_free_slot(){
+  filler.push(unsafe{table()}.entries[sshd].handles.insert(Object::Console,0).unwrap());
+ }
+ assert_eq!(syscalls::construction_pipe(sshd,71,0,0),ERROR_TOO_MANY_HANDLES);
+ assert_eq!(unsafe{pipes()}.account_live(account),before);
+ for h in filler{unsafe{table()}.entries[sshd].handles.close(h).unwrap();}
+ sched::staged::set_attached(sshd,71,true);
+ assert_eq!(syscalls::construction_pipe(sshd,71,0,0),ERROR_INVALID);
+ println!("PASS actual construction allocation: retained target identity, pre-LOAD allocation, exclusive startup quota, no foreign token or post-attach allocation");
+
+ let mut output=[0xa5u8;FSD_TARGET_BYTES];let address=output.as_mut_ptr()as u64;
+ assert_eq!(syscalls::target(fsd,issuer,constructor,71,address),ERROR_AGAIN);
+ assert_eq!(output,[0xa5u8;FSD_TARGET_BYTES]);
+ sched::staged::finish_load(sshd,71);
+ assert_eq!(syscalls::target(fsd,issuer,constructor,72,address),ERROR_INVALID);
+ assert_eq!(syscalls::target(fsd,issuer,1,71,address),ERROR_INVALID);
+ assert!(syscalls::target(fsd,console,constructor,71,address)<0);
+ assert_eq!(output,[0xa5u8;FSD_TARGET_BYTES]);
+ assert_eq!(syscalls::target(fsd,issuer,constructor,71,0),ERROR_FAULT);
+ assert_eq!(syscalls::target(fsd,issuer,constructor,71,address),FSD_TARGET_V1);
+ assert_eq!(output,expected);
+ assert_eq!(syscalls::target(fsd,issuer,constructor,71,address),FSD_TARGET_V1);
+ sched::staged::set_fsd(sshd,71,false);
+ assert_eq!(syscalls::target(fsd,issuer,constructor,71,address),ERROR_INVALID);
+ sched::staged::set_fsd(sshd,71,true);
+ assert_eq!(syscalls::target(fsd,issuer,constructor,71,address),FSD_TARGET_V1);
+ unsafe{table()}.entries[target].state=ProcessState::Runnable;
+ assert_eq!(syscalls::target(fsd,issuer,constructor,71,address),ERROR_INVALID);
+ unsafe{table()}.entries[target].state=ProcessState::Created;
+ sched::staged::set_attached(sshd,71,false);
+ unsafe{syscalls::fence_fsd_process(target)};
+ assert_eq!(syscalls::account_mode(target),ERROR_STALE);
+ assert_eq!(syscalls::construction_pipe(sshd,71,0,0),ERROR_STALE);
+ println!("PASS actual current-account mode: explicit absence, reserved-word refusal and no downgrade after closing");
+ println!("PASS actual issuer adapter and stage lookup: partial/foreign/stale/bad-output refusals preserve the fully loaded stage");
+ let(init,_,_,_,_)=setup();
+ let pipe=unsafe{pipes()}.create(RIGHT_READ).unwrap();unsafe{pipes()}.retain(pipe,false,true).unwrap();
+ let reader=unsafe{table()}.entries[init].handles.insert(Object::Pipe(pipe),RIGHT_READ).unwrap();
+ let writer=unsafe{table()}.entries[init].handles.insert(Object::Pipe(pipe),RIGHT_WRITE).unwrap();
+ let before=unsafe{table()}.entries[init];let mut bytes=[0x5au8;256];
+ assert_eq!(syscalls::poll_query(init,0,0),WaitOutcome::Done(TRANSFER_POLL_V1));
+ assert_eq!(syscalls::poll_query(init,reader,0),WaitOutcome::Done(ERROR_INVALID));
+ assert_eq!(syscalls::poll_query(init,0,1),WaitOutcome::Done(ERROR_INVALID));
+ assert_eq!(syscalls::transfer(init,reader,&mut bytes,TRANSFER_READ_POLL,1),WaitOutcome::Done(ERROR_INVALID));
+ assert_eq!(syscalls::poll(init,reader,&mut [],TRANSFER_READ_POLL),WaitOutcome::Done(ERROR_INVALID));
+ assert_eq!(syscalls::poll(init,reader,&mut bytes,TRANSFER_READ_POLL),WaitOutcome::Done(ERROR_AGAIN));
+ assert_eq!(unsafe{table()}.entries[init],before);
+ assert_eq!(syscalls::poll(init,writer,&mut bytes,TRANSFER_READ_POLL),WaitOutcome::Done(ERROR_RIGHTS));
+ assert_eq!(syscalls::poll(init,writer,&mut bytes,TRANSFER_WRITE_POLL),WaitOutcome::Done(256));
+ bytes.fill(0);assert_eq!(syscalls::poll(init,reader,&mut bytes,TRANSFER_READ_POLL),WaitOutcome::Done(256));assert_eq!(bytes,[0x5a;256]);
+ unsafe{pipes()}.write(pipe,&[0x33;1024]).unwrap();
+ assert_eq!(syscalls::poll(init,writer,&mut bytes,TRANSFER_WRITE_POLL),WaitOutcome::Done(ERROR_AGAIN));
+ assert_eq!(unsafe{table()}.entries[init],before);
+ let mut drain=[0u8;1024];assert_eq!(syscalls::poll(init,reader,&mut drain,TRANSFER_READ_POLL),WaitOutcome::Done(1024));
+ unsafe{pipes()}.release(pipe,false,true).unwrap();
+ assert_eq!(syscalls::poll(init,reader,&mut bytes,TRANSFER_READ_POLL),WaitOutcome::Done(0));
+ unsafe{pipes()}.release(pipe,true,false).unwrap();
+ let abandoned=unsafe{pipes()}.create(RIGHT_WRITE).unwrap();
+ let writer=unsafe{table()}.entries[init].handles.insert(Object::Pipe(abandoned),RIGHT_WRITE).unwrap();
+ assert_eq!(syscalls::poll(init,writer,&mut bytes,TRANSFER_WRITE_POLL),WaitOutcome::Done(ERROR_PIPE));
+ unsafe{pipes()}.release(abandoned,false,true).unwrap();
+ assert_eq!(unsafe{stats()}.pipe_waits,0);
+ println!("PASS actual poll dispatcher/physical pipes: empty/full EAGAIN, rights, data and EOF; no Waiting transition");
+ let(init,fsd,console,_,issuer)=setup();
+ let sshd=unsafe{table()}.claim(1,absd_kernel::program::EXTERNAL_WORKLOAD as usize).unwrap();unsafe{table()}.entries[sshd].state=ProcessState::Runnable; // a constructor runs (record contract 3)
+ let constructor=unsafe{table()}.entries[sshd].pid;unsafe{table()}.entries[sshd].may_spawn=true;
+ let owned=unsafe{table()}.entries[init].handles.insert(Object::Process(constructor),RIGHT_KILL).unwrap();
+ assert_eq!(syscalls::enroll(init,console,owned),FSD_CONSTRUCTOR_V1);
+ let child=unsafe{table()}.claim_with_binding(constructor,absd_kernel::program::IMAGE as usize,u64::MAX-1,SpawnBinding::ParentBoundV1).unwrap();
+ let pid=unsafe{table()}.entries[child].pid;
+ let reservation=syscalls::constructed(sshd,pid,99);let account=reservation.target().account;
+ assert_eq!(unsafe{table()}.entries[sshd].handles.console_rights(),0);
+ assert_eq!(unsafe{table()}.entries[child].task.context.argument(0),0);
+ let pipe=unsafe{pipes()}.create_charged(RIGHT_WRITE,absd_kernel::object::PipeCharge{ reservation: None,class:absd_kernel::object::PipeClass::Ordinary,account:Some(account)}).unwrap();
+ let output=unsafe{table()}.entries[sshd].handles.insert(Object::Pipe(pipe),RIGHT_WRITE).unwrap();
+ let raw:Vec<u8>=(0..62).flat_map(|i|[output,RIGHT_WRITE as u64,if i==61{SPAWN_HANDLE_COPY_CONSOLE}else{0}].into_iter().flat_map(u64::to_le_bytes)).collect();
+ let mut transfers=[Transfer::EMPTY;62];unsafe{table()}.entries[sshd].handles.spawn_copy_transfers(&raw,&mut transfers).unwrap();
+ sched::staged::store_unattached(sshd,pid,99,reservation,62);
+ let before=unsafe{pipes()}.status(pipe).unwrap();
+ assert_eq!(unsafe{sched::staged::attach(sshd,98,&transfers)},Err(ERROR_INVALID));
+ assert_eq!(unsafe{sched::staged::attach(sshd,99,&transfers)},Err(ERROR_FAULT));
+ assert_eq!(unsafe{table()}.entries[child].handles.live_count(),0);
+ assert_eq!(unsafe{table()}.entries[child].handles.reserved_count(),2);
+ assert_eq!(unsafe{pipes()}.status(pipe).unwrap(),before);
+ let mut filler=Vec::new();while unsafe{table()}.entries[child].handles.has_free_slot(){filler.push(unsafe{table()}.entries[child].handles.insert(Object::Console,0).unwrap());}
+ assert_eq!(unsafe{sched::staged::attach(sshd,99,&transfers)},Err(ERROR_TOO_MANY_HANDLES));
+ for h in filler{unsafe{table()}.entries[child].handles.close(h).unwrap();}
+ let mut vector=[0u64;64];unsafe{table()}.entries[child].task.context.set_argument(1,vector.as_mut_ptr()as u64);
+ assert_eq!(unsafe{sched::staged::attach(sshd,99,&transfers)},Ok(()));
+ assert_eq!(&vector[61..63],&[0,0]);assert_eq!(vector[63],unsafe{table()}.entries[child].task.context.argument(0));
+ assert_ne!(vector[63],0);assert_eq!(unsafe{table()}.entries[child].handles.console_rights(),0);
+ assert_eq!(unsafe{pipes()}.status(pipe).unwrap().writers,before.writers+62);
+ assert_eq!(sched::staged::abort_owned(sshd,99),Ok(0));
+ assert_eq!(unsafe{pipes()}.status(pipe).unwrap(),before);
+ unsafe{table()}.entries[sshd].handles.close(output).unwrap();unsafe{pipes()}.release(pipe,false,true).unwrap();
+ assert_eq!(unsafe{syscalls::retire_fsd_accounts()},1);
+ println!("PASS actual Created stage/Attach/ABORT with pipe-only console: stale/write/capacity refusals preserve ownership, retry keeps N+2 roles and exact references");
+ for (origin,base,count) in [(SPAWN_FSD_ROOT_LOCAL,100,6),(SPAWN_FSD_ROOT_REMOTE,200,8)] {
+  for token in base..base+count {
+   let root=unsafe{table()}.claim_with_binding(constructor,absd_kernel::program::IMAGE as usize,u64::MAX-1,SpawnBinding::ParentBoundV1).unwrap();
+   let pid=unsafe{table()}.entries[root].pid;
+   let reservation=syscalls::constructed_flags(sshd,pid,token,SPAWN_PARENT_BOUND_V1|origin);let account=reservation.target().account;
+   if token%2==0 {
+    sched::staged::store(sshd,pid,token,reservation);
+    assert_eq!(sched::staged::abort_owned(sshd,token),Ok(0));
+   } else {
+    // Association succeeded but construction failed before storing its owner.
+    unsafe{sched::abort_once(pid)};
+   }
+   assert_eq!(syscalls::account_state(account),Err(absd_kernel::fsd_escrow::Error::Stale));
+  }
+ }
+ let root=unsafe{table()}.claim_with_binding(constructor,absd_kernel::program::IMAGE as usize,u64::MAX-1,SpawnBinding::ParentBoundV1).unwrap();
+ let pid=unsafe{table()}.entries[root].pid;
+ let reservation=syscalls::constructed(sshd,pid,300);let account=reservation.target().account;
+ unsafe{table()}.entries[root].may_spawn=true;
+ let child=unsafe{table()}.claim_with_binding(pid,absd_kernel::program::IMAGE as usize,u64::MAX-1,SpawnBinding::Inherit).unwrap();
+ let child_pid=unsafe{table()}.entries[child].pid;
+ let inherited=syscalls::constructed_flags(root,child_pid,301,0);
+ assert_eq!(inherited.target().account,account);
+ unsafe{sched::abort_once(child_pid)};assert_eq!(syscalls::account_state(account),Ok(()));
+ let physical=unsafe{pipes()}.create_charged(RIGHT_WRITE,absd_kernel::object::PipeCharge{ reservation: None,class:absd_kernel::object::PipeClass::Ordinary,account:Some(account)}).unwrap();
+ unsafe{pipes()}.retain(physical,false,false).unwrap();unsafe{pipes()}.release(physical,false,true).unwrap();
+ unsafe{sched::abort_once(pid)};
+ assert_eq!(syscalls::account_state(account),Err(absd_kernel::fsd_escrow::Error::AccountClosing));
+ unsafe{pipes()}.release(physical,false,false).unwrap();assert_eq!(unsafe{syscalls::retire_fsd_accounts()},1);
+ assert_eq!(syscalls::account_state(account),Err(absd_kernel::fsd_escrow::Error::Stale));
+ let root=unsafe{table()}.claim_with_binding(constructor,absd_kernel::program::IMAGE as usize,u64::MAX-1,SpawnBinding::ParentBoundV1).unwrap();
+ let pid=unsafe{table()}.entries[root].pid;
+ let mut reservation=syscalls::constructed(sshd,pid,400);let account=reservation.target().account;
+ let(lease_issuer,key,ids)=syscalls::root_lease(&mut reservation);
+ unsafe{sched::abort_once(pid)};
+ unsafe{pipes()}.release(ids[0],true,false).unwrap();unsafe{pipes()}.release(ids[1],false,true).unwrap();
+ assert_eq!(unsafe{syscalls::retire_fsd_accounts()},0);
+ assert_eq!(syscalls::settle(lease_issuer,key,false),Err(absd_kernel::fsd_escrow::Error::EffectsUnresolved));
+ assert_eq!(syscalls::account_state(account),Err(absd_kernel::fsd_escrow::Error::AccountClosing));
+ assert_eq!(syscalls::settle(lease_issuer,key,true),Ok(()));assert_eq!(unsafe{syscalls::retire_fsd_accounts()},1);
+ println!("PASS actual Created abort: repeated LOCAL/REMOTE recovery, inherited account survives, zero-right physical and unknown-root effects block retirement");
+
+ let root=unsafe{table()}.claim_with_binding(constructor,absd_kernel::program::IMAGE as usize,u64::MAX-1,SpawnBinding::ParentBoundV1).unwrap();
+ let pid=unsafe{table()}.entries[root].pid;
+ let reservation=syscalls::constructed(sshd,pid,500);let account=reservation.target().account;
+ sched::staged::store(sshd,pid,500,reservation);
+ // The issuer handle is the one installed by actual init enrollment in this setup.
+ assert_eq!(syscalls::prepare_stored(fsd,issuer,constructor,500),Err(ERROR_AGAIN));
+ sched::staged::finish_load(sshd,500);
+ let digest=[3u8;32];let mut prepared=[0u64;4];
+ let mut request=[constructor,500,0,0,0,3,digest.as_ptr() as u64,0];
+ assert_eq!(syscalls::prepare_request(fsd,issuer,&request,0),ERROR_FAULT);
+ request[7]=prepared.as_mut_ptr() as u64;
+ assert_eq!(syscalls::prepare_request(fsd,issuer,&request,1),ERROR_INVALID);
+ request[3]=1;assert_eq!(syscalls::prepare_request(fsd,issuer,&request,0),ERROR_INVALID);request[3]=0;
+ request[2]=1;request[3]=48;request[4]=1;assert_eq!(syscalls::prepare_request(fsd,issuer,&request,0),ERROR_INVALID);
+ request[3]=47;assert_eq!(syscalls::prepare_request(fsd,issuer,&request,0),ERROR_STALE);
+ request[2]=0;request[3]=0;request[4]=0;
+ assert!(syscalls::prepare_request(sshd,issuer,&request,0)<0);
+ assert_eq!(syscalls::prepare_request(fsd,issuer,&request,0),0x465344500001);
+ assert_eq!(prepared[3],1u64<<63);let deadline=prepared[2];
+ let key=syscalls::prepare_stored(fsd,issuer,constructor,500).unwrap();
+ assert_eq!([prepared[0],prepared[1]],[u64::from(key.slot),key.issue]);
+ assert_eq!(syscalls::prepare_request(fsd,issuer,&request,0),0x465344500001);
+ assert_eq!([prepared[2],prepared[3]],[deadline,0]);
+ request[5]=4;assert_eq!(syscalls::prepare_request(fsd,issuer,&request,0),ERROR_INVALID);request[5]=3;
+
+ assert_eq!(syscalls::issuer_pipe_raw(fsd,issuer,48,key.issue),ERROR_INVALID);
+ assert_eq!(syscalls::issuer_pipe_raw(fsd,issuer,u64::MAX,key.issue),ERROR_INVALID);
+ assert_eq!(syscalls::issuer_pipe_raw(fsd,issuer,u64::from(key.slot),0),ERROR_INVALID);
+ assert!(syscalls::issuer_pipe(sshd,issuer,key)<0);
+ assert_eq!(syscalls::issuer_pipe(fsd,issuer,absd_kernel::fsd_escrow::ReservationRef{issue:key.issue+1,..key}),ERROR_STALE);
+ let mut filler=Vec::new();while unsafe{table()}.entries[fsd].handles.has_free_slot(){filler.push(unsafe{table()}.entries[fsd].handles.insert(Object::Console,0).unwrap());}
+ assert_eq!(unsafe{table()}.entries[fsd].handles.live_count(),112);
+ assert_eq!(syscalls::issuer_pipe(fsd,issuer,key),ERROR_TOO_MANY_HANDLES);
+ assert_eq!(unsafe{pipes()}.lease_live(account,key),0);
+ for h in filler{unsafe{table()}.entries[fsd].handles.close(h).unwrap();}
+ let a=syscalls::issuer_pipe(fsd,issuer,key);let b=syscalls::issuer_pipe(fsd,issuer,key);assert!(a>0&&b>0);
+ assert_eq!(unsafe{pipes()}.lease_live(account,key),2);
+ assert_eq!(syscalls::issuer_pipe(fsd,issuer,key),ERROR_NO_MEMORY);
+ let golden=include_str!("@FSD_FINISH_VECTOR@");
+ let raw:Vec<u8>=golden.split_whitespace().map(|b|u8::from_str_radix(b,16).unwrap()).collect();
+ let mut golden_request=[0u64;8];for (word,chunk) in golden_request.iter_mut().zip(raw.chunks_exact(8)){*word=u64::from_le_bytes(chunk.try_into().unwrap());}
+ assert_eq!(syscalls::finish_request(fsd,issuer,&golden_request,0),ERROR_STALE,"syntactically valid shared bytes are not scoped authority");
+ let mut finish=[u64::from(key.slot),key.issue,constructor,500,a as u64,a as u64,b as u64,b as u64];
+ assert_eq!(syscalls::finish_request(fsd,issuer,&finish,0),ERROR_INVALID);
+ let request_ends=syscalls::split_pipe(fsd,a as u64);let reply_ends=syscalls::split_pipe(fsd,b as u64);
+ finish[4]=request_ends[0];finish[5]=request_ends[1];finish[6]=reply_ends[0];finish[7]=reply_ends[1];
+ let request_pipe=unsafe{table()}.entries[fsd].handles.pipe(request_ends[0],RIGHT_READ).unwrap();
+ unsafe{pipes()}.retain(request_pipe,false,false).unwrap();
+ let keeper=unsafe{table()}.entries[sshd].handles.insert(Object::Pipe(request_pipe),0).unwrap();
+ assert_eq!(syscalls::finish_request(fsd,issuer,&finish,0),ERROR_INVALID);
+ assert!(unsafe{table()}.entries[fsd].handles.lookup(finish[5]).is_ok());
+ let held=unsafe{table()}.entries[sshd].handles.close(keeper).unwrap();unsafe{syscalls::release_object(held.object,held.rights)};
+ unsafe{pipes()}.write(request_pipe,b"x").unwrap();
+ assert_eq!(syscalls::finish_request(fsd,issuer,&finish,0),ERROR_INVALID);
+ assert!(unsafe{table()}.entries[fsd].handles.lookup(finish[5]).is_ok());
+ assert_eq!(unsafe{pipes()}.read(request_pipe,&mut [0u8;1]),Ok(1));
+ assert_eq!(syscalls::finish_request(fsd,issuer,&finish,1),ERROR_INVALID);
+ assert_eq!(syscalls::finish_request(fsd,issuer,&finish,0),0x465344460001);
+ assert!(unsafe{table()}.entries[fsd].handles.lookup(finish[5]).is_err());
+ assert!(unsafe{table()}.entries[fsd].handles.lookup(finish[6]).is_err());
+ assert_eq!(syscalls::finish_request(fsd,issuer,&finish,0),0x465344460001);
+ let mut conflicting=finish;conflicting[5]+=256;assert_eq!(syscalls::finish_request(fsd,issuer,&conflicting,0),ERROR_INVALID);
+ assert_eq!(syscalls::prepare_request(fsd,issuer,&request,0),0x465344500001);assert_eq!(prepared[3],1);
+ let a=request_ends[0] as i64;let b=reply_ends[1] as i64;
+ assert_eq!(sched::staged::abort_owned(sshd,500),Ok(0));
+ assert!(syscalls::finish_request(fsd,issuer,&finish,0)<0);
+ assert_eq!(syscalls::issuer_pipe(fsd,issuer,key),ERROR_STALE);
+ assert_eq!(syscalls::prepare_request(fsd,issuer,&request,0),0x465344500001);
+ assert_eq!([prepared[0],prepared[1],prepared[2],prepared[3]],[u64::from(key.slot),key.issue,deadline,3]);
+ for h in [a,b]{let owned=unsafe{table()}.entries[fsd].handles.close(h as u64).unwrap();unsafe{syscalls::release_object(owned.object,owned.rights)};}
+ assert_eq!(syscalls::settle(syscalls::issuer_identity(),key,false),Err(absd_kernel::fsd_escrow::Error::EffectsUnresolved));
+ syscalls::settle(syscalls::issuer_identity(),key,true).unwrap();assert_eq!(unsafe{syscalls::retire_fsd_accounts()},1);
+ assert_eq!(syscalls::prepare_request(fsd,issuer,&request,0),0x465344500001);
+ assert_eq!([prepared[0],prepared[1],prepared[2],prepared[3]],[u64::from(key.slot),key.issue,deadline,4]);
+ println!("PASS actual FINISH adapter: exact charged fresh pair, global zero-right keeper refusal, atomic child-end move and recorded retry before stale handles");
+ println!("PASS actual PREPARE adapter: output preflight, exact replay, changed tuple refusal and cancelled/retired recovery after Slot/account disappearance");
+ println!("PASS actual issuer pipe allocation: authenticated full-LOAD retained stage,112 handle gate, exact two physical transports and no late allocation after abort");
+
+ let root=unsafe{table()}.claim_with_binding(constructor,absd_kernel::program::IMAGE as usize,u64::MAX-1,SpawnBinding::ParentBoundV1).unwrap();
+ let pid=unsafe{table()}.entries[root].pid;let reservation=syscalls::constructed(sshd,pid,600);let account=reservation.target().account;
+ sched::staged::store_unattached(sshd,pid,600,reservation,1);
+ sched::staged::set_flags(sshd,600,SPAWN_NO_SPAWN);unsafe{table()}.entries[root].may_spawn=true;
+ unsafe{table()}.entries[root].task.context.set_argument(1,USER_STACK_TOP-24);
+ unsafe{table()}.entries[root].task.context.set_argument(2,3);
+ let ordinary=syscalls::construction_pipe(sshd,600,0,0);assert!(ordinary>0);
+ let raw:Vec<u8>=[ordinary as u64,RIGHT_WRITE as u64,SPAWN_HANDLE_COPY_CONSOLE].into_iter().flat_map(u64::to_le_bytes).collect();
+ let mut transfer=[Transfer::EMPTY;1];unsafe{table()}.entries[sshd].handles.spawn_copy_transfers(&raw,&mut transfer).unwrap();
+ unsafe{sched::staged::attach(sshd,600,&transfer)}.unwrap();sched::staged::finish_load(sshd,600);
+ let key=syscalls::prepare_stored(fsd,issuer,constructor,600).unwrap();
+ let mut observed=[0u64;32];
+ assert_eq!(syscalls::status_raw(fsd,issuer,48,observed.as_mut_ptr() as u64),ERROR_INVALID);
+ assert!(syscalls::status_raw(sshd,issuer,u64::from(key.slot),observed.as_mut_ptr() as u64)<0);
+ assert_eq!(syscalls::status_raw(fsd,issuer,u64::from(key.slot),0),ERROR_FAULT);
+ assert_eq!(syscalls::status_raw(fsd,issuer,u64::from(key.slot),observed.as_mut_ptr() as u64),0x465344530001);
+ assert_eq!(&observed[..5],&[u64::from(key.slot),key.issue,constructor,pid,600]);
+ assert_eq!(&observed[16..24],&[0,0,0,0,0,0,1,0]);
+ assert!(syscalls::commit_r(sshd,600,key)<0);assert_eq!(PUBLISHED.load(Ordering::Relaxed),0);
+ let a=syscalls::issuer_pipe(fsd,issuer,key);let b=syscalls::issuer_pipe(fsd,issuer,key);
+ let req=syscalls::split_pipe(fsd,a as u64);let rep=syscalls::split_pipe(fsd,b as u64);
+ let finish=[u64::from(key.slot),key.issue,constructor,600,req[0],req[1],rep[0],rep[1]];
+ assert_eq!(syscalls::finish_request(fsd,issuer,&finish,0),0x465344460001);
+ assert_eq!(syscalls::status_raw(fsd,issuer,u64::from(key.slot),observed.as_mut_ptr() as u64),0x465344530001);
+ assert_eq!(&observed[16..24],&[1,0,0,0,2,0,1,3]);
+ assert!(syscalls::commit_r(init,600,key)<0);assert!(syscalls::commit_r(sshd,599,key)<0);
+ unsafe{table()}.entries[sshd].may_spawn=false;
+ assert!(syscalls::commit_r(sshd,600,key)<0,"accounted root publication cannot exceed the live parent's spawn ceiling");
+ assert_eq!(PUBLISHED.load(Ordering::Relaxed),0);
+ assert_eq!(unsafe{table()}.entries[root].state,ProcessState::Created);
+ unsafe{table()}.entries[sshd].may_spawn=true;
+ let parent_count=unsafe{table()}.entries[sshd].handles.live_count();
+ STACK_WRITABLE.store(false,Ordering::Relaxed);assert_eq!(syscalls::commit_r(sshd,600,key),ERROR_FAULT);STACK_WRITABLE.store(true,Ordering::Relaxed);
+ assert_eq!(unsafe{table()}.entries[sshd].handles.live_count(),parent_count);
+ assert_eq!(unsafe{table()}.entries[root].handles.reserved_count(),2);
+ STACK_COPY_FAIL.store(true,Ordering::Relaxed);assert_eq!(syscalls::commit_r(sshd,600,key),ERROR_FAULT);STACK_COPY_FAIL.store(false,Ordering::Relaxed);
+ assert_eq!(unsafe{table()}.entries[sshd].handles.live_count(),parent_count);assert_eq!(unsafe{table()}.entries[root].handles.reserved_count(),2);
+ assert_eq!(unsafe{table()}.entries[root].state,ProcessState::Created);assert_eq!(PUBLISHED.load(Ordering::Relaxed),0);
+ let mut fill=Vec::new();while unsafe{table()}.entries[sshd].handles.has_free_slot(){fill.push(unsafe{table()}.entries[sshd].handles.insert(Object::Console,0).unwrap());}
+ assert_eq!(syscalls::commit_r(sshd,600,key),ERROR_TOO_MANY_HANDLES);
+ for handle in fill{unsafe{table()}.entries[sshd].handles.close(handle).unwrap();}
+ let handle=syscalls::commit_r(sshd,600,key);assert!(handle>0);
+ assert_eq!(PUBLISHED.load(Ordering::Relaxed),1);assert_eq!(unsafe{table()}.entries[root].state,ProcessState::Runnable);
+ assert!(!unsafe{table()}.entries[root].may_spawn);
+ assert_eq!(unsafe{table()}.entries[root].handles.reserved_count(),0);
+ let request_handle=unsafe{u64::from_le_bytes(STACK_PAGE[4072..4080].try_into().unwrap())};
+ let reply_handle=unsafe{u64::from_le_bytes(STACK_PAGE[4080..4088].try_into().unwrap())};
+ assert!(unsafe{table()}.entries[root].handles.pipe(request_handle,RIGHT_WRITE).is_ok());
+ assert!(unsafe{table()}.entries[root].handles.pipe(reply_handle,RIGHT_READ).is_ok());
+ let child_pipes=[unsafe{table()}.entries[root].handles.pipe(request_handle,RIGHT_WRITE).unwrap(),unsafe{table()}.entries[root].handles.pipe(reply_handle,RIGHT_READ).unwrap()];
+ assert_eq!(unsafe{pipes()}.validate_fsd_pair(account,key,child_pipes),Ok(()),"handoff cannot drop the child's references");
+ assert_eq!(unsafe{table()}.entries[sshd].handles.live_count(),parent_count+1);
+ assert_eq!(syscalls::status_raw(fsd,issuer,u64::from(key.slot),observed.as_mut_ptr() as u64),0x465344530001);
+ assert_eq!(&observed[16..24],&[2,0,1,0,2,0,2,3]);
+ assert_eq!(syscalls::commit_r(sshd,600,key),handle);assert_eq!(PUBLISHED.load(Ordering::Relaxed),1);
+ unsafe{table()}.entries[sshd].handles.close(handle as u64).unwrap();
+ assert_eq!(syscalls::commit_r(sshd,600,key),0);assert_eq!(PUBLISHED.load(Ordering::Relaxed),1);
+ assert_eq!(syscalls::cancel_r(fsd,issuer,key),0x465344580101);
+ assert_eq!(syscalls::cancel_r(init,issuer,key),ERROR_BAD_HANDLE);
+ assert_eq!(syscalls::fence_r(fsd,issuer,key),0x465344450001);
+ assert_eq!(syscalls::retire_r(fsd,issuer,key,2),ERROR_INVALID);
+ assert_eq!(syscalls::retire_r(fsd,issuer,key,1),ERROR_AGAIN);
+ // Explicit host lifecycle boundary: no CPU departure is inferred here.
+ unsafe{syscalls::fence_fsd_process(root)};
+ let held:Vec<_>=unsafe{table()}.entries[root].handles.drain().collect();
+ for h in held{unsafe{syscalls::release_object(h.object,h.rights)};}
+ for (owner,h) in [(fsd,req[0]),(fsd,rep[1]),(sshd,ordinary as u64)]{
+  let held=unsafe{table()}.entries[owner].handles.close(h).unwrap();unsafe{syscalls::release_object(held.object,held.rights)};
+ }
+ unsafe{table()}.entries[root].state=ProcessState::Exited;unsafe{table()}.unclaim(root);
+ assert_eq!(syscalls::retire_r(fsd,issuer,key,0),ERROR_AGAIN,"Root effects remain unknown at zero physical objects");
+ assert_eq!(syscalls::retire_r(fsd,issuer,key,1),0x465344520101);
+ assert_eq!(syscalls::cancel_r(fsd,issuer,key),0x465344580101,"retirement preserves commit history");
+ assert_eq!(syscalls::commit_r(sshd,600,key),0);assert_eq!(PUBLISHED.load(Ordering::Relaxed),1);
+ assert_eq!(syscalls::status_raw(fsd,issuer,u64::from(key.slot),observed.as_mut_ptr() as u64),0x465344530001);
+ assert_eq!(&observed[16..24],&[4,0,1,1,0,1,0,2]);
+ println!("PASS actual status64: scoped issuer/output, PREPARING/READY/COMMITTED/RETIRED with independent physical/process facts and original request identity");
+ println!("PASS actual COMMIT_R transaction: private pair/vector installation, refusal keeps Slot/READY, publication once and retry never mints a new process handle; CPU/mapping are host boundaries");
+
+ let old_key=key;
+ let root=unsafe{table()}.claim_with_binding(constructor,absd_kernel::program::IMAGE as usize,u64::MAX-1,SpawnBinding::ParentBoundV1).unwrap();
+ let pid=unsafe{table()}.entries[root].pid;let reservation=syscalls::constructed(sshd,pid,620);sched::staged::store(sshd,pid,620,reservation);sched::staged::finish_load(sshd,620);
+ let key=syscalls::prepare_stored(fsd,issuer,constructor,620).unwrap();
+ let a=syscalls::issuer_pipe(fsd,issuer,key);let b=syscalls::issuer_pipe(fsd,issuer,key);let req=syscalls::split_pipe(fsd,a as u64);let rep=syscalls::split_pipe(fsd,b as u64);
+ let finish=[u64::from(key.slot),key.issue,constructor,620,req[0],req[1],rep[0],rep[1]];
+ assert_eq!(syscalls::finish_request(fsd,issuer,&finish,0),0x465344460001);
+ let pipe=unsafe{table()}.entries[fsd].handles.pipe(req[0],RIGHT_READ).unwrap();
+ assert_eq!(syscalls::status_raw(fsd,issuer,u64::from(key.slot),observed.as_mut_ptr() as u64),0x465344530001);
+ NOW.store(observed[15],Ordering::Relaxed);
+ assert_eq!(syscalls::status_raw(fsd,issuer,u64::from(key.slot),0),ERROR_FAULT);
+ assert_eq!(unsafe{pipes()}.status(pipe).unwrap().writers,1,"bad output must refuse before status-triggered expiry");
+ assert_eq!(syscalls::status_raw(fsd,issuer,u64::from(key.slot),observed.as_mut_ptr() as u64),0x465344530001);
+ assert_eq!(&observed[16..24],&[3,2,0,1,2,0,1,3]);assert_eq!(unsafe{pipes()}.status(pipe).unwrap().writers,0);
+ assert_eq!(sched::staged::abort_owned(sshd,620),Ok(0));
+ for h in [req[0],rep[1]]{let held=unsafe{table()}.entries[fsd].handles.close(h).unwrap();unsafe{syscalls::release_object(held.object,held.rights)};}
+ assert_eq!(syscalls::settle(syscalls::issuer_identity(),key,false),Err(absd_kernel::fsd_escrow::Error::EffectsUnresolved));
+ syscalls::settle(syscalls::issuer_identity(),key,true).unwrap();unsafe{syscalls::retire_fsd_accounts()};
+ println!("PASS status64 expiry: one row, output validation first, original deadline and unknown root charge retained after zero objects");
+
+ let root=unsafe{table()}.claim_with_binding(constructor,absd_kernel::program::IMAGE as usize,u64::MAX-1,SpawnBinding::ParentBoundV1).unwrap();
+ let pid=unsafe{table()}.entries[root].pid;let reservation=syscalls::constructed(sshd,pid,610);sched::staged::store(sshd,pid,610,reservation);sched::staged::finish_load(sshd,610);
+ let key=syscalls::prepare_stored(fsd,issuer,constructor,610).unwrap();
+ assert_eq!(syscalls::cancel_r(fsd,issuer,old_key),ERROR_STALE);
+ assert_eq!(syscalls::fence_r(fsd,issuer,old_key),ERROR_STALE);
+ assert_eq!(syscalls::retire_r(fsd,issuer,old_key,1),ERROR_STALE);
+ assert_ne!(key,old_key);assert_eq!(syscalls::commit_r(sshd,600,old_key),ERROR_STALE,"reused tombstone cannot revive old commit authority");
+ let a=syscalls::issuer_pipe(fsd,issuer,key);let b=syscalls::issuer_pipe(fsd,issuer,key);
+ let req=syscalls::split_pipe(fsd,a as u64);let rep=syscalls::split_pipe(fsd,b as u64);
+ let finish=[u64::from(key.slot),key.issue,constructor,610,req[0],req[1],rep[0],rep[1]];
+ assert_eq!(syscalls::finish_request(fsd,issuer,&finish,0),0x465344460001);
+ assert_eq!(syscalls::cancel_r(fsd,issuer,key),0x465344580001);
+ assert_eq!(unsafe{table()}.entries[root].state,ProcessState::Created);
+ assert!(syscalls::fence_r(fsd,issuer,key)<0,"cancelled target is not a committed source");
+ unsafe{syscalls::fence_fsd_process(sshd)};
+ assert!(syscalls::commit_r(sshd,610,key)<0);assert_eq!(PUBLISHED.load(Ordering::Relaxed),1);assert_eq!(unsafe{table()}.entries[root].state,ProcessState::Created);
+ assert_eq!(sched::staged::abort_owned(sshd,610),Ok(0));
+ for h in [req[0],rep[1]]{let held=unsafe{table()}.entries[fsd].handles.close(h).unwrap();unsafe{syscalls::release_object(held.object,held.rights)};}
+ syscalls::settle(syscalls::issuer_identity(),key,true).unwrap();unsafe{syscalls::retire_fsd_accounts()};
+ println!("PASS COMMIT_R source fence defeats publication, retained tombstone never revives an old generation");
+
+}

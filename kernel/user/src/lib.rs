@@ -10,9 +10,36 @@ mod allocator;
 pub mod broker;
 pub mod civil_clock;
 pub mod kernel_log;
+mod keyboard;
+pub use keyboard::{
+    KeyboardReader, KeyboardSession, keyboard_admin_open, keyboard_claim, keyboard_designate_self,
+    keyboard_revoke,
+};
 pub mod ledger;
+#[cfg(feature = "mwm-session")]
+pub mod mwm_canvas;
+#[cfg(feature = "mwm-session")]
+pub mod mwm_decorations;
+#[cfg(feature = "mwm-session")]
+pub mod mwm_display;
+#[cfg(feature = "mwm-session")]
+pub mod mwm_frame_record;
+#[cfg(feature = "mwm-successor")]
+pub mod mwm_input;
+#[cfg(feature = "mwm-session")]
+pub mod mwm_jobs;
+#[cfg(feature = "mwm-session")]
+pub mod mwm_operator;
+#[cfg(feature = "mwm-successor")]
+pub mod mwm_pipe;
 #[cfg(feature = "mwm-experiment")]
 pub mod mwm_protocol;
+#[cfg(feature = "mwm-session")]
+pub mod mwm_session_policy;
+#[cfg(feature = "mwm-successor")]
+pub mod mwm_successor;
+#[cfg(feature = "mwm-session")]
+pub mod mwm_terminal;
 pub mod semantic_trace;
 
 pub use allocator::MapAllocator;
@@ -238,6 +265,8 @@ pub struct Start {
     /// The machine handle (stop and restart rights): the kernel gives one
     /// to init in every boot and to no other process.
     pub machine: u64,
+    /// Init's private read-only maintenance target, or zero when absent.
+    pub maintenance: u64,
 }
 
 /// Entry state for a program started by `spawn_many_copy`. Handles appear in
@@ -668,11 +697,11 @@ pub fn pipe_info_raw(handle: u64, record: u64) -> i64 {
     unsafe { syscall3(SYS_PIPE_INFO, handle, record, 0) }
 }
 
-/// Level readiness for up to eleven Pipe/Console READ handles, including EOF.
+/// Level readiness for up to eleven Pipe/Console/Keyboard READ handles, including EOF.
 /// Zero ticks waits indefinitely; WAIT_READABLE_POLL polls without blocking.
 /// Finite expiry is Error::Timeout. Readiness consumes no bytes and does not
 /// guarantee a later read succeeds. Even an empty set reaches the kernel so
-/// older ABI 1 kernels consistently return Error::NotImplemented.
+/// kernels predating this call consistently return Error::NotImplemented.
 pub fn wait_readable(handles: &[u64], ticks: u64) -> Result<u64, Error> {
     result(unsafe {
         syscall3(
@@ -684,8 +713,8 @@ pub fn wait_readable(handles: &[u64], ticks: u64) -> Result<u64, Error> {
     })
 }
 
-/// Handle to the one block storage device. Transfers are whole sectors; the
-/// kernel returns from a write only once the device reported it complete.
+/// Handle to one device-bound block identity. Transfers are whole sectors;
+/// the kernel returns from a write only once the device reported it complete.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Block(u64);
 
@@ -884,7 +913,8 @@ pub fn wait_raw(target: u64, record: u64) -> i64 {
 /// Defines `_start` for a program whose `main(Start) -> i32` result is its
 /// exit status. The kernel places the console handle in `RDI`, the handed
 /// over handle in `RSI`, the argument word in `RDX`, and (init only) the NIC
-/// grant in `RCX`, which is exactly the SysV argument order. The user stack is 16-byte aligned at entry, so
+/// grant in `RCX` and maintenance target in `R9`, which is exactly the SysV
+/// argument order. The user stack is 16-byte aligned at entry, so
 /// one `call` gives `main` the alignment the ABI expects.
 #[macro_export]
 macro_rules! entry {
@@ -896,6 +926,7 @@ macro_rules! entry {
             arg: u64,
             nic: u64,
             machine: u64,
+            maintenance: u64,
         ) -> ! {
             let status: i32 = $main($crate::Start {
                 console: $crate::Console::from_raw(console),
@@ -903,6 +934,7 @@ macro_rules! entry {
                 arg,
                 nic,
                 machine,
+                maintenance,
             });
             $crate::exit(status)
         }

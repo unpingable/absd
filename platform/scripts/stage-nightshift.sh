@@ -20,7 +20,8 @@ absd_stage_input Nightshift "$nightshift" "$commit" "$tree" "$stage"
     GIT_CEILING_DIRECTORIES=$(dirname "$stage") git apply --check "$patch" &&
     GIT_CEILING_DIRECTORIES=$(dirname "$stage") git apply "$patch" &&
     GIT_CEILING_DIRECTORIES=$(dirname "$stage") git apply --reverse --check "$patch")
-test -z "$(find "$stage" \( -name '*.rej' -o -name '*.orig' \) -print -quit)"
+rejected=$(find "$stage" \( -name '*.rej' -o -name '*.orig' \) -print -quit) || exit 1
+test -z "$rejected"
 test -f "$stage/crates/nightshiftd/src/platform.rs"
 ln -s "$root" "$stage/absd-platform"
 cp "$root/pins/nightshift-absd.Cargo.lock" "$stage/Cargo.lock" 2>/dev/null || true

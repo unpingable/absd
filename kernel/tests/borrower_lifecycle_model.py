@@ -4,6 +4,21 @@
 This models stated contracts, not production Rust execution. Run without -O.
 No build, VM, syscall, filesystem mutation or third-party dependency.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 from collections import deque
 from dataclasses import asdict, dataclass, replace
 import json
@@ -170,7 +185,7 @@ def replay(initial, trace, step, invariant):
             results.append({'action': entry['action'], 'result': 'guard-refused'})
             break
         after, result = transition
-        assert invariant(state, entry['action'], after, result) is None
+        _require((invariant(state, entry['action'], after, result) is None), ("tests/borrower_lifecycle_model.py: invariant(state, entry['action'], after, result) is None"))
         results.append({'action': entry['action'], 'result': result})
         state = after
     return results
@@ -187,7 +202,7 @@ def availability_and_replacement():
                 if failed_mask & (1 << index):
                     state, _ = borrow_step(channels[index], 'spawn', 'candidate')
                     state, result = borrow_step(state, 'track_full', 'candidate')
-                    assert result == 'Full'
+                    _require((result == 'Full'), ("tests/borrower_lifecycle_model.py: result == 'Full'"))
                     channels[index] = state
             admitted = blocked = 0
             for state in channels:
@@ -197,16 +212,16 @@ def availability_and_replacement():
                     for _ in range(8):
                         for action in ('poll', 'parent_request'):
                             state, result = borrow_step(state, action, 'candidate')
-                            assert result == 'AGAIN' and state == snapshot
+                            _require((result == 'AGAIN' and state == snapshot), ("tests/borrower_lifecycle_model.py: result == 'AGAIN' and state == snapshot"))
                             repeated_refusals += 1
                         # No second borrower/WAIT allocation is admitted.
-                        assert borrow_step(state, 'spawn', 'candidate') is None
-                        assert borrow_step(state, 'track_full', 'candidate') is None
+                        _require((borrow_step(state, 'spawn', 'candidate') is None), ("tests/borrower_lifecycle_model.py: borrow_step(state, 'spawn', 'candidate') is None"))
+                        _require((borrow_step(state, 'track_full', 'candidate') is None), ("tests/borrower_lifecycle_model.py: borrow_step(state, 'track_full', 'candidate') is None"))
                 else:
                     after, result = borrow_step(state, 'parent_request', 'candidate')
-                    assert result == 'parent-transport' and after == state
+                    _require((result == 'parent-transport' and after == state), ("tests/borrower_lifecycle_model.py: result == 'parent-transport' and after == state"))
                     admitted += 1
-            assert admitted == count - blocked
+            _require((admitted == count - blocked), ('tests/borrower_lifecycle_model.py: admitted == count - blocked'))
             rows.append({'channels': count, 'failed_mask': failed_mask,
                          'unavailable': blocked, 'independent_available': admitted})
 
@@ -214,33 +229,33 @@ def availability_and_replacement():
     counterexample = []
     for action in ('spawn', 'track_full', 'parent_exit'):
         after, result = borrow_step(state, action, 'candidate')
-        assert borrow_error(state, action, after, result) is None
+        _require((borrow_error(state, action, after, result) is None), ('tests/borrower_lifecycle_model.py: borrow_error(state, action, after, result) is None'))
         state = after
         counterexample.append({'action': action, 'result': result, 'after': asdict(state)})
-    assert not state.parent_alive and state.child_live and state.obligation
-    assert borrow_step(state, 'retire', 'candidate') is None
-    assert borrow_step(state, 'reissue', 'candidate') is None
+    _require((not state.parent_alive and state.child_live and state.obligation), ('tests/borrower_lifecycle_model.py: not state.parent_alive and state.child_live and state.obligation'))
+    _require((borrow_step(state, 'retire', 'candidate') is None), ("tests/borrower_lifecycle_model.py: borrow_step(state, 'retire', 'candidate') is None"))
+    _require((borrow_step(state, 'reissue', 'candidate') is None), ("tests/borrower_lifecycle_model.py: borrow_step(state, 'reissue', 'candidate') is None"))
     # A separately authorized new channel, within the fixed two-channel
     # envelope, can make progress without rebinding the occupied old one.
     independent = Borrow()
     independent_after, result = borrow_step(independent, 'parent_request', 'candidate')
-    assert result == 'parent-transport' and independent_after == independent
-    assert state.child_live and state.obligation
+    _require((result == 'parent-transport' and independent_after == independent), ("tests/borrower_lifecycle_model.py: result == 'parent-transport' and independent_after == independent"))
+    _require((state.child_live and state.obligation), ('tests/borrower_lifecycle_model.py: state.child_live and state.obligation'))
     for action in ('forward_after_parent_exit', 'child_exit'):
         state, _ = borrow_step(state, action, 'candidate')
-    assert state.other_holder and state.obligation
-    assert borrow_step(state, 'verify_teardown', 'candidate') is None
-    assert borrow_step(state, 'retire', 'candidate') is None
+    _require((state.other_holder and state.obligation), ('tests/borrower_lifecycle_model.py: state.other_holder and state.obligation'))
+    _require((borrow_step(state, 'verify_teardown', 'candidate') is None), ("tests/borrower_lifecycle_model.py: borrow_step(state, 'verify_teardown', 'candidate') is None"))
+    _require((borrow_step(state, 'retire', 'candidate') is None), ("tests/borrower_lifecycle_model.py: borrow_step(state, 'retire', 'candidate') is None"))
     # Only complete endpoint release plus external quiescence/fencing and
     # explicit successor authorization admits a reissue of the old slot.
     for action in ('other_holder_exit', 'verify_teardown', 'retire'):
         after, result = borrow_step(state, action, 'candidate')
-        assert borrow_error(state, action, after, result) is None
+        _require((borrow_error(state, action, after, result) is None), ('tests/borrower_lifecycle_model.py: borrow_error(state, action, after, result) is None'))
         state = after
-    assert borrow_step(state, 'reissue', 'candidate') is None
+    _require((borrow_step(state, 'reissue', 'candidate') is None), ("tests/borrower_lifecycle_model.py: borrow_step(state, 'reissue', 'candidate') is None"))
     for action in ('authorize_successor', 'reissue'):
         state, _ = borrow_step(state, action, 'candidate')
-    assert state.generation == 1 and state.parent_alive and not state.obligation
+    _require((state.generation == 1 and state.parent_alive and not state.obligation), ('tests/borrower_lifecycle_model.py: state.generation == 1 and state.parent_alive and (not state.obligation)'))
     return {'fixed_channel_cases': rows, 'repeated_again_events': repeated_refusals,
             'allocations_during_repeated_refusal': 0,
             'always_replacement_clears': False,
@@ -253,13 +268,13 @@ def main():
     if not __debug__:
         raise SystemExit('Run without -O: model assertions must remain enabled')
     broken = explore(Borrow(), BORROW_ACTIONS, borrow_step, borrow_error, 'zero-on-error', 12)
-    assert broken['violation'] is not None
+    _require((broken['violation'] is not None), ("tests/borrower_lifecycle_model.py: broken['violation'] is not None"))
     candidate = explore(Borrow(), BORROW_ACTIONS, borrow_step, borrow_error, 'candidate', 12)
-    assert candidate['violation'] is None
+    _require((candidate['violation'] is None), ("tests/borrower_lifecycle_model.py: candidate['violation'] is None"))
     controls = {}
     for name in ('prematureclear', 'ignoreborrow', 'slotreissue-live', 'parentdeath-clears-obligation'):
         result = explore(Borrow(), BORROW_ACTIONS, borrow_step, borrow_error, name, 12)
-        assert result['violation'] is not None, name
+        _require((result['violation'] is not None), (name))
         result['candidate_same_actions'] = replay(Borrow(), result['trace'], borrow_step, borrow_error)
         controls[name] = result
     state = Borrow()
@@ -267,18 +282,18 @@ def main():
     for action in ('spawn', 'track_full', 'parent_request'):
         state, result = borrow_step(state, action, 'zero-on-error')
         known.append({'action': action, 'result': result, 'after': asdict(state)})
-    assert result == 'parent-transport' and state.obligation
-    assert replay(Borrow(), known, borrow_step, borrow_error)[-1]['result'] == 'AGAIN'
+    _require((result == 'parent-transport' and state.obligation), ("tests/borrower_lifecycle_model.py: result == 'parent-transport' and state.obligation"))
+    _require((replay(Borrow(), known, borrow_step, borrow_error)[-1]['result'] == 'AGAIN'), ("tests/borrower_lifecycle_model.py: replay(Borrow(), known, borrow_step, borrow_error)[-1]['result'] == 'AGAIN'"))
     state = Borrow()
     for action in ('spawn', 'track_ok', 'child_exit', 'poll', 'parent_request'):
         after, result = borrow_step(state, action, 'candidate')
-        assert borrow_error(state, action, after, result) is None
+        _require((borrow_error(state, action, after, result) is None), ('tests/borrower_lifecycle_model.py: borrow_error(state, action, after, result) is None'))
         state = after
-    assert result == 'parent-transport' and not state.obligation
+    _require((result == 'parent-transport' and not state.obligation), ("tests/borrower_lifecycle_model.py: result == 'parent-transport' and (not state.obligation)"))
     state = Borrow()
     for action in ('spawn', 'track_full', 'child_exit', 'poll', 'parent_request'):
         state, result = borrow_step(state, action, 'candidate')
-    assert state.holder == 'Untracked' and state.obligation and result == 'AGAIN'
+    _require((state.holder == 'Untracked' and state.obligation and result == 'AGAIN'), ("tests/borrower_lifecycle_model.py: state.holder == 'Untracked' and state.obligation and (result == 'AGAIN')"))
     print(json.dumps({'schema_version': 1, 'result': 'BOUNDED_BORROWER_MODEL_PASS',
         'known_zero_on_error': {'verdict': 'REJECTED', 'host_correspondence_trace': known},
         'candidate': candidate, 'availability': availability_and_replacement(),

@@ -76,6 +76,9 @@ only a transport observation. It is not an authenticated UTC error bound, and
 no symmetric-delay accuracy claim is made. All corrections are software-only,
 boot-local and do not feed TLS trust or write the RTC. Monotonic timeouts, RT
 budgets and watchdogs are independent.
+A configuration transport transition cancels only this provider's active
+query once, before endpoint quiescence is checked. Repeated transition polls
+do not extend the next periodic query deadline.
 .Sh EXAMPLES
 An explicitly selected private test peer:
 .Bd -literal -offset indent

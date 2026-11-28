@@ -9,6 +9,7 @@
 //! NIC is disabled rather than guessed at.
 
 use crate::nic::{NIC_FRAME_MAX, NIC_FRAME_MIN};
+use crate::poll_gate::PollGate;
 
 /// Receive descriptors. Under TCG a burst from QEMU's user network can
 /// arrive between two timer ticks; 32 keeps that from dropping frames.
@@ -79,6 +80,100 @@ pub fn accept_rx_destination(destination: [u8; 6], mac: [u8; 6]) -> bool {
 /// Whether a head register value names a slot of a ring of `entries`.
 pub fn head_in_ring(head: u32, entries: usize) -> bool {
     (head as usize) < entries
+}
+
+/// The two head registers, as the guard reads them (one MMIO read each).
+pub trait HeadPort {
+    fn rx_head(&mut self) -> u32;
+    fn tx_head(&mut self) -> u32;
+}
+
+/// A head register outside its ring, with the value read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeadFault {
+    Rx(u32),
+    Tx(u32),
+}
+
+/// Whether the receive scan in progress has read the heads itself.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Heads {
+    Checked,
+    Deferred,
+}
+
+/// When the head registers are read.
+///
+/// A call made for a caller (`nic_send`, `nic_receive`) reads them every
+/// time (`check`). The scheduler pass that looks for frames on behalf of a
+/// blocked receiver reads them once per tick (`pass`), with the stalled-tick
+/// fallbacks of `poll_gate`, and otherwise defers. A deferred scan may only
+/// find the ring empty: before it consumes a descriptor (delivers, refuses
+/// or recycles it) it must call `before_consume`, which reads the heads
+/// then. So no frame is delivered and no register is written on the
+/// strength of an earlier read; what a deferral can delay, by at most one
+/// tick (or a `poll_gate` fallback), is only the discovery of a bad head
+/// while the ring is empty.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeadGuard {
+    gate: PollGate,
+}
+
+impl HeadGuard {
+    pub const fn new() -> Self {
+        Self {
+            gate: PollGate::new(),
+        }
+    }
+
+    /// Reads both heads now; the receive head first, and not the transmit
+    /// head once the receive head is out of its ring.
+    pub fn check(
+        &mut self,
+        port: &mut impl HeadPort,
+        now: u64,
+        cycles: u64,
+    ) -> Result<(), HeadFault> {
+        self.gate.observed(now, cycles);
+        let head = port.rx_head();
+        if !head_in_ring(head, RX_DESCRIPTORS) {
+            return Err(HeadFault::Rx(head));
+        }
+        let head = port.tx_head();
+        if !head_in_ring(head, TX_DESCRIPTORS) {
+            return Err(HeadFault::Tx(head));
+        }
+        Ok(())
+    }
+
+    /// The scheduler pass: `check` when the gate says a read is due.
+    pub fn pass(
+        &mut self,
+        port: &mut impl HeadPort,
+        now: u64,
+        cycles: u64,
+    ) -> Result<Heads, HeadFault> {
+        if !self.gate.due(now, cycles) {
+            return Ok(Heads::Deferred);
+        }
+        self.check(port, now, cycles).map(|()| Heads::Checked)
+    }
+
+    /// A completed descriptor is an event: a scan that deferred reads the
+    /// heads before touching it.
+    pub fn before_consume(
+        &mut self,
+        port: &mut impl HeadPort,
+        now: u64,
+        cycles: u64,
+        heads: &mut Heads,
+    ) -> Result<(), HeadFault> {
+        if *heads == Heads::Deferred {
+            self.check(port, now, cycles)?;
+            *heads = Heads::Checked;
+        }
+        Ok(())
+    }
 }
 
 /// The byte count a send puts on the wire, or `None` for a length the ABI
@@ -338,6 +433,156 @@ mod tests {
         assert!(!head_in_ring(u32::MAX, RX_DESCRIPTORS));
         assert!(head_in_ring(15, TX_DESCRIPTORS));
         assert!(!head_in_ring(16, TX_DESCRIPTORS));
+    }
+
+    #[derive(Default)]
+    struct Registers {
+        rdh: u32,
+        tdh: u32,
+        rx_reads: usize,
+        tx_reads: usize,
+    }
+    impl HeadPort for Registers {
+        fn rx_head(&mut self) -> u32 {
+            self.rx_reads += 1;
+            self.rdh
+        }
+        fn tx_head(&mut self) -> u32 {
+            self.tx_reads += 1;
+            self.tdh
+        }
+    }
+    impl Registers {
+        fn reads(&mut self) -> usize {
+            let reads = self.rx_reads + self.tx_reads;
+            (self.rx_reads, self.tx_reads) = (0, 0);
+            reads
+        }
+    }
+
+    /// Scheduler passes per tick as an idle served guest produces them.
+    const PASSES: [u32; 8] = [1, 3, 4, 3, 5, 1, 43, 4];
+
+    #[test]
+    fn scheduler_passes_read_the_heads_once_per_tick() {
+        let total: u32 = PASSES.iter().sum();
+        // Before: the guard ran on every pass with a receiver waiting.
+        let mut guard = HeadGuard::new();
+        let mut port = Registers::default();
+        for (tick, passes) in PASSES.iter().enumerate() {
+            for _ in 0..*passes {
+                assert_eq!(guard.check(&mut port, tick as u64, 0), Ok(()));
+            }
+        }
+        assert_eq!(port.reads(), 2 * total as usize);
+        // After: once per tick while the ring stays empty.
+        let mut guard = HeadGuard::new();
+        for (tick, passes) in PASSES.iter().enumerate() {
+            let mut checked = 0;
+            for _ in 0..*passes {
+                checked += usize::from(guard.pass(&mut port, tick as u64, 0) == Ok(Heads::Checked));
+            }
+            assert_eq!((checked, port.reads()), (1, 2), "tick {tick}");
+        }
+    }
+
+    #[test]
+    fn a_deferred_scan_reads_the_heads_before_it_consumes() {
+        let mut guard = HeadGuard::new();
+        let mut port = Registers::default();
+        assert_eq!(guard.pass(&mut port, 9, 0), Ok(Heads::Checked));
+        port.reads();
+        // Same tick, and a descriptor has completed: read now, both heads.
+        let mut heads = guard.pass(&mut port, 9, 0).unwrap();
+        assert_eq!((heads, port.reads()), (Heads::Deferred, 0));
+        assert_eq!(guard.before_consume(&mut port, 9, 0, &mut heads), Ok(()));
+        assert_eq!((heads, port.reads()), (Heads::Checked, 2));
+        // Once per scan: a second descriptor in the same scan reads nothing.
+        assert_eq!(guard.before_consume(&mut port, 9, 0, &mut heads), Ok(()));
+        assert_eq!(port.reads(), 0);
+        // The next scan starts over; an earlier read is never reused.
+        let mut heads = guard.pass(&mut port, 9, 0).unwrap();
+        assert_eq!(guard.before_consume(&mut port, 9, 0, &mut heads), Ok(()));
+        assert_eq!(port.reads(), 2);
+    }
+
+    #[test]
+    fn a_bad_head_is_never_consumed_past_and_is_found_within_a_tick() {
+        for (rdh, tdh, fault) in [
+            (
+                RX_DESCRIPTORS as u32,
+                0,
+                HeadFault::Rx(RX_DESCRIPTORS as u32),
+            ),
+            (
+                0,
+                TX_DESCRIPTORS as u32,
+                HeadFault::Tx(TX_DESCRIPTORS as u32),
+            ),
+        ] {
+            // The head goes bad after this tick's read.
+            let mut guard = HeadGuard::new();
+            let mut port = Registers::default();
+            assert_eq!(guard.pass(&mut port, 4, 0), Ok(Heads::Checked));
+            (port.rdh, port.tdh) = (rdh, tdh);
+            // A frame in the same tick: the deferred scan refuses to consume.
+            let mut heads = guard.pass(&mut port, 4, 0).unwrap();
+            assert_eq!(heads, Heads::Deferred);
+            assert_eq!(
+                guard.before_consume(&mut port, 4, 0, &mut heads),
+                Err(fault)
+            );
+            assert_eq!(heads, Heads::Deferred);
+            // An empty ring: the next tick's first pass finds it.
+            let mut guard = HeadGuard::new();
+            let mut port = Registers::default();
+            assert_eq!(guard.pass(&mut port, 4, 0), Ok(Heads::Checked));
+            (port.rdh, port.tdh) = (rdh, tdh);
+            for _ in 0..5 {
+                assert_eq!(guard.pass(&mut port, 4, 0), Ok(Heads::Deferred));
+            }
+            assert_eq!(guard.pass(&mut port, 5, 0), Err(fault));
+            // A caller's own check finds it at once, in any tick.
+            let mut guard = HeadGuard::new();
+            assert_eq!(guard.pass(&mut port, 4, 0), Err(fault));
+            let mut guard = HeadGuard::new();
+            assert_eq!(guard.check(&mut port, 4, 0), Err(fault));
+        }
+    }
+
+    #[test]
+    fn a_stalled_tick_still_finds_a_bad_head() {
+        use crate::poll_gate::{STALL_CYCLES, STALL_PASSES};
+        // By the cycle bound, on the first pass after it.
+        let mut guard = HeadGuard::new();
+        let mut port = Registers::default();
+        assert_eq!(guard.pass(&mut port, 0, 10), Ok(Heads::Checked));
+        port.rdh = u32::MAX;
+        assert_eq!(guard.pass(&mut port, 0, 11), Ok(Heads::Deferred));
+        assert!(guard.pass(&mut port, 0, 11 + STALL_CYCLES).is_err());
+        // By the pass count, when the cycle counter is stuck as well.
+        let mut guard = HeadGuard::new();
+        let mut port = Registers::default();
+        assert_eq!(guard.pass(&mut port, 0, 0), Ok(Heads::Checked));
+        port.rdh = u32::MAX;
+        port.reads();
+        let found = (1..=STALL_PASSES).find(|_| guard.pass(&mut port, 0, 0).is_err());
+        assert_eq!(found, Some(STALL_PASSES));
+        // The receive head alone was read: a bad one ends the check.
+        assert_eq!((port.rx_reads, port.tx_reads), (1, 0));
+    }
+
+    #[test]
+    fn a_callers_check_always_reads_and_serves_the_tick() {
+        let mut guard = HeadGuard::new();
+        let mut port = Registers::default();
+        for _ in 0..4 {
+            assert_eq!(guard.check(&mut port, 2, 0), Ok(()));
+        }
+        assert_eq!(port.reads(), 8);
+        assert_eq!(guard.pass(&mut port, 2, 0), Ok(Heads::Deferred));
+        assert_eq!(guard.pass(&mut port, 3, 0), Ok(Heads::Checked));
+        assert_eq!(port.reads(), 2);
     }
 
     #[test]

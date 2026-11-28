@@ -14,10 +14,30 @@ pub fn info(text: String) {
 }
 
 pub fn session_exit(prefix: &str, exit: crate::conn::Exit) {
-    let text = format!("{prefix} session child exited: {exit:?}");
+    // A fault's address goes to the session's own client only, never to
+    // the system log (kernel docs/OPERATOR-OBSERVATIONS.md).
+    let text = match exit {
+        crate::conn::Exit::Fault(fault) => {
+            format!("{prefix} session child exited: Fault(vector {})", fault.vector)
+        }
+        exit => format!("{prefix} session child exited: {exit:?}"),
+    };
     match exit {
         crate::conn::Exit::Code(0) => info(text),
         _ => line(text),
+    }
+}
+
+/// A kernel outcome record (`[kind, status or vector, fault address,
+/// error]`, kernel abi `Outcome`) for the system log: the kind and the
+/// status or vector, never the fault address or error code.
+#[cfg_attr(not(target_os = "absd"), allow(dead_code))]
+pub fn outcome_summary(record: &[u64; 4]) -> String {
+    match record[0] {
+        1 => format!("exited {}", record[1] as i32),
+        2 => format!("fault vector {}", record[1]),
+        3 => "killed".into(),
+        kind => format!("kind {kind}"),
     }
 }
 
@@ -28,15 +48,17 @@ pub fn ending_result(
     sent: bool,
     took: u128,
     read: i64,
-    result: std::io::Result<std::process::ExitStatus>,
+    // Whether the child succeeded, never its ExitStatus: a fault's address
+    // must not reach the system log, so this function never sees it.
+    result: std::io::Result<bool>,
 ) {
     match result {
-        Ok(status) => {
+        Ok(success) => {
             let text = format!(
                 "SSH SESSION END pid={pid} sent={} exited=true forced=false ms={took} read={read}",
                 u8::from(sent)
             );
-            if status.success() {
+            if success {
                 info(text)
             } else {
                 line(text)
@@ -54,25 +76,34 @@ pub fn open() {}
 #[cfg(target_os = "absd")]
 pub fn flush() {}
 
-/// Existing control notices remain for the file-server test controls and
-/// console announcements. They have a finite transport budget; diagnostic
-/// persistence itself never depends on this round trip.
+#[cfg(target_os = "absd")]
+fn notice_frame(text: &str) -> Vec<u8> {
+    use absd_fsd::proto::{Frame, MAX_NOTICE, op};
+    let bytes = &text.as_bytes()[..text.len().min(MAX_NOTICE)];
+    Frame::request(op::NOTICE).bytes(bytes).finish()
+}
+
+/// Preserve the raw boot-console announcement that accompanies the
+/// framed worker record. Startup must settle this exchange before it
+/// can use the same channel for credentials and other filesystem work.
+#[cfg(target_os = "absd")]
+pub fn startup_notice(text: &str) -> Result<(), i64> {
+    line(text.to_string());
+    let (status, _) = absd_runtime::fsd::request_on(0, notice_frame(text))?;
+    if status == 0 { Ok(()) } else { Err(status) }
+}
+
+/// Existing short-budget notices for qualification controls and diagnostics
+/// that can give up on the console mirror.
 #[cfg(target_os = "absd")]
 pub fn notice(text: &str) {
-    use absd_fsd::proto::{Frame, MAX_NOTICE, op};
     line(text.to_string());
-    let bytes = &text.as_bytes()[..text.len().min(MAX_NOTICE)];
-    let _ = absd_runtime::fsd::request_on_within(
-        0,
-        Frame::request(op::NOTICE).bytes(bytes).finish(),
-        100,
-    );
+    let _ = absd_runtime::fsd::request_on_within(0, notice_frame(text), 100);
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::process::ExitStatusExt;
 
     #[test]
     fn captured_actual_reporting_distinguishes_success_failure_and_unknown_wait() {
@@ -88,6 +119,16 @@ mod tests {
         assert!(result.status.success());
         let out = String::from_utf8(result.stdout).unwrap();
         let err = String::from_utf8(result.stderr).unwrap();
+        for text in [&out, &err] {
+            for secret in [0x100_0000_0010u64, 0x80_0040_1a2b] {
+                for leak in [format!("{secret:x}"), secret.to_string()] {
+                    assert!(!text.contains(&leak), "fault address or pc logged: {leak}");
+                }
+            }
+            for leak in ["address", "at pc", "pc="] {
+                assert!(!text.contains(leak), "fault detail logged: {leak}");
+            }
+        }
         for expected in [
             "routine explicit info",
             "conn-zero session child exited: Code(0)",
@@ -100,6 +141,7 @@ mod tests {
             "unclassified stays warning",
             "conn-seven session child exited: Code(7)",
             "conn-abnormal session child exited: Abnormal",
+            "conn-fault session child exited: Fault(vector 14)",
             "pid=42 sent=1 exited=true",
             "pid=43 sent=1 exited=unknown",
             "wait_error=wait refused",
@@ -107,6 +149,21 @@ mod tests {
             assert!(err.contains(expected), "missing warning: {expected}");
             assert!(!out.contains(expected), "warning became info: {expected}");
         }
+    }
+
+    #[test]
+    fn an_outcome_record_is_logged_without_its_fault_address() {
+        let address = 0x100_0000_0010u64;
+        let faulted = [2, 14, address, 6];
+        let text = outcome_summary(&faulted);
+        assert_eq!(text, "fault vector 14");
+        for leak in [format!("{address:x}"), address.to_string()] {
+            assert!(!text.contains(&leak));
+        }
+        assert_eq!(outcome_summary(&[1, 7, 0, 0]), "exited 7");
+        assert_eq!(outcome_summary(&[1, u32::MAX as u64, 0, 0]), "exited -1");
+        assert_eq!(outcome_summary(&[3, 0, 0, 0]), "killed");
+        assert_eq!(outcome_summary(&[9, 0, 0, 0]), "kind 9");
     }
 
     #[test]
@@ -119,14 +176,17 @@ mod tests {
         session_exit("conn-zero", crate::conn::Exit::Code(0));
         session_exit("conn-seven", crate::conn::Exit::Code(7));
         session_exit("conn-abnormal", crate::conn::Exit::Abnormal);
-        ending_result(41, true, 2, 0, Ok(std::process::ExitStatus::from_raw(0)));
-        ending_result(
-            42,
-            true,
-            2,
-            0,
-            Ok(std::process::ExitStatus::from_raw(7 << 8)),
+        session_exit(
+            "conn-fault",
+            crate::conn::Exit::Fault(crate::fault::Fault {
+                vector: 14,
+                address: Some(0x100_0000_0010),
+                error: Some(6),
+                pc: Some(0x80_0040_1a2b),
+            }),
         );
+        ending_result(41, true, 2, 0, Ok(true));
+        ending_result(42, true, 2, 0, Ok(false));
         ending_result(43, true, 2, 0, Err(std::io::Error::other("wait refused")));
     }
 }

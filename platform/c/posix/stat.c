@@ -14,9 +14,11 @@ static int path_attr(const char *path, struct absd_raw_attr *attr) {
 /* Truth source: the object's attribute record from the file server (or the
    mounted filesystem); fields from the kit's converter, so stat == fstat. */
 int POSIX_FN(stat)(const char *path, struct stat *st) {
-    struct absd_raw_attr attr;
-    if (path_attr(path, &attr) < 0) return -1;
-    return absd_stat_from_attr(&attr, st);           /* -1/EIO for a kind outside 1..2 (A13) */
+    struct absd_raw_attr_v2 attr;
+    if (path == NULL || *path == '\0') { errno = ENOENT; return -1; }
+    int64_t rc = __absd_std_fs_stat_v2((const unsigned char *)path, strlen(path), &attr);
+    if (rc < 0) return absd_posix_fail(rc);
+    return absd_stat_from_attr_v2(&attr, st);           /* -1/EIO for a kind outside 1..2 (A13) */
 }
 
 /* No symbolic link can exist (A13 invariant, checked by scripts/check-fs-kinds.py). */

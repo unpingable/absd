@@ -1,0 +1,4 @@
+status 1
+--- stdout
+--- stderr
+usage: /bin/join [-1 field] [-2 field] [-o list] [-e string] [-a | -v fileno] [-t delim] file1 file2

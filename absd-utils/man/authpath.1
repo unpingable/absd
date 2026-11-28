@@ -1,0 +1,70 @@
+.Dd November 12, 2026
+.Dt AUTHPATH 1
+.Os ABSD
+.Sh NAME
+.Nm authpath
+.Nd explain observed authority paths for ordinary programs
+.Sh SYNOPSIS
+.Nm Cm explain
+.Nm Cm run Op Fl Fl verbose Fl Fl Ar program Op Ar args ...
+.Nm Cm inspect Ar pid
+.Nm Cm check Op Fl Fl loss
+.Nm Fl Fl help
+.Sh DESCRIPTION
+.Nm
+is an absd-sh builtin that displays effective authority from bounded native
+boundary-event records. It does not infer authority from a PID, token, actor
+claim, policy description, or success response.
+.Cm run
+starts an ordinary program with the shell's existing authority and collects
+its actual spawn delegation, handle incarnation, rights, enforcement decision,
+and component-reported outcome before the child is reaped. This is the useful
+operator path.
+.Cm inspect
+shows records for a currently authorized PID. It requires Diagnostics READ
+and, for another process, a live Process WAIT handle for exactly that PID.
+No observation right is retained after reap. A refusal does not disclose
+whether a foreign target or event exists.
+.Cm check
+is a Diagnostics validation fixture, not the destination of the tool. It
+exercises allowed READ, same-process attenuation to zero rights, refused
+READ, and a stale handle. With
+.Fl Fl loss ,
+it forces an incomplete result after observing a new ring overwrite; it does
+not exercise the normal capture completeness judgment.
+.Cm explain
+describes the command contract without collecting evidence.
+.Sh ACCEPTANCE LEVELS
+Level 1 is a demonstrated provider mechanism. Level 2 is this landing: a
+useful operator tool for real shell-child pipe/handle operations. Level 3 is
+reasonably feature-complete authority diagnostics across native object,
+service, device, generation, and revocation seams. Level 2 does not claim
+level 3 coverage, recursive descendants, universal operation correlation, or
+a stable JSON schema. Refused duplicate and spawn-transfer operations,
+console writes, and refused authority queries are not traced at this level.
+Native validation demonstrates a ring overwrite and UNKNOWN rendering.
+Post-wrap capture and real-loss window-completeness judgments are host-tested
+only.
+.Sh OUTPUT AND EXIT STATUS
+Output is bounded readable text. Authority decisions, component-reported
+outcomes, and independent effect witnesses are distinct; this command does
+not establish the last. Missing lineage, denied observation, overwritten
+records, and malformed evidence produce UNKNOWN rather than a fabricated
+path. A revocation whose issuing edge was overwritten prints
+.Ql observed-lineage-event=evicted ,
+never a sequence number. An explained operation refusal can be complete evidence.
+Complete means the whole selected event window was retained. For
+.Cm inspect ,
+that window starts at the target's spawn delegation event. If that spawn
+event was overwritten, inspection returns UNKNOWN after a ring wrap.
+Loss before that window does not force UNKNOWN. Overwritten windows and
+windows that would return more than 16 events are inconclusive rather than
+truncated.
+Exit 0 means complete selected observations. Exit 2 means inconclusive
+required evidence. Exit 64 means invalid arguments and exit 74 means output
+failure. Consumers must use this exit status rather than matching retained
+ALLOWED lines, which can still be printed after UNKNOWN.
+.Sh SEE ALSO
+.Xr absd-sh 1 ,
+.Xr alibi 1 ,
+.Xr dmesg 1

@@ -74,8 +74,76 @@ FIXTURES = {
     "ed-modified.ed": b"a\nx\n.\nq\nh\nQ\n",
     "ed-eof.ed": b"a\nunsaved\n.\n",
     "ed-help.ed": b"h\nq\n",
+    # developer tranche (comm, strings)
+    "sorted-a.txt": b"apple\nbanana\ncherry\n",
+    "sorted-b.txt": b"banana\ncherry\ndate\n",
+    "strings.dat": b"\x00\x01ELF\x02\x03hello world\x00ab\x00\xfftail-run\nxyz\x00",    # patch (userland/patch): targets, then patches; names prefixed pt-
+    "pt-old.c": b"a\nb\nc\nd\ne\nf\ng\nh\n",
+    "pt-patched.c": b"a\nb\nc\nD\ne\nf\ng\nh\nI\n",
+    "pt-offset.c": b"X\nY\nZ\na\nb\nc\nd\ne\nf\ng\nh\n",
+    "pt-fuzz.c": b"a\nB\nc\nd\ne\nf\ng\nh\n",
+    "pt-del.c": b"q\nr\n",
+    "pt-good.diff": b'--- "a/pt-old.c"\n+++ "b/pt-old.c"\n@@ -1,7 +1,7 @@\n a\n b\n c\n-d\n+D\n e\n f\n g\n@@ -8 +8,2 @@\n h\n+I\n',
+    "pt-offset.diff": b'--- "a/pt-offset.c"\n+++ "b/pt-offset.c"\n@@ -1,7 +1,7 @@\n a\n b\n c\n-d\n+D\n e\n f\n g\n@@ -8 +8,2 @@\n h\n+I\n',
+    "pt-fuzz.diff": b'--- a/pt-fuzz.c\n+++ b/pt-fuzz.c\n@@ -1,7 +1,7 @@\n a\n b\n c\n-d\n+D\n e\n f\n g\n',
+    "pt-fail.diff": b"--- a/pt-old.c\n+++ b/pt-old.c\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n@@ -6,3 +6,3 @@\n f\n-QQ\n+R\n h\n",
+    "pt-trav.diff": b"--- /dev/null\n+++ b/../evil.c\n@@ -0,0 +1 @@\n+pwn\n",
+    "pt-abs.diff": b"--- /dev/null\n+++ /tmp/absd-patch-evil.c\n@@ -0,0 +1 @@\n+pwn\n",
+    "pt-badhdr.diff": b"--- a/pt-old.c\n+++ b/pt-old.c\n@@ -1,x +1 @@\n a\n",
+    "pt-short.diff": b"--- a/pt-old.c\n+++ b/pt-old.c\n@@ -1,3 +1,3 @@\n a\n-b\n",
+    "pt-junk.diff": b"--- a/pt-old.c\n+++ b/pt-old.c\n@@ -1,2 +1,2 @@\n a\n*b\n",
+    "pt-nofile.diff": b"@@ -1 +1 @@\n-a\n+b\n",
+    "pt-create.diff": b"--- /dev/null\n+++ b/pt-new.c\n@@ -0,0 +1,2 @@\n+n1\n+n2\n",
+    "pt-create-exists.diff": b"--- /dev/null\n+++ b/pt-old.c\n@@ -0,0 +1 @@\n+n1\n",
+    "pt-delete.diff": b"--- a/pt-del.c\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-q\n-r\n",
+    "pt-delete-mismatch.diff": b"--- a/pt-old.c\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n",
+    "pt-noeol.diff": b"--- a/pt-old.c\n+++ b/pt-old.c\n@@ -6,3 +6,3 @@\n f\n g\n-h\n+h\n\\ No newline at end of file\n",
+    "pt-missing.diff": b"--- a/pt-none.c\n+++ b/pt-none.c\n@@ -1 +1 @@\n-a\n+b\n",
+    "pt-bin.diff": b"--- a/bin.dat\n+++ b/bin.dat\n@@ -1 +1 @@\n-a\n+b\n",
+    "pt-interior.diff": b"--- a/pt-offset.c\n+++ b/pt-offset.c\n@@ -1,3 +1,3 @@\n-a\n+A\n b\n-c\n+C\n",
+    "pt-alias-dot.diff": b"--- pt-old.c\n+++ pt-old.c\n@@ -1 +1 @@\n-a\n+A\n--- ./pt-old.c\n+++ ./pt-old.c\n@@ -2 +2 @@\n-b\n+B\n",
+    "pt-alias-slash.diff": b"--- tree/sub/leaf.txt\n+++ tree/sub/leaf.txt\n@@ -1 +1 @@\n-leaf\n+LEAF\n--- tree//sub/./leaf.txt\n+++ tree//sub/./leaf.txt\n@@ -1 +1 @@\n-leaf\n+Leaf\n",
+    "pt-date-next-line.diff": b"--- a/pt-old.c\t\n1970\n+++ b/pt-old.c\n@@ -1 +1 @@\n-a\n+A\n",
+    # expand / unexpand: tab-indented source, space-indented source
+    "tabs.txt": b"\tint x;\n\t\ty = 1;\nab\tcd\tef\n",
+    "spaces.txt": b"        int x;\n                y = 1;\nab      cd      ef\n",
+    "stops.txt": b"a\tb\tc\td\n",
+    "lead-stops.txt": b"\t\t\tx\n          y\n",
+    "utf8-tabs.txt": "\u00e9\tx\nab\bc\td\n".encode(),
+    # join: two build manifests (path, digest) sorted by path, and key edges
+    "build-a.sha": b"bin/cat 1111\nbin/cc 2222\nbin/make 3333\nlib/libc.a 4444\n",
+    "build-b.sha": b"bin/cat 1111\nbin/make 9999\nlib/libc.a 4444\nlib/libm.a 5555\n",
+    "digest-names.txt": b"1111 cat\n4444 libc\n",
+    "key-only.txt": b"bin/cat\nbin/make\n",
+    "colon-a.txt": b"ab:1\nab0:2\n",
+    "colon-b.txt": b"ab0:x\n",
+    "dup-a.txt": b"k 1\nk 2\n",
+    "dup-b.txt": b"k x\nk y\n",
+    # xargs: quoting, a 40-argument batch (the runtime takes 32 counting
+    # argv[0]), -I lines with blanks, an -E marker, one argument longer than
+    # any startup record, and an unterminated quote
+    "xargs-quoted.txt": b"a b\n'c d' \"e f\" g\\ h\n",
+    "xargs-40.txt": b"".join(b"%d\n" % i for i in range(1, 41)),
+    "xargs-lines.txt": b"one two\nthree\n",
+    "xargs-eof.txt": b"a b STOP c\n",
+    "xargs-tests.txt": b"1\n2\n1\n",
+    "xargs-long.txt": b"x" * 8200 + b"\n",
+    "xargs-open-quote.txt": b"a 'b c\n",
+    # Beyond stdio's readahead: an inherited child stdin would consume items
+    # that xargs has not parsed yet instead of seeing EOF.
+    "xargs-many.txt": " ".join(f"item{i:04d}" for i in range(1000)).encode() + b"\n",
+    "pt-date-epoch.diff": b"--- a/pt-epoch.c\t1970-01-01 00:00:00.000000000 +0000\n+++ b/pt-epoch.c\t2026-11-16 12:00:00.000000000 +0000\n@@ -0,0 +1 @@\n+x\n",
 }
 MTIMES = {"older.txt": 1_000_000_000, "words.txt": 1_500_000_000}
+# make's cases only (run_case): a two-step plan with one source and a phony
+# target, and a captured evaluation whose value names the goal's prerequisite
+# (so the guest shows the captured text in its "don't know how to make").
+MAKE_FIXTURES = {
+    "plan.mk": b"OUT = out.txt\nall: $(OUT)\n$(OUT): in.txt\n\tcat in.txt > $(OUT)\n"
+               b"clean:\n\trm -f $(OUT)\n.PHONY: all clean\n",
+    "in.txt": b"in\n",
+    "capture.mk": b"X != echo hi\nall: $(X)\n",
+}
 
 
 def utils():
@@ -88,6 +156,37 @@ def utils():
 def lib_table(side):
     objs = sorted((OUT / "obj" / side / "libutf").glob("*.o")) + sorted((OUT / "obj" / side / "libutil").glob("*.o"))
     return ud.members(objs)
+
+
+# Ports that link the shared spawn unit (userland/Makefile SPAWN_UTILS), and
+# its objects there (SPAWN_OBJS).
+SPAWN_PORTS = ("xargs", "env")
+SPAWN_OBJECTS = ("absd_spawn.o", "absd_spawn_path.o")
+
+
+def port_objects(side, u):
+    """The port's own objects: make's are the pdpmake sources, compiled
+    separately (userland/Makefile); xargs and env add the spawn unit's two;
+    every other port has one object. Missing objects (or, for make, xargs and
+    env, any missing or extra object) return [], which the demand check
+    refuses rather than counting zero names."""
+    if u == "make":
+        # Exactly the sources userland/Makefile compiles, each required: a
+        # partial or stale object set would under- or over-count the demand.
+        port = ROOT / "cports" / "pdpmake"
+        sources = sorted(p.stem for p in (port / "upstream").glob("*.c")) + ["pd_metadata", "pd_process", "absd_spawn"]
+        objs = [OUT / "obj" / side / "pdpmake" / f"{name}.o" for name in sources]
+        present = sorted((OUT / "obj" / side / "pdpmake").glob("*.o"))
+        return objs if all(o.is_file() for o in objs) and sorted(objs) == present else []
+    if u in SPAWN_PORTS:
+        # The port's object and exactly the spawn unit's two (userland/Makefile
+        # SPAWN_OBJS), each required.
+        spawn = [OUT / "obj" / side / "spawn" / name for name in SPAWN_OBJECTS]
+        objs = [OUT / "obj" / side / f"{u}.o"] + spawn
+        present = sorted((OUT / "obj" / side / "spawn").glob("*.o"))
+        return objs if all(o.is_file() for o in objs) and sorted(spawn) == present else []
+    obj = OUT / "obj" / side / f"{u}.o"
+    return [obj] if obj.is_file() else []
 
 
 def probe_rows():
@@ -115,6 +214,11 @@ def run_case(cid, util, stdin, args):
     (work / "dir").mkdir(parents=True)
     if util == "rmdir":
         (work / "empty-tree/child").mkdir(parents=True)
+    if util == "make":
+        # make's own fixture, kept out of FIXTURES so directory listings in
+        # other utilities' cases stay as pinned.
+        for name, data in MAKE_FIXTURES.items():
+            (work / name).write_bytes(data)
     for name, data in FIXTURES.items():
         (work / name).parent.mkdir(parents=True, exist_ok=True)
         (work / name).write_bytes(data)
@@ -204,8 +308,13 @@ def main():
             gates += 1
         else:
             failures.append(f"{u}: gate")
-        need, pulled = ud.closure([OUT / "obj/absd" / f"{u}.o"], {} if u in {"diff", "hexdump"} else abs_lib)
-        lneed, _ = ud.closure([OUT / "obj/linux" / f"{u}.o"], {} if u in {"diff", "hexdump"} else lin_lib)
+        aobjs, lobjs = port_objects("absd", u), port_objects("linux", u)
+        if not aobjs or not lobjs:
+            failures.append(f"{u}: no objects for the demand check")
+            continue
+        standalone = u in {"diff", "hexdump", "make"}
+        need, pulled = ud.closure(aobjs, {} if standalone else abs_lib)
+        lneed, _ = ud.closure(lobjs, {} if standalone else lin_lib)
         lines, bad, runtime_refusals, counts = [], [], [], {}
         for name in sorted(need):
             b, links, note = classify(name)

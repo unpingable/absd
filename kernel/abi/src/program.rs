@@ -700,6 +700,16 @@ pub const MACHINE_PROBE: u64 = 39;
 /// non-fatal syscall/pointer abuse battery, then one hostile act per case
 /// whose exact exception the kernel must report (docs/HOSTILE-USERSPACE.md).
 pub const HOSTILE_PROBE: u64 = 40;
+/// Process slots occupied when the hostile probe's fork-bomb case starts:
+/// init, the probe itself, and the first witness, which has exited but is
+/// not yet reaped. The probe checks this against a resource census, so the
+/// bomb admits exactly `MAX_PROCESS_SLOTS - HOSTILE_FORK_BOMB_OCCUPANTS`
+/// sleepers (docs/HOSTILE-USERSPACE.md).
+pub const HOSTILE_FORK_BOMB_OCCUPANTS: usize = 3;
+/// Hostile-battery kills besides the fork bomb's sleepers: the flood and the
+/// seven lifecycle/kill cases. The boot's kill total is the bomb's sleepers
+/// plus these.
+pub const HOSTILE_NON_BOMB_KILLS: usize = 8;
 pub const RT_PROBE: u64 = 41;
 /// The FPU/MXCSR state-isolation probe of an `fpu-test` boot: its start
 /// argument selects the isolation task, the #XM fault case, or a witness
@@ -726,7 +736,11 @@ pub const fn input_stream_byte(index: usize) -> u8 {
 pub const SMP_USER: u64 = 43;
 /// Separately supervised bounded diagnostics collector, supplied by the platform.
 pub const LOGD: u64 = 44;
-pub const NAMES: [&str; 45] = [
+/// Init's private read-only inspector of the one maintenance target
+/// (absd-coord #63), supplied by the platform. By default the slot holds
+/// the default external workload, and init never starts it then.
+pub const MAINTENANCE_INSPECTOR: u64 = 45;
+pub const NAMES: [&str; 46] = [
     "init",
     "hello-a",
     "hello-b",
@@ -772,6 +786,7 @@ pub const NAMES: [&str; 45] = [
     "fpu-mxcsr",
     "smp-user",
     "logd",
+    "maintenance-inspector",
 ];
 
 /// Legacy-entry programs safe for the fuzz process to start and collect.

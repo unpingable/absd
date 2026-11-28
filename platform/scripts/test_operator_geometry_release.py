@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Small-file release boundary controls; reported large sizes are injected.
 
-No filesystem-geometry/product claim: real sparse 2 GiB validation belongs to
-parent's separately admitted fixture turn. Actual destination writes are
+Real sparse filesystem validation is in test_operator_geometry_resume.py. Actual destination writes are
 observed here, and creation stops at truncate before allocating a large file.
 """
 import builtins
@@ -23,6 +22,7 @@ spec = importlib.util.spec_from_file_location("release_geometry_test_subject", H
 rel = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rel)
 SMALL = 134217728
+MEDIUM = 536870912
 LARGE = 2147483648
 
 
@@ -69,9 +69,9 @@ class GeometryRelease(unittest.TestCase):
                 rel.main()
         return command.call_args.args[0]
 
-    def test_install_parser_default_and_both_explicit_profiles(self):
+    def test_install_parser_default_and_all_explicit_profiles(self):
         self.assertIsNone(getattr(self.parse_install(), "disk_profile", None))
-        for profile in ("128m", "2g"):
+        for profile in ("128m", "512m", "2g"):
             with self.subTest(profile=profile):
                 self.assertEqual(self.parse_install("--disk-profile", profile).disk_profile, profile)
         self.assertFalse(self.out.exists())
@@ -111,7 +111,7 @@ class GeometryRelease(unittest.TestCase):
 
     def test_install_selects_size_at_real_creation_boundary_without_large_allocation(self):
         # Existing Python callers without disk_profile retain oi.IMAGE_BYTES.
-        for profile, expected in ((None, 4096), ("128m", SMALL), ("2g", LARGE)):
+        for profile, expected in ((None, 4096), ("128m", SMALL), ("512m", MEDIUM), ("2g", LARGE)):
             with self.subTest(profile=profile):
                 self.out.mkdir(exist_ok=True)
                 target = rel.Target(self.out)
@@ -145,7 +145,7 @@ class GeometryRelease(unittest.TestCase):
 
     def test_stage_allows_exact_profiles_before_capacity_or_tree_reads(self):
         target = SimpleNamespace(image=self.image, tree=lambda: {})
-        for size in (SMALL, LARGE):
+        for size in (SMALL, MEDIUM, LARGE):
             with self.subTest(size=size), observed_size(self.image, size), \
                     mock.patch.object(rel.em, "import_plan", return_value=[]), \
                     mock.patch.object(rel.em, "check_import_capacity", return_value={"peak_extra_blocks": 0, "free_blocks": 1}):
@@ -159,7 +159,7 @@ class GeometryRelease(unittest.TestCase):
         target = SimpleNamespace(image=self.image, tree=lambda: {})
         source = mock.Mock(id="release")
         source.verified_tree_files.return_value = []
-        for size in (64 << 20, SMALL + 512, LARGE - 512, LARGE + 512):
+        for size in (64 << 20, SMALL + 512, MEDIUM - 512, MEDIUM + 512, LARGE - 512, LARGE + 512):
             with self.subTest(size=size), observed_size(self.image, size), \
                     mock.patch.object(rel.em, "import_plan", return_value=[]), \
                     mock.patch.object(rel.em, "check_import_capacity", return_value={"peak_extra_blocks": 2, "free_blocks": 1}):
@@ -167,9 +167,9 @@ class GeometryRelease(unittest.TestCase):
                     rel.refuse_other_geometry(target, source)
         self.assertEqual(self.image.read_bytes(), b"small observed-size fixture\n")
 
-    def test_recovery_snapshot_preserves_legacy_bound_and_admits_only_exact_large(self):
+    def test_recovery_snapshot_preserves_legacy_bound_and_admits_only_exact_profiles(self):
         args = self.args()
-        for size in (4096, SMALL, LARGE):
+        for size in (4096, SMALL, MEDIUM, LARGE):
             with self.subTest(size=size), mock.patch.object(rel, "disk_sectors", return_value=size // 512), \
                     mock.patch.object(rel.recovery_point, "validate", return_value="validated") as validate, \
                     mock.patch.object(rel, "refuse_in_use") as refuse:
@@ -184,7 +184,7 @@ class GeometryRelease(unittest.TestCase):
             self.assertEqual(rel.recovery_snapshot(args), "legacy")
 
     def test_recovery_refuses_other_large_sizes_before_validator(self):
-        for size in (SMALL + 512, LARGE - 512, LARGE + 512):
+        for size in (SMALL + 512, MEDIUM - 512, MEDIUM + 512, LARGE - 512, LARGE + 512):
             with self.subTest(size=size), mock.patch.object(rel, "disk_sectors", return_value=size // 512), \
                     mock.patch.object(rel.recovery_point, "validate", side_effect=AssertionError("validation reached")) as validate:
                 with self.assertRaisesRegex(rel.Failed, "recovery_point_member_size"):
@@ -201,11 +201,11 @@ class GeometryRelease(unittest.TestCase):
             refuse.assert_not_called()
 
     def test_clone_allows_exact_profiles_only_before_release_and_destination_effects(self):
-        for size in (SMALL, LARGE, 64 << 20, SMALL + 512, LARGE - 512, LARGE + 512):
+        for size in (SMALL, MEDIUM, LARGE, 64 << 20, SMALL + 512, MEDIUM - 512, MEDIUM + 512, LARGE - 512, LARGE + 512):
             with self.subTest(size=size), observed_size(self.image, size), \
                     mock.patch.object(rel, "validate_backup", return_value=({}, {}, "release")), \
                     mock.patch.object(rel, "Release", side_effect=BoundaryReached) as release:
-                if size in (SMALL, LARGE):
+                if size in (SMALL, MEDIUM, LARGE):
                     with self.assertRaises(BoundaryReached): rel.cmd_restore(self.args())
                     release.assert_called_once()
                 else:

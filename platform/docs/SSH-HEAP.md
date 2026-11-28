@@ -100,6 +100,23 @@ claim follows. The isolated candidate requires whole-platform qualification
 before main integration; a passing heap matrix alone does not accept or
 seal a release.
 
+## FSD capacity reader contract
+
+Current host consumers share `scripts/fsd_capacity.py`, beside the producer
+contract in `ssh/src/fsd_server.rs::report_capacity`. Fields are read by name;
+order and additive unknown fields do not change the reading. The boot identity
+is 32 lowercase hexadecimal characters. `settled_releases`, `fs_objects`,
+`rotated_logs`, `bound`, `opens`, `draining`, and `heap_pages_peak` are required
+nonnegative decimal counters. Later `logger_opens` and `heap_free_pages` counters
+are optional in historical captures and remain unknown when absent. Known
+counters with wrong types, missing required fields, duplicate names (including
+unknown names), and malformed tokens make a record unavailable. A malformed
+newest record or unresolved console fragment never selects an older good sample.
+Console fragments still require exactly one valid reconstruction. The producer
+format and each consumer's quiescence predicates are unchanged. `heap_pages_peak`
+retains its existing mapped-page observation semantics; parsing adds no true
+allocator high-water or native resource-closure claim.
+
 ## A3 free-pool telemetry
 
 The capacity readers now recognize a final `heap_free_pages=N` on
@@ -154,3 +171,23 @@ process-generation telemetry, not stable service identity or a transferred
 allocator schema. Replacement still needs external quiescence/fencing and
 explicit ownership reconstruction; no native Rust state transfer, successor
 validation, rollback guarantee or authority revival is provided.
+
+
+The shared whole-line CAPACITY parser accepts unknown named fields and older
+whole captures with optional counters absent. Rejoining console fragments has
+a stricter predicate: every counter emitted by the current producer must be
+present, and a blank display line cannot serve as the continuation. An open
+whole-line grammar is not evidence that a prefix ended. Unique reconstruction
+still depends on the console presentation and visible candidates; it does not
+prove arbitrary future trailing fields are complete or attribute unrelated
+numeric lines to a producer. Stronger guarantees need source identity/framing.
+The boot-identity view uses this same reconstruction predicate. Agent job
+receipts retain exact displayed raw candidates beside unavailable validated
+samples under `fsd_capacity_raw`, from the same serial snapshot.
+
+`test_fsd_capacity_producer.py` compiles and runs the actual `report_capacity`
+body against the real host file-server model and compares its raw emitted key
+set exactly with `boot` plus the joiner's required/optional counter set.
+Adding or removing any producer field fails this test until the completeness
+set is updated. This is the mechanical trigger for the bounded join contract;
+unknown fields in received whole lines still parse normally.

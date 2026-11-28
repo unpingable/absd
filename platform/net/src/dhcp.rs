@@ -25,6 +25,8 @@ pub enum Error {
     Nak,
     Retired,
     Engine,
+    /// No entropy for smoltcp's seed (the DHCP transaction id); refused.
+    Entropy,
 }
 
 /// Trusted construction selects this controlled, direct-server fixture.
@@ -397,6 +399,9 @@ impl<L: Link> Link for Guarded<L> {
     fn mac(&self) -> [u8; 6] {
         self.link.mac()
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        self.link.fill_entropy(bytes)
+    }
     fn now_ms(&self) -> u64 {
         self.link.now_ms()
     }
@@ -570,7 +575,7 @@ impl<L: Link> Owner<L> {
         };
         port.link.check()?;
         let mut config = IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
-        config.random_seed = seed(mac, now);
+        config.random_seed = seed(&mut port.link).map_err(|_| Error::Entropy)?;
         let mut iface = Interface::new(config, &mut port, Instant::from_millis(now as i64));
         let mut sockets = SocketSet::new(Vec::new());
         let handle = sockets.add(dhcpv4::Socket::new());

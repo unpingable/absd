@@ -12,6 +12,21 @@ LIST is comma separated LBAs or ranges (`1024-1031`); `last` is the final
 sector. No list: the whole image must be zero.
 """
 
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
+
 import argparse
 import sys
 
@@ -61,7 +76,7 @@ def self_test():
     image = bytearray(sectors * SECTOR)
     for lba in parse(WRITE_BOOT, sectors):
         image[lba * SECTOR : (lba + 1) * SECTOR] = pattern(lba)
-    assert len(check(bytes(image), WRITE_BOOT)) == 13
+    _require((len(check(bytes(image), WRITE_BOOT)) == 13), ('scripts/ahci-image-check.py: len(check(bytes(image), WRITE_BOOT)) == 13'))
     negatives = {
         "stray write": (image[: 3 * SECTOR] + b"x" + image[3 * SECTOR + 1 :], WRITE_BOOT),
         "missing write": (image, WRITE_BOOT + ",9"),

@@ -1,0 +1,5 @@
+status 0
+--- stdout
+é	x
+abc	d
+--- stderr

@@ -10,7 +10,7 @@ cd "$root"
 if [ "${1:-}" = --check ]; then
     log=${2:?serial log required}
     expected=${3:-scripts/authority-effect.expected}
-    python3 - "$log" "$expected" <<'PYCHECK'
+    python3 -I - "$log" "$expected" <<'PYCHECK'
 import subprocess, sys
 from pathlib import Path
 log=Path(sys.argv[1]); expected=Path(sys.argv[2]).read_bytes()
@@ -47,7 +47,7 @@ prepare() {
     cp "$target/x86_64-unknown-linux-gnu/release/authority_effect_probe" "$work/probe.elf"
     : > "$work/empty"
     cp scripts/authority-effect.expected "$work/expected"
-    python3 - "$work" <<'PY'
+    python3 -I - "$work" <<'PY'
 from pathlib import Path
 import hashlib
 import json
@@ -71,7 +71,7 @@ if [ "${1:-}" = --prepare ]; then
     exit 0
 fi
 qemu=${1:-qemu-system-x86_64}
-run=$(python3 -c 'import uuid; print(uuid.uuid4())')
+run=$(python3 -I -c 'import uuid; print(uuid.uuid4())')
 work="build/authority-effect-test/$run"
 prepare "$work"
 # --prepare canonicalizes work to its absolute path.

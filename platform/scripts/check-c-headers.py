@@ -11,8 +11,11 @@ Checks c/include/absd/runtime.h against runtime/src/*.rs:
   (storage.rs) tests for that flag (`read: flags & 1 != 0`, ...), and the
   bit the file server's open (fsd/src/server.rs) tests, since the runtime
   forwards the raw flags to it;
-- the V1 `struct absd_raw_attr` and separate V2 `struct absd_raw_attr_v2`
-  must list RawAttr/RawAttrV2 fields in order with the mapped types.
+- the V1 `struct absd_raw_attr`, separate V2 `struct absd_raw_attr_v2` and RawSpawn
+  must list their Rust fields in order with the mapped pointer/array types;
+- all ABSD_STDIO_* values must match their runtime modes;
+- ABSD_RUNTIME_TIMEOUT must equal broker.rs ERROR_TIMEOUT, the result
+  `__absd_std_handle_read` gives when its timeout passes.
 Exits 0 printing `C HEADERS OK hooks=<n> constants=<m>`, else 1 with
 `C HEADERS MISMATCH <name>: ...` for the first mismatch.
 
@@ -20,7 +23,7 @@ Usage: check-c-headers.py ROOT [--header FILE]
        check-c-headers.py ROOT --self-test
 --header checks another copy of the header against ROOT's Rust sources.
 --self-test injects a parameter-type change, a return-type change, a
-constant change, both versioned struct-field changes, a V2 hook layout
+constant change, a timeout-number change, both versioned struct-field changes, a V2 hook layout
 change and a removed prototype into scratch
 copies and requires each to be refused by name.
 """
@@ -49,6 +52,10 @@ def c_of_rust(t):
     t = t.strip()
     if t == "()": return "void"
     if t == "!": return "_Noreturn void"
+    arr = re.fullmatch(r"\[\s*(\w+)\s*;\s*(\d+)\s*\]", t)
+    if arr:
+        elem = SCALARS.get(arr.group(1))
+        return elem and f"{elem}[{arr.group(2)}]"
     m = re.fullmatch(r"\*(mut|const)\s+(.+)", t)
     if m:
         const = "const " if m.group(1) == "const" else ""
@@ -144,23 +151,52 @@ def check(root, header_path):
                 mismatch(cname, f"header {cm.group(1)}, {where} tests {rm.group(1)}")
         consts += 1
 
-    for rust_name, c_name in (("RawAttr", "absd_raw_attr"), ("RawAttrV2", "absd_raw_attr_v2")):
-        rattr = re.search(r"pub struct " + rust_name + r"\s*\{([^}]*)\}", storage)
+    process = (root / "runtime" / "src" / "process.rs").read_text()
+    for rust_name,c_name,source in (("RawAttr","absd_raw_attr",storage),("RawAttrV2","absd_raw_attr_v2",storage),("RawSpawn","absd_raw_spawn",process)):
+        rattr = re.search(r"pub struct " + rust_name + r"\s*\{([^}]*)\}", strip_comments(source))
         cattr = re.search(r"struct " + c_name + r"\s*\{([^}]*)\}", strip_comments(header))
         if not rattr or not cattr: mismatch("struct " + c_name, "struct not found in storage.rs or the header")
         rfields = [(f.split(":")[0].split()[-1], norm(c_of_rust(f.split(":")[1]) or "?"))
                    for f in rattr.group(1).split(",") if ":" in f]
-        cfields = [(d.split()[-1], norm(" ".join(d.split()[:-1]))) for d in cattr.group(1).split(";") if d.strip()]
+        cfields = []
+        for declaration in cattr.group(1).split(";"):
+            d = declaration.strip()
+            if not d: continue
+            pointer_array=re.fullmatch(r"(.+?)\(\s*\*\s*(\w+)\s*\)\s*(\[\d+\])",d)
+            array=re.fullmatch(r"(.+?\s+)(\w+)\s*(\[\d+\])",d)
+            if pointer_array:
+                cfields.append((pointer_array.group(2),norm(pointer_array.group(1)+" (*)"+pointer_array.group(3))))
+            elif array:
+                cfields.append((array.group(2),norm(array.group(1)+array.group(3))))
+            else:
+                name=re.search(r"(\w+)$",d)
+                if not name: mismatch("struct "+c_name,"cannot read field "+d)
+                cfields.append((name.group(1),param_type(d,"struct "+c_name)))
         if rfields != cfields: mismatch("struct " + c_name, f"rust {rfields}, header {cfields}")
+    for suffix in ["NULL","PIPE","INHERIT","PARENT_STDOUT","PARENT_STDERR","HANDLE"]:
+        name="ABSD_STDIO_"+suffix
+        cm=re.search(rf"^\s*#define {name}\s+(\d+)u?\b",header,re.M)
+        rm=re.search(rf"pub const STDIO_{suffix}: u32 = (\d+);",process)
+        if not cm or not rm or cm.group(1)!=rm.group(1): mismatch(name,"does not match runtime stream mode")
+        consts+=1
+    broker=(root/"runtime"/"src"/"broker.rs").read_text()
+    cm=re.search(r"^\s*#define ABSD_RUNTIME_TIMEOUT\s+\((-\d+)\)",header,re.M)
+    rm=re.search(r"^const ERROR_TIMEOUT: i64 = (-\d+);",broker,re.M)
+    if not cm or not rm or cm.group(1)!=rm.group(1): mismatch("ABSD_RUNTIME_TIMEOUT","does not match broker.rs ERROR_TIMEOUT")
+    consts+=1
     return len(c), consts
 
 
 def self_test(root):
     original = (root / "c" / "include" / "absd" / "runtime.h").read_text()
     cases = [
+        ("spawn pointer field", "    const size_t (*args)[2];", "    size_t (*args)[2];", "struct absd_raw_spawn"),
+        ("spawn array field", "    uint32_t stdio[3];", "    uint32_t stdio[4];", "struct absd_raw_spawn"),
+        ("spawn mode", "#define ABSD_STDIO_INHERIT       2u", "#define ABSD_STDIO_INHERIT       1u", "ABSD_STDIO_INHERIT"),
         ("parameter type", "uint32_t flags);", "int32_t flags);", "__absd_std_fs_open"),
         ("return type", "uint64_t __absd_std_ticks(void);", "int64_t __absd_std_ticks(void);", "__absd_std_ticks"),
         ("constant", "#define ABSD_FS_TRUNCATE   32u", "#define ABSD_FS_TRUNCATE   64u", "ABSD_FS_TRUNCATE"),
+        ("timeout", "#define ABSD_RUNTIME_TIMEOUT (-110)", "#define ABSD_RUNTIME_TIMEOUT (-116)", "ABSD_RUNTIME_TIMEOUT"),
         ("V1 struct field", "    uint64_t links;\n};", "    uint32_t links;\n};", "struct absd_raw_attr"),
         ("V2 struct field", "    uint64_t mtime;", "    uint32_t mtime;", "struct absd_raw_attr_v2"),
         ("V2 hook layout", "uint64_t handle, struct absd_raw_attr_v2 *out);", "uint64_t handle, struct absd_raw_attr *out);", "__absd_std_fs_fstat_v2"),

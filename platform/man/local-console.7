@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 5, 2026
+.Dd November 10, 2026
 .Dt LOCAL-CONSOLE 7
 .Os ABSD
 .Sh NAME
@@ -54,11 +54,30 @@ dropped and only the current byte is processed as token input.
 Valid selectors still consume their byte even after a prefix received in an
 earlier input batch. For example, Ctrl-] followed by read consumes r to
 redraw and leaves ead as shell input. Use the prefix only when selecting a
-console action.
+console action. An incomplete selector expires after one second without a
+following byte. Expiry discards only the pending prefix, so the next byte is
+fresh input rather than a selector suffix; an expired prefix never reaches a
+shell or crosses a session or maintenance boundary.
 Ctrl-C cancels a pending prefix or logout request and interrupts normally.
 .Pp
 Only the selected session receives input.
 Each retains 16 KiB of output; gaps are reported.
+A slow console never discards the selected session's output: once about
+8 KiB wait to be shown, the session's next write waits until the console
+catches up.
+Ctrl-C, console selectors, the other session and SSH keep working meanwhile.
+Echo and notices beyond a further 8 KiB are dropped and reported as
+.Ql [terminal output lost: N bytes] .
+A hidden session, or the selected one during kernel maintenance, is not held
+back; its output reaches only the retained transcript.
+When the selected session's shell exits, its remaining output is shown
+before
+.Ql Session ended .
+Ctrl-C, logout, shutdown, or a console that shows nothing for 5 seconds
+(30 at most in all) abandons that, reported as
+.Ql [session output discarded: N bytes] .
+Kernel messages do not use this path; they stay in the kernel log with
+overwritten records counted.
 Backspace and DEL erase a character; Ctrl-U erases the input line.
 Ctrl-C discards the input line, complete lines still queued by the local
 producer, and the remaining input in that batch. Previously delivered bytes
@@ -144,11 +163,11 @@ bootstrap frame admission.
 .Sh LIMITATIONS
 Unterminated local input that accumulates past 1 MiB refuses the unfinished
 command and discards pending input until Ctrl-C, then offers a fresh prompt.
-SSH without a PTY still ends the shell session at that source limit.
+SSH without a PTY instead discards until a fresh recovery code line; see absd-sh(1).
 .Pp
 A forced session END can leave adopted processes whose filesystem binding
 has been revoked; this is not a process-tree termination guarantee.
-Physical hardware_fixture input and display operation require a separate observed hardware run.
+Physical Igner input and display operation require a separate observed hardware run.
 Serial QEMU tests do not establish physical usability.
 .Sh SEE ALSO
 .Xr absd-sh 1 ,

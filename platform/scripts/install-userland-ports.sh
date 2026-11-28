@@ -78,16 +78,20 @@ rows > "$tmp/rows"
 while IFS="$tab" read -r name upstream source build gated sha bytes; do
     grep -q "^$(printf '%s' "$upstream" | cut -d- -f1)$tab$(printf '%s' "$upstream" | cut -d- -f2-)$tab" "$root/userland/PIN" ||
         fail "$name: upstream $upstream is not a userland/PIN row"
-    got=$(sha256sum "$out/$build" | cut -d' ' -f1)
+    got=$(sha256sum "$out/$build") || { printf '%s\n' "$got" >&2; exit 1; }
+    got=${got%% *}
     [ "$got" = "$gated" ] ||
         fail "$name: $out/$build is $got, not the gated $gated (rebuild with scripts/build-userland.sh; if the change is intended, review it and record --print's rows)"
     llvm-strip-18 -o "$ports/$name" "$out/$build"
-    got=$(sha256sum "$ports/$name" | cut -d' ' -f1)
+    got=$(sha256sum "$ports/$name") || { printf '%s\n' "$got" >&2; exit 1; }
+    got=${got%% *}
     size=$(stat -c %s "$ports/$name")
     [ "$got" = "$sha" ] && [ "$size" = "$bytes" ] ||
         { rm -f "$ports/$name"; fail "$name: ports/$name is $got ($size bytes), not $sha ($bytes bytes)"; }
-    readelf -lW "$out/$build" | grep -E '^ +(LOAD|GNU_STACK)' > "$tmp/gated.ph"
-    readelf -lW "$ports/$name" | grep -E '^ +(LOAD|GNU_STACK)' > "$tmp/installed.ph"
+    readelf -lW "$out/$build" > "$tmp/gated.ph.raw" || { cat "$tmp/gated.ph.raw" >&2; exit 1; }
+    grep -E '^ +(LOAD|GNU_STACK)' "$tmp/gated.ph.raw" > "$tmp/gated.ph"
+    readelf -lW "$ports/$name" > "$tmp/installed.ph.raw" || { cat "$tmp/installed.ph.raw" >&2; exit 1; }
+    grep -E '^ +(LOAD|GNU_STACK)' "$tmp/installed.ph.raw" > "$tmp/installed.ph"
     cmp -s "$tmp/gated.ph" "$tmp/installed.ph" ||
         { rm -f "$ports/$name"; fail "$name: stripping changed the program headers"; }
     python3 -I "$root/scripts/check-c-elf.py" "$ports/$name" >/dev/null ||

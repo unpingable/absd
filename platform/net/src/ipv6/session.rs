@@ -14,7 +14,7 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn grant<L: Link>(stack: &mut Stack<L>, grant: Grant) -> Result<Self, Error> {
+    pub fn grant<S: Service>(stack: &mut S, grant: Grant) -> Result<Self, Error> {
         Ok(Self {
             endpoint: stack.ipv6_bind(grant)?,
         })
@@ -24,7 +24,7 @@ impl Session {
         self.endpoint
     }
 
-    pub fn revoke<L: Link>(&mut self, stack: &mut Stack<L>) {
+    pub fn revoke<S: Service>(&mut self, stack: &mut S) {
         let _ = stack.ipv6_close(self.endpoint);
     }
 
@@ -32,9 +32,9 @@ impl Session {
     /// owner scope BE32, port BE16, length BE16. SEND alone carries data.
     /// RECEIVE/CLOSE request address, scope and port must be zero. Responses
     /// use the same layout; failed operations have no body or peer address.
-    pub fn request<L: Link>(
+    pub fn request<S: Service>(
         &mut self,
-        stack: &mut Stack<L>,
+        stack: &mut S,
         request: &[u8],
         reply: &mut [u8; MAX_MESSAGE],
     ) -> usize {

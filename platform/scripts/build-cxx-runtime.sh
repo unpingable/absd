@@ -183,7 +183,8 @@ done
 # The library probes above are answered NO because CMake's probe only
 # compiles (CMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY) and says yes to all.
 for a in libc++.a libc++abi.a; do
-    ! llvm-readelf-18 -SW "$out/lib/$a" | grep -q '\.deplibs' || die "$a carries a .deplibs section"
+    llvm-readelf-18 -SW "$out/lib/$a" > "$out/$a.sections" || { cat "$out/$a.sections" >&2; exit 1; }
+    ! grep -q '\.deplibs' "$out/$a.sections" || die "$a carries a .deplibs section"
 done
 cp "$work/CMakeCache.txt" "$out/cmake-cache.txt"
 mkdir -p "$out/bin"; cp "$root/cxx/bin/absd-c++" "$out/bin/absd-c++"; chmod 755 "$out/bin/absd-c++"

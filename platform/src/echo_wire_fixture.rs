@@ -17,6 +17,8 @@ pub const CASES: [&str; 9] = [
     "wrong-nonce",
     "bad-checksum",
 ];
+// Used by the native probe binaries that include this file; the net host tests do not.
+#[allow(dead_code)]
 pub const WHOLE_MS: u64 = 20_000;
 #[derive(Clone, Debug)]
 pub struct Frame {
@@ -79,6 +81,9 @@ pub struct ReceiptLink<L> {
 impl<L: Link> Link for ReceiptLink<L> {
     fn mac(&self) -> [u8; 6] {
         self.inner.mac()
+    }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        self.inner.fill_entropy(bytes)
     }
     fn now_ms(&self) -> u64 {
         self.inner.now_ms()

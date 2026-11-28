@@ -188,12 +188,28 @@ impl FpuState {
     };
 }
 
+const FRAME_RCX: usize = 13;
+const FRAME_R8: usize = 9;
+const FRAME_R9: usize = 8;
+/// The SysV integer argument registers RDI, RSI, RDX, RCX, R8, R9 as words
+/// of the saved frame (`boot.S` pushes rax first and r15 last, so r15 is
+/// word 0, r9 word 8, r8 word 9, rdi 10, rsi 11, rdx 12, rcx 13). One word
+/// per entry argument, `ENTRY_ARGUMENTS` of them.
+const ARGUMENT_SLOTS: [usize; crate::arch::ENTRY_ARGUMENTS] = [
+    crate::syscall::FRAME_RDI,
+    crate::syscall::FRAME_RSI,
+    crate::syscall::FRAME_RDX,
+    FRAME_RCX,
+    FRAME_R8,
+    FRAME_R9,
+];
+
 impl crate::arch::ExecutionState for ExecutionContext {
     fn argument(&self, index: usize) -> u64 {
-        self[[10, 11, 12, 13, 9][index]]
+        self[ARGUMENT_SLOTS[index]]
     }
     fn set_argument(&mut self, index: usize, value: u64) {
-        self[[10, 11, 12, 13, 9][index]] = value;
+        self[ARGUMENT_SLOTS[index]] = value;
     }
     fn set_stack(&mut self, value: u64) {
         self[18] = value;

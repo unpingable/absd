@@ -25,6 +25,60 @@ The catalog stays: init and every qualification boot still start from it.
 There is no `fork` and no `exec` that replaces a running image: a new
 program is always a new process.
 
+## Staged spawn (syscalls 48–51)
+
+The runtime always uses this ABI 2 family for filesystem executables.
+Call 31 remains supported. On an older kernel the runtime prints
+`ABI REFUSED kernel=1 required=2` and exits 103 at startup, before any spawn.
+
+`spawn_begin(request, flags, label)` takes five little-endian u64 words:
+`[header_address, header_bytes, file_bytes, copies_address, copies_count]`.
+The prefix must contain the ELF header and all program headers, fit within
+64 KiB, and be no longer than the file. File bytes must be 1..=60 MiB. The
+60 MiB policy bound equals `USER_IMAGE_MAX - USER_IMAGE_MIN`; an image may
+still be refused for invalid mappings, too many leaf tables, or insufficient
+frames. The heap and all frame/geometry limits are unchanged. Header metadata
+at begin is authoritative; later file bytes cannot change the admitted layout.
+
+Begin applies call 31's spawn-right, flags (`SPAWN_NO_SPAWN` and the opt-in `SPAWN_PARENT_BOUND_V1`), free parent
+handle slot, console inheritance and copy-only transfer checks. It parses
+headers against the declared file length and validates construction geometry
+before claiming a slot, then uses the ordinary loader to allocate the image
+and stacks. Root grants are withheld. The child stays Created and cannot run.
+Its transferred objects are retained until commit or rollback. The returned
+positive token is a caller-local construction identity, not a process handle.
+
+During staging, observation and `ps` can show the child as `created`.
+`wait(0)` also counts this Created child and can block until it terminates;
+the caller must commit or abort its staging before waiting. No child process
+handle is available until commit. These are visibility rules, not publication:
+the staged child cannot run, and caller termination discards it before orphan
+handling.
+
+`spawn_load(token, request, 0)` takes three little-endian u64 words:
+`[file_offset, source_address, bytes]`. Supply every file byte in order starting
+at zero, in nonempty chunks of at most 65536 bytes. Padding counts toward
+completion; intersections with file-backed PT_LOAD ranges are copied directly
+to child frames through the same page-at-a-time copier as call 31. BSS remains
+zero. Offset arithmetic is checked. Duplicate, overlapping, skipped, oversized,
+zero-length and past-end chunks refuse with `-22`.
+
+`spawn_commit(token, 0, 0)` requires the complete file and current spawn
+right, synchronizes executable caches, and installs the parent's wait/kill
+handle before publishing through the ordinary scheduler path. Incomplete
+commit returns `-22`. `spawn_abort(token, 0, 0)` destroys the staging and
+returns zero. It remains usable after authority withdrawal.
+
+One staging is allowed per caller. A second begin returns `-11` and destroys
+the old staging. Independent callers can stage concurrently within ordinary
+process/frame limits. Every refusal in this family destroys the caller's own
+staging, including bad pointers (`-14`), invalid tokens/arguments (`-22`),
+authority (`-1`), invalid ELF/placement (`-8`), and slot/frame/handle exhaustion
+(`-11`/`-12`/`-24`). It never affects another caller's staging. Exit, fault and
+kill run the same rollback before orphan handling. Rollback releases every
+child frame, reservation, object reference and table claim. No partially loaded
+process receives a process handle or becomes runnable.
+
 ## `spawn_image` (syscall 31)
 
     spawn_image(RDI = request, RSI = flags, RDX = 0) -> process handle or error
@@ -35,13 +89,13 @@ program is always a new process.
 | Offset | Field | Meaning |
 |---:|---|---|
 | 0 | `image` | address of the ELF image in the caller's memory |
-| 8 | `image_bytes` | its length, 1 to `MAX_SPAWN_IMAGE_BYTES` (32 MiB, the size of the heap window a caller holds a file in) |
+| 8 | `image_bytes` | its length, 1 to `MAX_SPAWN_IMAGE_BYTES` (60 MiB, the user image window size) |
 | 16 | `handles` | address of `handle_count` 24-byte `{source, rights, flags}` records, exactly as `spawn_many_copy` takes them |
 | 24 | `handle_count` | 0 to 64 |
 
-`flags` may carry only `SPAWN_NO_SPAWN` (bit 33): the child, and anything it
-could start, has no spawn right. The third argument is reserved and must be
-zero.
+`flags` accepts `SPAWN_NO_SPAWN` (bit 33), which removes the child's spawn
+right, and `SPAWN_PARENT_BOUND_V1` (bit 34), described below. The third
+argument is reserved and must be zero.
 
 The kernel checks, in this order, and refuses with nothing changed:
 
@@ -51,7 +105,7 @@ The kernel checks, in this order, and refuses with nothing changed:
 | the caller lacks the spawn right | `-1` |
 | the caller's handle table is full (no room for the process handle) | `-24` |
 | the request record is not readable user memory | `-14` |
-| `image_bytes` is 0 or above 32 MiB, `handle_count` above 64 | `-22` |
+| `image_bytes` is 0 or above 60 MiB, `handle_count` above 64 | `-22` |
 | the image range is not mapped, readable user memory | `-14` |
 | the handle records: unreadable (`-14`), unknown flag (`-22`), unknown rights bit or rights not held (`-1`), stale or process handle (`-9`), a bad console record (`-9`/`-1`) | as for `spawn_many_copy` |
 | no free process slot, PID space exhausted | `-11`, `-75` |
@@ -146,11 +200,15 @@ Roles:
 | 15 | machine | a machine handle with the stop right only, as init hands it to a qualification durable worker ("Machine authority" below) |
 | 16 | session events | a session control channel's events pipe, read end: what the session's server (sshd) tells the session's shell ("Session control" below) |
 | 17 | session requests | the same channel's requests pipe, write end: what the shell asks the server |
+| 22 | clock owner | exact served NIC/time owner's authority; ordinary commands never inherit it |
+| 23 | foreground events | fresh restricted foreground-key events pipe, read end for one child |
+| 24 | foreground requests | same child's restricted intent/acquire/release pipe, write end |
 
 A record may not name both `block` and `fs`, nor `fs` and a file server
 channel. Roles 13 and 14 may repeat; the n-th request pairs with the n-th
 reply (at most 16 channels), and a record whose counts differ is refused.
-Roles 16 and 17 come together or not at all. The sections are validated
+Roles 16 and 17 come together or not at all. Roles 23 and 24 are a separate
+complete pair with distinct vector positions, each occurring at most once. The sections are validated
 strictly (the broker crate's `parse_startup`, host-tested): at most 32
 arguments and 32 environment entries (each at most 1024 bytes, a non-empty
 unique key before the first `=`), no NUL anywhere, a working directory that
@@ -199,10 +257,12 @@ needs the spawn right, else the kernel's `-1` surfaces as
    parent's working directory). A bare name is refused with `InvalidInput`:
    there is no PATH search yet. It is deferred until a consumer needs one;
    a shell can search its own PATH and pass the result.
-2. **Image.** The runtime reads the whole regular file through the mounted
+2. **Image.** The runtime opens one regular file through fsd or the mounted
    filesystem (`NotFound`, `IsADirectory` for a directory, `FileTooLarge`
-   above 32 MiB) and passes it to `spawn_image`; a refused image is
-   `InvalidData`.
+   above 60 MiB), reads its prefix, and streams the same opened file through
+   staged spawn with one buffer of at most 64 KiB. It keeps no image cache.
+   Short reads are accumulated, premature EOF and I/O errors abort staging,
+   and the file is closed on every path. A refused ELF is `InvalidData`.
 3. **Child vector.** `[startup, stdin, stdout, stderr, (fs), console]` with
    roles 1, 2, 3, (11); the console is the stdout end again. The record
    carries the arguments, the environment, the working directory (the
@@ -210,6 +270,13 @@ needs the spawn right, else the kernel's `-1` surfaces as
    existing directory, `NotFound`/`NotADirectory` otherwise; else the
    parent's), and the program path as the name. The parent writes the
    record after the kernel has started the child and closes the pipe.
+   Delivery uses at most 256 bytes per timed transfer and one 5,000 guest-tick
+   deadline; short writes do not restart that budget. An expired deadline,
+   invalid transfer count or kernel error closes the writer and enters the
+   published-child failure path. Complete bytes may already have reached the
+   child before a late completion is observed: failure does not restore an
+   escrow reservation or establish that the child never acted. This deadline
+   uses guest-clock/relative-transfer semantics, not a physical scheduling bound.
 4. **Streams.** `piped` gives the parent the other end; `null` stdin is a
    pipe whose writer the parent closes at once (EOF); `null` stdout or
    stderr is a pipe the parent drains and discards while it waits (closing
@@ -287,13 +354,16 @@ request pipe and a reply pipe, split into ends. Then:
 
 - the file server is started without the spawn right with
   `[startup, block (read-write), (request reader, reply writer) per
-  channel, console]`, roles 4, 13, 14; its console is init's own, so its
-  lines go straight to the serial log;
+  channel, stdout, stderr, console]`, including roles 4, 13, 14 and separate
+  stdout/stderr roles; init captures and drains those streams into service
+  records and forwards startup lines to serial. The server also receives
+  a copy of init's console;
 - init closes its copies of the server ends and starts the worker (sshd)
   with `[startup, input, step, nic, (request writer, reply reader) per
   channel, console]` and the spawn right: no block handle, no `fs` view;
-- init closes its copies of the client ends. From here the worker's copies
-  are the only source of client ends in the system.
+- init closes its copies of the worker-facing client ends. It retains the
+  private logger channel when logd is present, copying it into logd on each
+  start, and the optional maintenance channel's client ends.
 
 Init supervises the worker as a network worker (an hour in a qualification
 boot, none in a served boot; orphan reaping).
@@ -563,9 +633,11 @@ its session's release is refused by the file server from then on.
 **Halt and restart under QEMU and on hardware.** A halt is the ordinary
 end of a boot: QEMU's `isa-debug-exit` device with the success code
 (status 3), or, with `halt-on-exit` or on a machine without that device,
-`cli; hlt` with `ABSD HALT code=0` on the screen. It is not ACPI power-off:
-the kernel parses no ACPI tables, so a physical machine stays powered
-with its CPU halted. A restart writes the PIIX/ICH reset control register
+`cli; hlt` with `ABSD HALT code=0` on the screen. The kernel parses ACPI
+tables on selected boot paths; the opt-in `acpi-poweroff` option can arm an
+S5 power-off attempt on successful exit. If S5 is not armed or the attempt
+returns, the ordinary debug-exit/halt path follows; a halted physical machine
+stays powered. A restart writes the PIIX/ICH reset control register
 (port 0xcf9, value 6), then pulses the 8042 keyboard controller's reset
 line (0xfe to port 0x64), then triple-faults (an empty IDT and `int3`).
 QEMU's i440fx machine resets on the first. Under the harness's default
@@ -613,8 +685,9 @@ abandons in any boot), then `MACHINE RECOVER RESET pid=P`, and resets.
 Each right is checked alone: restart does not imply recover, and recover
 implies neither stop nor restart. The handle is the whole authority: no
 call consults the caller's PID or the boot mode, and `make
-machine-recover-test` qualifies that a child (not PID 1) of an ordinary
-(not served) boot holding a recover-only copy resets the machine. `-9`
+machine-recover-test` selects explicit test-init and checks that its child
+(not PID 1), in a non-served boot with a recover-only copy, resets the machine.
+`-9`
 without a machine handle (none, a stale one, another kind, or another
 process's value), `-1` without the right, `-22` for a code outside the
 range. Every refusal is logged: `MACHINE REQUEST REFUSED pid=P error=E`. The boot-mode-gated `stop`
@@ -773,6 +846,112 @@ substitutions. It checks initial creation, unchanged READY retirement, copied
 replacement, visible pressure refusal and nonfatal initial logger refusal.
 It proves neither a guest boot nor hardware timing or persistence acceptance.
 
+## Operator service control
+
+absd-coord #134. Init keeps termination authority over the services it
+starts; an operator asks it, through sshd, to stop or start one. There is no
+second supervisor, no kernel change and no ambient kill: init acts with the
+kernel's existing rule (`kill` needs `RIGHT_KILL` on the handle of a direct
+child), and nothing consults a pid, a name or the boot mode to decide who may
+ask.
+
+**Channel.** In a served boot, before it starts sshd, init creates two pipes
+and gives sshd the request pipe's write end (startup role 28) and the reply
+pipe's read end (role 29). Init keeps the opposite ends. Holding the write end
+is the whole authority to ask; sshd never passes it on, and session children
+receive neither role. sshd relays a request only from a session's control
+channel (an authenticated interactive shell, roles 16/17, or the enrolled
+local console), stamping its own request id and session number. Init polls
+the request pipe without blocking once per supervision pass and answers each
+32-byte request with a 16-byte header and up to 4096 bytes of text; the 200-tick
+reply bound is checked before every write, successful ones included, and a
+reply it cannot deliver whole in time ends the channel rather than desync it.
+Frames: `user/src/service_control.rs`, golden
+`tests/fixtures/service-control-v1.hex` (shared with the platform).
+
+**What may be asked.** `status` and `history` are answered without records,
+so polling cannot evict ring evidence. `stop`, `kill` and `start` act on
+logd only; fsd and sshd are refused (`essential_service`) and end only with
+the machine. Every request names the incarnation it means: logd's
+boot-local generation (`LOGD_GENERATION`, one per created logger process),
+optionally its pid. A request naming another generation is refused
+(`stale_incarnation`), so a late request cannot stop a replacement. A
+retained child whose identity is unconfirmed, or a quarantined reap, is
+refused (`custody_unknown`); a logger stopped for the boot (refused bootstrap,
+orderly end) is refused (`retired`).
+
+**Graceful and forced.** `stop` closes logd's input (logd drains and exits,
+as at the orderly end); if the generation has not been reaped 2000 ticks
+later init kills it (`dispatched mode=forced cause=deadline`). `kill` kills
+the exact child at once and may cut short a pending graceful stop. Each is a
+separate record; the end recorded is what the reap says, not what was asked.
+
+**Policy.** An operator stop moves the logger policy to `Stopping`; its end,
+whatever its status, goes to `Held`: it uses none of the four automatic crash
+replacements and schedules no replacement, and later retries do not revive
+it. `start` is accepted only from `Held` or `Exhausted`, naming the last
+generation; it makes a replacement due at once through the existing
+unreserved copied spawn, without charging or refunding the crash budget.
+
+**Records.** Each transition of a stop, kill or start is one service record
+(stream 3) in the kernel ring and an entry in init's 24-entry history:
+`service-control id=N session=S action=A service=logd generation=G pid=P
+transition=T`, with `T` one of `requested`, `authorized
+via=sshd-session-channel`, `refused reason=R`, `dispatched mode=graceful|forced|start`,
+`exited status=N|fault=V`, `killed`, `outcome-unknown reason=R` (a refused
+kill, no reap within 1000 ticks of a kill, lost custody, no replacement within
+10000 ticks of a start, a replacement that ended before any pass saw it live)
+and `started replaces=G` (only for a generation observed live). A stop cut
+short by a kill reports the end to both requests. `authorized` is recorded only
+when every check passed and init is about to act; a refusal follows
+`requested` directly. A frame that does not decode is refused once, under the id
+and session it carries (`id=unknown` when its header is unusable), with no
+`requested` record.
+
+**Termination, reaping and settlement are separate.** A control message is
+never reported as an end: `dispatched` says only that init issued the effect,
+and `exited`/`killed` are written only when init reaps the exact child, so they
+carry `reaped=yes`. They also carry `settlement=unknown`: init does not observe
+the logger's accepted file-server work, so it claims nothing about whether the
+journal writes were durable, and nothing is replayed. logd's own exit status 0
+means only that logd says it drained. The next generation's `LOGGER_BEGIN`
+fences the old generation's private FSD handles; journal recovery owns the
+records. `svc status` reports a stopped logger as `state=stopped ... by=operator
+reaped=yes settlement=unknown`.
+
+**Supervisor amnesia.** Init is pid 1 and cannot be restarted within a boot:
+when it ends, the kernel records `init_status`, hands its children to the
+kernel parent and ends the boot (end-of-boot accounting, or the recovery reset
+with its `SERVED RECOVERY CENSUS`). The successor init of the next boot inherits
+no process, handle or in-memory registry; every old incarnation is gone, so it
+neither rebinds nor trusts its predecessor's records. That is containment by
+whole-machine reset, not rebind. A within-boot amnesia witness needs a
+restartable manager below init whose managed services are spawned parent-bound
+to it (#230, `SPAWN_PARENT_BOUND_V1`): the manager's death then seals and
+retires its subtree in the kernel (`BOUND END TERMINAL`), and init can start a
+successor only after that retirement is published. No such manager exists; this
+slice does not add one. The adopted-live-descendant path exists today one level
+down: a shell that sshd had to kill leaves its commands to init with reap-only
+custody, reported as below.
+
+**Custody of adopted processes.** Init adopts a process whose parent ended
+first; it can reap it once it ends but holds no handle that could end it, and
+the kernel gives no way to obtain one. Every 5000 ticks of supervision init
+reads the whole process table through its diagnostics grant (bounded by
+capacity query 257; any error, or a table larger than 64, makes the scan
+unknown) and reports each live child it holds no handle to, once:
+`service-custody pid=N parent=init program=I state=S custody=reap-only
+supervisory=none reason=no_kill_handle` (attributed to sshd, the only spawning
+service in a served boot). A failed observation is reported as
+`custody=unknown`, never as no adopted processes. `status` lists the same
+rows. Closing the gap needs a kernel mechanism (a containment that ends a
+session's descendants with it, as parent-bound lifetime does for opted-in
+spawns, #230); this slice only makes it observable.
+
+`make service-control-test` runs the controller and logger-policy host tests;
+`python3 scripts/test-service-control.py --mutants` also requires each guarded
+property to be killed by a mutant. Neither is a guest run.
+
 ## Managed local operator terminal
 
 The operator composition may build with `ABSD_LOCAL_CONSOLE=1`. In a served
@@ -802,7 +981,7 @@ Producer and platform consumer pin identical [golden startup bytes](../user/test
 Init's authority remains bound to its existing physical Console capability;
 local shells receive private terminal/process-control and filesystem channels.
 Host tests establish bounded byte routing and cleanup dispatch, not physical
-hardware_fixture input/display, safe hardware transfer or post-effect rollback.
+Igner input/display, safe hardware transfer or post-effect rollback.
 
 The physical Console FIFO and init's private input relay each retain at most
 8192 bytes, enough for two 4095-byte canonical lines and their terminators
@@ -849,22 +1028,25 @@ six session channels for two local shells and twelve for four remote shells.
 Each admitted shell receives a primary and two spares; release acknowledges
 revocation before reuse.
 
-The 32-slot process table holds four services, six shells and three foreground
-children per shell (28 records), leaving four records. This bound assumes
+The 64-slot process table holds four services, six shells and three foreground
+children per shell (28 records), leaving 36 records. This bound assumes
 ordinary native children do not themselves spawn and that exited children are
 reaped. Unbounded explicit spawning, unreaped children or additional background
 commands can still exhaust global tables.
 
-The legacy broker pipe-pressure fixture uses one process to exhaust the global
-pipe table. Its assumption no longer holds with 128 handles and two handles per
-pipe: it now returns UNSUPPORTED (77), rather than claiming global exhaustion.
-`scripts/broker-test.sh` case 9 retains its historical required PASS marker and
-therefore does not pass this profile. A two-producer offline apparatus repair
-is tracked separately; direct host tests exhaust all 128 global pipe entries
-and verify free/reuse. Spawn-copy tests separately cover 64 successful transfers,
-65 refused transfers and batch insertion rollback. The old full-destination
-spawn fixture is unreachable because 64 transfers plus inherited handles fit
-within the new table.
+The broker pipe-pressure fixture starts acknowledged policy-authorized holders
+with 96 pipes each until its worker can reach the global table before its own
+handle limit. Only pressure case9 uses the eight-slot policy; other slot oracles
+retain four slots. The worker requires `NoMemory`, rather than treating process
+handle exhaustion as global exhaustion.
+It releases exactly three pipes for nested startup/request/reply construction;
+slot construction must refuse and return every temporary pipe. Refill must reach
+exactly the original count. Every holder releases its pipes and exits before the
+fixture reports success. Host controls execute the actual worker and holder code
+against real PipeTable/HandleTable consumers, including a leaked temporary pipe
+and incorrect holder acknowledgement. Native case 9 remains separately required.
+Spawn-copy tests cover 64 successful transfers, 65 refused transfers and batch
+insertion rollback; the 128-handle per-process bound is unchanged.
 
 These capacities change static table layouts, not object identities or handle
 generations. Live generation replacement would have to quiesce scheduling and
@@ -873,20 +1055,61 @@ validate all bounds and reconstruct authority before commit. Native Rust table
 layout is not a transfer schema; shrinking the table while upper slots are live
 must refuse. No replacement or post-effect rollback is qualified here.
 
-The reservation experiment producer also derives its filler array and printed
-occupied count from the actual process bound. Its historical runner
-`scripts/frame-reservation-experiment.py` still requires `occupied=16`; that
-profile-specific qualification gate is unsupported for this 32-slot profile
-until its apparatus is updated offline. Its historical verdict is unchanged.
+The reservation experiment derives its filler array, producer occupancy and
+runner's exact occupancy check from the same-source ABI process bound. Offline
+controls exercise the actual runner verdict and reject stale, under-capacity and
+over-capacity records. These repairs do not alter historical failed verdicts.
 
-On x86-64 the measured HandleTable grows from 2056 to 4104 bytes and Process
-from 3104 to 5152 bytes. The static ProcessTable grows from 49680 to 164880
-bytes (+115200), and six-CPU run queues from 3856 to 7696 bytes (+3840).
-The ordinary FrameAllocator remains 262232 bytes; enabling frame admission
-adds 392 bytes at 32 slots (192 more than its old sixteen-record metadata).
-Other scheduler and optional fixture arrays derive their length from the
-process bound. Ordinary kernel stacks remain eight pages (32 KiB), allocated
-per live process; the capacity change does not preallocate 32 stacks.
+On x86-64, the current host layout has a 13,456-byte Process. Raising process slots
+from 32 to 64 grows ProcessTable from 438,992 to 869,584 bytes; raising global pipes
+from 128 to 256 grows PipeTable from 135,176 to 270,344 bytes. Their combined static
+growth is 565,760 bytes. Other scheduler and optional fixture arrays derive their
+length from the process bound. Kernel memory budgets and headroom remain separate
+build and native gates. Ordinary kernel stacks remain eight pages (32 KiB),
+allocated per live process; this change does not preallocate 64 stacks.
+
+The lowest page of each kernel stack is a red zone (`src/kernel_stack_guard.rs`):
+28 KiB are usable and the last 4 KiB must keep the fill byte. Nothing is
+unmapped below a kernel stack, so a frame chain that ran off it would rewrite
+the frame underneath without a fault. The kernel checks the zone before a
+syscall result reaches user mode, when a task leaves its CPU, and before the
+stack is released. A changed byte prints
+`KERNEL STACK OVERFLOW pid=P site=syscall-return|switch|exit red_zone_offset=N stack_bytes=B`
+and ends the boot through the panic path. The stack keeps its eight frames, so
+per-process frame counts and the headroom records are unchanged.
+
+What the red zone does and does not do:
+
+- It detects an overflow that writes at least one byte of the zone, after the
+  write. An overflow past the base has already changed the frame below when it
+  is reported. It is not a guard page.
+- A chain of frames smaller than a page cannot cross the zone untouched: each
+  frame holds a return address. A single frame of a page or more can, unless it
+  is probed. The kernel is built for the host target x86_64-unknown-linux-gnu,
+  where rustc emits an inline probe for every page of a large frame; no stack
+  protector is enabled. `make kernel-stack-estimate` reports any frame step of a
+  page or more without a probe in the linked kernel (none at this change, in
+  either build mode). Hand-written assembly is not probed.
+- It covers process kernel stacks at three points only. The CPU-owned entry and
+  transition stacks, the double-fault IST stack and the boot stack have no red
+  zone, so the idle loop and AP kernel-only work are not covered.
+- An interrupt or fault from user mode whose handler returns straight to user
+  mode (user stack growth is one) passes none of the three checks. A breach it
+  caused stays in the zone and is reported at that process's next syscall
+  return, switch or exit.
+
+`make kernel-stack-overflow-test` boots a test-init kernel with
+`kernel-stack-overflow-test`. PID 1's first syscall recurses in a fixed 264-byte
+assembly level until the next level would reach below the middle of the zone, so
+it writes between 2048 and 2311 bytes above the stack's base and never below
+it; the cell also requires the fixture's own report that the frame under the
+stack did not change. The fixture exists only in test-init kernels. The word
+itself is known to every build (it is in the `dma-contain` word table, among
+the words that cannot run with `dma-contain`): a production kernel has no code
+that acts on it, refuses a command line that is only this word like any other
+line without a startup mode (`INIT PROFILE REFUSED startup mode`), and ignores
+it beside a startup mode. `make kernel-stack-estimate` is an advisory reading of
+the linked kernel's frames, not a gate.
 
 Observation syscall 0x7fc1 query 257 returns a 256-byte v1 kind-4 record with
 eight little-endian u64 words: version, kind, ticks, process slots, handles
@@ -902,14 +1125,19 @@ The default smoke refusal oracle follows the current workloads. The maximum
 COPY is separate from the legacy-entry vector refusal. Client-service filler
 counts derive from process slots, with AP reservations subtracted. The three
 object-pressure cycles reach process handle capacity before global pipe capacity:
-init retains Console and Machine, leaving 126 of 128 handles versus 128 pipe objects.
+init retains Console and Machine, leaving 126 of 128 handles versus 512 pipe objects.
 Their six boundary refusals therefore count as handle refusals, with zero global
 pipe refusals. The exact ledger lives beside `smoke_handle_refusals` in
 `src/suite.rs`; it expands the former opaque baseline into named workload terms.
-No resource bound, workload, authority, or ABI changes with this oracle correction.
+The served escrow profile additionally enforces physical class and account bounds;
+its 412 assigned entries do not authorize use of the 100 unassigned entries.
+Unclassified bootstrap objects prevent profile activation. Full slice1 capacity
+still requires the separate native census and consumer integration.
 
 `python3 scripts/test-smoke-accounting.py` evaluates the actual lifecycle and ABI
-expressions against the retained failed smoke summary, using actual table/syscall
+expressions against the retained failed smoke summary under its hash-bound
+historical capacity profile; the same summary must refuse under the current
+profile. Neither replay changes that historical verdict. It uses actual table/syscall
 host consumers for the two counters not emitted in that summary. Neighboring
 counter mutations must still refuse. `python3 scripts/test-capacity-oracles.py`
 checks actual SMP slot/peak guards and the full handle-pressure trace. These are
@@ -917,7 +1145,495 @@ host checks of selected consumers, not whole SMP receipts or a passing guest.
 Current SMP oracles read the same-source ABI/catalog limits; the kernel app matrix
 explicitly excludes logger input and requires exactly 19 FSD channels and 18 slots.
 An included logger would require 20 channels and is outside that matrix's binding.
-The declared unsupported reservation and broker profiles above retain their
-historical contracts. Independent source review precedes canonical smoke and any
+The repaired reservation and broker fixtures retain their refusal and recovery
+contracts. Independent source review precedes canonical smoke and any
 affected admitted SMP/served matrix execution; host replay never changes a prior
 failed guest verdict or substitutes for that execution.
+
+## Restricted foreground-key endpoint
+
+Platform `absd_runtime::foreground` installs roles 23/24 as this child's
+private endpoint. A supervisor explicitly arms a fresh pair for one spawn;
+re-arm, cancellation and failed spawn close unspent child ends. Received
+endpoints are never inherited. The events end is copied with read rights
+and requests with write rights. This is independent of file/pipe data stdin,
+shell-only roles 16/17, terminal metadata, and clock-owner role 22. It grants
+no machine, configuration, spawn or physical Console authority.
+
+On local maintenance entry, init clears its pending input and overflow
+quarantine, then sends private `Ctrl-] k` on the existing worker input pipe
+only after startup is active. The managed worker consumes this routing
+notification to cancel pending acquisition and suspend foreground keys;
+it never delivers it as an application key. `Ctrl-] r` follows on resume,
+which applies only to the active view. Init retains physical Console
+authority and swallows physical input while maintenance is active.
+
+Init publishes only complete routed units: an ordinary byte, or `Ctrl-]`
+and its following selector together (including a literal doubled prefix).
+A fresh `pipe_info` must show exactly one writer; publication fits both
+the reported free space and the 256-byte transfer limit. A reader may
+split its reads, but the selector is already in the FIFO before any later
+maintenance notification. No reader or insufficient room means waiting;
+the transfer timeout has no effect and leaves the queue for retry. An
+unexpected short success, unknown I/O failure or non-unique writer stops
+that worker input path permanently and reports it on the physical console.
+Maintenance, resume and overflow cleanup cannot reset this condition or
+append a resynchronization prefix. Kernel maintenance remains available;
+automatic recovery onto a new worker input generation is not established.
+
+The supervisor sends a versioned Hello containing fresh nonzero child
+identity and actual per-stream terminal provenance. The consumer declares
+UNUSED or DATA before terminal input use, acquires keys, and explicitly
+releases them. UNUSED is irreversible cooperation, not removal of ordinary
+stdin read rights. The actual terminal producer fences ordinary delivery
+before READY; only a nondestructive empty-FIFO observation admits keys.
+Pending input is preserved and gives a typed refusal. Parent supervision,
+including selected-child exit, endpoint EOF, cancellation and disconnect,
+owns bounded restoration; a destructor alone does not establish restoration.
+
+Wire v1 has a 28-byte little-endian header (version u8, kind u8, payload
+length u16, child identity u64, lease generation u64, request correlation
+u64), then at most 32 payload bytes. Child identity, acquired lease generation
+and request correlation have separate non-reusing counters. Retired leases
+cannot be reactivated by late replies. All outstanding framed key bytes,
+including writers and pipe bytes, count toward 512 bytes, with 64 bytes of
+pipe control headroom. Transition answers are bounded by 60000 ticks;
+ordinary human think time is unbounded. This is transient userspace state,
+not a live kernel replacement state schema or downgrade guarantee. A
+replacement retires/reset its endpoint; it cannot revive fenced handles.
+
+The C kit enters through the same Rust runtime startup parser. Images built
+with an older runtime reject unknown roles: native composition must rebuild
+and validate all consumed command runtimes against this pair before it
+starts delegating endpoints, rather than discovering incompatibility during
+an operator command. Host codec checks establish neither native producer
+restoration nor a usable SSH/local prompt. Shared golden bytes are
+`tests/fixtures/keyboard-startup.bin`; `python3 scripts/test-keyboard-startup.py`
+executes this repository's actual encoder and parser, including partial,
+duplicate, aliased-index and unknown-role refusals.
+
+The Fuzz diagnostic (mode 2) now requires the explicit `test-init` artifact;
+`make fuzz-test` selects it and retains the existing assertions. Both init
+profiles call the same `user/src/init_bootstrap.rs` selected-child bootstrap
+and orphan drain; production shell and USB step 1 retain that implementation.
+See [the Fuzz extraction contract](INIT-TEST-SEPARATION.md#sixth-family-extraction-fuzz).
+
+## Opt-in parent-bound lifetime v1 (slice 1, under validation)
+
+`SPAWN_PARENT_BOUND_V1` (bit 34) starts an eight-record process account whose
+root is bound to the spawning parent. Legacy, vector, image, reserved and
+staged construction share this admission path. Normal shell and sshd policy
+has not changed. Older kernels refuse the new flag with `-22`.
+
+The account includes its root, Created children, ending members and terminal
+records awaiting reap. All descendants inherit it without repeating the flag;
+a bound caller requesting a new root is refused with `-22`. Admission reserves
+the full eight-record envelope against unrelated global process allocation.
+The ninth record refuses with `-11` before allocation; reaping restores capacity.
+This reserves process records, not frames, handles, pipes or file-server channels.
+`SPAWN_NO_SPAWN` may accompany the flag and still narrows spawn authority.
+
+Exit, fault or authorized kill seals the selected bound subtree. Construction
+and final publication recheck the retained ancestry. The kernel owns the
+retirement continuation and its absolute deadline even if a waiting caller dies.
+A member remains nonterminal and non-runnable while ending. Its resources are
+drained only after its actual CPU departure, and its final outcome is published
+only after all bound descendants have drained and their records retired. The
+first end intent fixes the outcome and deadline. An intermediate member ending
+does not close unrelated sibling subtrees. Bound descendants are not adopted
+by init. Observation v1 state 8 means `terminating`; terminal INFO and wait
+completion remain separate from this observation.
+
+These are implementation semantics under validation, not native qualification
+results. A retirement deadline expiry is a catastrophic failure, never successful
+cleanup. Process fencing does not establish that file-server operations already
+accepted have settled. This slice adds no live replacement interface: transfer
+with active construction or retirement, and downgrade that loses active binding
+or account state, have no supported contract.
+
+The legacy `scripts/test-staged-spawn.py` fixture executes the unchanged
+BEGIN/LOAD/COMMIT staging functions through ordinary attachment, with explicit
+VM and table substitutions. Its generated scheduler subset excludes the
+issuer-only target and lease-publication tail, which has no consumer in that
+fixture. `scripts/test-fsd-end-fence.py` covers those paths against the actual
+ProcessTable, EscrowTable, HandleTable and physical pipes; cache and CPU effects
+remain host substitutions. The legacy scenarios and refusal controls remain
+required. Generated subset and source hashes record this coverage boundary.
+
+The host-only `scripts/test-session-bound-model.sh` explores the fixed topology
+in `examples/session_bound_model.rs` through 24 transitions, with two CPUs,
+a staged child and one descendant slot reused at a second generation. Its
+independent reservation projection enumerates the real eight-record account
+limit against 32 global records. Mutation controls must exhibit a concrete
+counterexample for each protected boundary. This finite model does not cover
+all process trees, schedules, hardware departure or file-server effects.
+Production-helper tests separately exercise ordering and repeated reclamation.
+
+The runtime's experimental `process::parent_bind_next_child()` applies the
+root bit to the next direct filesystem `Command` spawn only, alongside any persistent
+`SPAWN_NO_SPAWN` policy. Entry consumes the option before argument or file
+validation, including a failed image lookup. Broker-mediated spawning does not
+consume or apply this image-path option. Descendants ordinarily pass no
+root bit and inherit their existing account in the kernel.
+
+Runtime FSD holder tracking retains the original tagged process handle. An
+INFO error leaves the holder occupied; only a positive terminal result or a
+successful owned wait for that exact child retires it. Successful wait has
+already closed all child process handles in the kernel, so the runtime does
+not close a stale wait-copy handle afterward. A timeout or failed outcome
+copyout supplies no successful-wait proof and leaves the channel quarantined.
+A failed reply drain also refuses the next bind request. These rules do not
+settle already accepted server effects. The descendant fence is specific to
+a bound tree; unbound children retain their older lifetime behavior.
+
+Same-binding recovery of a lent own channel remains unqualified. Retained
+reply bytes can stall the ordinary reader, while quiet-time scanning can
+mistake live file payload for framing. The unsafe blanket resync repair was
+withdrawn. A narrower refusal or explicit handoff design is required before
+claiming automatic lending recovery. No guest evidence is claimed here.
+
+## Opt-in accounted FSD bootstrap
+
+The experimental served profile is selected explicitly when building init with
+`ABSD_FSD_ACCOUNTED=1`; the default is `0`. It admits only the existing served
+FSD startup modes. Before creating pipes, init requires the exact result
+`FSD_BOOTSTRAP_V1` (`0x465342310001`) from
+`fsd_issuer_mint(0, 0, FSD_BOOTSTRAP_V1)`. An unsupported or different result
+refuses the boot before bootstrap allocation.
+
+In this profile `pipe_create(console, class, FSD_BOOTSTRAP_V1)` creates a
+classified physical pipe. Only the actual root init with its writable Console
+can use it: class 0 is Baseline, class 1 is FsdControl, and no caller can select
+an account or retag an existing object. Init constructs only CONTROL and the
+existing optional maintenance/logger channels, then supplies
+`--fsd-leases=v1` to FSD and `--fsd-client=v1` to each fixed client. There is no
+preminted application-channel bank. Init's ordinary service/startup/stdio and
+local-console pipes use Baseline; its 32-object class quota applies at creation.
+
+`fsd_issuer_mint(console, child, FSD_BOOTSTRAP_V1)` requires the real owned FSD
+child, exactly two FsdControl physical pipes, complete classification, at most
+16 live baseline/service process records, and no existing account associations.
+It installs the issuer and enables the physical profile in one serialized
+kernel turn. Anonymous pipe creation then refuses; the checked init Baseline
+constructor remains available for service lifecycle work. CONTROL cannot be
+re-created after activation. Root-constructor enrollment is conditional on this
+profile. Legacy startup vectors and pipe creation remain the default.
+
+The profile is boot-local. These APIs do not transfer an active service or
+construction across replacement; pending work must be drained or replacement
+refused. `make fsd-bootstrap-host-test ABSD_PLATFORM_SOURCE=<paired tree>` runs
+the actual init allocation/argv producers against the paired platform decoders.
+Host classification, parser and admission tests and linked init ELFs are not
+native qualification or a default-profile promotion.
+
+## Negotiated owned-child end intent
+
+`kill(0, 2, 0)` returns exactly `0x4b494c4c0001` when end-intent v1 is implemented. Older kernels reject handle zero; callers must require the exact positive result before using the mode. `kill(child, 1, 0)` checks the existing KILL right and direct parent relationship, refuses an unbound child, then latches the existing kernel-owned bound termination continuation and returns. A terminal bound child succeeds; an unbound terminal child refuses. Unknown modes or nonzero reserved words refuse. Mode zero retains synchronous kill behavior.
+
+Intent success acknowledges the request only. It does not promise CPU departure, terminal outcome, released resources or filesystem settlement. Request every child before reaping any child. Repeated intents retain the first deadline/outcome; caller death does not remove the continuation. Callers must not fall back to synchronous kill after refusal.
+
+## Reserved construction before ordinary transfers
+
+The experimental construction path is queried with `spawn_construct(0, 0, 0)` (syscall 52), requiring exactly `0x535047330001`. `spawn_construct(request, flags, label)` and `spawn_begin` take an optional display label in their third argument; see "Display labels" below. This advertises construction/attachment only, not complete FSD escrow availability. A caller must separately negotiate the complete mechanism before using it. Constructed FSD targets publish through COMMIT_R after pair redemption; constructed NoFs targets use ordinary COMMIT.
+
+A process associated with an account cannot use legacy spawn, spawn-copy,
+image-spawn or BEGIN. The enrolled root constructor has the same restriction
+when the physical accounted profile is active; enrollment in the historical
+inactive profile preserves its legacy contract. A legacy stage loaded before
+association or profile activation cannot publish afterward: COMMIT rechecks
+the current caller policy and drops the refused unpublished child. Constructed
+NoFs completion remains available. These guards precede legacy allocation and
+copying; they add no new authority. Actual constructor/root/descendant checks
+and the profile bootstrap remain distinct from host verification.
+
+A non-query construct takes a four-word little-endian record `[prefix_address, prefix_bytes, image_bytes, ordinary_count]`, spawn flags, and a zero reserved word. It reserves/maps the actual Created target and its account record, reserves two unusable receiver-table positions, and allocates the final `ordinary_count + 2` startup vector. Ordinary count includes one final console and must be 1 through 62. No ordinary transfer handles are needed yet. A busy new construct refuses without clearing the existing stage.
+
+After the caller constructs its pipes, `spawn_attach(token, request, 0)` (syscall 53) takes two little-endian words `[copies_address, count]`. Count must equal the declared ordinary count; one console must be last. It attaches exactly once, leaving two unusable zero positions immediately before the final console. Only after successful table insertion and startup-vector write are the ordinary object references retained. Refusal removes only this batch, restores the original console and preserves the receiver reservation, without rewinding issue tags. Invalid/stale/foreign attach requests never discard the live Slot; the caller retains the obligation to abort its exact target after a construction failure.
+
+For an enrolled root constructor, construct requires `SPAWN_PARENT_BOUND_V1` and exactly one origin flag, `SPAWN_FSD_ROOT_LOCAL` (bit 35) or `SPAWN_FSD_ROOT_REMOTE` (bit 36). Descendants inherit the actual full account generation and cannot select a new origin. Readonly admission precedes mapping; the real Created record is associated before ordinary resources. An accounted stage refuses ordinary copies of FSD/CONTROL pipes, unclassified pipes and another account generation's pipes. This does not activate the served physical profile by itself.
+
+The installed issuer may call `fsd_target(issuer, request, 0)` (syscall 57), where request is three LE words `[constructor_pid, staging_token, output_address]`. Success returns exactly `FSD_TARGET_V1` (`0x465344540001`) and writes six LE words `[constructor_pid, hidden_child_pid, staging_token, account_slot, account_issue, account_root_pid]`. Partial LOAD returns `ERROR_AGAIN`. Invalid authority, stale or foreign tokens, inactive targets and output faults refuse without taking or replacing the stage. The metadata grants no authority, reserves no lease and does not permit publication. Kernel and runtime share `tests/fixtures/fsd-target-v1.hex` as a conformance vector.
+
+LOAD refuses an unattached constructed target. Ordinary COMMIT refuses a constructed target whose FSD pair has not been redeemed; a child cannot run with the zero positions. Complete escrow redemption, per-class pipe charging, issuer/source gates, runtime lazy construction and native acceptance remain separate implementation obligations. No native success is claimed by these primitives.
+
+`fsd_account_mode(0, 0, 0)` (syscall 58) reports only the current process's kernel-owned association: zero for no association, exactly `FSD_ACCOUNT_V1` (`0x465344410001`) for a live full account generation, and an error for stale/closing or inconsistent state. It allocates nothing and advertises neither a lease nor complete escrow availability. The runtime uses this distinction to select strict pipeline cleanup; a closing association must not select the legacy path.
+
+For an associated shell, pipeline construction stops at the first failed start. A post-publication startup failure stays in the runtime's one failed-start obligation with its original process handle. Cleanup closes builder ends, submits every remaining owned bound-child intent, and only then observes/reaps children. The ABSD `std::os::absd::process::ChildExt` methods `request_end` and `try_reap` avoid the stream pump/EOF drain of ordinary `Child::wait` and `try_wait`; captured stream objects retain their existing ownership. Strict foreground errors defer termination to this same batch owner. Unsupported/refused intents have no synchronous fallback. A single 5,000 guest-tick observation budget ends with visible unresolved state rather than declaring a pending child reaped; this is not a physical scheduling bound. Failed reaps retain custody, and these runtime construction states must be drained or explicitly transferred before replacement.
+
+
+Shared service loops can negotiate atomic pipe polling with `transfer(0, 0, TRANSFER_POLL_QUERY=4)`, requiring exactly `TRANSFER_POLL_V1` (`0x504f4c4c0001`). Pipe-only directions `TRANSFER_READ_POLL=2` and `TRANSFER_WRITE_POLL=3` use the existing three-word record `[address, length, 0]`; a nonzero timeout refuses. Empty/full returns `ERROR_AGAIN` without recording a wait, while EOF/EPIPE and handle rights retain their meanings. Directions 0 and 1 keep their existing timed behavior. FSD's ready-only wrapper caps each attempt at 256 bytes, and a reply turn shares the existing 64-transfer/time work bound with request work. These are local transfer/turn bounds, not a bound on filesystem backend work or CPU scheduling.
+
+The new state is kernel-private, boot-local and bound to the exact constructor staging token, target PID and receiver reservation issue. It is not a serialized replacement state schema. Replacement must refuse or drain active construction until explicit versioned transfer/reconstruction rules exist; retained old handles or tokens never imply revived authority.
+
+Construction-scoped pipe allocation uses syscall 59 `(staging_token, class, 0)`.
+Classes 0–4 mean Ordinary, Startup, Foreground, Session and Network. The kernel
+derives the full account from the caller-owned, unattached Created stage and
+revalidates its process stamp and live account before allocating. It accepts no
+caller-supplied account or service authority. Allocation may precede LOAD, but
+refuses after attachment. A handle-capacity refusal creates no pipe; an insert
+failure releases the exact new physical reference. Physical quota remains charged
+until the last reference, including zero-right references, disappears. This entry
+does not activate the served profile or supply FSD/control allocation authority.
+
+Explicit NoFs construction sets Construct-only `SPAWN_NO_FSD` (bit 37). It
+retains the same Created-process admission and full account association, reserves
+zero FSD receiver entries, and accepts 1–64 ordinary copies. Ordinary attachment
+places the final Console at the last vector position, without two empty FSD
+positions. Publication still requires completed LOAD and successful attachment;
+it requires no escrow redemption. Issuer target query 57 refuses these stages.
+The legacy spawn flag decoder continues to refuse this flag. NoFs has no R,
+FSD channel or lease, and cannot fall back to allocating ordinary pipes before
+Created admission in the accounted runtime path (runtime conversion in progress).
+
+Attachment accepts the absence of a default Console (argument 0 equals zero):
+the final ordinary pipe-console transfer supplies only its existing write
+rights. It never mints Console authority. A real default Console is restored on
+write or capacity refusal; newly issued tags are still burned on rollback.
+
+Created rollback fences the exact process's escrow authority before releasing
+handles or frames, then attempts conservative account retirement after unclaim.
+An inherited child's rollback does not close its parent's account. Outstanding
+physical references and unsettled lease effects still prevent account retirement.
+
+The escrow state core separates charged PREPARING from READY. Preparation
+records the original target, request identity and deadline before persistent
+binding work or transport allocation. Authenticated finish moves the exact pair
+once and establishes READY; commit refuses PREPARING. Cancel, expiry and source,
+account or issuer fencing defeat a late finish. Endpoint metadata is optional
+before finish and never proves closure. Retirement requires a physical observation
+for the full account and reservation issue plus applicable effect settlement.
+FSD physical pipes carry that reservation tag from allocation until their last
+reference, including zero-right copies. Two physical pipes belong to each lease;
+class/account quota counts aggregate across lease tags. These state and table
+primitives do not activate the served profile; syscall/producer integration is
+still required before the live slice can claim them.
+
+Installing the typed FSD issuer object limits that process's existing handle
+table to 112 entries. The limit is sticky until the process table is retired,
+including after issuer closure; ordinary insertion, duplicate and batch paths
+share it. Grant refusal cannot hide existing entries or receiver reservations,
+and leaves the old table policy unchanged. Other processes retain 128 entries.
+This uses no separate handle pool or per-reservation handle.
+
+Issuer transport allocation is syscall 61 `(issuer_handle, R_row, R_issue)`.
+It requires the exact live PREPARING row, original full account and reservation
+issue, and retained fully loaded/attached Created stage. The kernel supplies
+class Fsd and the account; no class, account or child PID is accepted in bytes.
+The result is one combined local read/write pipe handle. The issuer splits it
+and closes the combined copy before pair finish; two physical objects per R
+remain the limit. Invalid/stale rows, expired reservations, full handle tables
+and late allocation after abort refuse without a new object.
+The reference vector is 16 little-endian bytes `[row:u64, issue:u64]`; parsing
+checks syntax only and never supplies issuer or constructor authority.
+
+
+Charged preparation is syscall 60 `(issuer_handle, request_address, 0)`. The
+request is eight little-endian u64 words `[constructor, token, source_kind,
+source_row, source_issue, serial, digest_address, output_address]`; the digest
+is exactly 32 bytes. Root source kind 0 requires both reference words zero:
+the kernel derives LOCAL/REMOTE from the actual Created account. Lease kind 1
+requires a nonzero full parent reservation and the core validates its committed
+source/account relationship. Caller-provided PID and identifiers grant nothing.
+
+The kernel validates the output's writable range before accepting preparation.
+A first acceptance requires the actual fully loaded/attached retained stage.
+It charges the existing row and latches the deadline before any FSD effect or
+transport. Exact retries recover recorded state before looking up the Slot,
+including after abort, account retirement or publication. Changed source,
+serial or digest refuses. Recovery never allocates or extends the deadline;
+a missing row still requires a real loaded Slot, whose retained first reference
+prevents a new request after row reuse.
+
+Success returns `FSD_PREPARED_V1` (0x465344500001) and writes four LE u64 words
+`[R_row, R_issue, original_deadline, phase | fresh << 63]`. Phase values 0..4
+mean PREPARING, READY, COMMITTED, CANCELLED and RETIRED. Fresh distinguishes this
+acceptance from recovery; it does not establish that work or effects completed.
+Keep the FSD-local in-progress record before this call; a lost response must be
+recovered without repeating unknown effects. Cancellation details belong to the
+later scoped status API. `tests/fixtures/fsd-prepared-v1.hex` is the shared
+kernel/runtime response vector. These adapters do not activate the profile:
+status/cancel/retirement and the actual producers remain incomplete.
+
+Pair finish is syscall 62 `(issuer_handle, request_address, 0)`. Its eight
+LE u64 words are `[R_row, R_issue, constructor, token, request_server_read,
+request_child_write, reply_child_read, reply_server_write]`. The kernel uses
+the exact four handle words as the finish identity; it accepts no caller digest.
+Success returns `FSD_FINISHED_V1` (0x465344460001). The shared request vector
+is `tests/fixtures/fsd-finish-v1.hex`; syntactically valid bytes are not authority.
+
+A first finish requires the actual retained full-LOAD target and two distinct,
+empty, Fsd-class physical transports tagged with this full account and R issue.
+Each must have exactly one reader, one writer and two references in total;
+zero-right keepers outside the issuer also refuse. Exact server/child rights
+and the issuer's local copies are validated before either child handle moves.
+The kernel moves only the two child ends into escrow, without retaining or
+releasing references. Refusal preserves the handles. Accepted exact retries
+resolve the recorded outcome before consulting handles already moved; changed
+handles or target fields refuse. Cancellation defeats a late finish. This does
+not publish a child; the constructor uses COMMIT_R below. Actual producers
+and profile activation are still unfinished.
+
+
+Constructor publication with escrow is syscall 63 `(own_staging_token, R_row,
+R_issue)`. The kernel scopes the row to the calling constructor and exact token,
+and copies only metadata from its retained fully loaded stage. Such a snapshot
+owns no resources and grants no authority. A first commit still requires the
+original issuer/source/account and READY pair, the exact live server-end handle
+tags in the issuer, and the unchanged two-reference fresh physical transports.
+A closed server end or stray reference refuses before publication.
+
+The constructor must still have spawn authority and open ancestry. The kernel
+prevalidates the two FSD startup positions, which always lie at stack top minus
+24 and 16 bytes in one mapped page. It installs the parent's process handle,
+then atomically installs the child's two reserved entries and writes their
+vector values. Write refusal restores those receiver reservations, burns issued
+tags, removes only the new parent handle and returns both endpoint guards to
+READY. The Slot remains owned by the constructor. All fallible steps precede
+the endpoint ownership handoff and scheduler activation. This finite BKL turn
+admits no scheduling gap and holds no ProcessTable borrow across an endpoint
+destructor. No-spawn authority is applied before activation.
+
+Success returns the constructor's process handle. The row remembers that commit
+occurred even after retirement, separately from a cancelled READY row. An exact
+retry returns the already-owned handle, or zero if the original local handle
+was closed; it never inserts a replacement. Runtime `commit_constructor` exposes
+that as `Some(handle)` or `None`, with `None` meaning a recorded committed
+outcome. It must not cause a legacy spawn or new attempt. Once a retired row is
+reused, its old issue is stale and grants nothing. Host stack/CPU substitutes
+and tests of this transaction are not native CPU departure or mapping evidence.
+Scoped status/cancel/retirement, producer conversion, profile bootstrap and
+native qualification remain incomplete.
+
+### Scoped issuer observation and retirement (implementation increment)
+
+`fsd_status(issuer, row, output)` (64) authenticates the current issuer and
+observes one of the 48 rows. It returns zero for an empty row, or
+`0x465344530001` and writes 256 bytes. Invalid output refuses before expiry;
+only the selected pending row is expired. The 32 little-endian words are:
+reservation[2], target[6], issuer[2], source[4], serial, original deadline,
+phase, cancellation reason, ever-committed, fenced, physical object count,
+process-settled, process state, flags, preparation digest[4], finish digest[4].
+The shared vector is `tests/fixtures/fsd-status-v1.hex`. Flags bit 0 reports
+original server handles present and bit 1 reports finish metadata present.
+Phases are Preparing 0, Ready 1, Committed 2, Cancelled 3, Retired 4;
+process states are absent/other incarnation 0, Created 1, live 2,
+Terminating 3, terminal 4. Cancellation reasons are none 0, requested 1,
+expired 2, target abort 3, constructor gone 4, source fence 5, account closed
+6, issuer closed 7. Root source words identify its constructor generation
+and origin; lease source words identify its parent reservation generation.
+All returned bytes are metadata, never authority.
+
+`fsd_cancel(issuer, row, issue)` (65) returns `0x465344580001` for a
+never-committed cancellation or `0x465344580101` when publication already won,
+including its retired receipt. `fsd_fence(issuer, row, issue)` (66) accepts a
+committed or retired source lease and returns `0x465344450001`. It fences
+that source and cancels directly derived pending reservations; it does not
+claim recursive revocation of committed descendants.
+
+`fsd_retire(issuer, request, 0)` (67) reads three little-endian words:
+row, issue, effects-settled (exactly 0 or 1). Success is `0x465344520101`.
+It requires exact issuer/reservation generations and actual physical closure.
+A committed source must first be fenced. Root effects remain charged until
+the existing FSD owner establishes completion, quiescence or recovery;
+process exit and zero endpoints alone do not establish that fact. A cancelled,
+never-redeemed child reserve can retire without an effect assertion. Process
+record settlement remains independent and never gates transport retirement.
+The process observation matches the kernel-owned construction token as well
+as account identity, so a reused unpublished PID cannot substitute for the
+original target. These adapters do not yet claim converted producers or a
+usable C construction surface.
+
+NoFs final publication revalidates the retained kernel target token and account,
+current issuer/account liveness, and the enrolled root constructor for a root
+account. The ordinary completion path has no lease commit to perform those
+checks for it. Issuer, account or root-constructor closure after full LOAD
+therefore refuses publication. This is a finite local admission check, not an
+FSD acknowledgement or a process/transport retirement dependency.
+
+## Display labels
+
+`spawn_construct` and `spawn_begin` take, in their third argument, zero or a
+pointer to a 40-byte label record: a little-endian length, then 32 bytes. The
+length is 1..=32, the bytes are from `[A-Za-z0-9._+-]`, and the bytes after the
+length are zero; anything else is refused with `-22` before any staging, and an
+unreadable pointer with `-14`. Attach, load, commit and abort keep a nonzero
+third argument refused. The kernel stores the label zero-padded with the
+Created child and clears it with the slot. The runtime sends the executable's
+basename when it is already a valid label, and no label otherwise.
+
+A label is what the parent declares for the operator to read, like argv[0]:
+the kernel bounds its bytes but does not verify it, so it is not the
+executable's identity. Nothing keys policy on it, and an observer shows it
+beside, never instead of, the kernel-observed image index. Kernel-verified
+executable identity (for example an image digest computed during staged load)
+is a separate, unbuilt item.
+
+Owner bounds (2026-11-16), binding on every consumer:
+
+- Observation only: it appears in the process record (OPERATOR-OBSERVATIONS.md)
+  for Diagnostics readers, across sessions, within that capability's existing
+  scope. No new observation right, query or authority comes with it.
+- Declared, not verified: untrusted parent-supplied metadata. It is never the
+  executable's identity, never a policy or authorization input, and never
+  evidence of which binary ran.
+- Bounded: a basename of at most 32 bytes from `[A-Za-z0-9._+-]`, never a path,
+  arguments, control characters or more than one line. Invalid records are
+  refused; the runtime sends no label rather than rewriting a name.
+- No serial disclosure: no spawn or other console record carries it.
+- A verified executable identity (an image digest, say) is separate, later work;
+  this label is not designed or documented as its substitute.
+
+`observation_tests.rs` checks mechanically that only the ABI, the process slot,
+staging, the spawn handlers and the observation record name the label, and that
+none of their serial output does.
+
+`spawn_construct(0, 0, 0x4c41424c)` returns `0x4c41424c0001` on a kernel that
+accepts labels. An older kernel refuses any nonzero third argument with `-22`,
+so a runtime probes once and sends no label there. The existing
+`spawn_construct(0, 0, 0)` probe and its value are unchanged.
+
+## Crash records
+
+`SPAWN_CRASH_RECORD` (bit 38) asks the kernel to keep a child's
+general-purpose registers if it faults (#231). It is opt-in per spawn and
+off by default, accepted by `spawn` (5), `spawn_begin` (48) and
+`spawn_construct` (52); `spawn_image` (31), `spawn_many_copy` (22), the
+reserved-frame spawns and every older kernel refuse it with `-22`. `spawn_construct(0, 0, 0x43525348)` returns
+`0x435253480001` on a kernel that accepts it, so a runtime probes once and
+never sends the bit to a kernel that would refuse it.
+
+`SPAWN_CRASH_RECORD_INHERIT` (bit 39) is how a launcher such as make passes
+capture on. The child gets the crash-record flag only if the caller's own flag
+is still set when the child is published. The kernel reads that live flag in
+the same locked turn that publishes the child, and adoption by init clears a
+process's flag under the same lock. So capture never passes beyond a lost
+original parent, and never starts at a caller that lacks it. For the staged
+calls the request is resolved again at commit, not at begin. The calls that
+accept or refuse it are the same as for `SPAWN_CRASH_RECORD`, and setting both
+bits is refused with `-22`. `spawn_construct(0, 0, 0x43525349)` returns
+`0x435253490001` on a kernel that takes it. A runtime's INHERIT on an older
+kernel spawns without either bit: nothing was requested at that level, so it
+is not a refusal. No environment variable or option can turn capture on for
+unrelated descendants.
+
+- Capture: the exception stub spills the user's registers before it touches
+  them (x86 `boot.S` and `ap_user.S`, including a refused stack-growth fault;
+  AArch64 copies the trap frame before leaving its stack). The fault path
+  keeps them only for an opted-in child and zeroes the per-CPU copy.
+- Delivery: only `wait_crash_record` (0x7fab) returns them, only for a
+  `Faulted` outcome, and only to the original parent. Adoption by init, a stop
+  that overtakes the fault, a bound end that is not the fault, and slot
+  reuse all clear them.
+- Coverage: the kernel counts faults with capture off and on (counts only,
+  never register data); the suite prints them beside its fault counter as
+  `CRASH CAPTURE off=N on=N`. This is how B is measured against falling back
+  to always-on capture.
+- Bounds: the registers live in the existing terminal process slot and are
+  released with it; there is no corpse retention, memory snapshot, debugger
+  interface, floating-point or vector state, serial output or observation.
+
+Limitation: this protects nothing from the parent that sets the flag. A
+deliberately intrusive spawner controls its children's spawn flags, and child
+confidentiality against its spawner would need a different authority
+boundary. This is narrow crash diagnostics, not the general debug right.
+

@@ -24,6 +24,10 @@ session ended.
    AttributeError) runs; its resource readings keep quiescence enabled.
    A bounded campaign fixture supplies constructor inputs without a build.
 
+7. FAULT PINS (#231): every FAULTS case's pin is filled from that pid's own
+   USER FAULT line; absd-sh's stderr agrees only when its address and error
+   code are the kernel's, and another pid's line is not evidence.
+
 Usage: c-kit-matrix-selftest.py [--campaign <dir with cports-build and
 upstream>; default a self-contained fixture] [--work <empty dir>; default a
 temporary directory]. Prints C KIT SELFTEST OK checks=<n>."""
@@ -98,8 +102,12 @@ def matrix(boot):
     def ssh(command=None, **kw):
         m.connections += 1
         if command == "/bin/sysinfo":
-            out = (f"memory: 122624 KiB free, 2828 KiB allocated (30656 + 707 frames of 4096 bytes)\n"
-                   f"kernel: 4 process slots, {boot.handles()} handles, 27 pipes, 1 cells\n").encode()
+            out = ("release: dev (kernel_abi 2, fsd_protocol 3, fs_format 2, app_abi 1)\n"
+                   "boot: 00000000000000000000000000000000, up 0 days 00:00:01 (1000 ticks)\n"
+                   f"memory: 122624 KiB free, 2828 KiB allocated (30656 + 707 frames of 4096 bytes)\n"
+                   f"kernel: 4 process slots, {boot.handles()} handles, 27 pipes, 1 cells\n"
+                   "limits: 32 processes, 128 handles/process, 64 spawn transfers, 128 pipes, 32 cells\n"
+                   "filesystem: absd:0123456789abcdef, 100 KiB, 20 KiB used (20%), 80 KiB free, commit 1\n").encode()
         else:
             out = b""
         boot.session_ended()
@@ -316,6 +324,46 @@ def main():
     boot.flap = 0
     last = m.stable("flappy", "after")
     want("unsettled: the after-reading's rule is unchanged (the last reading after 20 s)", "handles" in last["kernel"])
+
+    # 7. Fault pins: the shell's address and error must be the kernel's.
+    import re
+    serial = ("USER FAULT pid=40 vector=6 address=0x0000000000401234 error=0x0000000000000000\n"
+              "USER FAULT pid=41 vector=14 address=0x0000008007ffff40 error=0x0000000000000006\n")
+    kit = here.parent / "c" / "tests" / "kit" / "shell-expected"
+    serial += "USER FAULT pid=42 vector=14 address=0x0000010000000010 error=0x0000000000000006\n"
+    for key, pid, err in (("fault opcode", 40, b"invalid opcode at pc 0x401234, vector 6"),
+                          ("stack overflow", 41, b"page fault writing 0x8007ffff40 (not mapped, error 0x6)"
+                                                 b" at pc 0x8000401a2b, vector 14"),
+                          ("fault page", 42, b"page fault writing 0x10000000010 (not mapped, error 0x6)"
+                                             b" at pc 0x8000402000, vector 14")):
+        what, pattern, vector = ck.FAULTS[key]
+        seen = re.findall(pattern.format(pid=pid), serial)
+        pin = (kit / ck.pin_name(key)).read_bytes()
+        program = b"/bin/fault" if key.startswith("fault") else b"/bin/stack"
+        stdout = pin.split(b"--\n")[0].replace(b"{pc}", b"0x8000402000")
+        line = b"absd-sh: " + program + b": fault: " + err + b"\n"
+        got = ck.pin_bytes(128, stdout, line)
+        want(f"fault pin {key}: the kernel's line for the pid has vector {vector}", [s[0] for s in seen] == [vector])
+        want(f"fault pin {key}: the shell's line with the kernel's address and error matches",
+             ck.fault_pin(pin, seen, stdout, line) == got)
+        wrong = got.replace(b"0x", b"0x1", 1)
+        want(f"fault pin {key}: an address other than the kernel's is refused",
+             ck.fault_pin(pin, seen, stdout, line) != wrong)
+        other = re.findall(pattern.format(pid=pid + 100), serial)
+        want(f"fault pin {key}: no line for the pid leaves the pin unfilled",
+             ck.fault_pin(pin, other, stdout, line) != got)
+        if b"{pc}" in pin:
+            # #231: the shell's PC must be the program's declared one, or in the image window.
+            moved = line.replace(b" at pc 0x80004", b" at pc 0x80005")
+            want(f"fault pin {key}: a PC other than the declared or a sane one is refused",
+                 ck.fault_pin(pin, seen, stdout, moved) != ck.pin_bytes(128, stdout, moved)
+                 if b"at pc" in stdout else True)
+            outside = line.replace(b" at pc 0x80004", b" at pc 0x40")
+            want(f"fault pin {key}: a PC outside the image window is never filled in",
+                 b"{pc}" in ck.fault_pin(pin, seen, b"", outside))
+            missing = line.replace(b" at pc 0x8000401a2b", b"").replace(b" at pc 0x8000402000", b"")
+            want(f"fault pin {key}: a report without a PC does not match",
+                 ck.fault_pin(pin, seen, stdout, missing) != ck.pin_bytes(128, stdout, missing))
 
     # 6. Subclasses through their own constructors (real clock: keygen runs).
     import time as real_time

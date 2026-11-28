@@ -6,6 +6,7 @@ The public fixture root is a separately sealed build input, not tracked source.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,10 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+# The one pinned staged-std identity and the worktree ring lock (python3 -I keeps scripts/ off sys.path).
+_staged_std_spec = importlib.util.spec_from_file_location("staged_std", ROOT / "scripts/staged_std.py")
+staged_std = importlib.util.module_from_spec(_staged_std_spec)
+_staged_std_spec.loader.exec_module(staged_std)
 
 
 def sha(path):
@@ -111,6 +116,7 @@ def main():
                    "builtin_include": str(clang_include), "flags": cflags,
                    "platform_headers": {path.name: sha(path) for path in sorted((ROOT / "sqlite/include").iterdir()) if path.is_file()}}
     subprocess.run(["python3", str(ROOT / "scripts/check-native-quic-source.py")], cwd=ROOT, env=env, check=True)
+    ring_lock = staged_std.hold_ring_lock(ROOT)  # held until exit: staging replaces tls/tree/ring and quic/tree/ring
     subprocess.run(["python3", str(ROOT / "scripts/stage-native-tls-fixture.py"), "--stage", str(stage),
                     "--cargo-home", str(cargo_home)], cwd=ROOT, env=env, check=True)
     staged_ring = stage / "ring"
@@ -128,14 +134,10 @@ def main():
         subprocess.run([str(ROOT / "scripts/stage-library.sh")], cwd=ROOT, env=env, check=True)
     # Reuse only the established pinned std source identity. Replacing it on every
     # service selector would cause needless std rebuilds and obscure correspondence.
-    library_files = sorted((path for path in library.rglob("*") if path.is_file()),
-                           key=lambda path: path.relative_to(library).as_posix().encode())
-    if any(path.is_symlink() for path in library.rglob("*")):
-        raise SystemExit("staged std source contains a symlink")
-    library_lines = "".join(f"{sha(path)}  library/{path.relative_to(library).as_posix()}\n" for path in library_files)
-    std_hash = hashlib.sha256(library_lines.encode()).hexdigest()
-    if std_hash != "c35493ccdf6cb87a81767902413ad4487caa1bff401d5ccecb1cce9e7a18760c" or len(library_files) != 2251 or sum(path.stat().st_size for path in library_files) != 45920288:
-        raise SystemExit("staged std source differs from the established patch identity")
+    try:
+        std_hash = staged_std.require_pinned(library)["sha256"]
+    except staged_std.Mismatch as error:
+        raise SystemExit(str(error))
     remaps = [f"--remap-path-prefix={ROOT}=/absd", f"--remap-path-prefix={cargo_home}/registry/src=/cargo/registry/src",
               f"--remap-path-prefix={stage}=/quic-fixture-stage"]
     # Encoded flags apply to the actual getrandom compilation as well as the

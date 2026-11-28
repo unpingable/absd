@@ -44,7 +44,7 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-tool="python3 $root/scripts/release_manifest.py"
+tool="python3 -I $root/scripts/release_manifest.py"
 tarball=
 workdir=
 kernel_dir=
@@ -74,7 +74,7 @@ fail() {
 }
 
 field() {
-    python3 -c '
+    python3 -I -c '
 import sys, tomllib
 doc = tomllib.load(open(sys.argv[1], "rb"))
 for part in sys.argv[2].split("."):
@@ -82,11 +82,11 @@ for part in sys.argv[2].split("."):
 print(doc)' "$manifest" "$1"
 }
 
-# Only this script's own schema: /2 records the kernel feature selection
-# (build.kernel_image.EXTERNAL_KERNEL_FEATURES) that /1 lacks.
+# Only this script's own schema: /3 binds the boot and full debug artifacts.
+# Older manifests are reconstructed with their recorded platform commit.
 schema=$(field schema 2>/dev/null) || fail "manifest has no schema"
 case $schema in
-absd-release-manifest/2) ;;
+absd-release-manifest/3) ;;
 absd-release-manifest/1)
     fail "an absd-release-manifest/1 manifest is not reconstructed by this script; reconstruct a /1 manifest with reconstruct-release.sh at its own platform commit ($(field source.platform_commit 2>/dev/null || echo unrecorded))" ;;
 *) fail "unsupported manifest schema $schema" ;;
@@ -94,7 +94,7 @@ esac
 
 # This script reconstructs separate component repositories. Public snapshots
 # record curated component correspondence separately from repository HEAD.
-python3 - "$manifest" <<'PYPUBLIC' || fail "public snapshot reconstruction uses tools/rebuild-release.sh from the public repository; see its README.md and docs/RELEASE.md"
+python3 -I - "$manifest" <<'PYPUBLIC' || fail "public snapshot reconstruction uses tools/rebuild-release.sh from the public repository; see its README.md and docs/RELEASE.md"
 import sys, tomllib
 source = tomllib.load(open(sys.argv[1], "rb")).get("source", {})
 raise SystemExit(1 if any(key in source for key in ("kernel_snapshot", "platform_snapshot")) else 0)
@@ -102,7 +102,7 @@ PYPUBLIC
 
 # Older /2 records without App A have the historical disabled selection.
 # An App A artifact without its selection cannot be reconstructed safely.
-document=$(python3 - "$manifest" "$tls_stage" <<'PYCONFIG'
+document=$(python3 -I - "$manifest" "$tls_stage" <<'PYCONFIG'
 import hashlib, json, pathlib, sys, tomllib
 doc = tomllib.loads(pathlib.Path(sys.argv[1]).read_text())
 config = doc.get("build", {}).get("https_document", {})
@@ -157,6 +157,10 @@ case $local_console in
     *) fail "build.kernel_image.ABSD_LOCAL_CONSOLE must be recorded as 0 or 1" ;;
 esac
 test -z "$(field build.kernel_image.EXTERNAL_READER_ELF)" || fail "a reader ELF in the boot image is not reconstructed"
+# The maintenance inspector slot: empty in every release image so far; a
+# manifest that records one names a platform artifact to pass through.
+inspector=$(field build.kernel_image.MAINTENANCE_INSPECTOR_ELF 2>/dev/null || echo "")
+test -z "$inspector" || inspector="$platform/$inspector"
 test "$(field build.kernel_image.EXTERNAL_INPUT_sha256)" = \
     e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 || \
     fail "a boot image with embedded input is not reconstructed"
@@ -174,8 +178,10 @@ clone() {
     test ! -e "$dest" || fail "$dest exists"
     git clone --quiet --shared --no-checkout "$repo" "$dest"
     git -C "$dest" checkout --quiet --detach "$commit"
-    test "$(git -C "$dest" rev-parse HEAD)" = "$commit" || fail "$dest is not at $commit"
-    test -z "$(git -C "$dest" status --porcelain --untracked-files=all)" || fail "$dest is not clean"
+    input_git=$(git -C "$dest" rev-parse HEAD) || exit 1
+    test "$input_git" = "$commit" || fail "$dest is not at $commit"
+    input_git=$(git -C "$dest" status --porcelain --untracked-files=all) || exit 1
+    test -z "$input_git" || fail "$dest is not clean"
 }
 
 # (b) The kernel.
@@ -185,7 +191,8 @@ fi
 clone "$kernel_repo" "$kernel_commit" "$kernel_dir"
 kernel_dir=$(realpath "$kernel_dir")
 # The rustc `make` will resolve in this checkout must be the recorded one.
-here_rustc=$(cd "$kernel_dir" && rustc --version --verbose | sed -n 's/^commit-hash: //p')
+here_rustc=$(cd "$kernel_dir" && rustc --version --verbose) || { printf '%s\n' "$here_rustc" >&2; exit 1; }
+here_rustc=$(printf '%s\n' "$here_rustc" | sed -n 's/^commit-hash: //p')
 test "$here_rustc" = "$kernel_rustc" || \
     fail "the kernel checkout resolves rustc $here_rustc, the manifest's kernel rustc is $kernel_rustc"
 
@@ -227,7 +234,7 @@ input=$workdir/empty-input.bin
 : > "$input"
 make --no-print-directory -C "$kernel_dir" durable-iso DURABLE_STEP="$step" EXTERNAL_KERNEL_FEATURES="$features" \
     EXTERNAL_USER_ELF="$platform/$worker" EXTERNAL_INPUT="$input" EXTERNAL_READER_ELF= \
-    EXTERNAL_READER_INPUT= DURABLE_OPTIONS="$options" FILE_SERVER_ELF="$platform/$server" \
+    EXTERNAL_READER_INPUT= DURABLE_OPTIONS="$options" FILE_SERVER_ELF="$platform/$server" MAINTENANCE_INSPECTOR_ELF="$inspector" \
     NET_WAIT_TICKS="$wait_ticks" ABSD_LOCAL_CONSOLE="$local_console" LOGD_ELF="$platform/$logger" LOGD_FAULT="$logd_fault" >"$workdir/kernel-build.log" 2>&1 || \
     { tail -20 "$workdir/kernel-build.log" >&2; fail "the kernel build failed ($workdir/kernel-build.log)"; }
 iso=$kernel_dir/build/durable/absd-durable-$step.iso

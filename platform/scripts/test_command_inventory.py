@@ -49,7 +49,7 @@ class CommandInventoryTests(unittest.TestCase):
                                    hashlib.sha256(data).hexdigest(), hashlib.sha256(data).hexdigest(), str(len(data))]))
             (self.root / 'man' / (name + '.1')).write_text('.Xr sbase 7\n')
         (self.root / 'userland/PORTS.tsv').write_text('\n'.join(rows) + '\n')
-        for name in ('sbase', 'toybox'):
+        for name in ('sbase', 'toybox', 'pdpmake'):
             (self.root / 'man' / (name + '.7')).write_text('fixture manual\n')
 
     def test_reproduction_hashes_detect_changes_to_every_native_command(self):
@@ -60,7 +60,8 @@ class CommandInventoryTests(unittest.TestCase):
         command = 'root=$1\nABSD_PROFILE=core\n' + function
         paths = subprocess.check_output(['/bin/sh', '-ec', command + '\nartifact_paths',
                                          'fixture', str(self.root)], text=True).splitlines()
-        commands = oi.NATIVE + ['absd-sh', 'sh', 'sh-probe']
+        # Installed aliases (sh, why) are copies, not native binaries, so they come from ALIASES.
+        commands = oi.NATIVE + ['absd-sh', 'sh-probe'] + list(oi.ALIASES)
         self.assertEqual({p for p in paths if p.startswith('commands/')},
                          {'commands/' + name for name in commands})
         (self.root / 'commands').mkdir()
@@ -88,6 +89,9 @@ class CommandInventoryTests(unittest.TestCase):
         self.assertEqual(matrix.NATIVE, oi.NATIVE)
         self.assertEqual(matrix.PORTS, oi.RUST_PORTS)
         self.assertEqual(matrix.SBASE, [name for name in oi.PORTS if name not in oi.RUST_PORTS])
+        self.assertEqual(oi.SHELL_BUILTINS, ['authpath'])
+        self.assertIn('authpath', oi.command_names())
+        self.assertNotIn('authpath', oi.NATIVE)
 
     def test_late_catalog_additions_are_installed_and_shell_alias_uses_inherited_bytes(self):
         with mock.patch.object(oi, 'NATIVE', oi.NATIVE + ['late-native']), \

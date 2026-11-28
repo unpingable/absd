@@ -4,6 +4,10 @@ extern crate alloc;
 #[path = "../../runtime/src/fsd.rs"]
 mod transport;
 #[allow(dead_code)]
+#[path = "../../runtime/src/fsd_escrow.rs"]
+mod fsd_escrow;
+
+#[allow(dead_code)]
 #[path = "../../runtime/src/wire_kind.rs"]
 mod wire_kind;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,11 +16,19 @@ static PHASE: AtomicU64 = AtomicU64::new(4);
 static WRITES: AtomicU64 = AtomicU64::new(0);
 static READS: AtomicU64 = AtomicU64::new(0);
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
-unsafe fn syscall3(n: u64, _a: u64, _b: u64, _c: u64) -> i64 {
-    assert_eq!(
-        n, 4,
-        "logging must never issue an unbounded SYS_WRITE/SYS_READ"
-    );
+unsafe fn syscall3(n: u64, handle: u64, record: u64, direction: u64) -> i64 {
+    if n == 21 {
+        let [address, length, budget] = unsafe { core::ptr::read(record as *const [u64; 3]) };
+        let result = if direction == 1 {
+            let bytes = unsafe { core::slice::from_raw_parts(address as *const u8, length as usize) };
+            write_within(handle, bytes, budget)
+        } else {
+            let bytes = unsafe { core::slice::from_raw_parts_mut(address as *mut u8, length as usize) };
+            read_within(handle, bytes, budget)
+        };
+        return match result { Ok(count) => count as i64, Err(error) => error };
+    }
+    assert_eq!(n, 4, "logging must never issue an unbounded SYS_WRITE/SYS_READ");
     7
 }
 fn ticks() -> u64 {
@@ -72,10 +84,16 @@ fn __absd_std_exit(_n: i32) -> ! {
 #[test]
 fn dead_sink_bounds_initial_write_partial_write_and_reply_wait() {
     use absd_fsd::proto::{Frame, op};
-    transport::install(&[(17, 18)]);
-    // Match the real logger's successful CRT negotiation before testing
-    // its data transport. Every original 100-tick fault assertion remains.
-    transport::check_server(0, false).unwrap();
+    let admit = || {
+        PHASE.store(4, Ordering::Relaxed);
+        transport::install(&[(17, 18)]);
+        transport::check_server(0, false).unwrap();
+        WRITES.store(0, Ordering::Relaxed);
+        READS.store(0, Ordering::Relaxed);
+    };
+    // Each fault is a separate startup installation. No timed-out channel
+    // may be retried within the same installation.
+    admit();
     PHASE.store(0, Ordering::Relaxed);
     WRITES.store(0, Ordering::Relaxed);
     READS.store(0, Ordering::Relaxed);
@@ -83,17 +101,21 @@ fn dead_sink_bounds_initial_write_partial_write_and_reply_wait() {
     assert_eq!(transport::request_on_within(0, request(), 100), Err(-110));
     assert_eq!(WRITES.load(Ordering::Relaxed), 1);
     assert_eq!(READS.load(Ordering::Relaxed), 0);
+    admit();
     PHASE.store(1, Ordering::Relaxed);
     WRITES.store(0, Ordering::Relaxed);
     assert_eq!(transport::request_on_within(0, request(), 100), Err(-110));
     assert_eq!(WRITES.load(Ordering::Relaxed), 2);
     assert_eq!(READS.load(Ordering::Relaxed), 0);
+    admit();
     PHASE.store(2, Ordering::Relaxed);
     WRITES.store(0, Ordering::Relaxed);
     assert_eq!(transport::request_on_within(0, request(), 100), Err(-110));
     assert_eq!(WRITES.load(Ordering::Relaxed), 1);
     assert_eq!(READS.load(Ordering::Relaxed), 10);
+    admit();
     PHASE.store(3,Ordering::Relaxed);READS.store(0,Ordering::Relaxed);WRITES.store(0,Ordering::Relaxed);
-    assert_eq!(transport::request_on_within(0,request(),100),Ok((0,b"new reply".to_vec())));
-    assert_eq!(READS.load(Ordering::Relaxed),2);
+    assert_eq!(transport::request_on_within(0,request(),100),Err(-110));
+    assert_eq!(transport::request_on_within(0,request(),100),Err(-116));
+    assert_eq!(READS.load(Ordering::Relaxed),11);
 }

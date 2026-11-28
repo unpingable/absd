@@ -106,7 +106,7 @@ def build_isos(kernel):
             'set timeout=0\nmenuentry "ABSD dual xHCI" {\n'
             f'  multiboot2 /boot/absd-kernel shell usb-keyboard usb-keyboard-observe {option}\n'
             '  boot\n}\n')
-        subprocess.run(["grub-mkrescue", "-o", str(ROOT / f"build/absd-usb-keyboard-{name}.iso"),
+        subprocess.run([sys.executable, "-I", str(ROOT / "scripts/boot_iso.py"), "-o", str(ROOT / f"build/absd-usb-keyboard-{name}.iso"),
                         str(stage.parent)], check=True, stdout=subprocess.DEVNULL)
 
 

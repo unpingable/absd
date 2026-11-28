@@ -34,6 +34,14 @@ use sunset::{ChanData, ChanFail, ChanHandle, Event, PubKey, Runner, ServEvent, S
 
 pub type ServerRunner = Runner<'static, sunset::Server>;
 
+#[cfg(any(target_os = "absd", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigurationReplyRetirement {
+    Wait,
+    Graceful,
+    Abort,
+}
+
 /// What a session asks to run.
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -51,9 +59,48 @@ fn subsystem_admitted(name: &str, terminal: bool, started: bool) -> bool {
 pub enum Exit {
     /// Exited with a status (reported as `exit-status`).
     Code(u32),
-    /// Ended without a status (a fault, or a reclaimed child): no
-    /// `exit-status` is sent, so the client reports a lost status.
+    /// Faulted, with the kernel's facts: reported on stderr in absd-sh's
+    /// words, then `exit-status` 128 as absd-sh gives it.
+    Fault(crate::fault::Fault),
+    /// Ended without a status or a fault record (a reclaimed or forced
+    /// child): no `exit-status` is sent, so the client reports a lost status.
     Abnormal,
+}
+
+/// absd-sh's status for a child that ended without an exit code
+/// (`STATUS_ABNORMAL`): ABSD has no signals, so there is no 128+n.
+pub const FAULT_STATUS: u32 = 128;
+
+impl Exit {
+    /// The `exit-status` sent to the client; none for an abnormal end.
+    pub fn status(self) -> Option<u32> {
+        match self {
+            Exit::Code(code) => Some(code),
+            Exit::Fault(_) => Some(FAULT_STATUS),
+            Exit::Abnormal => None,
+        }
+    }
+}
+
+/// A session child's end from its exit code and the kernel's fault facts.
+// Unused in the Linux host build; used on ABSD.
+#[allow(dead_code)]
+pub fn exit_of(code: Option<i32>, fault: Option<crate::fault::Fault>) -> Exit {
+    match (code, fault) {
+        (Some(code), _) => Exit::Code(code as u32),
+        (None, Some(fault)) => Exit::Fault(fault),
+        (None, None) => Exit::Abnormal,
+    }
+}
+
+/// The name a fault report gives a session's program when the spawner
+/// cannot say which argv[0] it runs.
+pub(crate) fn program_name(command: &Command) -> String {
+    match command {
+        Command::Shell => "shell".into(),
+        Command::Sftp => "sftp".into(),
+        Command::Exec(line) => line.split_ascii_whitespace().next().unwrap_or("").into(),
+    }
 }
 
 /// Diagnostic cause only; both cases keep the existing transport cleanup.
@@ -88,6 +135,10 @@ pub trait SessionChild {
     /// commands and exit before it is killed (the backend finishes that
     /// after the call returns); any other child is killed now.
     fn terminate(&mut self);
+    /// Whether cancellation belongs to a shell controller's pause/prompt
+    /// handshake. This is ownership, not success of an interrupt send; a
+    /// controller pending retirement after channel loss still owns its fence.
+    fn has_input_controller(&self) -> bool { false }
     /// ^C on this session's terminal, for a child that ends its own
     /// commands (a shell holding a session control channel, `control.rs`).
     /// `false`: it has no such channel.
@@ -114,6 +165,17 @@ pub trait SessionChild {
     }
     /// The boot-local process incarnation already owned by this backend.
     fn audit_pid(&self) -> Option<u64> { None }
+    /// Actual per-stream source observation, independent of terminal size.
+    fn foreground_provenance(&self) -> crate::keyboard_wire::Provenance {
+        crate::keyboard_wire::Provenance { stdin: crate::keyboard_wire::InputKind::Stream, stdout_terminal: false, stderr_terminal: false }
+    }
+    /// Nondestructive observation of this session's original terminal FIFO.
+    fn terminal_fifo_empty(&self) -> io::Result<bool> { Err(io::ErrorKind::Unsupported.into()) }
+    /// All framed bytes queued/in flight, and immediate writable pipe room.
+    fn foreground_outstanding(&self) -> io::Result<(usize, usize)> { Err(io::ErrorKind::Unsupported.into()) }
+    /// Accept one complete restricted frame without waiting. Keys must retain control headroom.
+    fn foreground_event(&mut self, _bytes: &[u8], _key: bool) -> io::Result<bool> { Err(io::ErrorKind::Unsupported.into()) }
+
 }
 
 /// What a session's shell may ask sshd on its control channel (only the
@@ -126,7 +188,15 @@ pub enum ControlRequest {
     Clock(String),
     /// This session's processes.
     List,
-    InputMode(u8),
+    InputMode(u8, Vec<String>),
+    Configuration(Vec<u8>),
+    Foreground(Vec<u8>),
+    /// A direct child closed its foreground endpoint cleanly. Its keyboard
+    /// lease ends; the child, its output and its exit status do not.
+    ForegroundReleased,
+    /// An operator service-control frame (`service_request.rs`), relayed to
+    /// init, which decides.
+    Service(Vec<u8>),
 }
 
 /// What an operator asks of the machine from a session.
@@ -161,12 +231,69 @@ pub fn machine_request(command: &str) -> Option<Result<MachineRequest, String>> 
     }
 }
 
+/// #234: what cancelling an admitted start achieved, as the client is
+/// told. Cancel initiates retirement; only `Retired` is evidence of it.
+// Constructed on ABSD and by the host tests; the Linux backend only starts synchronously.
+#[cfg_attr(not(target_os = "absd"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cancelled {
+    /// Retired: nothing was started, or the partial child was aborted and
+    /// what it held released, on the owner's evidence.
+    Retired,
+    /// Retirement is under way and continues after the session ends.
+    Pending,
+    /// A file-server request is unanswered past its deadline: whether its
+    /// effect happened is not known; new starts are refused until it is.
+    Uncertain,
+}
+
+/// A session start that was admitted and is still being constructed. The
+/// owner advances it outside any one connection; dropping it cancels.
+pub trait PendingStart<C> {
+    /// `None` while pending; `Some(Ok)` the child; `Some(Err)` refused
+    /// after admission. Never waits.
+    fn poll(&mut self) -> Option<io::Result<C>>;
+    /// Initiate retirement (idempotent). Never waits.
+    fn cancel(&mut self) -> Cancelled;
+}
+
+/// [`Spawner::start`]: the child now, or a start that completes later.
+// Constructed on ABSD and by the host tests; the Linux backend only starts synchronously.
+#[cfg_attr(not(target_os = "absd"), allow(dead_code))]
+pub enum Start<C> {
+    Ready(C),
+    Pending(Box<dyn PendingStart<C>>),
+}
+
+/// Cancel a pending start without a client report; whether there was one.
+fn retire<C>(pending: &mut Option<Admitted<C>>, prefix: &str, why: &str) -> bool {
+    let Some(mut admitted) = pending.take() else { return false };
+    let outcome = admitted.job.cancel();
+    info!("{prefix} pending start cancelled ({why}): {outcome:?}");
+    true
+}
+
+/// A pending start and what its completion installs.
+struct Admitted<C> {
+    job: Box<dyn PendingStart<C>>,
+    command: Command,
+    /// The terminal size the child is constructed with.
+    size: Option<(u32, u32)>,
+}
+
 pub trait Spawner {
     type Child: SessionChild;
+    /// Recheck configuration admission before an accepted connection can
+    /// authenticate. Already authenticated independent sessions keep authority.
+    fn configuration_authentication_allowed(&self) -> bool { true }
     /// The installed ABSD identity, already checked against the file
     /// server before listening. The Linux reference backend has none.
     fn release_id(&self) -> Option<&str> {
         None
+    }
+    /// The program `spawn` runs for `command`, named in a fault report.
+    fn program(&self, command: &Command) -> String {
+        program_name(command)
     }
     /// An authenticated operator's machine request. `Ok` carries the text
     /// the requesting session prints before it ends with status 0; `Err`
@@ -177,17 +304,34 @@ pub trait Spawner {
     /// and stderr are one pipe, as they are one screen: `read_stderr` then
     /// only ever reports end of stream.
     fn spawn(&mut self, command: &Command, terminal: Option<&Terminal>) -> io::Result<Self::Child>;
+    /// Starts `command` without holding the caller's loop: a backend whose
+    /// construction waits returns `Start::Pending` once it is admitted. An
+    /// immediate refusal is `Err`, as from `spawn`.
+    fn start(&mut self, command: &Command, terminal: Option<&Terminal>) -> io::Result<Start<Self::Child>> {
+        self.spawn(command, terminal).map(Start::Ready)
+    }
     /// A managed physical login uses the local partition, never a remote slot.
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
     fn spawn_local(&mut self, command: &Command, terminal: Option<&Terminal>) -> io::Result<Self::Child> {
         self.spawn(command, terminal)
     }
+    fn configuration_request(&mut self,_origin:crate::config_owner::Origin,_bytes:&[u8])->Result<String,String>{Err("configuration administration is unavailable in this backend".into())}
+    /// An authenticated session's service-control request: the exit status
+    /// and text the shell prints (0 answered or dispatched, 1 refused, 3
+    /// outcome unknown). Only the backend whose init gave it a service
+    /// channel relays; it decides nothing itself.
+    fn service_request(&mut self, _session: u64, _bytes: &[u8]) -> (u8, String) {
+        (1, "svc: service control is unavailable in this backend\n".into())
+    }
+
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// From connection start until authentication succeeds.
     pub auth_timeout: Duration,
-    /// Without any traffic in either direction or child output.
+    /// Without traffic or child output, while no foreground command runs.
     pub idle_timeout: Duration,
     /// Rejected authentication requests before the connection is dropped.
     pub max_auth_failures: u32,
@@ -201,11 +345,19 @@ pub struct Identity<'k> {
 struct Session<C> {
     chan: Option<ChanHandle>,
     child: Option<C>,
+    /// #234: an admitted start still being constructed.
+    pending: Option<Admitted<C>>,
     /// Client data read from the channel, not yet taken by the child.
     stdin: Vec<u8>,
     input_paused: bool,
+    /// A controlled shell is waiting for prompt/recovery input, not a command.
+    shell_waiting: bool,
+    /// Prompt mode, candidates and bytes drained while waiting for earlier PTY output.
+    pending_prompt: Option<(u8, usize, Vec<String>)>,
+    foreground: crate::foreground::Foreground,
     record_write: tty::paste::RecordWrite,
     stdin_closed: bool,
+    configuration_reply_draining: bool,
     out_eof: bool,
     err_eof: bool,
     exit: Option<Exit>,
@@ -223,23 +375,103 @@ struct Session<C> {
     echo: Vec<u8>,
     /// Login banner, sent before terminal echo or child output.
     banner: Vec<u8>,
-    /// The child is an `exec` command (sshd's own child doing the work),
-    /// not the shell.
+    /// Direct child rather than shell, including SFTP for terminal handling.
+    /// Idle policy additionally distinguishes a subsystem below.
     exec: bool,
+    /// A request/response subsystem uses traffic-based idle expiration.
+    subsystem: bool,
     /// A reply sshd itself gives on stdout (a machine request's answer),
     /// sent like `refusal`.
     reply: Option<Vec<u8>>,
     /// The system-shutdown notice, not yet sent.
     notice: Vec<u8>,
+    /// The session program's name, for a fault report.
+    program: String,
+    /// A faulted child's report has been queued on `notice`.
+    fault_reported: bool,
     /// The system is going down: the child's stdin closes once what the
     /// client sent before is delivered.
     shutting_down: bool,
 }
 
 impl<C: SessionChild> Session<C> {
+    /// A cancellation count still pending when the session ends is shown
+    /// after the child's last output and before EOF (the orderly end waits
+    /// for the echo to drain), and logged. Returns the count.
+    fn end_cancellation_notice(&mut self, prefix: &str) -> u64 {
+        if self.exit.is_none() || !self.out_eof || !self.err_eof {
+            return 0;
+        }
+        let Some(tty) = self.tty.as_mut() else { return 0 };
+        let count = tty.session_end_notice(&mut self.echo);
+        if count != 0 {
+            crate::oplog::info(format!("{prefix} terminal: {count} typed bytes discarded while input was cancelled; session ended before input resumed"));
+        }
+        count
+    }
+
+    /// #234: cancel an admitted start and tell the client exactly what is
+    /// known about its retirement. The session then ends (status 130).
+    fn cancel_pending(&mut self, prefix: &str, why: &str) {
+        let Some(mut admitted) = self.pending.take() else { return };
+        let outcome = admitted.job.cancel();
+        let text = match outcome {
+            Cancelled::Retired => "sshd: session start cancelled\n",
+            Cancelled::Pending => "sshd: session start cancelled; its retirement is in progress\n",
+            Cancelled::Uncertain => "sshd: session start cancelled; outcome uncertain: the file server has not answered\n",
+        };
+        info!("{prefix} pending start cancelled ({why}): {outcome:?}");
+        self.stdin.clear();
+        self.refusal = Some(if self.tty.is_some() {
+            let mut out = Vec::new();
+            tty::output(text.as_bytes(), &mut out);
+            out
+        } else {
+            text.as_bytes().to_vec()
+        });
+        self.exit = Some(Exit::Code(130));
+        self.out_eof = true;
+    }
+
+    /// Cancel without a client report (the session is ending anyway).
+    fn retire_pending(&mut self, prefix: &str, why: &str) -> bool {
+        retire(&mut self.pending, prefix, why)
+    }
+
+    fn fault_report_done(&self) -> bool {
+        self.fault_reported || !matches!(self.exit, Some(Exit::Fault(_)))
+    }
+
+    /// Queue a faulted child's report once its own output is all sent:
+    /// absd-sh's line on stderr (the screen on a PTY), before EOF and
+    /// `exit-status`. The address goes only to this session's client.
+    fn queue_fault_report(&mut self) -> bool {
+        let Some(Exit::Fault(fault)) = self.exit else { return false };
+        if self.fault_reported || !(self.out_eof && self.err_eof) {
+            return false;
+        }
+        self.fault_reported = true;
+        let text = format!(
+            "sshd: {}: fault: {}\n",
+            self.program,
+            crate::fault::describe(crate::fault::Arch::NATIVE, &fault)
+        );
+        if self.tty.is_some() {
+            tty::output(text.as_bytes(), &mut self.notice);
+        } else {
+            self.notice.extend_from_slice(text.as_bytes());
+        }
+        true
+    }
+
     /// Actual PTY event handling, shared by channel bytes and channel EOF.
-    fn terminal_input(&mut self, bytes: Option<&[u8]>, prefix: &str) -> tty::Events {
+    fn terminal_input(&mut self, bytes: Option<&[u8]>, prefix: &str, now: u64) -> tty::Events {
         let Some(tty) = self.tty.as_mut() else { return tty::Events::default(); };
+        if let Some(child) = self.child.as_mut()
+            && self.foreground.input(child, tty, bytes.unwrap_or(&[]), &mut self.echo, now) {
+                if bytes.is_none() { self.foreground.end(Some(tty), &mut self.echo); child.terminate(); self.exit = Some(Exit::Abnormal); }
+                return tty::Events::default();
+            }
         tty.pending_source_bytes(self.stdin.len());
         let was_refused = tty.input_refused();
         let padding = self.record_write.cancel_padding(&self.stdin);
@@ -247,6 +479,7 @@ impl<C: SessionChild> Session<C> {
             Some(bytes) => tty.input(bytes, &mut self.stdin, &mut self.echo),
             None => tty.finish_input(&mut self.stdin, &mut self.echo),
         };
+        if event.interrupt && !self.foreground.cooked() { self.foreground.restore_local(tty, &mut self.echo, now); }
         if event.interrupt {
             let wake = !self.stdin.is_empty();
             self.stdin.clear();
@@ -256,8 +489,9 @@ impl<C: SessionChild> Session<C> {
             }
             if wake { self.stdin.push(b'\n'); }
         }
-        if event.interrupt && self.exit.is_none() {
-            if let Some(child) = self.child.as_mut() {
+        if event.interrupt && self.exit.is_none()
+            && let Some(child) = self.child.as_mut() {
+                let input_controller = child.has_input_controller();
                 if child.interrupt() {
                     info!("{} interrupt: told the shell", prefix);
                 } else if self.exec && event.application_interrupt {
@@ -287,9 +521,21 @@ impl<C: SessionChild> Session<C> {
                     child.terminate();
                     self.exit = Some(Exit::Abnormal);
                     info!("{} interrupt: exec child ended", prefix);
+                } else if !input_controller && !tty.input_refused() {
+                    // No controller can acknowledge a pause for this shell.
+                    // This sole producer retires its own queued bytes after
+                    // the whole batch; same-packet and partial tails remain
+                    // discarded by the discipline. Refused paste stays fenced.
+                    self.stdin.clear();
+                    self.record_write = tty::paste::RecordWrite::default();
+                    tty.resume_application_input();
                 }
             }
+        tty.cancellation_notice(&mut self.echo);
+        if event.interrupt && self.exit.is_none() && self.child.is_none() && self.pending.is_some() {
+            self.cancel_pending(prefix, "interrupt");
         }
+        let Some(tty) = self.tty.as_mut() else { return event; };
         if self.exit.is_none() && tty.needs_recovery_code() {
             let mut random = [0; 8];
             match getrandom::fill(&mut random) {
@@ -304,6 +550,7 @@ impl<C: SessionChild> Session<C> {
 pub struct Connection<C: SessionChild> {
     runner: ServerRunner,
     started: Instant,
+    pub(crate) reclaim_started: Option<Instant>,
     last_activity: Instant,
     authenticated: bool,
     auth_failures: u32,
@@ -314,25 +561,53 @@ pub struct Connection<C: SessionChild> {
     end: Option<String>,
     log_prefix: String,
     id: u64,
+    configuration_generation:u64,
+    /// #234 management keys (`/ssh/admin_keys`), set by the owner at accept.
+    admin_keys: std::rc::Rc<[[u8; 32]]>,
+    /// The class of the key whose signature was verified, set at that
+    /// event only (never at a key query); adopted at `Authenticated`.
+    verified: Option<crate::capacity::Class>,
+    class: Option<crate::capacity::Class>,
+    /// A random word naming this connection incarnation for management;
+    /// `None` when entropy failed, and the connection is then refused.
+    incarnation: Option<u32>,
+    /// Authenticated over its class's capacity: every start is refused with
+    /// this text and the connection ends at the deadline.
+    capacity_refusal: Option<(String, Instant)>,
+    management_request: Option<crate::management::Request>,
+    /// The owner's class capacity, claimed at authentication (#234).
+    ledger: Option<std::rc::Rc<std::cell::RefCell<crate::capacity::Ledger>>>,
 }
 
 const CHUNK: usize = 4096;
+/// How long a connection refused at class capacity keeps its socket to
+/// deliver the refusal (#234).
+const CAPACITY_LINGER: Duration = Duration::from_secs(5);
+// Generous relative to a resident pipe backlog, but finite even when a
+// detached child writes continuously while the shell requests a prompt.
+const PROMPT_DRAIN_LIMIT: usize = 1024 * 1024;
 
 impl<C: SessionChild> Connection<C> {
     pub fn new(id: u64, now: Instant) -> Self {
         Connection {
             runner: Runner::new_server_owned(),
             started: now,
+            reclaim_started: None,
             last_activity: now,
             authenticated: false,
             auth_failures: 0,
             session: Session {
                 chan: None,
                 child: None,
+                pending: None,
                 stdin: Vec::new(),
                 input_paused: false,
+                shell_waiting: false,
+                pending_prompt: None,
+                foreground: crate::foreground::Foreground::default(),
                 record_write: tty::paste::RecordWrite::default(),
                 stdin_closed: false,
+                configuration_reply_draining: false,
                 out_eof: false,
                 err_eof: false,
                 exit: None,
@@ -345,8 +620,11 @@ impl<C: SessionChild> Connection<C> {
                 echo: Vec::new(),
                 banner: Vec::new(),
                 exec: false,
+                subsystem: false,
                 reply: None,
                 notice: Vec::new(),
+                program: String::new(),
+                fault_reported: false,
                 shutting_down: false,
             },
             netin: Vec::new(),
@@ -355,7 +633,49 @@ impl<C: SessionChild> Connection<C> {
             end: None,
             log_prefix: format!("sshd: conn {id}:"),
             id,
+            configuration_generation:0,
+            admin_keys: std::rc::Rc::from(Vec::new()),
+            verified: None,
+            class: None,
+            incarnation: entropy_incarnation(id, getrandom::fill),
+            capacity_refusal: None,
+            management_request: None,
+            ledger: None,
         }
+    }
+
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
+    pub fn configuration_generation(&mut self,generation:u64){self.configuration_generation=generation;}
+
+    /// #234: the management credential class's keys for this connection.
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
+    pub fn admin_keys(&mut self, keys: std::rc::Rc<[[u8; 32]]>) { self.admin_keys = keys; }
+    /// The class capacity this connection claims when it authenticates.
+    #[allow(dead_code)]
+    pub fn capacity_ledger(&mut self, ledger: std::rc::Rc<std::cell::RefCell<crate::capacity::Ledger>>) { self.ledger = Some(ledger); }
+    /// The authenticated credential class; `None` before authentication.
+    #[allow(dead_code)]
+    pub fn class(&self) -> Option<crate::capacity::Class> { self.class }
+    #[allow(dead_code)]
+    pub fn age(&self, now: Instant) -> Duration { now.saturating_duration_since(self.started) }
+    /// Over its class's capacity: refuse every start readably, and end at
+    /// `deadline` (no child is ever started for this connection).
+    #[allow(dead_code)]
+    pub fn refuse_capacity(&mut self, text: String, deadline: Instant) {
+        crate::oplog::line(format!("{} capacity refusal: {}", self.log_prefix, text.trim_end()));
+        self.capacity_refusal = Some((text, deadline));
+    }
+    /// Refused at class capacity: holds no claim, only delivers its refusal.
+    #[allow(dead_code)]
+    pub fn capacity_refused(&self) -> bool { self.capacity_refusal.is_some() }
+    /// Give this socket to the next arrival (#234): only a pre-auth
+    /// connection past its allowance, or one refused at class capacity.
+    #[allow(dead_code)]
+    pub fn yield_socket(&mut self) {
+        if !self.authenticated { self.finish("pre-auth handshake allowance used; socket given to the next arrival"); }
+        else if self.capacity_refusal.is_some() { self.finish_normal("refused at class capacity; socket given to the next arrival"); }
     }
 
     /// Whether network input should be read now (the previous is consumed).
@@ -407,6 +727,8 @@ impl<C: SessionChild> Connection<C> {
 
     /// Authentication releases this connection's per-source pre-auth slot;
     /// the global connection limit still applies.
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
     pub fn is_authenticated(&self) -> bool {
         self.authenticated
     }
@@ -438,6 +760,8 @@ impl<C: SessionChild> Connection<C> {
     /// finishes, and the session ends as it always does (EOF,
     /// `exit-status`, close). A connection with no session running ends
     /// now.
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
     pub fn begin_shutdown(&mut self, notice: &str) {
         if self.end.is_some() {
             return;
@@ -462,13 +786,20 @@ impl<C: SessionChild> Connection<C> {
     /// The shutdown grace is over: a child still running is ended now (no
     /// `exit-status`) and the channel closes without waiting for its
     /// streams, which a descendant it left may still hold open.
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
     pub fn force_end(&mut self) {
         if self.end.is_some() {
             return;
         }
+        self.reclaim_started.get_or_insert_with(Instant::now);
         let s = &mut self.session;
-        if let Some(child) = s.child.as_mut() {
-            if s.exit.is_none() {
+        if s.retire_pending(&self.log_prefix, "shutdown grace over") && s.exit.is_none() {
+            s.exit = Some(Exit::Abnormal);
+        }
+        s.foreground.end(s.tty.as_mut(), &mut s.echo);
+        if let Some(child) = s.child.as_mut()
+            && s.exit.is_none() {
                 let (exit, ended) = end_by_force(child);
                 if ended {
                     say!(
@@ -478,15 +809,52 @@ impl<C: SessionChild> Connection<C> {
                 }
                 s.exit = Some(exit);
             }
-        }
         s.out_eof = true;
         s.err_eof = true;
         s.refusal = None;
         s.reply = None;
         s.notice.clear();
+        // Closing without waiting: no fault report either.
+        s.fault_reported = true;
+    }
+
+    /// Retire this connection through the accepted child/END cleanup path.
+    /// The native owner must still drain endings and fence transport before
+    /// activating its candidate. A prior I/O failure keeps its warning severity.
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
+    pub fn end_configuration_transition(&mut self) {
+        self.finish_input_close("configuration generation transition");
+    }
+
+    /// Let the initiating child finish its reply without admitting more input.
+    #[cfg(any(target_os = "absd", test))]
+    pub fn begin_configuration_reply_drain(&mut self) {
+        let s = &mut self.session;
+        s.configuration_reply_draining = true;
+        s.stdin.clear();
+        if !s.stdin_closed {
+            if let Some(child) = s.child.as_mut() {
+                child.close_stdin();
+            }
+            s.stdin_closed = true;
+        }
+    }
+
+    #[cfg(any(target_os = "absd", test))]
+    pub fn configuration_reply_retirement(&self, now: Instant, deadline: Instant) -> ConfigurationReplyRetirement {
+        if self.ended().is_some() || (self.session.sent_close && !self.output_pending()) {
+            ConfigurationReplyRetirement::Graceful
+        } else if now >= deadline {
+            ConfigurationReplyRetirement::Abort
+        } else {
+            ConfigurationReplyRetirement::Wait
+        }
     }
 
     /// Ends the connection now (the transport closes after what is queued).
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
     pub fn end_shutdown(&mut self) {
         self.finish_normal("system shutdown");
     }
@@ -509,19 +877,75 @@ impl<C: SessionChild> Connection<C> {
 
     fn finish_classified(&mut self, reason: impl Into<String>, normal: bool) {
         if self.end.is_none() {
+            self.reclaim_started.get_or_insert_with(Instant::now);
             let reason = reason.into();
             let text = format!("{} end: {reason}", self.log_prefix);
             if normal { crate::oplog::info(text) } else { crate::oplog::line(text) }
             self.end = Some(reason);
-            if let Some(child) = self.session.child.as_mut() {
-                if self.session.exit.is_none() {
+            if let Some(child) = self.session.child.as_mut()
+                && self.session.exit.is_none() {
                     child.terminate();
                     let text = format!("{} session child reclaimed", self.log_prefix);
                     if normal { crate::oplog::info(text) } else { crate::oplog::line(text) }
                 }
-            }
+            self.session.retire_pending(&self.log_prefix, "connection end");
+            if let Some(ledger) = &self.ledger { ledger.borrow_mut().release(self.id); }
+            self.session.foreground.end(self.session.tty.as_mut(), &mut self.session.echo);
             self.session.child = None;
         }
+    }
+
+    /// #234: install a completed start, or report its late refusal as a
+    /// refused exec is reported (stderr, status 126/127, close).
+    fn settle_pending(&mut self, release_id: Option<&str>) -> bool {
+        let s = &mut self.session;
+        let Some(admitted) = s.pending.as_mut() else { return false };
+        let Some(result) = admitted.job.poll() else { return false };
+        let Admitted { command, size, .. } = s.pending.take().expect("polled above");
+        let prefix = &self.log_prefix;
+        match result {
+            Ok(mut child) => {
+                // Resized while pending: the child learns the current size.
+                if let Some(terminal) = s.terminal.as_ref()
+                    && size.is_some_and(|size| size != (terminal.size.columns, terminal.size.rows))
+                    && let Err(error) = child.terminal_changed(terminal) {
+                        say!("{prefix} window update after start ignored: {error}");
+                    }
+                match &command {
+                    Command::Shell => {
+                        info!("{prefix} shell started");
+                        let banner = crate::motd::for_session(&Command::Shell, s.tty.is_some(), release_id);
+                        tty::output(&banner, &mut s.banner);
+                    }
+                    Command::Exec(text) => info!("{prefix} exec {text:?}"),
+                    Command::Sftp => say!("{prefix} sftp subsystem started"),
+                }
+                s.child = Some(child);
+            }
+            Err(error) => {
+                let (word, code) = match &command {
+                    Command::Exec(text) => (
+                        text.split_ascii_whitespace().next().unwrap_or("").to_string(),
+                        if error.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 },
+                    ),
+                    Command::Shell => ("shell".into(), 126),
+                    Command::Sftp => ("sftp".into(), 126),
+                };
+                say!("{prefix} admitted start refused: {error}");
+                let message = format!("sshd: {word}: {error}\n").into_bytes();
+                s.refusal = Some(if s.tty.is_some() {
+                    let mut out = Vec::new();
+                    tty::output(&message, &mut out);
+                    out
+                } else {
+                    message
+                });
+                s.stdin.clear();
+                s.exit = Some(Exit::Code(code));
+                s.out_eof = true;
+            }
+        }
+        true
     }
 
     /// Drives everything that can progress without blocking. Returns
@@ -533,6 +957,19 @@ impl<C: SessionChild> Connection<C> {
         limits: &Limits,
         now: Instant,
     ) -> bool {
+        // #234: no entropy, no incarnation: the stale-reclaim discriminator
+        // would be predictable, so the connection is refused (fail closed).
+        if self.incarnation.is_none() {
+            self.finish("refused: no entropy for the connection incarnation");
+            return true;
+        }
+        // Accepted TCP slots are not authenticated sessions. A configuration
+        // Apply/unknown outcome must fence them at the protocol consumer too.
+        if !self.authenticated && !spawner.configuration_authentication_allowed() {
+            self.finish("configuration authentication fenced");
+            return true;
+        }
+        let had_exit = self.session.exit.is_some();
         let mut any = false;
         loop {
             if self.end.is_some() {
@@ -562,6 +999,7 @@ impl<C: SessionChild> Connection<C> {
                     return true;
                 }
             }
+            progressed |= self.settle_pending(spawner.release_id());
             match self.bridge(now) {
                 Ok(p) => progressed |= p,
                 Err(reason) => {
@@ -582,6 +1020,20 @@ impl<C: SessionChild> Connection<C> {
         if !self.authenticated && now >= self.started + limits.auth_timeout {
             self.finish("authentication timeout");
             return true;
+        }
+        if self.capacity_refusal.as_ref().is_some_and(|(_, deadline)| now >= *deadline) && !self.runner.is_output_pending() {
+            self.finish_normal("refused at class capacity");
+            return true;
+        }
+        // A direct exec is the foreground child. A controlled shell lives
+        // across commands; only its input-mode acknowledgements identify a
+        // prompt. Keep the deadline ahead while busy and restart on observed
+        // exit, including an exit on this very timeout tick.
+        let running = self.session.pending.is_some() || !self.session.subsystem && self.session.exit.is_none() && self.session.child.as_ref().is_some_and(|child| {
+            self.session.exec || (child.has_input_controller() && !self.session.shell_waiting)
+        });
+        if running || (!had_exit && self.session.exit.is_some()) {
+            self.last_activity = now;
         }
         if now >= self.last_activity + limits.idle_timeout {
             self.finish("idle timeout");
@@ -623,11 +1075,12 @@ impl<C: SessionChild> Connection<C> {
                             a.reject()
                         }
                         ServEvent::PubkeyAuth(a) => {
-                            let known = matches!(
-                                a.pubkey(),
-                                Ok(PubKey::Ed25519(k)) if identity.authorized.contains(&k.key.0)
-                            );
-                            if known {
+                            let class = match a.pubkey() {
+                                Ok(PubKey::Ed25519(k)) => key_class(&self.admin_keys, identity.authorized, &k.key.0),
+                                _ => None,
+                            };
+                            if let Some(class) = class {
+                                self.verified = verified_class(class, a.signature_verified(), self.verified);
                                 a.allow()
                             } else {
                                 self.auth_failures += 1;
@@ -636,8 +1089,30 @@ impl<C: SessionChild> Connection<C> {
                             }
                         }
                         ServEvent::Authenticated => {
+                            // Only a verified signature names the class; a
+                            // query alone never does.
+                            let Some(class) = self.verified else {
+                                return Err("authenticated without a verified key signature".into());
+                            };
+                            self.class = Some(class);
                             self.authenticated = true;
-                            info!("{prefix} authenticated");
+                            // Claimed before any session request can be served.
+                            if let Some(ledger) = &self.ledger {
+                                let verdict = ledger.borrow_mut().claim(self.id, class);
+                                let text = match verdict {
+                                    crate::capacity::Verdict::Keep => None,
+                                    crate::capacity::Verdict::OrdinaryFull => Some(format!(
+                                        "sshd: ordinary session capacity is full ({}); end a session, or use a management key for recovery\n",
+                                        ledger.borrow().max_connections)),
+                                    crate::capacity::Verdict::ManagementFull => Some(
+                                        "sshd: the management session slot is in use; reclaim or end it first\n".to_string()),
+                                };
+                                if let Some(text) = text {
+                                    crate::oplog::line(format!("{prefix} capacity refusal class={class:?}"));
+                                    self.capacity_refusal = Some((text, self.last_activity + CAPACITY_LINGER));
+                                }
+                            }
+                            info!("{prefix} authenticated class={class:?}");
                             Ok(())
                         }
                         ServEvent::OpenSession(o) => {
@@ -651,6 +1126,7 @@ impl<C: SessionChild> Connection<C> {
                             if s.chan.is_some()
                                 && s.tty.is_none()
                                 && s.child.is_none()
+                                && s.pending.is_none()
                                 && s.exit.is_none()
                             {
                                 info!("{prefix} pty accepted");
@@ -674,16 +1150,30 @@ impl<C: SessionChild> Connection<C> {
                             } else { p.fail() }
                         }
                         ServEvent::SessionEnv(e) => e.fail(),
+                        ServEvent::SessionSubsystem(r) if self.class == Some(crate::capacity::Class::Management) || self.capacity_refusal.is_some() => {
+                            let text = self.capacity_refusal.as_ref().map_or(crate::management::USAGE.to_string(), |(text, _)| text.clone());
+                            if s.child.is_some() || s.exit.is_some() || s.pending.is_some() { r.fail() } else { refuse_start(s, &text, 126); r.succeed() }
+                        }
                         ServEvent::SessionSubsystem(r) => {
                             let admitted = r.command().is_ok_and(|name| {
-                                subsystem_admitted(name, s.tty.is_some(), s.child.is_some() || s.exit.is_some())
+                                subsystem_admitted(name, s.tty.is_some(), s.child.is_some() || s.exit.is_some() || s.pending.is_some())
                             });
                             if admitted {
-                                match spawner.spawn(&Command::Sftp, None) {
-                                    Ok(child) => {
+                                match spawner.start(&Command::Sftp, None) {
+                                    Ok(Start::Ready(child)) => {
                                         say!("{prefix} sftp subsystem started");
+                                        s.program = spawner.program(&Command::Sftp);
                                         s.child = Some(child);
                                         s.exec = true;
+                                        s.subsystem = true;
+                                        r.succeed()
+                                    }
+                                    Ok(Start::Pending(job)) => {
+                                        say!("{prefix} sftp subsystem admitted; starting");
+                                        s.program = spawner.program(&Command::Sftp);
+                                        s.pending = Some(Admitted { job, command: Command::Sftp, size: None });
+                                        s.exec = true;
+                                        s.subsystem = true;
                                         r.succeed()
                                     }
                                     Err(error) => {
@@ -695,13 +1185,25 @@ impl<C: SessionChild> Connection<C> {
                                 r.fail()
                             }
                         }
+                        ServEvent::SessionShell(r) if self.class == Some(crate::capacity::Class::Management) || self.capacity_refusal.is_some() => {
+                            let text = self.capacity_refusal.as_ref().map_or(crate::management::USAGE.to_string(), |(text, _)| text.clone());
+                            if s.child.is_some() || s.exit.is_some() || s.pending.is_some() { r.fail() } else { refuse_start(s, &text, 126); r.succeed() }
+                        }
                         ServEvent::SessionShell(r) => {
-                            if s.child.is_some() || s.exit.is_some() {
+                            if s.child.is_some() || s.exit.is_some() || s.pending.is_some() {
                                 r.fail()
                             } else {
-                                match spawner.spawn(&Command::Shell, s.terminal.as_ref()) {
-                                    Ok(child) => {
+                                match spawner.start(&Command::Shell, s.terminal.as_ref()) {
+                                    Ok(Start::Pending(job)) => {
+                                        info!("{prefix} shell admitted; starting");
+                                        s.program = spawner.program(&Command::Shell);
+                                        let size = s.terminal.as_ref().map(|t| (t.size.columns, t.size.rows));
+                                        s.pending = Some(Admitted { job, command: Command::Shell, size });
+                                        r.succeed()
+                                    }
+                                    Ok(Start::Ready(child)) => {
                                         info!("{prefix} shell started");
+                                        s.program = spawner.program(&Command::Shell);
                                         s.child = Some(child);
                                         let banner = crate::motd::for_session(
                                             &Command::Shell,
@@ -718,8 +1220,22 @@ impl<C: SessionChild> Connection<C> {
                                 }
                             }
                         }
+                        ServEvent::SessionExec(r) if self.class == Some(crate::capacity::Class::Management) || self.capacity_refusal.is_some() => {
+                            if s.child.is_some() || s.exit.is_some() || s.pending.is_some() || self.management_request.is_some() {
+                                r.fail()
+                            } else {
+                                // No child is ever started: the owner answers management words.
+                                match (&self.capacity_refusal, r.command().map(crate::management::parse)) {
+                                    (Some((text, _)), _) => refuse_start(s, &text.clone(), 126),
+                                    (None, Ok(Ok(request))) => { say!("{prefix} management request {request:?}"); self.management_request = Some(request); }
+                                    (None, Ok(Err(usage))) => refuse_start(s, &usage, 126),
+                                    (None, Err(_)) => refuse_start(s, crate::management::USAGE, 126),
+                                }
+                                r.succeed()
+                            }
+                        }
                         ServEvent::SessionExec(r) => {
-                            if s.child.is_some() || s.exit.is_some() {
+                            if s.child.is_some() || s.exit.is_some() || s.pending.is_some() {
                                 r.fail()
                             } else {
                                 let command = r.command().map(str::to_owned);
@@ -769,10 +1285,19 @@ impl<C: SessionChild> Connection<C> {
                                     }
                                     Ok(command) => {
                                         match spawner
-                                            .spawn(&Command::Exec(command.clone()), s.terminal.as_ref())
+                                            .start(&Command::Exec(command.clone()), s.terminal.as_ref())
                                         {
-                                            Ok(child) => {
+                                            Ok(Start::Pending(job)) => {
+                                                info!("{prefix} exec {command:?} admitted; starting");
+                                                s.program = spawner.program(&Command::Exec(command.clone()));
+                                                let size = s.terminal.as_ref().map(|t| (t.size.columns, t.size.rows));
+                                                s.pending = Some(Admitted { job, command: Command::Exec(command), size });
+                                                s.exec = true;
+                                                r.succeed()
+                                            }
+                                            Ok(Start::Ready(child)) => {
                                                 info!("{prefix} exec {command:?}");
+                                                s.program = spawner.program(&Command::Exec(command.clone()));
                                                 s.child = Some(child);
                                                 s.exec = true;
                                                 r.succeed()
@@ -829,8 +1354,20 @@ impl<C: SessionChild> Connection<C> {
         let Some(child) = s.child.as_mut().filter(|_| s.exit.is_none()) else {
             return false;
         };
+        if s.foreground.producer.tick(crate::foreground::boot_ticks(now)) {
+            s.foreground.end(s.tty.as_mut(), &mut s.echo);
+            child.terminate(); s.exit = Some(Exit::Abnormal); return true;
+        }
         let mut progressed = child.pump_control();
-        let request = match child.control_request(now) {
+        let pending_prompt = s.pending_prompt.take();
+        let resuming_prompt = pending_prompt.is_some();
+        let drained = pending_prompt.as_ref().map_or(0, |(_, drained, _)| *drained);
+        let next = if let Some((mode, _, candidates)) = pending_prompt {
+            Ok(Some(ControlRequest::InputMode(mode, candidates)))
+        } else {
+            child.control_request(now)
+        };
+        let request = match next {
             Ok(Some(request)) => request,
             Ok(None) => return progressed,
             Err(reason) => {
@@ -838,11 +1375,94 @@ impl<C: SessionChild> Connection<C> {
                     "{} session control channel ended: {reason}",
                     self.log_prefix
                 );
+                s.foreground.end(s.tty.as_mut(), &mut s.echo);
+                // Endpoint closure can race a natural exit between cadence
+                // polls. Keep an observed status; live or unknown still ends.
+                let (exit, _) = end_by_force(child);
+                crate::oplog::session_exit(&self.log_prefix, exit);
+                s.exit = Some(exit);
                 return true;
             }
         };
+        if matches!(request, ControlRequest::ForegroundReleased) {
+            // The keyboard lease ends; the session does not. An endpoint
+            // often closes because its child exited, so take an undeferred
+            // status look: an exit is reported now, a live child keeps
+            // running and its output and status arrive as usual. A child
+            // whose status cannot be observed still ends, abnormally. Its
+            // stdin keeps flowing: delivery is gated on cooked mode.
+            s.foreground.release(s.tty.as_mut(), &mut s.echo);
+            match child.final_wait() {
+                Ok(Some(exit)) => {
+                    crate::oplog::session_exit(&self.log_prefix, exit);
+                    s.foreground.end(s.tty.as_mut(), &mut s.echo);
+                    s.exit = Some(exit);
+                }
+                Ok(None) => {
+                    info!("{} foreground endpoint released; session continues", self.log_prefix);
+                }
+                Err(error) => {
+                    say!("{} foreground endpoint released; child status unobservable: {error}", self.log_prefix);
+                    s.foreground.end(s.tty.as_mut(), &mut s.echo);
+                    child.terminate();
+                    crate::oplog::session_exit(&self.log_prefix, Exit::Abnormal);
+                    s.exit = Some(Exit::Abnormal);
+                }
+            }
+            return true;
+        }
+        if let ControlRequest::Foreground(bytes) = &request {
+            let ticks = crate::foreground::boot_ticks(now);
+            let was_refused=s.tty.as_ref().is_some_and(LineDiscipline::input_refused);
+            if s.foreground.request(bytes, child, s.tty.as_mut(), s.stdin.is_empty(), &mut s.echo, ticks).is_err() {
+                s.foreground.end(s.tty.as_mut(), &mut s.echo);
+                child.terminate();
+                s.exit = Some(Exit::Abnormal);
+            }
+            if let Some(tty)=s.tty.as_mut() {
+                if !was_refused && tty.input_refused() { child.interrupt(); }
+                if tty.needs_recovery_code() {
+                    let mut random=[0;8];
+                    if getrandom::fill(&mut random).is_ok() {tty.recovery_code(random,&mut s.echo);}else{tty.recovery_unavailable(&mut s.echo);}
+                }
+            }
+            return true;
+        }
+        if matches!(request, ControlRequest::InputMode(1 | 2, _)) && !s.foreground.cooked() {
+            s.foreground.end(s.tty.as_mut(), &mut s.echo);
+            child.terminate(); s.exit = Some(Exit::Abnormal); return true;
+        }
+        if let ControlRequest::InputMode(mode @ (1 | 2), candidates) = &request
+            && let Some(terminal) = s.tty.as_mut()
+        {
+            // The shell waits for this reply before writing its prompt.
+            // Captured stdout must precede the public mode-enable, even
+            // when the client cannot take a whole output chunk. Bound total
+            // reads so a continuously writing detached child cannot hold
+            // the shell's prompt reply forever.
+            if resuming_prompt && !s.echo.is_empty() {
+                s.pending_prompt = Some((*mode, drained, candidates.clone()));
+                return progressed;
+            }
+            if !s.out_eof && drained < PROMPT_DRAIN_LIMIT {
+                let mut bytes = [0; CHUNK];
+                let want = CHUNK.min(PROMPT_DRAIN_LIMIT - drained);
+                match child.read_stdout(&mut bytes[..want]) {
+                    Ok(Some(0)) | Err(_) => s.out_eof = true,
+                    Ok(None) => {}
+                    Ok(Some(count)) => {
+                        terminal.child_output(&bytes[..count]);
+                        tty::output(&bytes[..count], &mut s.echo);
+                        s.pending_prompt = Some((*mode, drained + count, candidates.clone()));
+                        self.last_activity = now;
+                        return true;
+                    }
+                }
+            }
+        }
         progressed = true;
         let (status, text) = match request {
+            ControlRequest::Foreground(_) | ControlRequest::ForegroundReleased => unreachable!(),
             ControlRequest::Clock(words) => {
                 if matches!(words.split_ascii_whitespace().next(), Some("set" | "sync")) {
                     let pid = child.audit_pid().map(|n| n.to_string()).unwrap_or_else(|| "unknown".into());
@@ -865,7 +1485,18 @@ impl<C: SessionChild> Connection<C> {
                 Some(Err(usage)) => (2, usage),
                 None => (2, "sshd: not a machine request\n".to_string()),
             },
-            ControlRequest::InputMode(prompt) => {
+            ControlRequest::Configuration(bytes)=>{
+                let origin=crate::config_owner::Origin{session:self.id,generation:self.configuration_generation,local:false};
+                match spawner.configuration_request(origin,&bytes){Ok(text)=>(0,text),Err(text)=>(1,format!("config: {text}\n"))}
+            }
+            // Remote sessions are numbered from 1; 0 is the local console.
+            ControlRequest::Service(bytes) => spawner.service_request(self.id.max(1), &bytes),
+            ControlRequest::InputMode(prompt, candidates) => {
+                if matches!(prompt, 0..=4) {
+                    let waiting = matches!(prompt, 1 | 2 | 4);
+                    if waiting && !s.shell_waiting { self.last_activity = now; }
+                    s.shell_waiting = waiting;
+                }
                 if prompt == 4 {
                     if let Some(tty) = s.tty.as_mut() {
                         tty.refuse_input("shell source exceeds 1 MiB", &mut s.stdin, &mut s.echo);
@@ -890,6 +1521,9 @@ impl<C: SessionChild> Connection<C> {
                 let mut refused = false;
                 if let Some(tty) = s.tty.as_mut() {
                     tty.set_prompt_mode(if prompt == 4 { 0 } else { prompt });
+                    tty.set_command_candidates(&candidates);
+                    // Ahead of the prompt the shell prints after this reply.
+                    tty.cancellation_notice(&mut s.echo);
                     if matches!(prompt, 1 | 2) && tty.finish_recovery(&mut s.stdin, &mut s.echo) { child.interrupt(); }
                     refused = tty.input_refused();
                 }
@@ -919,6 +1553,7 @@ impl<C: SessionChild> Connection<C> {
 
     /// Moves data between the channel and the child and ends the channel.
     fn bridge(&mut self, now: Instant) -> Result<bool, String> {
+        let input_ticks = crate::foreground::boot_ticks(now);
         let mut progressed = false;
         let s = &mut self.session;
         let Some(chan) = s.chan.as_ref() else {
@@ -928,8 +1563,11 @@ impl<C: SessionChild> Connection<C> {
 
         // The client closed the channel: reclaim a running child.
         if runner.is_channel_closed(chan) && !s.sent_close {
-            if let Some(child) = s.child.as_mut() {
-                if s.exit.is_none() {
+            if retire(&mut s.pending, &self.log_prefix, "channel closed by client") {
+                s.exit = Some(Exit::Abnormal);
+            }
+            if let Some(child) = s.child.as_mut()
+                && s.exit.is_none() {
                     child.terminate();
                     say!(
                         "{} channel closed by client; session child reclaimed",
@@ -937,7 +1575,7 @@ impl<C: SessionChild> Connection<C> {
                     );
                     s.exit = Some(Exit::Abnormal);
                 }
-            }
+            s.foreground.end(s.tty.as_mut(), &mut s.echo);
             s.child = None;
             runner
                 .close_channel(chan)
@@ -949,17 +1587,17 @@ impl<C: SessionChild> Connection<C> {
         // PTY input has bounded backpressure. A nonreader may fill stdin
         // and delay an in-band Ctrl-C until space becomes available.
         if s.tty.is_some() {
-            if s.child.is_some() {
+            if !s.configuration_reply_draining && (s.child.is_some() || s.pending.is_some()) {
                 if s.stdin.len() < CHUNK && s.echo.len() < CHUNK {
                     let mut buf = [0u8; CHUNK];
                     match runner.read_channel(chan, ChanData::Normal, &mut buf) {
                         Ok(0) | Err(sunset::Error::ChannelEOF) => {
                             if runner.is_channel_eof(chan) {
-                                progressed |= s.terminal_input(None, &self.log_prefix).interrupt;
+                                progressed |= s.terminal_input(None, &self.log_prefix, input_ticks).interrupt;
                             }
                         }
                         Ok(n) => {
-                            s.terminal_input(Some(&buf[..n]), &self.log_prefix);
+                            s.terminal_input(Some(&buf[..n]), &self.log_prefix, input_ticks);
                             progressed = true;
                         }
                         Err(e) => return Err(format!("channel read: {e:?}")),
@@ -972,12 +1610,15 @@ impl<C: SessionChild> Connection<C> {
             if s.stdin_closed { s.stdin.clear(); }
         }
 
+        // A fault report is queued once the child's own output is sent;
+        // the session cannot end before it is (`ended` below).
+        progressed |= s.queue_fault_report();
         // The terminal handler mutates session input state, never the channel.
         let chan = s.chan.as_ref().expect("session channel remains owned");
 
         // Client -> child stdin.
         let typed_eof = s.tty.as_ref().is_some_and(LineDiscipline::at_eof);
-        if let Some(child) = s.child.as_mut().filter(|_| !s.stdin_closed && !s.input_paused) {
+        if let Some(child) = s.child.as_mut().filter(|_| !s.stdin_closed && !s.input_paused && s.foreground.cooked()) {
             if s.tty.is_none() && s.stdin.is_empty() {
                 let mut buf = [0u8; CHUNK];
                 match runner.read_channel(chan, ChanData::Normal, &mut buf) {
@@ -1015,6 +1656,21 @@ impl<C: SessionChild> Connection<C> {
                 s.stdin_closed = true;
                 progressed = true;
             }
+        } else if s.tty.is_none() && s.pending.is_some() {
+            // #234: kept for the child being constructed, up to CHUNK; the
+            // rest waits in the channel window (SSH flow control).
+            if s.stdin.len() < CHUNK {
+                let mut buf = [0u8; CHUNK];
+                let room = CHUNK - s.stdin.len();
+                match runner.read_channel(chan, ChanData::Normal, &mut buf[..room]) {
+                    Ok(0) | Err(sunset::Error::ChannelEOF) => {}
+                    Ok(n) => {
+                        s.stdin.extend_from_slice(&buf[..n]);
+                        progressed = true;
+                    }
+                    Err(e) => return Err(format!("channel read: {e:?}")),
+                }
+            }
         } else if s.tty.is_none() && runner.read_channel_ready().is_some() {
             // No consumer: discard, so the connection keeps moving.
             runner
@@ -1024,13 +1680,12 @@ impl<C: SessionChild> Connection<C> {
         }
 
         if !s.stdin_closed && s.stdin.is_empty()
-            && (runner.is_channel_eof(chan) || typed_eof || s.shutting_down) {
-            if let Some(child) = s.child.as_mut() {
+            && (runner.is_channel_eof(chan) || typed_eof || s.shutting_down)
+            && let Some(child) = s.child.as_mut() {
                 child.close_stdin();
                 s.stdin_closed = true;
                 progressed = true;
             }
-        }
 
         // A refused exec's message -> client stderr.
         if let Some(message) = s.refusal.as_mut() {
@@ -1074,7 +1729,8 @@ impl<C: SessionChild> Connection<C> {
             }
         }
 
-        // The shutdown notice -> client (stderr, or the screen on a PTY).
+        // The shutdown notice or a fault report -> client (stderr, or the
+        // screen on a PTY).
         if !s.notice.is_empty() {
             let dt = if s.tty.is_some() {
                 ChanData::Normal
@@ -1137,6 +1793,12 @@ impl<C: SessionChild> Connection<C> {
         // half the room is read).
         if let Some(child) = s.child.as_mut() {
             for dt in [ChanData::Normal, ChanData::Stderr] {
+                // A live pending prompt owns stdout draining and its byte budget.
+                // Preserve short-written prefixes and keep polling child exit
+                // below. After exit, drain remaining output through normal EOF.
+                if !s.echo.is_empty() || (s.pending_prompt.is_some() && s.exit.is_none()) {
+                    break;
+                }
                 let eof = if dt == ChanData::Normal {
                     &mut s.out_eof
                 } else {
@@ -1150,53 +1812,58 @@ impl<C: SessionChild> Connection<C> {
                 } else {
                     dt
                 };
-                let room = match runner.write_channel_ready(chan, send) {
-                    Ok(Some(room)) => room,
-                    Ok(None) => {
-                        *eof = true;
-                        continue;
-                    }
-                    Err(e) => return Err(format!("channel ready: {e:?}")),
-                };
-                if room == 0 {
-                    continue;
-                }
+                // Everything the pipe holds now, not one fragment per call:
+                // a child blocked writing a reply runs again only once
+                // its pipe has room (absd-coord #227). Bounded per call.
                 let mut buf = [0u8; CHUNK];
-                let want = if s.tty.is_some() { room / 2 } else { room }.min(CHUNK);
-                if want == 0 {
-                    continue;
-                }
-                let r = if dt == ChanData::Normal {
-                    child.read_stdout(&mut buf[..want])
-                } else {
-                    child.read_stderr(&mut buf[..want])
-                };
-                match r {
-                    Ok(None) => {}
-                    Ok(Some(0)) | Err(_) => {
-                        *eof = true;
-                        progressed = true;
-                    }
-                    Ok(Some(n)) => {
-                        let mut translated = Vec::new();
-                        let data = if let Some(terminal) = s.tty.as_mut() {
-                            terminal.child_output(&buf[..n]);
-                            tty::output(&buf[..n], &mut translated);
-                            &translated[..]
-                        } else {
-                            &buf[..n]
-                        };
-                        let written = runner
-                            .write_channel(chan, send, data)
-                            .map_err(|e| format!("channel write: {e:?}"))?;
-                        if written != data.len() {
-                            return Err(format!(
-                                "channel took {written} of {} ready bytes",
-                                data.len()
-                            ));
+                let mut moved = 0;
+                while moved < CHUNK {
+                    let room = match runner.write_channel_ready(chan, send) {
+                        Ok(Some(room)) => room,
+                        Ok(None) => {
+                            *eof = true;
+                            break;
                         }
-                        self.last_activity = now;
-                        progressed = true;
+                        Err(e) => return Err(format!("channel ready: {e:?}")),
+                    };
+                    let want = if s.tty.is_some() { room / 2 } else { room }.min(CHUNK - moved);
+                    if want == 0 {
+                        break;
+                    }
+                    let r = if dt == ChanData::Normal {
+                        child.read_stdout(&mut buf[..want])
+                    } else {
+                        child.read_stderr(&mut buf[..want])
+                    };
+                    match r {
+                        Ok(None) => break,
+                        Ok(Some(0)) | Err(_) => {
+                            *eof = true;
+                            progressed = true;
+                            break;
+                        }
+                        Ok(Some(n)) => {
+                            let mut translated = Vec::new();
+                            let data = if let Some(terminal) = s.tty.as_mut() {
+                                terminal.child_output(&buf[..n]);
+                                tty::output(&buf[..n], &mut translated);
+                                &translated[..]
+                            } else {
+                                &buf[..n]
+                            };
+                            let written = runner
+                                .write_channel(chan, send, data)
+                                .map_err(|e| format!("channel write: {e:?}"))?;
+                            if written != data.len() {
+                                return Err(format!(
+                                    "channel took {written} of {} ready bytes",
+                                    data.len()
+                                ));
+                            }
+                            self.last_activity = now;
+                            progressed = true;
+                            moved += n;
+                        }
                     }
                 }
             }
@@ -1204,6 +1871,7 @@ impl<C: SessionChild> Connection<C> {
                 match child.try_wait() {
                     Ok(Some(exit)) => {
                         crate::oplog::session_exit(&self.log_prefix, exit);
+                        s.foreground.end(s.tty.as_mut(), &mut s.echo);
                         s.exit = Some(exit);
                         progressed = true;
                     }
@@ -1213,10 +1881,16 @@ impl<C: SessionChild> Connection<C> {
             }
         }
 
+        // The child's last EOF may have arrived in this pass.
+        if s.queue_fault_report() {
+            return Ok(true);
+        }
+        s.end_cancellation_notice(&self.log_prefix);
+        let chan = s.chan.as_ref().expect("session channel remains owned");
         // End of session: EOF, exit-status, close, each once, in order.
         if let Some(exit) = s
             .exit
-            .filter(|_| s.out_eof && s.err_eof && s.notice.is_empty() && s.echo.is_empty())
+            .filter(|_| s.out_eof && s.err_eof && s.notice.is_empty() && s.echo.is_empty() && s.fault_report_done())
         {
             if !s.sent_eof {
                 runner.send_eof(chan).map_err(|e| format!("eof: {e:?}"))?;
@@ -1224,8 +1898,8 @@ impl<C: SessionChild> Connection<C> {
                 progressed = true;
             }
             if !s.sent_status {
-                match exit {
-                    Exit::Code(code) => match runner.send_exit_status(chan, code) {
+                match exit.status() {
+                    Some(code) => match runner.send_exit_status(chan, code) {
                         Ok(()) => {
                             s.sent_status = true;
                             progressed = true;
@@ -1234,7 +1908,7 @@ impl<C: SessionChild> Connection<C> {
                         Err(sunset::Error::BusySend { .. }) => return Ok(progressed),
                         Err(e) => return Err(format!("exit-status: {e:?}")),
                     },
-                    Exit::Abnormal => s.sent_status = true,
+                    None => s.sent_status = true,
                 }
             }
             if s.sent_status && !s.sent_close {
@@ -1242,7 +1916,8 @@ impl<C: SessionChild> Connection<C> {
                     .close_channel(chan)
                     .map_err(|e| format!("close: {e:?}"))?;
                 s.sent_close = true;
-                s.child = None;
+                s.foreground.end(s.tty.as_mut(), &mut s.echo);
+            s.child = None;
                 progressed = true;
             }
         }
@@ -1253,6 +1928,8 @@ impl<C: SessionChild> Connection<C> {
 /// Fixed admission rule for accepted connections. The caller supplies only
 /// live slots; recomputing from them avoids a separate counter that could
 /// survive close or timeout. `source` is the peer IP, never its TCP port.
+// Unused in the Linux host build; used on ABSD or by other includers of this file.
+#[allow(dead_code)]
 pub(crate) fn preauth_source_has_room<'a, S: Eq + 'a>(
     source: &S,
     live: impl IntoIterator<Item = (&'a S, bool)>,
@@ -1263,6 +1940,70 @@ pub(crate) fn preauth_source_has_room<'a, S: Eq + 'a>(
         .take(limit)
         .count()
         < limit
+}
+
+/// #234: the connection incarnation from entropy, or `None` (logged) when
+/// entropy fails. No deterministic fallback: a predictable or repeating
+/// incarnation would defeat stale-reclaim protection.
+fn entropy_incarnation<E: std::fmt::Display>(id: u64, fill: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Option<u32> {
+    let mut word = [0u8; 4];
+    match fill(&mut word) {
+        Ok(()) => Some(u32::from_le_bytes(word)),
+        Err(error) => {
+            crate::oplog::line(format!("sshd: conn {id}: refused: no entropy for the connection incarnation ({error})"));
+            None
+        }
+    }
+}
+
+/// #234: a known key's credential class. A management key wins if it is in both lists.
+fn key_class(admin: &[[u8; 32]], authorized: &[[u8; 32]], key: &[u8; 32]) -> Option<crate::capacity::Class> {
+    if admin.contains(key) { Some(crate::capacity::Class::Management) }
+    else if authorized.contains(key) { Some(crate::capacity::Class::Ordinary) }
+    else { None }
+}
+/// The class a pubkey event leaves bound: only a verified signature binds;
+/// a query keeps whatever an earlier verified signature bound.
+fn verified_class(class: crate::capacity::Class, signature_verified: bool, earlier: Option<crate::capacity::Class>) -> Option<crate::capacity::Class> {
+    if signature_verified { Some(class) } else { earlier }
+}
+/// Refuse a session start readably: text on stderr, then `code`, then close.
+fn refuse_start<C>(s: &mut Session<C>, text: &str, code: u32) {
+    s.refusal = Some(if s.tty.is_some() { let mut out = Vec::new(); tty::output(text.as_bytes(), &mut out); out } else { text.as_bytes().to_vec() });
+    s.exit = Some(Exit::Code(code));
+    s.out_eof = true;
+}
+
+impl<C: SessionChild> crate::management::Managed for Connection<C> {
+    fn id(&self) -> u64 { self.id }
+    // A connection without one is refused at its first pump and never matches.
+    fn incarnation(&self) -> u32 { self.incarnation.unwrap_or(0) }
+    fn class(&self) -> Option<crate::capacity::Class> { self.class }
+    fn ending(&self) -> bool { self.end.is_some() }
+    fn describe(&mut self, now: Instant) -> String {
+        let class = match self.class { Some(crate::capacity::Class::Management) => "management", Some(crate::capacity::Class::Ordinary) => "ordinary", None => "-" };
+        let state = if self.end.is_some() { "ending" } else if self.authenticated { "authenticated" } else { "pre-auth" };
+        let program = self.session.program.clone();
+        let detail = match (self.session.child.as_ref().and_then(|child| child.audit_pid()), self.session.pending.is_some()) {
+            (Some(pid), _) => format!("{program} pid={pid}"),
+            (None, true) => format!("{program} starting"),
+            (None, false) if self.capacity_refusal.is_some() => "refused at capacity".into(),
+            (None, false) => "-".into(),
+        };
+        format!("{} {:08x} {class} {state} {}s {detail}", self.id, self.incarnation.unwrap_or(0), self.age(now).as_secs())
+    }
+    fn take_request(&mut self) -> Option<crate::management::Request> { self.management_request.take() }
+    fn answer(&mut self, text: String, code: u32) {
+        let s = &mut self.session;
+        if code == 0 {
+            s.reply = Some(if s.tty.is_some() { let mut out = Vec::new(); tty::output(text.as_bytes(), &mut out); out } else { text.into_bytes() });
+            s.exit = Some(Exit::Code(0));
+            s.err_eof = true;
+        } else {
+            refuse_start(s, &text, code);
+        }
+    }
+    fn reclaim(&mut self) { self.finish_normal("ended by management reclaim"); }
 }
 
 /// A resize failure is local to the update and cannot end a session.
@@ -1276,7 +2017,7 @@ fn change_terminal_size<C: SessionChild>(terminal: &mut Terminal, dimensions: Re
     Ok(())
 }
 
-/// A child still running when the shutdown grace ends: a status it already
+/// A child facing forced cleanup: a status it already
 /// has is kept; otherwise it is ended and its exit is abnormal. Whether it
 /// was ended is the second value.
 fn end_by_force(child: &mut impl SessionChild) -> (Exit, bool) {
@@ -1289,9 +2030,18 @@ fn end_by_force(child: &mut impl SessionChild) -> (Exit, bool) {
 
 impl<C: SessionChild> Drop for Connection<C> {
     fn drop(&mut self) {
-        if let Some(child) = self.session.child.as_mut() {
-            if self.session.exit.is_none() {
+        self.session.retire_pending(&self.log_prefix, "connection dropped");
+        if let Some(ledger) = &self.ledger { ledger.borrow_mut().release(self.id); }
+        if let Some(child) = self.session.child.as_mut()
+            && self.session.exit.is_none() {
                 child.terminate();
+            }
+        // A connection that ends without the orderly end above (peer gone)
+        // cannot show the count; the log still records it.
+        if let Some(tty) = self.session.tty.as_mut() {
+            let count = tty.take_cancellation_count();
+            if count != 0 {
+                crate::oplog::line(format!("{} terminal: {count} typed bytes discarded while input was cancelled; connection ended before input resumed", self.log_prefix));
             }
         }
     }
@@ -1369,6 +2119,10 @@ mod tests {
         assert_eq!(late.len(), 1, "the first late I/O failure must warn exactly once");
         assert!(late[0].contains("I/O failure after connection end"));
         assert!(!out.contains("I/O failure after connection end"));
+        assert_eq!(out.lines().filter(|line| line.contains("sshd: conn 904:")).count(), 1);
+        assert!(!err.contains("sshd: conn 904:"));
+        assert_eq!(err.lines().filter(|line| line.contains("sshd: conn 905:")).count(), 1);
+        assert!(!out.contains("sshd: conn 905:"));
     }
 
     #[test]
@@ -1393,6 +2147,13 @@ mod tests {
         late.input_closed(super::InputClose::Eof);
         late.finish_input_close("ignored-late-repeat");
         assert_eq!(late.end.as_deref(), Some("normal-end-before-write-failure"));
+        let mut config = super::Connection::<Deferred>::new(904, std::time::Instant::now());
+        config.end_configuration_transition();
+        config.end_configuration_transition();
+        let mut failed_config = super::Connection::<Deferred>::new(905, std::time::Instant::now());
+        failed_config.input_closed(super::InputClose::Failure);
+        failed_config.end_configuration_transition();
+        failed_config.end_configuration_transition();
     }
 
     #[test]
@@ -1513,6 +2274,7 @@ mod proposed_typeahead_control_tests {
         replies: Vec<(u8, String)>,
         retired: Rc<Cell<bool>>,
         controlled: bool,
+        interrupt_failed: bool,
     }
     impl SessionChild for Child {
         fn read_stdout(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> { Ok(None) }
@@ -1521,7 +2283,8 @@ mod proposed_typeahead_control_tests {
         fn close_stdin(&mut self) {}
         fn try_wait(&mut self) -> io::Result<Option<Exit>> { Ok(None) }
         fn terminate(&mut self) { self.retired.set(true); }
-        fn interrupt(&mut self) -> bool { self.controlled }
+        fn has_input_controller(&self) -> bool { self.controlled }
+        fn interrupt(&mut self) -> bool { self.controlled && !self.interrupt_failed }
         fn control_request(&mut self, _: Instant) -> Result<Option<ControlRequest>, String> {
             Ok(self.request.take())
         }
@@ -1542,20 +2305,155 @@ mod proposed_typeahead_control_tests {
     fn connection() -> (Connection<Child>, Rc<Cell<bool>>) {
         let retired = Rc::new(Cell::new(false));
         let mut conn = Connection::new(149, Instant::now());
-        conn.session.child = Some(Child { request: None, replies: Vec::new(), retired: retired.clone(), controlled: true });
+        conn.session.child = Some(Child { request: None, replies: Vec::new(), retired: retired.clone(), controlled: true, interrupt_failed: false });
         conn.session.tty = Some(LineDiscipline::new());
         (conn, retired)
     }
     fn mode(conn: &mut Connection<Child>, mode: u8) {
-        conn.session.child.as_mut().unwrap().request = Some(ControlRequest::InputMode(mode));
+        conn.session.child.as_mut().unwrap().request = Some(ControlRequest::InputMode(mode, Vec::new()));
         assert!(conn.control(&mut NoSpawn, Instant::now()));
         let status=if matches!(mode,0|4) && conn.session.input_paused { crate::control::INPUT_PAUSED }
             else if conn.session.tty.as_ref().is_some_and(LineDiscipline::input_refused) { crate::control::INPUT_REFUSED } else {0};
         assert_eq!(conn.session.child.as_ref().unwrap().replies.last(), Some(&(status, "paste-record-v2".into())));
     }
     fn input(conn: &mut Connection<Child>, bytes: &[u8]) -> tty::Events {
-        conn.session.terminal_input(Some(bytes), &conn.log_prefix)
+        conn.session.terminal_input(Some(bytes), &conn.log_prefix, crate::foreground::boot_ticks(Instant::now()))
     }
+    #[test]
+    fn uncontrolled_shell_cancel_resumes_without_a_missing_controller_ack() {
+        let (mut conn, retired) = connection();
+        conn.session.child.as_mut().unwrap().controlled = false;
+        assert!(!conn.session.exec);
+        assert!(input(&mut conn, b"ech\x03stale tail\r").interrupt);
+        assert!(conn.session.stdin.is_empty());
+        input(&mut conn, b"echo in-shell\r");
+        assert_eq!(conn.session.stdin, b"echo in-shell\n");
+        assert!(!conn.session.tty.as_ref().unwrap().input_cancelled());
+        assert!(!retired.get());
+    }
+
+    #[test]
+    fn uncontrolled_shell_cancel_flushes_queued_lines_like_a_tty_and_keeps_listening() {
+        // #236: ^C flushes the not yet delivered input queue (as ISIG does);
+        // with no controller there is no wake to send, and later lines work.
+        let (mut conn, retired) = connection();
+        conn.session.child.as_mut().unwrap().controlled = false;
+        input(&mut conn, b"echo queued\r");
+        assert_eq!(conn.session.stdin, b"echo queued\n", "not yet written to the shell");
+        assert!(input(&mut conn, b"\x03").interrupt);
+        assert!(conn.session.stdin.is_empty(), "no queued line or wake reaches an uncontrolled shell");
+        input(&mut conn, b"echo after\r");
+        assert_eq!(conn.session.stdin, b"echo after\n");
+        conn.session.stdin.clear();
+        input(&mut conn, b"ech\x03");
+        input(&mut conn, b"exit 3\r");
+        assert_eq!(conn.session.stdin, b"exit 3\n");
+        assert!(!retired.get());
+    }
+
+    #[test]
+    fn controlled_shell_cancel_still_waits_for_its_real_pause_and_prompt_ack() {
+        let (mut conn, retired) = connection();
+        mode(&mut conn, 1);
+        input(&mut conn, b"ech\x03");
+        // The controlled shell consumes its cancellation wake before the ACK.
+        assert_eq!(std::mem::take(&mut conn.session.stdin), b"\n");
+        assert!(conn.session.tty.as_ref().unwrap().input_cancelled());
+        input(&mut conn, b"discard until acknowledged\r");
+        assert!(conn.session.stdin.is_empty());
+        mode(&mut conn, 0);
+        mode(&mut conn, 1);
+        input(&mut conn, b"fresh\r");
+        assert_eq!(conn.session.stdin, b"fresh\n");
+        assert!(!retired.get());
+    }
+
+    #[test]
+    fn controlled_shell_rearm_reports_input_dropped_while_cancelled_ahead_of_the_prompt() {
+        let (mut conn, _) = connection();
+        mode(&mut conn, 1);
+        input(&mut conn, b"ech\x03");
+        conn.session.stdin.clear();
+        input(&mut conn, b"discard until acknowledged\r");
+        mode(&mut conn, 0);
+        conn.session.echo.clear();
+        mode(&mut conn, 1);
+        assert_eq!(conn.session.echo, b"\x1b[?2004hterminal: discarded 27 bytes typed while input was cancelled; enter them again\r\n");
+        conn.session.echo.clear();
+        mode(&mut conn, 0);
+        mode(&mut conn, 1);
+        assert_eq!(conn.session.echo, b"\x1b[?2004l\x1b[?2004h", "reported once");
+    }
+
+    #[test]
+    fn uncontrolled_shell_resume_reports_the_same_batch_tail_it_dropped() {
+        let (mut conn, _) = connection();
+        conn.session.child.as_mut().unwrap().controlled = false;
+        conn.session.echo.clear();
+        input(&mut conn, b"ech\x03stale tail\r");
+        assert!(conn.session.echo.ends_with(b"^C\r\nterminal: discarded 11 bytes typed while input was cancelled; enter them again\r\n"),
+            "{:?}", String::from_utf8_lossy(&conn.session.echo));
+    }
+
+    #[test]
+    fn a_count_pending_at_session_end_is_shown_before_eof_and_only_once() {
+        let (mut conn, _) = connection();
+        mode(&mut conn, 1);
+        input(&mut conn, b"ech\x03ab\r");
+        let s = &mut conn.session;
+        s.echo.clear();
+        assert_eq!(s.end_cancellation_notice("t"), 0, "the session has not ended");
+        s.exit = Some(Exit::Code(0));
+        assert_eq!(s.end_cancellation_notice("t"), 0, "child output not yet at EOF");
+        s.out_eof = true;
+        s.err_eof = true;
+        assert_eq!(s.end_cancellation_notice("t"), 3);
+        assert_eq!(s.echo, b"terminal: discarded 3 bytes typed while input was cancelled; the session ended before input resumed\r\n");
+        assert_eq!(s.end_cancellation_notice("t"), 0);
+    }
+
+    #[test]
+    fn controlled_shell_interrupt_failure_does_not_grant_local_resume() {
+        let (mut conn, _) = connection();
+        conn.session.child.as_mut().unwrap().interrupt_failed = true;
+        input(&mut conn, b"ech\x03");
+        input(&mut conn, b"not authorized to resume\r");
+        assert!(conn.session.tty.as_ref().unwrap().input_cancelled());
+        assert!(conn.session.stdin.is_empty());
+    }
+
+    #[test]
+    fn uncontrolled_cancel_keeps_partial_tail_and_paste_refusal_fenced() {
+        let (mut conn, retired) = connection();
+        conn.session.child.as_mut().unwrap().controlled = false;
+        input(&mut conn, b"ech\x03stale partial");
+        input(&mut conn, b"tail\r");
+        assert!(conn.session.stdin.is_empty());
+        input(&mut conn, b"fresh\r");
+        assert_eq!(conn.session.stdin, b"fresh\n");
+        conn.session.stdin.clear();
+        input(&mut conn, b"\xff");
+        input(&mut conn, b"\x03must not release refusal\r");
+        assert!(conn.session.tty.as_ref().unwrap().input_refused());
+        assert!(conn.session.stdin.is_empty());
+        assert!(!retired.get());
+    }
+
+    #[test]
+    fn configuration_transition_retires_current_child_once_and_refuses_stale_control() {
+        let (mut conn, retired) = connection();
+        conn.session.child.as_mut().unwrap().request = Some(ControlRequest::Configuration(
+            crate::config_request::Request::Confirm(2).encode()));
+        conn.end_configuration_transition();
+        assert!(retired.get(), "configuration drain must use current child termination");
+        assert!(conn.child_mut().is_none());
+        assert_eq!(conn.ended(), Some("configuration generation transition"));
+        assert!(!conn.control(&mut NoSpawn, Instant::now()), "retired control cannot dispatch");
+        conn.end_configuration_transition();
+        assert_eq!(conn.ended(), Some("configuration generation transition"));
+        assert!(conn.child_mut().is_none());
+    }
+
     #[test]
     fn control_dispatch_preserves_observed_typeahead_across_segmentations() {
         let command = [b"echo ".to_vec(), vec![b'C'; 4090]].concat();
@@ -1709,7 +2607,7 @@ mod proposed_typeahead_control_tests {
     fn incomplete_utf8_at_actual_session_eof_is_visible_and_refused() {
         let (mut conn, retired) = connection(); mode(&mut conn, 1);
         input(&mut conn, b"echo prefix\xc3");
-        let event = conn.session.terminal_input(None, &conn.log_prefix);
+        let event = conn.session.terminal_input(None, &conn.log_prefix, crate::foreground::boot_ticks(Instant::now()));
         assert!(event.interrupt && !retired.get());
         assert_eq!(conn.session.exit, None);
         assert_eq!(conn.session.stdin, b"\n");
@@ -1720,3 +2618,411 @@ mod proposed_typeahead_control_tests {
 #[cfg(test)]
 #[path = "review02_conn.rs"]
 mod review02_conn;
+#[cfg(test)]
+#[path = "sftp_backpressure_tests.rs"]
+mod sftp_backpressure_tests;
+
+#[cfg(all(test, unix))]
+#[path = "prompt_output_tests.rs"]
+mod prompt_output_tests;
+
+#[cfg(test)]
+mod configuration_origin_consumer_tests {
+    use super::*;
+    struct Child { request: Option<ControlRequest>, replied: bool }
+    impl SessionChild for Child {
+        fn read_stdout(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> { Ok(None) }
+        fn read_stderr(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> { Ok(None) }
+        fn write_stdin(&mut self, bytes: &[u8]) -> io::Result<Option<usize>> { Ok(Some(bytes.len())) }
+        fn close_stdin(&mut self) {}
+        fn try_wait(&mut self) -> io::Result<Option<Exit>> { Ok(None) }
+        fn terminate(&mut self) {}
+        fn control_request(&mut self, _: Instant) -> Result<Option<ControlRequest>, String> { Ok(self.request.take()) }
+        fn control_reply(&mut self, status: u8, _: &str) { assert_eq!(status, 0); self.replied = true; }
+    }
+    #[derive(Default)]
+    struct Capture { origins: Vec<crate::config_owner::Origin>, fenced:bool, services: Vec<(u64, Vec<u8>)> }
+    impl Spawner for Capture {
+        type Child = Child;
+        fn configuration_authentication_allowed(&self)->bool{!self.fenced}
+        fn machine_request(&mut self, _: MachineRequest) -> Result<String, String> { panic!("not a machine request") }
+        fn spawn(&mut self, _: &Command, _: Option<&Terminal>) -> io::Result<Child> { panic!("not spawning") }
+        fn configuration_request(&mut self, origin: crate::config_owner::Origin, bytes: &[u8]) -> Result<String, String> {
+            assert_eq!(crate::config_request::Request::decode(bytes)?, crate::config_request::Request::Show(None));
+            self.origins.push(origin); Ok(String::new())
+        }
+        fn service_request(&mut self, session: u64, bytes: &[u8]) -> (u8, String) {
+            self.services.push((session, bytes.to_vec()));
+            (0, String::new())
+        }
+    }
+    #[test]
+    fn an_unauthenticated_connection_never_reaches_the_service_relay() {
+        // Before authentication there is no session child, so no control
+        // channel exists to carry SERVICE; pumping it relays nothing.
+        let now = Instant::now();
+        let mut pending: Connection<Child> = Connection::new(41, now);
+        let mut capture = Capture::default();
+        let key = SignKey::Ed25519(sunset::ed25519_dalek::SigningKey::from_bytes(&[7; 32]));
+        let identity = Identity { host_key: &key, authorized: &[] };
+        let limits = Limits { auth_timeout: Duration::from_secs(30), idle_timeout: Duration::from_secs(1800), max_auth_failures: 6 };
+        pending.pump(&mut capture, &identity, &limits, now);
+        assert!(!pending.is_authenticated());
+        assert!(pending.session.child.is_none());
+        assert!(!pending.control(&mut capture, now), "no child, no control channel");
+        assert!(capture.services.is_empty());
+    }
+    #[test]
+    fn a_service_request_is_relayed_with_this_sessions_number_only() {
+        let now = Instant::now();
+        let mut capture = Capture::default();
+        let frame = vec![9u8; crate::control::SERVICE_PAYLOAD];
+        let mut conn: Connection<Child> = Connection::new(41, now);
+        conn.session.child = Some(Child { request: Some(ControlRequest::Service(frame.clone())), replied: false });
+        assert!(conn.control(&mut capture, now));
+        assert!(conn.session.child.as_ref().unwrap().replied);
+        assert_eq!(capture.services, [(41, frame)]);
+    }
+    #[test]
+    fn preaccepted_unauthenticated_connection_is_fenced_while_independent_session_survives() {
+        let now=Instant::now();let mut pending:Connection<Child>=Connection::new(41,now);let mut independent:Connection<Child>=Connection::new(42,now);
+        independent.authenticated=true;independent.session.child=Some(Child{request:None,replied:false});
+        let mut capture=Capture{fenced:true,..Default::default()};
+        let key=SignKey::Ed25519(sunset::ed25519_dalek::SigningKey::from_bytes(&[7;32]));let identity=Identity{host_key:&key,authorized:&[]};
+        let limits=Limits{auth_timeout:Duration::from_secs(30),idle_timeout:Duration::from_secs(1800),max_auth_failures:6};
+        pending.pump(&mut capture,&identity,&limits,now);
+        assert!(pending.ended().is_some(),"already accepted unauthenticated connection must stop before protocol authentication");
+        independent.pump(&mut capture,&identity,&limits,now);
+        assert!(independent.ended().is_none());assert!(independent.session.child.is_some());
+    }
+    #[test]
+    fn actual_connection_control_preserves_its_admission_generation_and_remote_basis() {
+        let now = Instant::now(); let mut capture = Capture::default();
+        let admitted = |session, generation| {
+            let mut conn = Connection::new(session, now);
+            conn.configuration_generation(generation);
+            conn.session.child = Some(Child { request: Some(ControlRequest::Configuration(
+                crate::config_request::Request::Show(None).encode())), replied: false });
+            conn
+        };
+        let mut old = admitted(41, 1);
+        assert!(old.control(&mut capture, now));
+        let mut candidate = admitted(42, 2);
+        assert!(candidate.control(&mut capture, now));
+        // Reusing the old actual Connection cannot borrow the new one's stamp.
+        old.session.child.as_mut().unwrap().request = Some(ControlRequest::Configuration(
+            crate::config_request::Request::Show(None).encode()));
+        assert!(old.control(&mut capture, now));
+        assert!(old.session.child.as_ref().unwrap().replied);
+        assert!(candidate.session.child.as_ref().unwrap().replied);
+        assert_eq!(capture.origins, [
+            crate::config_owner::Origin { session: 41, generation: 1, local: false },
+            crate::config_owner::Origin { session: 42, generation: 2, local: false },
+            crate::config_owner::Origin { session: 41, generation: 1, local: false },
+        ]);
+    }
+}
+
+#[cfg(test)]
+mod foreground_owner_tests {
+    use super::*;
+    use crate::keyboard_wire::{self as wire, Frame, Kind};
+    struct Child { request: Option<ControlRequest>, events: Vec<Frame>, fifo: bool, fifo_error: bool, terminal: bool, outstanding: usize, dead: bool, interrupts: usize }
+    impl SessionChild for Child {
+        fn read_stdout(&mut self,_:&mut[u8])->io::Result<Option<usize>>{Ok(None)}
+        fn read_stderr(&mut self,_:&mut[u8])->io::Result<Option<usize>>{Ok(None)}
+        fn write_stdin(&mut self,_:&[u8])->io::Result<Option<usize>>{panic!("keys never use stdin")}
+        fn close_stdin(&mut self){}
+        fn try_wait(&mut self)->io::Result<Option<Exit>>{Ok(self.dead.then_some(Exit::Abnormal))}
+        fn terminate(&mut self){self.dead=true;}
+        fn interrupt(&mut self)->bool{self.interrupts+=1;true}
+        fn control_request(&mut self,_:Instant)->Result<Option<ControlRequest>,String>{Ok(self.request.take())}
+        fn foreground_provenance(&self)->wire::Provenance{wire::Provenance{stdin:if self.terminal{wire::InputKind::Terminal}else{wire::InputKind::Stream},stdout_terminal:self.terminal,stderr_terminal:self.terminal}}
+        fn terminal_fifo_empty(&self)->io::Result<bool>{if self.fifo_error{Err(io::ErrorKind::BrokenPipe.into())}else{Ok(self.fifo)}}
+        fn foreground_outstanding(&self)->io::Result<(usize,usize)>{Ok((self.outstanding,4096))}
+        fn foreground_event(&mut self,bytes:&[u8],_:bool)->io::Result<bool>{
+            let mut d=wire::Decoder::new(wire::Direction::ProducerToOwner);
+            for &b in bytes {if let Some(f)=d.push(b).unwrap(){self.events.push(f);}}
+            Ok(true)
+        }
+    }
+    struct Spawn;
+    impl Spawner for Spawn {
+        type Child=Child;
+        fn machine_request(&mut self,_:MachineRequest)->Result<String,String>{panic!()}
+        fn spawn(&mut self,_:&Command,_:Option<&Terminal>)->io::Result<Child>{panic!()}
+    }
+    fn connection()->Connection<Child>{
+        let mut c=Connection::new(42,Instant::now());c.session.tty=Some(LineDiscipline::new());
+        c.session.child=Some(Child{request:None,events:vec![],fifo:true,fifo_error:false,terminal:true,outstanding:0,dead:false,interrupts:0});c
+    }
+    fn request(c:&mut Connection<Child>,kind:Kind,correlation:u64){
+        request_at(c,kind,correlation,Instant::now());
+    }
+    fn request_at(c:&mut Connection<Child>,kind:Kind,correlation:u64,now:Instant){
+        let provenance=wire::Provenance{stdin:wire::InputKind::Terminal,stdout_terminal:true,stderr_terminal:true}.encode();
+        let frame=Frame::new(kind,2,9,correlation,if kind==Kind::Prepare{&provenance}else{&[]}).unwrap();
+        let mut bytes=[0;wire::MAX_FRAME];let n=frame.encode(&mut bytes).unwrap();
+        c.session.child.as_mut().unwrap().request=Some(ControlRequest::Foreground(bytes[..n].to_vec()));
+        assert!(c.control(&mut Spawn,now));
+    }
+    fn aged_connection_retirement_case(committed:bool,full_queue:bool) {
+        let mut c=connection();let start=Instant::now();
+        c.started=start-Duration::from_millis(120_000);
+        request_at(&mut c,Kind::Prepare,1,start);
+        if committed {request_at(&mut c,Kind::Commit,2,start+Duration::from_millis(1));}
+        if full_queue {c.session.child.as_mut().unwrap().outstanding=512;}
+        let input_at=start+Duration::from_millis(2);
+        c.session.terminal_input(Some(if full_queue {b"x"} else {b"\x03"}),"",crate::foreground::boot_ticks(input_at));
+        assert_eq!(c.session.foreground.producer.phase(),crate::keyboard::Phase::Restoring);
+        let almost_expired=input_at+Duration::from_millis(59_999);
+        c.control(&mut Spawn,almost_expired);
+        assert!(!c.session.child.as_ref().unwrap().dead,"retirement deadline started at zero");
+        assert_eq!(c.session.foreground.producer.phase(),crate::keyboard::Phase::Restoring);
+        assert_eq!(c.session.child.as_ref().unwrap().interrupts,1);
+        request_at(&mut c,Kind::Retire,3,almost_expired);assert!(c.session.foreground.cooked());
+        for mode in [0,1] {
+            c.session.child.as_mut().unwrap().request=Some(ControlRequest::InputMode(mode, Vec::new()));
+            c.control(&mut Spawn,almost_expired+Duration::from_millis(mode as u64+1));
+        }
+        c.session.terminal_input(Some(b"fresh\r"),"",crate::foreground::boot_ticks(almost_expired+Duration::from_millis(3)));
+        assert_eq!(c.session.stdin,b"fresh\n");
+    }
+    // #fg-ticks: one producer, one clock. The connection start is placed 200 s before the host booted, so an
+    // interval from it runs 200 000 ticks ahead of `boot_ticks`: a call site on the wrong clock sets or checks
+    // a deadline that is off by more than three transition deadlines.
+    fn boot_clock_acquiring() -> (Connection<Child>, Instant) {
+        let now = Instant::now();
+        let mut c = connection();
+        c.started = now - Duration::from_millis(crate::foreground::boot_ticks(now) + 200_000);
+        request_at(&mut c, Kind::Prepare, 1, now);
+        assert_eq!(c.session.foreground.producer.phase(), crate::keyboard::Phase::Acquiring);
+        (c, now)
+    }
+    #[test] fn connection_tick_checks_the_deadline_on_the_boot_clock() {
+        let (mut c, now) = boot_clock_acquiring();
+        c.control(&mut Spawn, now + Duration::from_millis(59_999));
+        assert!(!c.session.child.as_ref().unwrap().dead, "a deadline set on the boot clock expired at once on an interval clock");
+        assert_eq!(c.session.foreground.producer.phase(), crate::keyboard::Phase::Acquiring);
+    }
+    #[test] fn connection_request_sets_its_deadline_on_the_boot_clock() {
+        let (mut c, now) = boot_clock_acquiring();
+        c.control(&mut Spawn, now + Duration::from_millis(60_000));
+        assert!(c.session.child.as_ref().unwrap().dead, "a deadline set on an interval clock never expired on the boot clock");
+        assert_eq!(c.session.foreground.producer.phase(), crate::keyboard::Phase::Ended);
+    }
+    #[test] fn aged_connection_cooked_acquire_ctrlc_restoration_gets_current_deadline() {aged_connection_retirement_case(false,false);}
+    #[test] fn aged_connection_keys_ctrlc_restoration_gets_current_deadline() {aged_connection_retirement_case(true,false);}
+    #[test] fn aged_connection_full_queue_restoration_gets_current_deadline() {aged_connection_retirement_case(true,true);}
+    #[test] fn actual_connection_preserves_pending_draft_queue_and_fifo(){
+        for pending in 0..3 {
+            let mut c=connection();
+            if pending==0{c.session.terminal_input(Some(b"draft"),"", crate::foreground::boot_ticks(Instant::now()));}
+            if pending==1{c.session.stdin.extend_from_slice(b"queued\n");}
+            if pending==2{c.session.child.as_mut().unwrap().fifo=false;}
+            request(&mut c,Kind::Prepare,1);
+            if pending==2 {assert_eq!(c.session.child.as_ref().unwrap().events.last().unwrap().kind,Kind::Prepared);request(&mut c,Kind::Commit,2);}
+            assert_eq!(c.session.child.as_ref().unwrap().events.last().unwrap().payload(),&[wire::Refusal::PendingInput as u8]);
+            assert!(c.session.foreground.cooked());
+            if pending==0{c.session.terminal_input(Some(b"\r"),"", crate::foreground::boot_ticks(Instant::now()));assert_eq!(c.session.stdin,b"draft\n");}
+            if pending==1{assert_eq!(c.session.stdin,b"queued\n");}
+        }
+    }
+    #[test] fn actual_connection_pending_paste_stays_cooked_but_raw_paste_retirement_quarantines(){
+        let mut c=connection();request(&mut c,Kind::Prepare,1);
+        c.session.terminal_input(Some(b"\x1b[200~literal"),"", crate::foreground::boot_ticks(Instant::now()));
+        let queued=c.session.stdin.clone();request(&mut c,Kind::Commit,2);
+        assert!(c.session.foreground.cooked());assert_eq!(c.session.stdin,queued);
+        assert!(!c.session.tty.as_ref().unwrap().input_refused(),"acquisition never entered raw mode");
+        let mut c=connection();request(&mut c,Kind::Prepare,1);request(&mut c,Kind::Commit,2);
+        c.session.terminal_input(Some(b"\x1b[200~literal"),"", crate::foreground::boot_ticks(Instant::now()));request(&mut c,Kind::Retire,3);
+        assert!(c.session.tty.as_ref().unwrap().input_refused());
+        assert_eq!(c.session.child.as_ref().unwrap().interrupts,1);
+    }
+    #[test] fn actual_connection_unknown_fifo_and_dead_peer_restore_locally_without_fake_ack(){
+        let mut c=connection();request(&mut c,Kind::Prepare,1);c.session.child.as_mut().unwrap().fifo_error=true;
+        request(&mut c,Kind::Commit,2);assert!(c.session.foreground.cooked());
+        assert_eq!(c.session.child.as_ref().unwrap().events.last().unwrap().payload(),&[wire::Refusal::Unavailable as u8]);
+        let mut c=connection();request(&mut c,Kind::Prepare,1);request(&mut c,Kind::Commit,2);
+        c.session.terminal_input(None,"", crate::foreground::boot_ticks(Instant::now()));assert!(c.session.child.as_ref().unwrap().dead);
+        assert_eq!(c.session.foreground.producer.phase(),crate::keyboard::Phase::Ended);
+        assert!(!c.session.child.as_ref().unwrap().events.iter().any(|f|f.kind==Kind::Restored));
+    }
+    #[test] fn actual_connection_lost_commit_and_prompt_before_restoration_end_only_this_conversation(){
+        let mut c=connection();request(&mut c,Kind::Prepare,1);
+        let expired=c.started+Duration::from_millis(60_001);c.control(&mut Spawn,expired);
+        assert!(c.session.child.as_ref().unwrap().dead);
+        let mut c=connection();request(&mut c,Kind::Prepare,1);request(&mut c,Kind::Commit,2);
+        c.session.child.as_mut().unwrap().request=Some(ControlRequest::InputMode(1, Vec::new()));
+        c.control(&mut Spawn,Instant::now());assert!(c.session.child.as_ref().unwrap().dead);
+    }
+    #[test] fn actual_connection_keys_are_immediate_independent_and_restore_before_cooked(){
+        let mut c=connection();request(&mut c,Kind::Prepare,1);request(&mut c,Kind::Commit,2);
+        c.session.terminal_input(Some(b"q"),"", crate::foreground::boot_ticks(Instant::now()));
+        assert!(c.session.stdin.is_empty());assert!(c.session.echo.is_empty());
+        assert_eq!(c.session.child.as_ref().unwrap().events.last().unwrap().payload(),b"q");
+        request(&mut c,Kind::Retire,3);assert!(c.session.foreground.cooked());
+        c.session.terminal_input(Some(b"fresh\r"),"", crate::foreground::boot_ticks(Instant::now()));assert_eq!(c.session.stdin,b"fresh\n");
+    }
+    #[test] fn nonreading_child_cannot_block_interrupt_and_nonpty_cannot_acquire(){
+        let mut c=connection();c.session.child.as_mut().unwrap().terminal=false;request(&mut c,Kind::Prepare,1);
+        assert_eq!(c.session.child.as_ref().unwrap().events.last().unwrap().payload(),&[wire::Refusal::NonTerminal as u8]);
+        let mut c=connection();request(&mut c,Kind::Prepare,1);request(&mut c,Kind::Commit,2);
+        c.session.child.as_mut().unwrap().outstanding=512;
+        c.session.terminal_input(Some(b"x\x03"),"", crate::foreground::boot_ticks(Instant::now()));
+        assert_eq!(c.session.child.as_ref().unwrap().interrupts,1);
+        assert_eq!(c.session.foreground.producer.phase(),crate::keyboard::Phase::Restoring);
+        request(&mut c,Kind::Retire,3);assert!(c.session.foreground.cooked());
+    }
+}
+
+#[cfg(test)]
+#[path = "idle_timeout_tests.rs"]
+mod idle_timeout_tests;
+
+#[cfg(test)]
+mod fault_report_tests {
+    use super::*;
+    use crate::fault::Fault;
+
+    struct Child;
+    impl SessionChild for Child {
+        fn read_stdout(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> { Ok(None) }
+        fn read_stderr(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> { Ok(None) }
+        fn write_stdin(&mut self, _: &[u8]) -> io::Result<Option<usize>> { Ok(None) }
+        fn close_stdin(&mut self) {}
+        fn try_wait(&mut self) -> io::Result<Option<Exit>> { Ok(None) }
+        fn terminate(&mut self) {}
+    }
+
+    const PAGE: Fault = Fault { vector: 14, address: Some(0x100_0000_0010), error: Some(6), pc: None };
+    const LINE: &str =
+        "sshd: /bin/fault: fault: page fault writing 0x10000000010 (not mapped, error 0x6), vector 14\n";
+
+    fn ended(exit: Exit) -> Connection<Child> {
+        let mut c = Connection::new(7, Instant::now());
+        c.session.program = "/bin/fault".into();
+        c.session.exit = Some(exit);
+        c.session.out_eof = true;
+        c.session.err_eof = true;
+        c
+    }
+
+    #[test]
+    fn a_fault_is_status_128_and_abnormal_sends_none() {
+        assert_eq!(Exit::Code(3).status(), Some(3));
+        assert_eq!(Exit::Fault(PAGE).status(), Some(128));
+        assert_eq!(Exit::Abnormal.status(), None);
+    }
+
+    #[test]
+    fn exit_of_prefers_a_code_then_a_fault() {
+        assert_eq!(exit_of(Some(0), Some(PAGE)), Exit::Code(0));
+        assert_eq!(exit_of(None, Some(PAGE)), Exit::Fault(PAGE));
+        assert_eq!(exit_of(None, None), Exit::Abnormal);
+    }
+
+    #[test]
+    fn a_faulted_child_is_reported_once_on_stderr() {
+        let mut c = ended(Exit::Fault(PAGE));
+        assert!(c.session.queue_fault_report());
+        assert_eq!(String::from_utf8_lossy(&c.session.notice), LINE);
+        assert!(!c.session.queue_fault_report());
+        assert_eq!(String::from_utf8_lossy(&c.session.notice), LINE);
+    }
+
+    #[test]
+    fn a_terminal_session_gets_the_line_cooked() {
+        let mut c = ended(Exit::Fault(PAGE));
+        c.session.tty = Some(LineDiscipline::new());
+        assert!(c.session.queue_fault_report());
+        assert_eq!(String::from_utf8_lossy(&c.session.notice), LINE.replace('\n', "\r\n"));
+    }
+
+    #[test]
+    fn a_brokered_fault_never_invents_an_address() {
+        let mut c = ended(Exit::Fault(Fault { vector: 14, address: None, error: None, pc: None }));
+        assert!(c.session.queue_fault_report());
+        assert_eq!(String::from_utf8_lossy(&c.session.notice), "sshd: /bin/fault: fault: page fault, vector 14\n");
+    }
+
+    #[test]
+    fn codes_and_abnormal_ends_add_no_report() {
+        for exit in [Exit::Code(0), Exit::Code(128), Exit::Abnormal] {
+            let mut c = ended(exit);
+            assert!(!c.session.queue_fault_report());
+            assert!(c.session.notice.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_report_waits_for_the_childs_own_output() {
+        let mut c = ended(Exit::Fault(PAGE));
+        c.session.err_eof = false;
+        assert!(!c.session.queue_fault_report());
+        c.session.err_eof = true;
+        assert!(c.session.queue_fault_report());
+    }
+
+    #[test]
+    fn a_fault_holds_the_session_end_until_reported() {
+        let mut c = ended(Exit::Fault(PAGE));
+        assert!(!c.session.fault_report_done());
+        c.session.queue_fault_report();
+        assert!(c.session.fault_report_done());
+        assert!(ended(Exit::Abnormal).session.fault_report_done());
+    }
+
+    #[test]
+    fn force_end_skips_the_report() {
+        let mut c = ended(Exit::Fault(PAGE));
+        c.session.child = Some(Child);
+        c.force_end();
+        assert!(c.session.fault_report_done());
+        assert!(c.session.notice.is_empty());
+    }
+
+    #[test]
+    fn the_reported_program_is_the_argv0_actually_run() {
+        let mut config = crate::Config::defaults();
+        config.exec_mode = crate::ExecMode::Argv;
+        let shell = config.shell.to_string_lossy().into_owned();
+        let bin = config.bin_dir.to_string_lossy().into_owned();
+        assert_eq!(config.program(&Command::Exec("/bin/sshtest fault".into())), "/bin/sshtest");
+        assert_eq!(config.program(&Command::Exec("sshtest fault".into())), format!("{bin}/sshtest"));
+        // A line the shell parses is the shell's child: the shell is named.
+        assert_eq!(config.program(&Command::Exec("FOO=1 /bin/sshtest fault".into())), shell);
+        assert_eq!(config.program(&Command::Exec("/bin/sshtest fault | cat".into())), shell);
+        assert_eq!(config.program(&Command::Shell), shell);
+        config.exec_mode = crate::ExecMode::Shell;
+        assert_eq!(config.program(&Command::Exec("/bin/sshtest fault".into())), shell);
+    }
+
+    #[test]
+    fn the_exec_program_is_the_reported_name() {
+        assert_eq!(program_name(&Command::Exec("/bin/fault page --x".into())), "/bin/fault");
+        assert_eq!(program_name(&Command::Shell), "shell");
+        assert_eq!(program_name(&Command::Sftp), "sftp");
+    }
+
+    #[test]
+    fn close_records_reclaim_start_once() {
+        let mut c: Connection<Child> = Connection::new(42, Instant::now());
+        assert!(c.reclaim_started.is_none());
+        c.finish_normal("first close");
+        let first = c.reclaim_started.expect("close timestamp");
+        c.finish_normal("ignored duplicate close");
+        assert_eq!(c.reclaim_started, Some(first));
+        let mut forced: Connection<Child> = Connection::new(43, Instant::now());
+        forced.force_end();
+        assert!(forced.reclaim_started.is_some());
+    }
+}
+
+#[cfg(test)]
+#[path = "spawn_liveness_tests.rs"]
+mod spawn_liveness_tests;
+
+#[cfg(test)]
+#[path = "admin_tests.rs"]
+mod admin_tests;

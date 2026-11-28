@@ -140,7 +140,7 @@ fn main() {
             }
         }
         "recovery-pending-observed" => {
-            // P0's commit-boundary discriminator (coordination record #63): the same
+            // P0's commit-boundary discriminator (absd-coord #63): the same
             // single acknowledged WRITE_AT as recovery-pending, then one
             // stat through the file server with the handle still open and
             // unsynced, printed before the host ends the VM. A stat reads

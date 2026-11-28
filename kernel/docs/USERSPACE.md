@@ -33,9 +33,9 @@ automatically through `build.rs`. Constants both sides depend on live in
 | 15 | `piper` | streams numbered lines into a pipe write end handed over at spawn |
 | 16 | `sleeper` | sleeps for its argument in ticks and checks the kernel clock advanced |
 | 17 | `shell` | interactive: runs the named program with an optional argument (a trailing `&` makes it a background job, a trailing `\|` captures its output through a pipe), `jobs` lists jobs, `kill N` ends one, `wait` collects them, `quit` ends the session |
-| 18 | `fuzz` | issues thousands of fixed-seed random syscalls, including real syscall-22 descriptor arrays, path-level rights chains, and deterministic rollback checks; the kernel must survive and reclaim (`SPAWN HANDLE FUZZ OK`, `RIGHTS CHAIN FUZZ OK`, `make fuzz-test`) |
+| 18 | `fuzz` (explicit `test-init`; reserved and empty in production) | issues thousands of fixed-seed random syscalls, including real syscall-22 descriptor arrays, path-level rights chains, and deterministic rollback checks; the kernel must survive and reclaim (`SPAWN HANDLE FUZZ OK`, `RIGHTS CHAIN FUZZ OK`, `make fuzz-test`) |
 | 19 | `multi-handle` | validates ordered narrowed copies, then composes a captured pipe console with a shared cell |
-| 20 | `stack-grow` | descends ten pages (nine lazy stack-growth faults) while preserving GPR/XMM sentinel values |
+| 20 | `stack-grow` | reads before writing on one fresh stack page, then descends ten more pages (nine lazy stack-growth faults in total) while preserving GPR/XMM sentinel values |
 | 21 | `stack-jump` | writes two pages below the mapped stack without moving RSP; must fault instead of allocating |
 | 22 | `orphaner` | leaves either a terminal or live child for PID 1 to adopt and reap |
 | 23 | `supervised-worker` | exercises generation-tagged transition/replacement and read-only graceful-stop/fallback modes for init's bounded supervision experiment |
@@ -109,6 +109,22 @@ stdin must time out, report its actual forced outcome, reclaim all resources,
 and leave no complete-output footer. That qualification case uses the existing
 `NET_WAIT_TICKS=1000` override on an emulated-NIC durable boot; default deadlines
 remain unchanged.
+The operator image builder opts its first fixture-import boot into
+`make ABSD_FORMAT_IMPORT=1 DURABLE_STEP=1`: this dedicated image gives the durable
+worker a fixed 600,000-tick (ten-minute) deadline. Init's ordinary 120,000-tick
+limit and the reader, builder, network and served policies remain unchanged.
+The make flag must be an explicit command-line assignment; ambient variables
+are ignored even under make -e. Other durable steps clear the build flag. The allowance covers the mandatory
+blank-device scan plus import on the supported 2 GiB image: `Layout::format`
+reads all 4,194,304 sectors in runs of eight before writing a descriptor. This
+preserves refusal of a missing descriptor over surviving data. The host's
+fresh sparse-file construction is not a guest-verifiable blank-device claim.
+At the observed ~3.75 reads/tick the scan needs about 140,000 ticks, already
+beyond the ordinary limit; 600,000 ticks bounds the format/import operation
+within the image builder's existing 900-second boot timeout. This is not an
+unbounded or disk-size-proportional override. `make format-deadline-test`
+checks the fixed allowance and unchanged ordinary/reader limits on the host.
+
 The fixture is behind `input-close-fixture` and is absent from normal catalog
 builds. The control runner can target a separate kernel tree with the same
 fixture ELF to demonstrate failure on sealed kernel
@@ -163,7 +179,8 @@ except for init in a `net` boot, where it is the kernel's NIC grant
 `spawn_many_copy` programs use `multi_entry!`: `RDI` is the console, `RSI`
 points to the ordered vector of new child handle values, and `RDX` is its
 count. The catalog records which entry convention each program uses, and the
-kernel refuses launching one through the wrong spawn syscall; an image
+kernel refuses launching one through the wrong spawn syscall (`Invalid`, -22,
+for a legacy catalog entry passed to `spawn_many_copy`); an image
 started by `spawn_image` is always multi-start. There is no kernel `argc`,
 environment, working directory, auxiliary vector, libc, or POSIX process
 ABI: argv, environment, and working directory travel in the startup record
@@ -184,7 +201,7 @@ Syscalls use `int 0x80`:
 
 | Number | Call | Arguments | Result |
 |---:|---|---|---|
-| 1 | `write` | console or pipe handle, user pointer, byte length (1–256) | bytes written or negative error; a pipe write may be partial, blocks while the pipe is full and a reader remains, and fails with `-32` once no reader is left |
+| 1 | `write` | console or pipe handle, user pointer, byte length (pipe 1–1,024; console 1–256) | bytes written or negative error; a pipe write may be partial, blocks while the pipe is full and a reader remains, and fails with `-32` once no reader is left |
 | 2 | `yield` | none | zero |
 | 3 | `exit` | signed 32-bit status | does not return |
 | 4 | `getpid` | none | stable PID |
@@ -198,7 +215,7 @@ Syscalls use `int 0x80`:
 | 12 | `cell_transition` | cell handle, expected version, new value | the new version if the cell was still at the expected version; `-116` (stale) otherwise, changing nothing |
 | 13 | `duplicate` | handle, rights | a second handle to the same object holding only those rights, which must be a subset of the original's (`-1` otherwise) |
 | 14 | `cell_wait` | cell handle, version already seen, timeout in ticks (0 = none) | the current version as soon as it differs from the one seen, blocking until a transition moves it if necessary (read right); `-110` if the timeout passed first |
-| 15 | `read` | console or pipe handle, user pointer, byte length (1–256) | bytes read. Pipe: blocks while empty and a writer remains, zero once empty with no writer left. Console: blocks until at least one byte of serial input has arrived |
+| 15 | `read` | console or pipe handle, user pointer, byte length (1–1,024) | bytes read. Pipe: blocks while empty and a writer remains, zero once empty with no writer left. Console: blocks until at least one byte of serial input has arrived |
 | 16 | `pipe_create` | none | handle (read and write rights) to a new empty pipe |
 | 17 | `time` | none | ticks of the ~1 kHz kernel timer since boot |
 | 18 | `sleep` | ticks | zero after at least that many full ticks; zero ticks just yields |
@@ -215,9 +232,11 @@ Syscalls use `int 0x80`:
 | 29 | `boot_id` | pointer to 16 bytes | zero after this boot's identity is written: drawn once from RDRAND, the same for every process of one boot; `-38` without RDRAND |
 | 30 | `wall_clock` | none | seconds since the Unix epoch from the CMOS RTC (whole seconds, read as UTC); `-5` when no stable valid reading can be taken |
 | 31 | `spawn_image` | pointer to a 32-byte `{image, image_bytes, handles, handle_count}` record, flags (`SPAWN_NO_SPAWN` only), 0 | as `spawn_many_copy`, but the program is a static ELF64 image of at most 32 MiB in the caller's memory, loaded by the same loader; `-8` for an image it refuses. `absd_user::spawn_image` wraps it; docs/PROCESS-STARTUP.md has the whole contract |
-| 42 | `abi_version` | none (ignored) | `absd_abi::KERNEL_ABI`, the generation of this syscall interface (currently 1): a constant of the kernel build, not an observation of state, the same on every call. A kernel older than the syscall answers `-38`. It is the one number the platform's hand-copied syscall table must equal; the platform runtime refuses to start (status 103, `ABI REFUSED kernel=<n> required=<m>`) on any other answer. `absd_user::abi_version` wraps it; init checks it (`ABI VERSION OK n=1`) |
+| 42 | `abi_version` | none (ignored) | `absd_abi::KERNEL_ABI`, the generation of this syscall interface (currently 2): a constant of the kernel build, not an observation of state, the same on every call. A kernel older than the syscall answers `-38`. It is the one number the platform's hand-copied syscall table must equal; the platform runtime refuses to start (status 103, `ABI REFUSED kernel=<n> required=<m>`) on any other answer. `absd_user::abi_version` wraps it; init checks it (`ABI VERSION OK n=2`) |
 | 43 | `block_read_many` | block handle with read right, pointer to a 16-byte `{lba, sectors}` record, pointer to `sectors * 512` bytes | zero after `sectors` (1–8) consecutive sectors, moved by one device command, are copied out; `-22` for zero sectors, more than eight, or a span past the end of the device; `-14` for a bad record or buffer address (checked before the device is touched); `-5` device error or timeout, in which case nothing is copied out. Additive to the single-sector calls: an older kernel answers `-38` |
 | 44 | `block_write_many` | block handle with write right, the same record, pointer to `sectors * 512` bytes | zero once the device reports the whole command complete; same errors as `block_read_many`. After an error zero or more of the leading sectors may be on the device (an indeterminate effect a read or a fresh scan resolves). Completion is the device's acceptance, not durability: `block_flush` is still the only barrier |
+| 0x7faa | `wait_outcome_pc` | as `wait` | as `wait`, but the record is 40 bytes: the four `wait` words, then the faulting instruction's address (RIP / ELR_EL1; for x86 traps 1, 3 and 4 the instruction after the trap), zero unless the child faulted. For a fault other than a memory fault the PC equals the fault address; for a page fault or abort it is where the access was made. `-14` unless all 40 bytes are writable. Additive: an older kernel answers `-38`, and `wait` is unchanged. The kernel portability fixture (`user/src/bin/portability.rs`) exercises it directly |
+| 0x7fab | `wait_crash_record` | as `wait` | as `wait`, but the record is 320 bytes: the 40-byte `wait_outcome_pc` record, a header word (architecture, version, register count), then 34 register words. The registers are the faulted child's general-purpose registers at the fault (x86-64: the 20-word saved user context, 15 GPRs then RIP, CS, RFLAGS, RSP, SS; AArch64: x0..x30, SP_EL0, ELR_EL1, SPSR_EL1), never floating-point or vector state. They are present only when the child faulted and its original parent spawned it with `SPAWN_CRASH_RECORD`; otherwise the header and every register word are zero, and adoption by init drops them. `-14` unless all 320 bytes are writable. Additive: an older kernel answers `-38` (see PROCESS-STARTUP.md "Crash records") |
 
 `wait` blocks until a matching child terminates, then writes the record,
 releases the child's retained metadata, and closes the caller's handles to
@@ -239,8 +258,9 @@ refused with `-100` at once until the held descriptor's done bit is seen or
 carrier returns, after which it gets one fresh bound and an expiry with
 carrier present is a device outcome that disables the NIC, docs/NETWORK.md),
 `-110` timed out, and
-`-116` stale transition, and `-5` block device error (or no device). `write` accepts
-1–256 bytes. User ranges are validated through the current process page
+`-116` stale transition, and `-5` block device error (or no device). Pipe `read`
+and `write` accept 1–1,024 bytes; console output retains its separate 256-byte
+limit. User ranges are validated through the current process page
 tables on every byte; supervisor, unmapped, and overflowing ranges fail
 without terminating the kernel.
 
@@ -319,7 +339,7 @@ readers and handles with the write right as writers: `read` returns zero
 once the pipe is empty and no writer remains (the child's exit is enough),
 and `write` fails with `-32` once no reader remains. Both block otherwise,
 and the kernel completes the blocked transfer itself when the pipe
-changes. Transfers are at most 256 bytes per call and writes may be
+changes. Transfers are at most 1,024 bytes per call and writes may be
 partial; `absd_user::Pipe::write_all` loops. The kernel keeps at most 48
 pipes.
 
@@ -473,16 +493,17 @@ for the reference census, lifecycle boundaries and focused runtime recipe.
 
 Each process reserves 1024 grow-down pages (4 MiB) from `USER_STACK_BASE` to
 `USER_STACK_TOP`; only the top two are mapped initially. A ring-3 page fault
-maps exactly one page only when its error code is `0x6` (non-present user
-write), its page is directly below the mapped stack, and saved RSP is in
-that page or no more than the 128-byte SysV red zone above the fault. The
-handler saves/restores every GPR and the FPU/XMM image, maps one zeroed owned
-frame, invalidates the new translation, and resumes the faulting instruction.
-Allocation failure or any other fault remains an ordinary process fault.
-The page immediately below `USER_STACK_BASE` is never mapped. `stack-grow`
-descends ten pages (nine growth faults) and returns with GPR/XMM sentinels
-intact; `overflow` reaches the 1024-page maximum and faults on that guard
-(`USER STACK GROW OK`, `STACK GROW pages=1031`).
+maps exactly one page only when its error code is `0x4` or `0x6` (non-present
+user data read or write), its page is directly below the mapped stack, and
+saved RSP is in that page or no more than the 128-byte SysV red zone above
+the fault. The handler saves/restores every GPR and the FPU/XMM image, maps
+one zeroed owned frame, invalidates the new translation, and resumes the
+faulting instruction. Allocation failure or any other fault remains an
+ordinary process fault. The page immediately below `USER_STACK_BASE` is never
+mapped. `stack-grow` reads before writing on one fresh page, then descends
+ten more pages (nine growth faults in total) and returns with GPR/XMM
+sentinels intact; `overflow` reaches the 1024-page maximum and faults on that
+guard (`USER STACK GROW OK`, `STACK GROW pages=1031`).
 Address-space teardown reclaims every
 mapped stack page. `stack-jump` additionally proves that skipping the
 adjacent candidate remains an ordinary exact-address `0x6` fault (`STACK GROW
@@ -759,8 +780,12 @@ An unenrolled LOCAL READY can show the disabled-login view; presentation does
 not grant recovery authority or satisfy the host's network-ready predicate.
 
 After the handoff, ordinary service bytes continue into the journal while
-local display carries the selected terminal. The raw serial worker capture
-is then a startup prefix only: original offsets are preserved, physical
+local display carries the selected terminal. Logger lifecycle notices also
+retain their typed service records without unsolicited physical output.
+Headless boots and startup retain their physical lifecycle notices. After
+handoff, read the record-only lifecycle notices with `dmesg(1)` or the
+Diagnostics grant; the [kernel log ring](KERNEL-LOG.md) is bounded to 128 records.
+The raw serial worker capture is then a startup prefix only: original offsets are preserved, physical
 framing never resumes after an omitted range, and no complete-stream END is
 emitted. Internal byte count/digest still cover all read service bytes. A
 non-local boot retains its full original framing and END contract. The frame
@@ -780,3 +805,16 @@ per-process table is larger so init can assemble service channels before
 closing its copies. Diagnostic observation query 257 (v1 kind 4) reports the
 actual limits. Existing process rows still use queries 0 through the reported
 process count minus one; kind 3 remains reserved for NIC candidates.
+
+### Fuzz maximum-copy self-test
+
+The deterministic prelude of `make fuzz-test` separately requires the legacy
+`EXIT7` entry to be refused by `spawn_many_copy` with `Invalid` (-22, the
+scheduler's `BadImage` result). Its valid maximum-copy case uses `MULTI_HANDLE`,
+whose multi-start consumer reads all 64 imports, checks distinct handle values
+and read-only rights, and exits zero. The parent then verifies its cell state
+and the next successful PID, preserving refusal/rollback checks. Unexpected
+maximum-copy spawn refusals report the actual syscall error code.
+
+The old `EXIT7` maximum-copy success case stopped at entry-ABI refusal and did
+not exercise the valid 64-copy path; that historical result is not a pass.

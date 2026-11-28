@@ -1,0 +1,23 @@
+status 2
+--- stdout
+--- stderr
+/bin/make: invalid option -- 'Q'
+Usage: make [--posix] [-C path] [-f makefile] [-j num] [-x pragma]
+	 [-ehiknpqrsSt] [macro[:[:[:]]]=val ...] [target ...]
+
+This build supports: non-POSIX extensions, POSIX 2024, POSIX 2017
+In strict POSIX mode the 2024 standard is enforced by default.
+--- files
+file capture.mk 23
+X != echo hi
+all: $(X)
+file in.txt 3
+in
+file plan.mk 101
+OUT = out.txt
+all: $(OUT)
+$(OUT): in.txt
+	cat in.txt > $(OUT)
+clean:
+	rm -f $(OUT)
+.PHONY: all clean

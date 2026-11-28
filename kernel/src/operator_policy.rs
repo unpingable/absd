@@ -1020,7 +1020,12 @@ mod tests {
     }
     #[test]
     fn placement_pins_construction_authority_and_closure_never_migrates() {
-        for object in [Object::Console, Object::Block, Object::Nic, Object::Machine] {
+        for object in [
+            Object::Console,
+            Object::Block(crate::maintenance_target::BlockId::RAM),
+            Object::Nic,
+            Object::Machine,
+        ] {
             let mut p = child(42);
             let h = p
                 .handles

@@ -1,0 +1,39 @@
+.\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
+.Dd November 7, 2026
+.Dt WHY 1
+.Os ABSD
+.Sh NAME
+.Nm why
+.Nd explain scoped observations as an alias for alibi
+.Sh SYNOPSIS
+.Nm
+.Op Cm check | explain
+.Op Cm network | storage | interface | filesystem | sshd
+.Op Fl Fl json
+.Op Fl Fl verbose
+.Sh DESCRIPTION
+.Pa /bin/why
+contains exactly the bytes of
+.Pa /bin/alibi .
+Both names accept the same topics.
+.Cm network
+asks only whether the selected NIC is reported unavailable;
+.Cm storage
+asks only whether FSD reports zero free data blocks;
+.Cm sshd
+reports the init-attributed PID and its fresh exact-PID process sample.
+No argument selects the original interface and filesystem questions.
+SSH process findings do not establish executable identity, listener operation,
+login success, reachability, causality or latest generation when evidence is
+incomplete. No name requests a whole-host health assessment.
+Default text gives concise scoped observations.
+.Fl Fl verbose
+shows full text detail;
+.Fl Fl json
+keeps the full machine receipt (and takes precedence if both are given).
+See
+.Xr alibi 1
+for the exact predicates, UNKNOWN cases, acquisition limits, receipt format
+and exit status.
+.Sh SEE ALSO
+.Xr alibi 1

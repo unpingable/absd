@@ -16,6 +16,10 @@ build; unset, it is the portability task. `make arm64-weak-memory-test` runs
 the existing bounded model.
 `make portability-x86-test` and `make semantic-differential X86_TRACE=...
 ARM_TRACE=... DIFF_RESULT=...` exercise the same fixed-width semantic workload.
+The x86 boot's verdict is `scripts/portability-markers.py`: each required
+marker once, including the #231 `PORTABLE FAULT PC OK` and
+`PORTABLE CRASH RECORD OK`, and no panic (`make portability-markers-test`
+holds its negative controls).
 
 The platform boundary is QEMU `virt-8.2`, explicit Mac/HVF, GICv2 or GICv3,
 one/two/four vCPUs, RAM base `0x40000000`, and the previously bounded RAM/device

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The enrollment image's case matrix (coordination record #31 slice A).
+"""The enrollment image's case matrix (absd-coord #31 slice A).
 
 Builds two durable ISOs from one kernel checkout: an importer image whose
 embedded fixture lays out a small operator disk (the release's blank-disk

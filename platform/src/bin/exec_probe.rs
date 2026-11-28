@@ -110,7 +110,7 @@ fn fs_exec() -> Checked {
         raw(&entry, length),
         raw(&window, length),
         raw(&interp, length),
-        raw(&image, (32 << 20) + 1),
+        raw(&image, (60 << 20) + 1),
         spawn_image_raw([0x1000u64, 4096, 0, 0].as_ptr() as u64, 0, 0),
     ];
     println!(

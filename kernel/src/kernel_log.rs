@@ -68,7 +68,7 @@ pub fn service_request(bytes: &[u8; 296], reserved: u64) -> Result<ServiceRecord
     if reserved != 0
         || version != 1
         || pid == 0
-        || !(1..=3).contains(&service)
+        || !(1..=4).contains(&service)
         || !(1..=3).contains(&stream)
         || len > 256
         || bytes[40 + len as usize..].iter().any(|&b| b != 0)
@@ -109,6 +109,7 @@ pub fn service_request(bytes: &[u8; 296], reserved: u64) -> Result<ServiceRecord
             1 => b"service.sshd",
             2 => b"service.fsd",
             3 => b"service.logd",
+            4 => b"service.svcmgr",
             _ => unreachable!(), // validated before parsing producer bytes
         },
         severity: match stream {
@@ -376,6 +377,10 @@ impl Log {
         {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+    }
+    /// Sequence the next record will take; None while the ring is busy.
+    pub fn end(&self) -> Option<u64> {
+        self.with(|ring| ring.end)
     }
     /// A slow reader receives its exact overwritten sequence count. Cursor 0
     /// starts at current oldest, reporting retention prefix in oldest itself.

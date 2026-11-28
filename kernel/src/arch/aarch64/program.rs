@@ -27,6 +27,13 @@ pub const PROGRAMS: [EmbeddedProgram; 44] = {
     p
 };
 
+/// An out-of-range number or an unported (empty) slot is an unknown program.
+pub fn lookup(index: usize) -> Option<&'static EmbeddedProgram> {
+    PROGRAMS
+        .get(index)
+        .filter(|program| !program.bytes.is_empty())
+}
+
 pub fn uses_multi_start(_: usize) -> bool {
     false
 }

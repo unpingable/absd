@@ -1,7 +1,7 @@
 # ABSD usability roadmap after the kernel-only AP gate
 
 Owner direction, 2026-11-03: the current priority is the experience-first
-workflow in coordination record #59.
+workflow in absd-coord #59.
 The U1/U2 goals below remain roadmap and evidence boundaries, not a statement
 of current execution priority. Read the current
 [steward handoff](archived-occurrence)
@@ -39,7 +39,7 @@ existing qualification receipts and do not authorize optimization work.
 ## SMP scope and the historical AP-admission decision
 
 The opt-in two-CPU operator boot in
-coordination record #125 is
+absd-coord #125 is
 integrated; the four/six-CPU extension design is in flight as of 2026-11-03.
 These scopes do not assess
 Claim A (CPU0 RT independence) or Claim B (physical timing). They do not

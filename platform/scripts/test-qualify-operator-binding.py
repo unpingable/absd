@@ -201,13 +201,16 @@ class TerminalMediaTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name);self.out=self.root/'out';self.results=self.root/'results'
         self.out.mkdir();self.results.mkdir()
-        self.binding={'media':{'iso_sha256':'a'*64,'disk_sha256':'b'*64},'qemu_sha256':'c'*64}
-        (self.out/'BOOT-BINDING.json').write_text(json.dumps(self.binding));self.pin=q.ba.sha(self.out/'BOOT-BINDING.json')
+        self.bind('halt')
         self.launch={'admitted':True,'iso_sha256':'a'*64,'disk_before_sha256':'b'*64,'qemu_sha256':'c'*64}
-        self.result={'passed':True,'binding_sha256':self.pin,'qemu_status':3,'disk_retired':True}
+        self.result={'passed':True,'binding_sha256':self.pin,'qemu_status':3,'end':'halt','disk_retired':True}
         (self.results/'console.log').write_bytes(b'actual local console fixture')
         self.result['console_sha256']=q.ba.sha(self.results/'console.log')
         self.save()
+
+    def bind(self, end):
+        self.binding={'media':{'iso_sha256':'a'*64,'disk_sha256':'b'*64,'orderly_end':end},'qemu_sha256':'c'*64}
+        (self.out/'BOOT-BINDING.json').write_text(json.dumps(self.binding));self.pin=q.ba.sha(self.out/'BOOT-BINDING.json')
 
     def save(self):
         (self.results/'LAUNCH.json').write_text(json.dumps(self.launch))
@@ -216,6 +219,38 @@ class TerminalMediaTests(unittest.TestCase):
 
     def test_actual_terminal_chain_passes(self):
         self.assertEqual(q.execution_status(self.out,self.results,self.pin),self.result)
+
+    S5=b'ACPI S5 POWEROFF pm1a=0x604 slp-typa=0 pm1b=0x0 slp-typb=0\n'
+
+    def console(self, data):
+        (self.results/'console.log').write_bytes(data);self.result['console_sha256']=q.ba.sha(self.results/'console.log')
+
+    def test_acpi_poweroff_media_requires_its_s5_end(self):
+        self.bind('poweroff');self.result.update(binding_sha256=self.pin,qemu_status=0,end='poweroff')
+        self.console(b'ABSD KERNEL BOOT\nSERVED SHUTDOWN FINALIZED status=0\n'+self.S5);self.save()
+        self.assertEqual(q.execution_status(self.out,self.results,self.pin),self.result)
+        # A debug-exit halt, a missing end, or a status that disagrees with the end is not the promised end.
+        for status,end in [(3,'halt'),(0,None),(3,'poweroff'),(0,'halt'),(0,'reset')]:
+            with self.subTest(status=status,end=end):
+                self.result.update(qemu_status=status,end=end);self.save()
+                with self.assertRaises(q.ba.Refused):q.execution_status(self.out,self.results,self.pin)
+
+    def test_poweroff_receipt_is_checked_against_its_console(self):
+        # A consistent receipt is not enough: the bound console must show the S5 end of the latest boot.
+        self.bind('poweroff');self.result.update(binding_sha256=self.pin,qemu_status=0,end='poweroff')
+        for name,data in [('no S5',b'ABSD KERNEL BOOT\nSERVED SHUTDOWN FINALIZED status=0\n'),
+                          ('S5 only before the latest boot',b'ABSD KERNEL BOOT\n'+self.S5+b'ABSD KERNEL BOOT\n'),
+                          ('S5 failure',b'ABSD KERNEL BOOT\n'+self.S5+b'ACPI S5 POWEROFF FAILED\n'),
+                          ('panic',b'ABSD KERNEL BOOT\nABSD PANIC x\n'+self.S5),
+                          ('fault',b'ABSD KERNEL BOOT\nKERNEL FAULT vector=14\n'+self.S5),
+                          ('no boot line',self.S5)]:
+            with self.subTest(name):
+                self.console(data);self.save()
+                with self.assertRaisesRegex(q.ba.Refused,'recorded end'):q.execution_status(self.out,self.results,self.pin)
+
+    def test_halt_media_refuses_a_poweroff_end(self):
+        self.result.update(qemu_status=0,end='poweroff');self.save()
+        with self.assertRaises(q.ba.Refused):q.execution_status(self.out,self.results,self.pin)
 
     def test_changed_raw_console_refuses(self):
         (self.results/'console.log').write_bytes(b'changed')

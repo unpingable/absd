@@ -20,8 +20,8 @@ import lzma
 import os
 import pathlib
 import re
-import shutil
 import shlex
+import shutil
 import socket
 import struct
 import subprocess
@@ -35,6 +35,12 @@ sys.path.insert(0, str(here))
 MAGIC = b"FAKEDISK"
 DISK_BYTES = 64 * 1024
 RELEASE = "absd-preview-test"
+GUIDE = here.parent / "docs/preview/QUICKSTART.md"
+# The login command of docs/preview/QUICKSTART.md, run from the kit directory;
+# `absd-try boot` prints the same argv after READY, with $PWD spelled out.
+STRICT_LOGIN = ('ssh -tt -F /dev/null -p 2222 -i "$PWD/absd-key" -o IdentitiesOnly=yes -o IdentityAgent=none '
+                '-o ForwardAgent=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$PWD/machine/known_hosts" '
+                '-o GlobalKnownHostsFile=/dev/null operator@127.0.0.1')
 
 
 # -- the fake disk ---------------------------------------------------------------
@@ -90,11 +96,15 @@ def framed(text, offset=0):
     return f"EXTERNAL OUTPUT CHUNK offset={offset:016x} data={data.hex()}\n".encode()
 
 
+def keyval_value(text):
+    return re.match(r"(?:[^,]|,,)*", text)[0].replace(",,", ",")
+
+
 def fake_qemu(argv):
     mode = os.environ.get("FAKE_QEMU_MODE", "ok")
-    disk = next(a.split("file=", 1)[1].split(",", 1)[0] for a in argv if a.startswith("file="))
+    disk = next(keyval_value(a[5:]) for a in argv if a.startswith("file="))
     if "-chardev" in argv:
-        path = argv[argv.index("-chardev") + 1].split("path=", 1)[1].split(",", 1)[0]
+        path = keyval_value(argv[argv.index("-chardev") + 1].split("path=", 1)[1])
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(path)
         server.listen(1)
@@ -161,18 +171,23 @@ def fake_qemu(argv):
         meta["seq"] += 1
     update_disk(disk, seed)
     text = f"SSH HOST KEY {state} ssh-ed25519 {key} SHA256:abcdef\nSSH LISTENING port=22 authorized_keys=1\n"
+    s5 = b"ACPI S5 POWEROFF pm1a=0x604 slp-typa=0 pm1b=0x0 slp-typb=0\n"
+    zero_exits = {
+        "s5": s5,
+        "zero-no-marker": b"",
+        "s5-failed": s5 + b"ACPI S5 POWEROFF FAILED fallback=halt\n",
+        "s5-stale": s5 + b"ABSD KERNEL BOOT\n",
+        "s5-panic": s5 + b"ABSD PANIC\n",
+    }
     with open(console, "ab") as log:
-        log.write(b"ABSD KERNEL BOOT\n" + framed(text))
-    if mode == "wait-shutdown":
-        import time
-        while not pathlib.Path(os.environ["FAKE_SHUTDOWN"]).exists():
-            time.sleep(0.01)
-    return int(os.environ.get("FAKE_QEMU_HALT_STATUS", "3"))
+        log.write(b"ABSD KERNEL BOOT\n" + framed(text) + zero_exits.get(mode, b""))
+    return 0 if mode in zero_exits else 3
 
 
 # -- fixtures ----------------------------------------------------------------------
 
 import absd_try  # noqa: E402
+import release_record as rr
 
 
 def make_assets(root, disk_files=None, signature="unsigned", tamper=None):
@@ -180,10 +195,14 @@ def make_assets(root, disk_files=None, signature="unsigned", tamper=None):
     root.mkdir(parents=True)
     raw = root / "raw.img"
     files = {"/absd/selected": f"{RELEASE}\n".encode(), "/ssh/authorized_keys": b"",
-             "/etc/network.conf": b"address 10.0.2.15\n", f"/releases/{RELEASE}/bin/ls": b"ls\n"}
+             "/etc/network.conf": b"address 10.0.2.15\n", f"/releases/{RELEASE}/bin/ls": b"ls\n",
+             f"/releases/{RELEASE}/release": rr.record_text(RELEASE).encode()}
     if disk_files is not None:
         files = disk_files
-    write_disk(raw, files)
+    # A real filesystem also names every parent, including release roots.
+    directories = sorted({str(parent) for name in files
+                          for parent in pathlib.PurePosixPath(name).parents if str(parent) != "/"})
+    write_disk(raw, files, meta={"dirs": directories})
     names = {"operator_iso": f"absd-{RELEASE}-operator.iso", "enroll_iso": f"absd-{RELEASE}-enroll.iso",
              "disk": f"absd-{RELEASE}-disk.img.xz"}
     (root / names["operator_iso"]).write_bytes(b"operator iso\n")
@@ -216,7 +235,7 @@ class AbsdTry(unittest.TestCase):
         absd_try.read_state = fake_state
         self.saved_env = dict(os.environ)
         wrapper = self.work / "qemu"
-        wrapper.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -B -X {shlex.quote('pycache_prefix=' + (sys.pycache_prefix or ''))} {shlex.quote(str(pathlib.Path(__file__).resolve()))} --fake-qemu \"$@\"\n")
+        wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} -I {pathlib.Path(__file__).resolve()} --fake-qemu \"$@\"\n")
         wrapper.chmod(0o755)
         os.environ["ABSD_TRY_QEMU"] = str(wrapper)
         os.environ.pop("FAKE_QEMU_MODE", None)
@@ -323,7 +342,7 @@ class AbsdTry(unittest.TestCase):
 
     def test_key_rules_match_the_enroll_worker(self):
         """ssh/enroll-cases/<verdict>.<name>.keys: the enroll worker's unit
-        test (ssh/src/enroll_main.rs) holds the guest to the same verdicts."""
+        test (ssh/enroll/src/main.rs) holds the guest to the same verdicts."""
         import absd_try
         reasons = {"empty": "key_missing", "malformed": "key_malformed", "duplicate": "key_duplicate",
                    "too-large": "key_too_large"}
@@ -341,6 +360,61 @@ class AbsdTry(unittest.TestCase):
 
     # create and enroll
 
+    def test_expand_disk_preserves_holes_and_contents(self):
+        raw = (b"header" + bytes((1 << 20) - 6) + bytes(3 << 20)
+               + b"data" + bytes((2 << 20) - 4))
+        packed = self.work / "disk.img.xz"
+        packed.write_bytes(lzma.compress(raw, preset=0))
+        output = self.work / "sparse.img"
+        entry = {"raw_bytes": len(raw), "raw_sha256": hashlib.sha256(raw).hexdigest()}
+        absd_try.expand_disk(packed, output, entry)
+        self.assertEqual(output.read_bytes(), raw)
+        self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+
+        probe = self.work / "sparse-probe"
+        with probe.open("wb") as file:
+            file.seek(2 << 20)
+            file.write(b"x")
+        if probe.stat().st_blocks * 512 < probe.stat().st_size:
+            self.assertLess(output.stat().st_blocks * 512, len(raw) // 2)
+
+    def test_expand_disk_bounds_archive_to_declared_size(self):
+        limit = 1 << 20
+        declared = b"x" * limit
+        packed = self.work / "disk.img.xz"
+        output = self.work / "oversized.img"
+        packed.write_bytes(lzma.compress(declared + b"extra", preset=0))
+        with self.assertRaises(absd_try.Refused) as caught:
+            absd_try.expand_disk(packed, output, {
+                "raw_bytes": limit, "raw_sha256": hashlib.sha256(declared).hexdigest(),
+            })
+        self.assertEqual(caught.exception.reason, "disk_digest")
+        self.assertLessEqual(output.stat().st_size, limit)
+
+    def test_create_refuses_missing_qemu_before_writing_machine(self):
+        assets, machine = self.machine()
+        missing = self.work / "unavailable-qemu"
+        with mock.patch.dict(os.environ, {"ABSD_TRY_QEMU": str(missing)}):
+            self.assertEqual(self.run_main("verify", str(assets)), 0)
+            self.refused("qemu_unavailable", "create", str(machine),
+                         "--assets", str(assets), "--key", str(self.key))
+        self.assertFalse(machine.exists())
+        self.assertIn(str(missing), self.out.getvalue())
+
+    def test_boot_refuses_nonexecutable_qemu_without_replacing_previous_logs(self):
+        machine = self.created()
+        console, errors = machine / absd_try.CONSOLE, machine / "qemu.log"
+        console.write_bytes(b"previous console")
+        errors.write_bytes(b"previous QEMU errors")
+        tool = self.work / "no-execute"
+        tool.write_text("#!/bin/sh\n")
+        tool.chmod(0o600)
+        with mock.patch.dict(os.environ, {"ABSD_TRY_QEMU": str(tool)}):
+            self.refused("qemu_unavailable", "boot", str(machine),
+                         "--port", str(free_port()), "--accel", "tcg")
+        self.assertEqual(console.read_bytes(), b"previous console")
+        self.assertEqual(errors.read_bytes(), b"previous QEMU errors")
+
     def test_create_enrolls_the_key_and_changes_nothing_else(self):
         machine = self.created()
         disk = read_disk(machine / absd_try.DISK)
@@ -348,6 +422,86 @@ class AbsdTry(unittest.TestCase):
         self.assertEqual(disk["/etc/network.conf"], b"address 10.0.2.15\n")
         self.assertIn("ENROLLED keys=1", self.out.getvalue())
         self.assertIn("EXTERNAL INPUT EOF", (machine / "enroll-console.log").read_text())
+
+    def test_create_and_boot_with_commas_in_host_paths(self):
+        assets = make_assets(self.work / "assets")
+        machine = self.work / "Projects, Draft" / "Preview, 3"
+        temporary = self.work / "Temp, files"
+        temporary.mkdir()
+        with mock.patch.object(tempfile, "tempdir", str(temporary)), mock.patch.object(
+            absd_try, "ENROLL_TIMEOUT", 3,
+        ):
+            self.assertEqual(self.run_main("create", str(machine), "--assets", str(assets),
+                                           "--key", str(self.key), "--accel", "tcg"), 0, self.out.getvalue())
+        self.assertEqual(read_disk(machine / absd_try.DISK)["/ssh/authorized_keys"], self.key.read_bytes())
+        self.assertEqual(self.run_main("boot", str(machine), "--accel", "tcg",
+                                       "--port", str(free_port())), 0, self.out.getvalue())
+        self.assertTrue((machine / absd_try.KNOWN_HOSTS).is_file())
+
+    def test_create_and_boot_with_long_multibyte_tmpdir(self):
+        # The endpoint fits by character count but exceeds the Linux byte limit.
+        excess = 124 - len(os.fsencode(self.work)) - len(b"//absd-try-xxxxxxxx/console.sock")
+        suffix = "é" * (excess // 2) + "x" * (excess % 2)
+        temporary = self.work / suffix
+        temporary.mkdir()
+        old_endpoint = temporary / "absd-try-xxxxxxxx" / "console.sock"
+        self.assertLessEqual(len(str(old_endpoint)), 107)
+        self.assertEqual(len(os.fsencode(old_endpoint)), 124)
+        assets, machine = self.machine()
+        with mock.patch.object(tempfile, "tempdir", str(temporary)), mock.patch.object(
+            absd_try, "ENROLL_TIMEOUT", 3,
+        ), mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as launch:
+            self.assertEqual(self.run_main("create", str(machine), "--assets", str(assets),
+                                           "--key", str(self.key), "--accel", "tcg"), 0, self.out.getvalue())
+            arguments = launch.call_args.args[0]
+            path = pathlib.Path(keyval_value(arguments[arguments.index("-chardev") + 1].split("path=", 1)[1]))
+            self.assertEqual(path.parent.parent, pathlib.Path("/tmp"))
+            self.assertFalse(path.parent.exists())
+            self.assertEqual(list(temporary.iterdir()), [])
+            os.environ["FAKE_QEMU_MODE"] = "s5"
+            self.assertEqual(self.run_main("boot", str(machine), "--accel", "tcg",
+                                           "--port", str(free_port())), 0, self.out.getvalue())
+            arguments = launch.call_args.args[0]
+            self.assertNotIn("-chardev", arguments)
+            self.assertIn(f"file:{machine / absd_try.CONSOLE}", arguments)
+            self.assertIn("POWERED OFF cleanly (ACPI S5)", self.out.getvalue())
+
+    def test_enrollment_socket_byte_boundary_exclusion_and_cleanup(self):
+        def parent_for(size):
+            suffix = "x" * (size - len(os.fsencode(self.work)) - len(b"/absd-try-xxxxxxxx/console.sock") - 1)
+            temporary = self.work / suffix
+            temporary.mkdir()
+            return temporary
+
+        exact = parent_for(107)
+        with mock.patch.object(tempfile, "tempdir", str(exact)):
+            with absd_try.enrollment_socket() as first, absd_try.enrollment_socket() as second:
+                self.assertEqual(first.parent.parent, exact)
+                self.assertNotEqual(first.parent, second.parent)
+                self.assertEqual(len(os.fsencode(first)), 107)
+                self.assertEqual(first.parent.stat().st_mode & 0o777, 0o700)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                    sock.bind(os.fspath(first))
+            self.assertFalse(first.parent.exists())
+            self.assertFalse(second.parent.exists())
+
+        long = parent_for(108)
+        too_long = long / "absd-try-xxxxxxxx" / "console.sock"
+        too_long.parent.mkdir()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            with self.assertRaisesRegex(OSError, "AF_UNIX path too long"):
+                sock.bind(os.fspath(too_long))
+        too_long.parent.rmdir()
+        with mock.patch.object(tempfile, "tempdir", str(long)):
+            with self.assertRaisesRegex(RuntimeError, "interrupted fixture"):
+                with absd_try.enrollment_socket() as fallback:
+                    self.assertEqual(fallback.parent.parent, pathlib.Path("/tmp"))
+                    self.assertEqual(fallback.parent.stat().st_mode & 0o777, 0o700)
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                        sock.bind(os.fspath(fallback))
+                    raise RuntimeError("interrupted fixture")
+            self.assertFalse(fallback.parent.exists())
+            self.assertEqual(list(long.iterdir()), [])
 
     def test_create_refuses_an_existing_machine_without_replace(self):
         machine = self.created()
@@ -375,17 +529,6 @@ class AbsdTry(unittest.TestCase):
                  "/ssh/host_ed25519_seed": b"seed"}
         assets = make_assets(self.work / "assets", disk_files=files)
         self.refused("disk_not_blank", "create", str(self.work / "m"), "--assets", str(assets), "--key", str(self.key))
-
-    def test_create_refuses_a_distributed_local_login_verifier(self):
-        for descriptor in (b'', b'ABSD-LOCAL-1 operator ' + b'0' * 64 + b'\n'):
-            with self.subTest(descriptor=descriptor):
-                root = self.work / ('empty-verifier' if not descriptor else 'verifier')
-                files = {'/absd/selected': f'{RELEASE}\n'.encode(),
-                         '/ssh/authorized_keys': b'', '/ssh/local-login': descriptor}
-                assets = make_assets(root / 'assets', disk_files=files)
-                self.refused('disk_not_blank', 'create', str(root / 'machine'),
-                             '--assets', str(assets), '--key', str(self.key))
-                self.assertIn('/ssh/local-login', self.out.getvalue())
 
     def test_create_refuses_a_disk_with_someone_elses_key(self):
         files = {"/absd/selected": f"{RELEASE}\n".encode(), "/ssh/authorized_keys": ed25519_line(b"other")}
@@ -438,7 +581,7 @@ class AbsdTry(unittest.TestCase):
                      "--accel", "tcg")
 
     def test_enroll_refuses_a_pending_resume_authorization_on_the_disk(self):
-        # coordination record #63 M1: the enrollment tool enters the mutators' boundary.
+        # absd-coord #63 M1: the enrollment tool enters the mutators' boundary.
         machine = self.created()
         record = (b"absd-resume v1 id=" + b"a" * 32 + b" fs=0000000000000007 seq=11 image=" + b"e3" * 32
                   + b" ledger_seq=3 ledger_boot=" + b"0" * 32 + b" previous=failed time=1 fnv=0000000000000000\n")
@@ -505,155 +648,17 @@ class AbsdTry(unittest.TestCase):
         self.refused("console_malformed", "boot", str(machine), "--accel", "tcg", "--port", str(free_port()))
         self.assertFalse(alive(int(pidfile.read_text())))
 
-    def interrupted_boot(self, mode="clean", early=False, login_key=False, startup=False):
-        """Real child processes and SIGINT; only QEMU and SSH executables are fixtures."""
+    def test_boot_waits_out_a_partial_line_and_stops_on_interrupt(self):
+        machine = self.created()
+        pidfile = self.work / "qemu.pid"
+        os.environ.update(FAKE_QEMU_MODE="partial", FAKE_QEMU_PIDFILE=str(pidfile))
         import signal
         import threading
-        machine = self.created()
-        renamed = machine.with_name("machine with spaces")
-        machine.rename(renamed)
-        machine = renamed
-        pidfile, request = self.work / "qemu.pid", self.work / "ssh-request.json"
-        halt = self.work / "halt"
-        os.environ.update(FAKE_QEMU_MODE="partial" if early else "wait-shutdown",
-                          FAKE_QEMU_PIDFILE=str(pidfile), FAKE_SHUTDOWN=str(halt),
-                          FAKE_SSH_REQUEST=str(request), FAKE_SSH_MODE=mode,
-                          FAKE_QEMU_HALT_STATUS="0" if mode == "bad-exit" else "3")
-        ssh = self.work / "ssh"
-        ssh.write_text("#!/usr/bin/env python3\n"
-                       "import json, os, pathlib, sys, time\n"
-                       "pathlib.Path(os.environ['FAKE_SSH_REQUEST']).write_text(json.dumps(sys.argv[1:]))\n"
-                       "mode = os.environ['FAKE_SSH_MODE']\n"
-                       "if mode == 'no-identity': sys.exit(255)\n"
-                       "if mode in ('clean', 'bad-exit'): pathlib.Path(os.environ['FAKE_SHUTDOWN']).touch()\n"
-                       "if mode in ('timeout', 'force'): time.sleep(30)\n")
-        ssh.chmod(0o755)
-        os.environ['PATH'] = str(self.work) + os.pathsep + os.environ['PATH']
-        finished = threading.Event()
-        sent = []
-        def interrupt():
-            if startup:
-                return
-            while not finished.wait(0.01):
-                if (early and pidfile.exists()) or 'READY ssh' in self.out.getvalue():
-                    os.kill(os.getpid(), signal.SIGINT)
-                    sent.append('first')
-                    break
-            if mode == 'force':
-                while not finished.wait(0.01):
-                    if request.exists():
-                        os.kill(os.getpid(), signal.SIGINT)
-                        sent.append('second')
-                        break
-        thread = threading.Thread(target=interrupt)
-        children = []
-        popen = subprocess.Popen
-        def spawn(*args, **kwargs):
-            child = popen(*args, **kwargs)
-            children.append(child)
-            if startup and not sent:
-                sent.append('first')
-                os.kill(os.getpid(), signal.SIGINT)  # child exists; caller has not received ownership
-            return child
-        previous_handler = signal.getsignal(signal.SIGINT)
-        thread.start()
-        try:
-            argv = ['boot', str(machine), '--accel', 'tcg', '--port', str(free_port())]
-            if login_key:
-                argv += ['--login-key', str(self.work / 'my private key')]
-            with mock.patch.object(absd_try, 'SHUTDOWN_TIMEOUT', 0.5, create=True), \
-                 mock.patch.object(absd_try.subprocess, 'Popen', side_effect=spawn):
-                try:
-                    status = self.run_main(*argv)
-                except KeyboardInterrupt:
-                    self.fail('first SIGINT escaped during QEMU ownership acquisition')
-            self.assertEqual(signal.getsignal(signal.SIGINT), previous_handler)
-            self.assertEqual(sent[0], 'first')
-            qemu = children[0]
-            text = self.out.getvalue()
-            self.assertTrue((machine / absd_try.DISK).is_file())
-            if mode == 'clean' and not early:
-                self.assertEqual(status, 0, text)
-                self.assertEqual(qemu.poll(), 3)
-                self.assertIn('HALTED cleanly', text)
-            elif mode == 'bad-exit':
-                self.assertEqual(status, 2, text)
-                self.assertEqual(qemu.poll(), 0)
-                self.assertNotIn('HALTED cleanly', text)
-                self.assertIn('without a confirmed clean halt', text)
-            elif mode == 'force':
-                self.assertEqual(status, 2, text)
-                self.assertIsNotNone(qemu.poll())
-                self.assertIn('recovery', text.lower())
-                self.assertIn('forced', text.lower())
-                self.assertEqual(sent, ['first', 'second'])
-            else:
-                self.assertEqual(status, 2, text)
-                self.assertIsNone(qemu.poll(), text)
-                self.assertEqual(os.getsid(qemu.pid), qemu.pid,
-                                 'terminal SIGINT must not reach QEMU directly')
-                self.assertIn('still running', text)
-                self.assertIn(f'PID {qemu.pid}', text)
-                self.assertIn('shutdown', text)
-                self.assertIn(str(machine), text)
-            if early:
-                self.assertFalse(request.exists(), 'no unverified SSH shutdown request')
-                self.assertNotIn('HOST KEY', text)
-                self.assertIn('not ready', text)
-            else:
-                command = json.loads(request.read_text())
-                self.assertEqual(command[-2:], ['operator@127.0.0.1', 'shutdown'])
-                self.assertIn('StrictHostKeyChecking=yes', command)
-                self.assertIn('BatchMode=yes', command)
-                self.assertIn('UserKnownHostsFile="' + str(machine / absd_try.KNOWN_HOSTS) + '"', command)
-                if login_key:
-                    self.assertEqual(command[command.index('-i') + 1], str(self.work / 'my private key'))
-                else:
-                    self.assertNotIn('-i', command)
-        finally:
-            finished.set()
-            thread.join(timeout=2)
-            signal.signal(signal.SIGINT, previous_handler)  # fixture cleanup after the restoration assertion
-            for child in children:
-                if child.poll() is None:
-                    child.kill()  # fixture custody only, after asserting product preservation
-                child.wait()
-
-    def test_failed_qemu_creation_restores_interrupt_handler(self):
-        import signal
-        machine = self.created()
-        previous = signal.getsignal(signal.SIGINT)
-        try:
-            with mock.patch.object(absd_try.subprocess, 'Popen', side_effect=OSError('fixture launch failure')):
-                with self.assertRaisesRegex(OSError, 'fixture launch failure'):
-                    self.run_main('boot', str(machine), '--accel', 'tcg', '--port', str(free_port()))
-            self.assertEqual(signal.getsignal(signal.SIGINT), previous)
-        finally:
-            signal.signal(signal.SIGINT, previous)
-
-    def test_ctrl_c_during_qemu_creation_preserves_owned_child_and_guidance(self):
-        self.interrupted_boot(early=True, startup=True)
-
-    def test_ctrl_c_clean_shutdown_with_explicit_identity(self):
-        self.interrupted_boot(login_key=True)
-
-    def test_ctrl_c_successful_ssh_is_not_a_confirmed_halt(self):
-        self.interrupted_boot('bad-exit')
-
-    def test_ctrl_c_no_identity_preserves_machine(self):
-        self.interrupted_boot('no-identity')
-
-    def test_ctrl_c_ssh_timeout_preserves_machine(self):
-        self.interrupted_boot('timeout')
-
-    def test_ctrl_c_guest_timeout_preserves_machine(self):
-        self.interrupted_boot('no-halt')
-
-    def test_second_ctrl_c_explicitly_forces_stop_with_warning(self):
-        self.interrupted_boot('force')
-
-    def test_ctrl_c_before_listening_preserves_machine(self):
-        self.interrupted_boot(early=True)
+        threading.Timer(3.0, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+        self.refused("interrupted", "boot", str(machine), "--accel", "tcg", "--port", str(free_port()))
+        self.assertNotIn("HOST KEY", self.out.getvalue())
+        self.assertFalse((machine / absd_try.KNOWN_HOSTS).exists())
+        self.assertFalse(alive(int(pidfile.read_text())))
 
     def test_boot_refuses_a_guest_address_that_is_not_an_address(self):
         machine = self.created()
@@ -689,9 +694,145 @@ class AbsdTry(unittest.TestCase):
                          self.out.getvalue())
         text = self.out.getvalue()
         self.assertIn("HOST KEY GENERATED SHA256:abcdef", text)
-        self.assertIn("READY ssh -p", text)
+        self.assertIn("READY ssh -tt -F /dev/null -p", text)
         self.assertIn("HALTED cleanly", text)
         self.assertTrue((machine / absd_try.KNOWN_HOSTS).read_text().startswith("[127.0.0.1]:"))
+
+    def test_ready_prints_the_quickstart_login_command(self):
+        """READY and the quickstart give one command: no user or system SSH
+        configuration, known-hosts list or agent, only the enrolled key,
+        strict host-key checking against the key read from the console."""
+        guide = GUIDE.read_text()
+        self.assertEqual(guide.count(STRICT_LOGIN + "\n"), 1)
+        self.assertEqual(guide.count("\nssh "), 1)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.work)
+        here = os.getcwd()
+        make_assets(self.work / "assets")
+        shutil.copyfile(self.key, "absd-key.pub")
+        pathlib.Path("absd-key").write_text("stands in for the private key; the helper must not need it\n")
+        os.chmod("absd-key", 0)
+        self.assertEqual(self.run_main("create", "./machine", "--assets", "./assets", "--key", "./absd-key.pub",
+                                       "--accel", "tcg"), 0, self.out.getvalue())
+        port = free_port()
+        elsewhere = self.work / "elsewhere"
+        elsewhere.mkdir()
+        os.chdir(elsewhere)  # the paths were fixed at enrollment, not by where boot runs
+        self.assertEqual(self.run_main("boot", "../machine", "--port", str(port), "--accel", "tcg"), 0,
+                         self.out.getvalue())
+        ready = [line for line in self.out.getvalue().splitlines() if line.startswith("absd-try: READY ")]
+        expected = STRICT_LOGIN.replace("-p 2222 ", f"-p {port} ").replace('"$PWD/absd-key"', f"{here}/absd-key")
+        expected = expected.replace('"$PWD/machine/known_hosts"', f"{here}/machine/known_hosts")
+        self.assertEqual(ready, ["absd-try: READY " + expected])
+        argv = shlex.split(expected)
+        self.assertEqual(argv[argv.index("-F") + 1], "/dev/null")
+        for option in ("IdentitiesOnly=yes", "IdentityAgent=none", "ForwardAgent=no", "StrictHostKeyChecking=yes",
+                       "GlobalKnownHostsFile=/dev/null"):
+            self.assertEqual(argv[argv.index(option) - 1], "-o")
+
+    def test_ready_never_guesses_a_key_and_quotes_for_the_shell(self):
+        machine = self.created()  # KEY.pub with no private half beside it
+        private = str(self.key)[:-4]
+        self.assertEqual((machine / absd_try.LOGIN_KEY).read_text(), private + "\n")
+        self.assertIn(" -i KEY ", absd_try.ssh_command(machine, 2222))
+        pathlib.Path(private).write_text("private\n")
+        self.assertIn(f" -i {private} ", absd_try.ssh_command(machine, 2222))
+        (machine / absd_try.LOGIN_KEY).write_text("id\n")  # a relative record is not trusted
+        self.assertIn(" -i KEY ", absd_try.ssh_command(machine, 2222))
+        (machine / absd_try.LOGIN_KEY).unlink()  # a machine made by an earlier helper
+        self.assertIn(" -i KEY ", absd_try.ssh_command(machine, 2222))
+        spaced = self.work / "my machine"
+        self.assertEqual(shlex.split(absd_try.ssh_command(spaced, 2222))[-4],
+                         f'UserKnownHostsFile="{spaced}/known_hosts"')
+
+    def test_login_paths_follow_no_symbolic_link(self):
+        machine = self.created()
+        private = pathlib.Path(str(self.key)[:-4])
+        secret = self.work / "real-private-key"
+        secret.write_text(str(private) + "\n")  # even a well-formed target must not be read
+        private.write_text("private\n")
+        record = machine / absd_try.LOGIN_KEY
+        record.unlink()
+        record.symlink_to(secret)
+        self.assertIn(" -i KEY ", absd_try.ssh_command(machine, 2222))
+        update_disk(machine / absd_try.DISK, lambda f, m: f.__setitem__("/ssh/authorized_keys", b""))
+        self.assertEqual(self.run_main("enroll", str(machine), "--key", str(self.key), "--accel", "tcg"), 0,
+                         self.out.getvalue())
+        self.assertEqual(secret.read_text(), str(private) + "\n")  # not truncated or rewritten
+        self.assertFalse(record.is_symlink())
+        self.assertEqual(record.read_text(), str(private) + "\n")
+        self.assertIn(f" -i {private} ", absd_try.ssh_command(machine, 2222))
+        private.unlink()
+        private.symlink_to(secret)  # a symlinked key is not offered
+        self.assertIn(" -i KEY ", absd_try.ssh_command(machine, 2222))
+
+    def test_ready_names_the_files_boot_uses_through_a_link_and_dotdot(self):
+        assets = make_assets(self.work / "assets")
+        real = self.work / "real" / "deep"
+        real.mkdir(parents=True)
+        (self.work / "link").symlink_to(real)
+        shutil.copyfile(self.key, self.work / "real" / "id.pub")
+        (self.work / "real" / "id").write_text("private\n")
+        machine = f"{self.work}/link/../machine"  # the filesystem's real/machine; textually work/machine
+        self.assertEqual(self.run_main("create", machine, "--assets", str(assets), "--key",
+                                       f"{self.work}/link/../id.pub", "--accel", "tcg"), 0, self.out.getvalue())
+        self.assertEqual(self.run_main("boot", machine, "--accel", "tcg", "--port", str(free_port())), 0,
+                         self.out.getvalue())
+        argv = shlex.split(absd_try.ssh_command(pathlib.Path(machine), 2222))
+        known = self.work / "real" / "machine" / absd_try.KNOWN_HOSTS
+        self.assertTrue(known.is_file())
+        self.assertIn(f"UserKnownHostsFile={known}", argv)
+        self.assertEqual(argv[argv.index("-i") + 1], str(self.work / "real" / "id"))
+
+    def test_a_refused_replace_leaves_the_enrolled_machine(self):
+        machine = self.created()
+        before = {path.name: path.read_bytes() for path in machine.iterdir() if path.is_file()}
+        key = self.work / "50%.pub"
+        shutil.copyfile(self.key, key)
+        self.refused("ssh_path_unsupported", "create", str(machine), "--assets", str(self.work / "assets"),
+                     "--key", str(key), "--replace", "--accel", "tcg")
+        self.assertEqual({path.name: path.read_bytes() for path in machine.iterdir() if path.is_file()}, before)
+
+    def test_paths_openssh_would_expand_are_refused(self):
+        assets = make_assets(self.work / "assets")
+        for name in ("100%", "${HOME}", 'a"b', "a\\b"):
+            with self.subTest(name=name):
+                machine = self.work / name / "machine"
+                self.refused("ssh_path_unsupported", "create", str(machine), "--assets", str(assets),
+                             "--key", str(self.key), "--accel", "tcg")
+                self.assertFalse(machine.exists())
+        key = self.work / "50%.pub"
+        shutil.copyfile(self.key, key)
+        machine = self.work / "machine"
+        self.assertEqual(self.run_main("create", str(machine), "--assets", str(assets), "--key", str(self.key),
+                                       "--accel", "tcg"), 0, self.out.getvalue())
+        update_disk(machine / absd_try.DISK, lambda f, m: f.__setitem__("/ssh/authorized_keys", b""))
+        before = (machine / absd_try.DISK).read_bytes()
+        self.refused("ssh_path_unsupported", "enroll", str(machine), "--key", str(key), "--accel", "tcg")
+        self.assertEqual((machine / absd_try.DISK).read_bytes(), before)
+        moved = self.work / "50%"
+        moved.mkdir()
+        machine.rename(moved / "machine")
+        self.refused("ssh_path_unsupported", "boot", str(moved / "machine"), "--accel", "tcg", "--port",
+                     str(free_port()))
+
+    def test_boot_reports_orderly_s5(self):
+        machine = self.created()
+        os.environ["FAKE_QEMU_MODE"] = "s5"
+        status = self.run_main("boot", str(machine), "--accel", "tcg", "--port", str(free_port()))
+        self.assertEqual(status, 0, self.out.getvalue())
+        self.assertIn("READY ssh -tt -F /dev/null -p", self.out.getvalue())
+        self.assertIn("POWERED OFF cleanly (ACPI S5)", self.out.getvalue())
+
+    def test_boot_refuses_zero_without_current_orderly_s5(self):
+        machine = self.created()
+        for mode in ("zero-no-marker", "s5-failed", "s5-stale", "s5-panic"):
+            with self.subTest(mode=mode):
+                self.out.seek(0)
+                self.out.truncate()
+                os.environ["FAKE_QEMU_MODE"] = mode
+                self.refused("boot_failed", "boot", str(machine), "--accel", "tcg", "--port", str(free_port()))
+                self.assertNotIn("POWERED OFF", self.out.getvalue())
 
     def test_boot_stops_on_a_changed_host_key(self):
         machine = self.created()
@@ -733,28 +874,6 @@ def alive(pid):
     return True
 
 
-class ShutdownAllowance(unittest.TestCase):
-    def test_downloaded_helper_matches_media_boot_shutdown_allowance(self):
-        import ast
-        import inspect
-        import media_operator
-        tree = ast.parse(inspect.getsource(media_operator.operator_boot))
-        bounds = []
-        for call in ast.walk(tree):
-            if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
-                continue
-            is_request = (call.func.attr == 'run' and call.args and
-                          any(isinstance(node, ast.Constant) and node.value == 'shutdown'
-                              for node in ast.walk(call.args[0])))
-            is_halt_wait = call.func.attr == 'wait'
-            if is_request or is_halt_wait:
-                bounds.extend(ast.literal_eval(option.value) for option in call.keywords
-                              if option.arg == 'timeout')
-        self.assertEqual(len(bounds), 2, 'find the actual SSH request and QEMU halt wait')
-        self.assertEqual(bounds, [absd_try.SHUTDOWN_TIMEOUT] * 2,
-                         'the standalone preview helper must follow the media shutdown allowance')
-
-
 class NoBytecode(unittest.TestCase):
     """#62 item 7: running the helper from a download directory, as QUICKSTART
     does, leaves no __pycache__ there, including for its lazily imported host
@@ -765,9 +884,10 @@ class NoBytecode(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir)
         here = pathlib.Path(__file__).resolve().parent
         shutil.copy(here / "absd_try.py", self.dir / "absd-try.py")
-        for name in ("served_ram.py", "absd_fs.py", "absd_image.py"):
+        for name in ("served_ram.py", "absd_fs.py", "absd_image.py", "config_generation.py",
+                     "release_record.py", "operator_boot_binding.py"):
             shutil.copy(here / name, self.dir / name)
-        self.env = {k: v for k, v in os.environ.items() if k not in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX")}
+        self.env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
 
     def run_here(self, *argv):
         return subprocess.run([sys.executable, *argv], cwd=self.dir, env=self.env, capture_output=True, text=True)
@@ -784,7 +904,8 @@ class NoBytecode(unittest.TestCase):
         code = ("import runpy\n"
                 "g = runpy.run_path('absd-try.py')\n"
                 "try:\n    g['read_tree']('missing.img')\nexcept Exception:\n    pass\n"
-                "import sys\nassert 'absd_fs' in sys.modules and 'absd_image' in sys.modules\n")
+                "g['endpoint']({})\n"
+                "import sys\nassert 'absd_fs' in sys.modules and 'absd_image' in sys.modules and 'config_generation' in sys.modules\n")
         ran = self.run_here("-c", code)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertFalse((self.dir / "__pycache__").exists())

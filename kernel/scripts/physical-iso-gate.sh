@@ -1,4 +1,5 @@
 #!/bin/sh
+boot_iso_tool=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/boot_iso.py
 # Safety gate for the physical ISO (docs/PHYSICAL-BOOT-PACKAGE.md). Checks
 # the ISO file itself, then boots the kernel it carries, byte for byte,
 # with every command line that asks for writes, against scratch images on
@@ -9,11 +10,16 @@
 #     command, and only identify/queue-creation admin commands;
 #   - every scratch image hashes the same before and after.
 #
-#   physical-iso-gate.sh ISO READ_ONLY_KERNEL [QEMU]
+#   physical-iso-gate.sh ISO READ_ONLY_KERNEL QEMU SUITE_KERNEL
+#
+# #185: the `suite` entries boot /boot/absd-suite-kernel, the read-only
+# test-init build; scripts/check-physical-suite-kernel.sh checks it after
+# every production check below, which are unchanged.
 set -eu
 iso=${1:?iso}
 built=${2:?read-only kernel}
 qemu=${3:-qemu-system-x86_64}
+suite_built=${4:?suite kernel (block-read-only test-init build) required}
 cd "$(dirname "$0")/.."
 work=build/physical-gate
 rm -rf "${work:?}"
@@ -22,17 +28,27 @@ mkdir -p "$work/iso/boot/grub"
 say() { printf 'physical-iso-gate: %s\n' "$*"; }
 die() { printf 'PHYSICAL ISO GATE FAILED: %s\n' "$*" >&2; exit 1; }
 
-xorriso -osirrox on -indev "$iso" -extract /boot/absd-kernel "$work/kernel" \
-    -extract /boot/grub/grub.cfg "$work/grub.cfg" >/dev/null 2>&1 || die "cannot extract from $iso"
-cmp -s "$work/kernel" "$built" || die "ISO kernel differs from $built"
+xorriso -osirrox on -indev "$iso" -extract /boot/grub/grub.cfg "$work/grub.cfg" >/dev/null 2>&1 \
+    || die "cannot extract from $iso"
+# The ISO carries the stripped boot copy bound to $built (docs/BOOT-ARTIFACTS.md).
+sh scripts/check-iso-boot-kernel.sh "$iso" absd-kernel "$built" "$work/kernel" \
+    || die "ISO kernel is not the bound boot copy of $built"
 grep -aq 'BLOCK WRITES DISABLED: read-only build' "$work/kernel" || die "kernel lacks the read-only banner"
 ! grep -q 'nvme-write' "$work/grub.cfg" || die "grub.cfg names nvme-write"
 entries=$(grep -c '^ *multiboot2 ' "$work/grub.cfg")
 test "$entries" -eq "$(grep -c '^ *multiboot2 .* halt-on-exit$' "$work/grub.cfg")" || die "an entry lacks halt-on-exit"
 say "ISO kernel is the read-only build; $entries GRUB entries, none selects a writable disk"
 
-# The same kernel bytes, with command lines that ask for writes.
+# The same kernel bytes, with command lines that ask for writes. Each case ISO
+# gets the source ISO's bound sidecars, so boot_iso.py verifies those exact
+# bytes instead of refusing an already stripped kernel.
 cp "$work/kernel" "$work/iso/boot/absd-kernel"
+build_iso() { # ISO TREE
+    cp "$iso.kernel.debug" "$1.kernel.debug"
+    cp "$iso.kernel.json" "$1.kernel.json"
+    python3 -I "$boot_iso_tool" -o "$1" "$2" >"$1.log" 2>&1 \
+        || { cat "$1.log" >&2; die "boot ISO step failed for $1"; }
+}
 printf '%s\n' 'set timeout=0' 'set default=0' \
     'menuentry "adversarial" {' '  multiboot2 /boot/absd-kernel MODE nvme-write=absd' '  boot' '}' \
     > "$work/grub.template"
@@ -42,7 +58,7 @@ admin_ok='opname .NVME_ADM_CMD_(IDENTIFY|CREATE_CQ|CREATE_SQ).$'
 boot() { # mode backend
     mode=$1 backend=$2 name="$1-$2"
     sed "s/MODE/$mode/" "$work/grub.template" > "$work/iso/boot/grub/grub.cfg"
-    grub-mkrescue -o "$work/$name.iso" "$work/iso" >/dev/null 2>&1
+    build_iso "$work/$name.iso" "$work/iso"
     image="$work/$name.img"
     truncate -s 2M "$image"
     printf 'ABSD PHYSICAL GATE WITNESS %s' "$name" | dd of="$image" conv=notrunc status=none
@@ -87,4 +103,5 @@ boot block-probe nvme
 boot block-probe ata
 grep -qx 'NVME QUALIFY FAILED namespace not selected writable lba=0' "$work/nvme-qualify-write-nvme.log" \
     || die "nvme-qualify-write did not stop at the read-only namespace"
+sh scripts/check-physical-suite-kernel.sh "$iso" "$suite_built"
 echo "PHYSICAL ISO GATE OK iso_sha256=$(sha256sum < "$iso" | cut -c1-64) kernel_sha256=$(sha256sum < "$built" | cut -c1-64)"

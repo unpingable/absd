@@ -10,3 +10,4 @@ allow worker /owners/nest-hold owner-3 none 0 nest-hold
 allow worker /owners/legacy owner-4 none 0
 allow owner-3 /owners/echo owner-1 read 1 echo
 allow owner-3 /owners/sleep owner-2 none 1 sleep
+allow worker /owners/pipe-hold owner-2 none 0 pipe-hold

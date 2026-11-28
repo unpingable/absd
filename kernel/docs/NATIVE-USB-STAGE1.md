@@ -1,6 +1,6 @@
 # Bounded native USB: stage 1 controller design
 
-Issue: coordination record #37.
+Issue: absd-coord #37.
 Owner request, 2026-10-15: begin this work. This first increment prepares the
 stage 1 controller implementation. The runtime has passed host tests and
 both architecture builds; guest qualification is in progress.
@@ -55,16 +55,49 @@ are the delta for confirmation before runtime implementation:
   and late counts separate. A physical MSI has no software generation tag;
   the drain fence, not count tagging alone, excludes old delivery on reuse.
 - Limit delivery between event-ring acknowledgements to 64 interrupts. The ISR masks entry 0 at overflow,
-  allowing the foreground to report `InterruptStorm` and shut down. Report
-  a matching completed event without IRQ advancement as
-  `CompletedWithoutInterrupt`, separately from a transfer timeout.
+  allowing the foreground to report `InterruptStorm` and shut down. Every
+  credited event consumer (initialization command and control waits, the
+  runtime report pump and the recovery poll) reaches the ring through one
+  leaf module, `src/xhci_events.rs`, over `xhci_irq::Credit`. The event-ring
+  page, its segment table, the dequeue state, raw consumption and the one
+  claimed `Credit` are private to that module; the delivery count, its
+  baseline and the acknowledgement are private to `Credit`, which cannot be
+  constructed, copied or defaulted elsewhere. No address of the ring or
+  segment table leaves the module (clearing and the DMA-ownership check run
+  there), and the event-ring registers are named only there and refused by
+  the controller's general register accessors. A controller whose
+  capability, operational, doorbell or first extended-capability registers
+  alias interrupter 0's ERSTSZ..ERDP is refused at layout discovery
+  (`Layout(RegisterOverlap)`), and a capability chain reaching that range is
+  refused by the walk (`Capabilities(Reserved)`), both before any accessor
+  use, so the accessor guard is defence in depth. A bypass does not compile,
+  or (a literal register offset) panics; raw unsafe MMIO from the register
+  base is the limit of what privacy enforces. Sole ownership of the
+  `Credit` is a run-time claim plus a source check, not a compile-time
+  property: the lib cannot name the binary's event-ring module. An edge
+  announces that the ring changed, not one TRB: a valid TRB at the rescan
+  right after an ERDP re-arm is consumed without a second edge; any other
+  valid TRB waits at most 20 ticks for delivery past the last
+  acknowledgement. Only a credited event proves the generation's route.
+  Until then the bound ends in `CompletedWithoutInterrupt`, separately from
+  a transfer timeout, and no gated event is consumed at all (the
+  port-change drain, which can take nothing else, is the one exception), so a masked or dead
+  route is refused at initialization and after each recovery re-arm; no
+  device is declared ready (keyboard READY, recovery REBOUND, controller
+  round) without proof. On a proven route the check after the bound is a
+  final ring rescan that consumes the event and reports `XHCI EVENT
+  UNCREDITED final-rescan streak=N`: interrupt latency and coalescing have
+  no demonstrated bound, so late or lost edges degrade latency, not the
+  device. `scripts/models/xhci-rearm.py`
+  models the three sites and fails if any consumer bypasses the gate.
 - Set IMOD to zero while halted. With IF clear, retain IRQ credit from the last ERDP/EHB acknowledgement
   across port-reset and observation waits, clear USBSTS.EINT (RW1C), clear IMAN.IP (RW1C, preserving IE;
   normally auto-cleared by MSI-X delivery), validate/consume TRBs, and write
   ERDP with EHB clear-by-write. Snapshot the generation count and reset its
   interrupt budget immediately before that ERDP write, and check the ring
-  again before sleeping. One wait may consume coalesced events against its
-  initial acknowledgement baseline; a new wait uses the latest baseline.
+  again before sleeping. Credit is always measured from the latest
+  acknowledgement, which precedes its ERDP write; coalesced events after a
+  re-arm are covered by the rescan rule above.
 - Require both complete MSI-X regions inside already mapped BAR0, disjoint
   from capability, operational/port, runtime and doorbell register spans
   and all extended-capability DWORDs read by the driver. Require a nonzero

@@ -13,6 +13,9 @@ pub enum Source {
 
 pub struct Input {
     bytes: [u8; CAPACITY],
+    sources: [Source; CAPACITY],
+    #[cfg(test)]
+    purge_work: (usize, usize),
     head: usize,
     len: usize,
     accepted: [u64; 2],
@@ -31,6 +34,9 @@ impl Input {
     pub const fn new() -> Self {
         Self {
             bytes: [0; CAPACITY],
+            sources: [Source::Serial; CAPACITY],
+            #[cfg(test)]
+            purge_work: (0, 0),
             head: 0,
             len: 0,
             accepted: [0; 2],
@@ -47,10 +53,53 @@ impl Input {
             self.dropped[index] = self.dropped[index].saturating_add(1);
             return false;
         }
-        self.bytes[(self.head + self.len) % CAPACITY] = byte;
+        let slot = (self.head + self.len) % CAPACITY;
+        self.bytes[slot] = byte;
+        self.sources[slot] = source;
         self.len += 1;
         self.accepted[index] = self.accepted[index].saturating_add(1);
         true
+    }
+
+    /// Remove only pending bytes of this source, preserving the others in
+    /// arrival order. The BSP owner holds the BKL with IF clear. One stable
+    /// pass over the original len (<=8192) uses O(1) scratch, no allocation,
+    /// logging or MMIO. Intentional removal is not overflow loss.
+    pub fn purge_source(&mut self, source: Source) -> usize {
+        let original = self.len;
+        let mut kept = 0;
+        #[cfg(test)]
+        {
+            self.purge_work = (0, 0);
+        }
+        for offset in 0..original {
+            let read = (self.head + offset) % CAPACITY;
+            #[cfg(test)]
+            {
+                self.purge_work.0 += 1;
+            }
+            if self.sources[read] != source {
+                let write = (self.head + kept) % CAPACITY;
+                // kept <= offset, so no unread logical slot is overwritten,
+                // including when the ring wraps or occupies every slot.
+                self.bytes[write] = self.bytes[read];
+                self.sources[write] = self.sources[read];
+                kept += 1;
+                #[cfg(test)]
+                {
+                    self.purge_work.1 += 1;
+                }
+            }
+        }
+        self.len = kept;
+        original - kept
+    }
+
+    /// Shared native/test seam for a focus cut and its atomic level publication.
+    pub fn purge_keyboard_and_publish(&mut self, ready: &core::sync::atomic::AtomicBool) -> usize {
+        let count = self.purge_source(Source::Keyboard);
+        ready.store(self.available() != 0, core::sync::atomic::Ordering::Release);
+        count
     }
 
     pub fn take(&mut self, out: &mut [u8]) -> usize {
@@ -327,5 +376,108 @@ mod tests {
         assert!(input.report_loss(1005, &log));
         assert_eq!(log.read(0).unwrap().producer_dropped, 1);
         assert!(!input.report_loss(2005, &log));
+    }
+    #[test]
+    fn purge_source_preserves_serial_wrap_at_capacity() {
+        for head in [0, 1, 17, CAPACITY - 1] {
+            for mode in 0..3 {
+                let mut ring = Input::new();
+                for _ in 0..head {
+                    assert!(ring.push(Source::Serial, 0));
+                }
+                assert_eq!(ring.take(&mut std::vec![0; head]), head);
+                let mut expected = Vec::new();
+                for n in 0..CAPACITY {
+                    let source = if mode == 0 || (mode == 2 && n % 3 == 0) {
+                        Source::Serial
+                    } else {
+                        Source::Keyboard
+                    };
+                    let byte = (n % 251) as u8;
+                    assert!(ring.push(source, byte));
+                    if source == Source::Serial {
+                        expected.push(byte);
+                    }
+                }
+                assert!(!ring.push(Source::Keyboard, 1));
+                assert!(!ring.push(Source::Serial, 2));
+                ring.reported = [1, 1];
+                ring.loss_report_tick = Some(42);
+                let counters = (
+                    ring.accepted,
+                    ring.dropped,
+                    ring.reported,
+                    ring.loss_report_tick,
+                );
+                assert_eq!(
+                    ring.purge_source(Source::Keyboard),
+                    CAPACITY - expected.len()
+                );
+                assert_eq!(ring.available(), expected.len());
+                assert_eq!(ring.head, head);
+                assert_eq!(ring.purge_work.0, CAPACITY);
+                assert_eq!(ring.purge_work.1, expected.len());
+                assert_eq!(
+                    (
+                        ring.accepted,
+                        ring.dropped,
+                        ring.reported,
+                        ring.loss_report_tick
+                    ),
+                    counters
+                );
+                let mut actual = std::vec![0; CAPACITY];
+                assert_eq!(ring.take(&mut actual), expected.len());
+                assert_eq!(&actual[..expected.len()], expected.as_slice());
+                assert_eq!(ring.purge_source(Source::Keyboard), 0);
+                assert_eq!(ring.purge_work, (0, 0));
+                // Tags and wrap position remain correct for later enqueue and either purge.
+                assert!(ring.push(Source::Keyboard, b'k'));
+                assert!(ring.push(Source::Serial, b's'));
+                assert_eq!(ring.purge_source(Source::Serial), 1);
+                assert_eq!(ring.take(&mut actual), 1);
+                assert_eq!(actual[0], b'k');
+            }
+        }
+    }
+    #[test]
+    fn bounded_source_states_match_stable_filter_and_preserve_tags() {
+        // Bounded model: all 0..8 queued-source bitsets, both purges, and
+        // three physical heads including wrap. Exercise the production pass.
+        for len in 0..=8 {
+            for mask in 0..(1 << len) {
+                for head in [0, CAPACITY - 3, CAPACITY - 1] {
+                    for source in [Source::Serial, Source::Keyboard] {
+                        let mut ring = Input::new();
+                        ring.head = head;
+                        let mut expected = Vec::new();
+                        for offset in 0..len {
+                            let tag = if mask & (1 << offset) == 0 {
+                                Source::Serial
+                            } else {
+                                Source::Keyboard
+                            };
+                            assert!(ring.push(tag, offset as u8));
+                            if tag != source {
+                                expected.push((offset as u8, tag));
+                            }
+                        }
+                        assert_eq!(ring.purge_source(source), len - expected.len());
+                        assert_eq!(ring.purge_work, (len, expected.len()));
+                        for (offset, &(byte, tag)) in expected.iter().enumerate() {
+                            let slot = (head + offset) % CAPACITY;
+                            assert_eq!((ring.bytes[slot], ring.sources[slot]), (byte, tag));
+                        }
+                        let other = if source == Source::Serial {
+                            Source::Keyboard
+                        } else {
+                            Source::Serial
+                        };
+                        assert_eq!(ring.purge_source(other), expected.len());
+                        assert_eq!(ring.available(), 0);
+                    }
+                }
+            }
+        }
     }
 }

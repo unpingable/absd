@@ -5,6 +5,21 @@ Derived from the existing fixed 1500-MTU proof; that runner remains unchanged.
 
 No source compilation, packet injection or public peer. Run only on the separately admitted disposable Linux resource.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-ipv6-mtu1280-matrix: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 from collections import Counter
 import datetime
@@ -27,8 +42,6 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from served_ram import served_qemu
 
-if not __debug__ or os.environ.get("PYTHONOPTIMIZE"):
-    raise SystemExit("native-ipv6-route: optimized Python refused")
 ROOT = Path(__file__).resolve().parent.parent
 PRODUCT = "86be29e40c46f7f76f95a92730e9d16cfa955c6b"
 PRODUCT_TREE = "be34924522431f080896f90c750f4977e4136281"
@@ -40,7 +53,7 @@ KERNEL_ARCHIVE = "ba6af4a752eda3939c6c879d9326f4597824a85d886f35469207a3311179b0
 KERNEL_BYTES = 12503040
 SERVED_KERNEL_HASH = "e3822e288d37e49a4efff2e30e35178d4c895c944ce43b4b690179565c6d51d2"
 HELPER = "native-ipv6-accounting.py"
-HELPER_HASH = "22d5f091c23c0d436be538d3695b43b3ed52b48ec5b4b30668be215a08001ad3"
+HELPER_HASH = "36d5dac51169831831c5247dd2afb708039bfd5a984017d2487d01c135d0802c"
 DNS_HELPER = "native-ipv6-peer.py"
 DNS_HASH = "c72d3146d9eb26850208ce5cd85744209ee41af140fa878b523da73b4d90da37"
 GUEST_IP, ROUTER_IP, UPLINK_IP, PEER_IP = "fd00:ab5d:1::15", "fd00:ab5d:1::2", "fd00:ab5d:2::1", "fd00:ab5d:2::9"
@@ -61,7 +74,7 @@ UNRUN = [
 def bounded(path, maximum):
     with Path(path).open("rb") as stream:
         data = stream.read(maximum + 1)
-    assert len(data) <= maximum, "byte bound: " + str(path)
+    _oracle_require((len(data) <= maximum), lambda: ("byte bound: " + str(path)))
     return data
 
 
@@ -81,90 +94,90 @@ def write(path, value):
 
 
 # Load the exact accepted helper buffer once, without rewriting its source,
-# globals, profiles or classifier. Neither this file nor its tests runs on build_host.
+# globals, profiles or classifier. Neither this file nor its tests runs on crow.
 _helper_path = ROOT / "scripts" / HELPER
 _helper_bytes = bounded(_helper_path, MAX_LOG)
-assert digest(_helper_bytes)["sha256"] == HELPER_HASH, "accepted helper changed"
+_oracle_require((digest(_helper_bytes)["sha256"] == HELPER_HASH), lambda: ("accepted helper changed"))
 original = types.ModuleType("route_accepted_accounting")
 original.__file__ = str(_helper_path)
 exec(compile(_helper_bytes, str(_helper_path), "exec"), original.__dict__)
 _dns_path = ROOT / "scripts" / DNS_HELPER
 _dns_bytes = bounded(_dns_path, MAX_LOG)
-assert digest(_dns_bytes)["sha256"] == DNS_HASH, "accepted DNS codec changed"
+_oracle_require((digest(_dns_bytes)["sha256"] == DNS_HASH), lambda: ("accepted DNS codec changed"))
 dns = types.ModuleType("route_dns_codec")
 dns.__file__ = str(_dns_path)
 exec(compile(_dns_bytes, str(_dns_path), "exec"), dns.__dict__)
 _served_path = ROOT / "scripts" / "served_kernel.py"
 _served_bytes = bounded(_served_path, MAX_LOG)
-assert digest(_served_bytes)["sha256"] == SERVED_KERNEL_HASH, "served kernel policy helper changed"
+_oracle_require((digest(_served_bytes)["sha256"] == SERVED_KERNEL_HASH), lambda: ("served kernel policy helper changed"))
 
 
 def elf(data):
-    assert len(data) >= 64 and data[:7] == b"\x7fELF\x02\x01\x01"
-    assert struct.unpack_from("<H", data, 18)[0] == 62, "x86_64 ELF required"
+    _oracle_require((len(data) >= 64 and data[:7] == b"\x7fELF\x02\x01\x01"))
+    _oracle_require((struct.unpack_from("<H", data, 18)[0] == 62), lambda: ("x86_64 ELF required"))
     offset = struct.unpack_from("<Q", data, 32)[0]
     size, count = struct.unpack_from("<HH", data, 54)
-    assert size == 56 and 0 < count <= 128 and offset + size * count <= len(data)
+    _oracle_require((size == 56 and 0 < count <= 128 and offset + size * count <= len(data)))
     loads = 0
     for at in range(count):
         kind, _, start, _, _, length, memory, _ = struct.unpack_from("<IIQQQQQQ", data, offset + at * size)
         if kind == 1:
-            assert start + length <= len(data) and length <= memory
+            _oracle_require((start + length <= len(data) and length <= memory))
             loads += 1
-    assert loads, "no bounded ELF LOAD segment"
+    _oracle_require((loads), lambda: ("no bounded ELF LOAD segment"))
 
 
 def build_binding(receipt, buffers):
-    assert receipt["schema"] == "absd-native-ipv6-mtu1280-build/1"
+    _oracle_require((receipt["schema"] == "absd-native-ipv6-mtu1280-build/1"))
     for key, rev, tree, archive, size in (
         ("platform", PRODUCT, PRODUCT_TREE, PRODUCT_ARCHIVE, PRODUCT_BYTES),
         ("kernel", KERNEL, KERNEL_TREE, KERNEL_ARCHIVE, KERNEL_BYTES),
     ):
         item = receipt[key]
-        assert item["revision"] == rev and item["tree"] == tree and item["clean"] is True
-        assert {k: item["archive"][k] for k in ("bytes", "sha256")} == {"bytes": size, "sha256": archive}
-    assert receipt["ip_mtu"] == IP_MTU, "immutable build MTU binding"
+        _oracle_require((item["revision"] == rev and item["tree"] == tree and item["clean"] is True))
+        _oracle_require(({k: item["archive"][k] for k in ("bytes", "sha256")} == {"bytes": size, "sha256": archive}))
+    _oracle_require((receipt["ip_mtu"] == IP_MTU), lambda: ("immutable build MTU binding"))
     commands = receipt["commands"]
-    assert commands and all(isinstance(c, list) and c and all(isinstance(x, str) for x in c) for c in commands)
-    assert any(any(x.endswith("scripts/build-native-ipv6-routed-tcp.sh") for x in c) for c in commands)
-    assert any("ABSD_ROUTE6_TCP_IP_MTU=1280" in c
+    _oracle_require((commands and all(isinstance(c, list) and c and all(isinstance(x, str) for x in c) for c in commands)))
+    _oracle_require((any(any(x.endswith("scripts/build-native-ipv6-routed-tcp.sh") for x in c) for c in commands)))
+    _oracle_require((any("ABSD_ROUTE6_TCP_IP_MTU=1280" in c
                and any(x.endswith("scripts/build-native-ipv6-routed-tcp.sh") for x in c)
-               for c in commands), "explicit owner build selector missing"
+               for c in commands)), lambda: ("explicit owner build selector missing"))
     external = receipt["external"]
-    assert set(external) == {"input", "expected", "parent"}
+    _oracle_require((set(external) == {"input", "expected", "parent"}))
     empty = digest(b"")
-    assert all({k: external[n][k] for k in empty} == empty for n in ("input", "expected"))
-    assert {k: external["parent"][k] for k in empty} == digest(buffers["parent"])
+    _oracle_require((all({k: external[n][k] for k in empty} == empty for n in ("input", "expected"))))
+    _oracle_require(({k: external["parent"][k] for k in empty} == digest(buffers["parent"])))
     required = {"external-build", "EXTERNAL_USER_ELF=" + external["parent"]["path"],
                 "EXTERNAL_INPUT=" + external["input"]["path"], "EXTERNAL_EXPECTED=" + external["expected"]["path"]}
-    assert receipt["served_kernel_policy"] == {"features": "frame-admission-v0", "helper_sha256": SERVED_KERNEL_HASH}
-    assert any(required <= set(command) and any(x.endswith("scripts/served_kernel.py") for x in command)
-               for command in commands), "served external build/empty-input binding"
-    assert 1 <= len(receipt["logs"]) <= 8
+    _oracle_require((receipt["served_kernel_policy"] == {"features": "frame-admission-v0", "helper_sha256": SERVED_KERNEL_HASH}))
+    _oracle_require((any(required <= set(command) and any(x.endswith("scripts/served_kernel.py") for x in command)
+               for command in commands)), lambda: ("served external build/empty-input binding"))
+    _oracle_require((1 <= len(receipt["logs"]) <= 8))
     for item in [receipt["toolchain_receipt"], *receipt["logs"]]:
-        assert 0 < item["bytes"] <= MAX_LOG and re.fullmatch("[0-9a-f]{64}", item["sha256"])
+        _oracle_require((0 < item["bytes"] <= MAX_LOG and re.fullmatch("[0-9a-f]{64}", item["sha256"])))
     for key, data in buffers.items():
         elf(data)
-        assert receipt["outputs"][key] == digest(data), "exact build output: " + key
-    assert buffers["parent"].count(buffers["child"]) == 1
-    assert buffers["kernel"].count(buffers["parent"]) == buffers["kernel"].count(buffers["child"]) == 1
+        _oracle_require((receipt["outputs"][key] == digest(data)), lambda: ("exact build output: " + key))
+    _oracle_require((buffers["parent"].count(buffers["child"]) == 1))
+    _oracle_require((buffers["kernel"].count(buffers["parent"]) == buffers["kernel"].count(buffers["child"]) == 1))
 
 
 def iso_binding(data, kernel, boot):
     """Read the actual ISO9660/Rock Ridge critical file extents, without mounting."""
     pvd = data[16 * 2048:17 * 2048]
-    assert len(pvd) == 2048 and pvd[:7] == b"\x01CD001\x01"
-    assert struct.unpack_from("<H", pvd, 128)[0] == struct.unpack_from(">H", pvd, 130)[0] == 2048
+    _oracle_require((len(pvd) == 2048 and pvd[:7] == b"\x01CD001\x01"))
+    _oracle_require((struct.unpack_from("<H", pvd, 128)[0] == struct.unpack_from(">H", pvd, 130)[0] == 2048))
 
     def contents(record):
-        assert len(record) >= 34
+        _oracle_require((len(record) >= 34))
         at, length = struct.unpack_from("<I", record, 2)[0], struct.unpack_from("<I", record, 10)[0]
-        assert at == struct.unpack_from(">I", record, 6)[0] and length == struct.unpack_from(">I", record, 14)[0]
-        assert at * 2048 + length <= len(data)
+        _oracle_require((at == struct.unpack_from(">I", record, 6)[0] and length == struct.unpack_from(">I", record, 14)[0]))
+        _oracle_require((at * 2048 + length <= len(data)))
         return data[at * 2048:at * 2048 + length]
 
     def child(directory, wanted):
-        assert directory[25] & 2
+        _oracle_require((directory[25] & 2))
         raw, at, found = contents(directory), 0, []
         while at < len(raw):
             size = raw[at]
@@ -172,28 +185,28 @@ def iso_binding(data, kernel, boot):
                 at = (at // 2048 + 1) * 2048
                 continue
             record = raw[at:at + size]
-            assert len(record) == size and size >= 34
+            _oracle_require((len(record) == size and size >= 34))
             at += size
             n = record[32]
             name = record[33:33 + n].split(b";", 1)[0].lower()
             extra = 33 + n + (n % 2 == 0)
             while extra + 4 <= len(record):
                 kind, length = record[extra:extra + 2], record[extra + 2]
-                assert length >= 4 and extra + length <= len(record)
+                _oracle_require((length >= 4 and extra + length <= len(record)))
                 if kind == b"NM" and record[extra + 4] == 0:
                     name = record[extra + 5:extra + length]
                 extra += length
             if name == wanted:
                 found.append(record)
-        assert len(found) == 1, "ISO critical directory/file missing or duplicated"
+        _oracle_require((len(found) == 1), lambda: ("ISO critical directory/file missing or duplicated"))
         return found[0]
 
     root = pvd[156:156 + pvd[156]]
     directory = child(root, b"boot")
     image = child(directory, b"absd-kernel")
     config = child(child(directory, b"grub"), b"grub.cfg")
-    assert not image[25] & 2 and not config[25] & 2
-    assert contents(image) == kernel and contents(config) == boot and data.count(kernel) == 1
+    _oracle_require((not image[25] & 2 and not config[25] & 2))
+    _oracle_require((contents(image) == kernel and contents(config) == boot and data.count(kernel) == 1))
     return {"kernel": digest(contents(image)), "grub_config": digest(contents(config))}
 
 
@@ -204,7 +217,7 @@ def classify(record, link):
     row.update(bytes=len(frame), sha256=digest(frame)["sha256"], source_mac=frame[6:12].hex(":"),
                destination_mac=frame[:6].hex(":"), kind="unexplained", protocol_peer=False,
                filter_refused=False, link=link)
-    assert link in ("guest", "peer")
+    _oracle_require((link in ("guest", "peer")))
     left, right, lm, rm = (GUEST, ROUTER, GUEST_MAC, ROUTER_MAC) if link == "guest" else (UPLINK, PEER, UPLINK_MAC, PEER_MAC)
     direction = "left-to-right" if frame[6:12] == lm else "right-to-left" if frame[6:12] == rm else "unknown"
     row["direction"] = direction
@@ -282,18 +295,18 @@ def classify(record, link):
             while at < len(options):
                 kind = options[at]
                 if kind == 0:
-                    assert not any(options[at + 1:]), "nonzero TCP option padding"
+                    _oracle_require((not any(options[at + 1:])), lambda: ("nonzero TCP option padding"))
                     break
                 if kind == 1:
                     at += 1
                     continue
-                assert at + 2 <= len(options) and options[at + 1] >= 2 and at + options[at + 1] <= len(options), "TCP option length"
+                _oracle_require((at + 2 <= len(options) and options[at + 1] >= 2 and at + options[at + 1] <= len(options)), lambda: ("TCP option length"))
                 if kind == 2:
-                    assert options[at + 1] == 4
+                    _oracle_require((options[at + 1] == 4))
                     mss.append(int.from_bytes(options[at + 2:at + 4], "big"))
                 at += options[at + 1]
             if flags & 2 and query:
-                assert mss == [1220], "explicit 1280-byte path requires guest MSS1220"
+                _oracle_require((mss == [1220]), lambda: ("explicit 1280-byte path requires guest MSS1220"))
             row.update(kind="tcp-query" if query else "tcp-answer", protocol_peer=True,
                        sequence=int.from_bytes(payload[4:8], "big"), acknowledgement=int.from_bytes(payload[8:12], "big"),
                        flags=flags, tcp_hex=payload[header:].hex(), mss=mss,
@@ -312,95 +325,95 @@ def truncated(query):
 def stream_messages(raw):
     messages, at = [], 0
     while at < len(raw):
-        assert at + 2 <= len(raw), 'incomplete DNS stream prefix'
+        _oracle_require((at + 2 <= len(raw)), lambda: ('incomplete DNS stream prefix'))
         n = int.from_bytes(raw[at:at+2], 'big')
-        assert 12 <= n <= 1232 and at + 2 + n <= len(raw), 'incomplete/oversize DNS stream message'
+        _oracle_require((12 <= n <= 1232 and at + 2 + n <= len(raw)), lambda: ('incomplete/oversize DNS stream message'))
         messages.append(raw[at+2:at+2+n])
         at += 2 + n
-    assert len(messages) == 2, 'exactly two DNS stream messages required'
+    _oracle_require((len(messages) == 2), lambda: ('exactly two DNS stream messages required'))
     return messages
 
 
 def peer_result(data):
     value = json.loads(data)
-    assert value['schema_version'] == 1 and value['disposition'] == 'PASS' and value['errors'] == []
-    assert type(value['pid']) is int and value['pid'] > 0
-    assert value['bind'] == PEER_IP and value['port'] == 42010 and value['forbidden_port'] == 42011
-    assert value['codec_sha256'] == DNS_HASH and value['stop_reason'] == 'PEER-STOP'
-    assert value['limits'] == {'dns_bytes': 1232, 'stream_bytes': 4096, 'io_events': 128}
+    _oracle_require((value['schema_version'] == 1 and value['disposition'] == 'PASS' and value['errors'] == []))
+    _oracle_require((type(value['pid']) is int and value['pid'] > 0))
+    _oracle_require((value['bind'] == PEER_IP and value['port'] == 42010 and value['forbidden_port'] == 42011))
+    _oracle_require((value['codec_sha256'] == DNS_HASH and value['stop_reason'] == 'PEER-STOP'))
+    _oracle_require((value['limits'] == {'dns_bytes': 1232, 'stream_bytes': 4096, 'io_events': 128}))
     records = value['records']
-    assert len(records) == 4
+    _oracle_require((len(records) == 4))
     selected = [('UDP', 'a.example', 1), ('TCP', 'a.example', 1), ('UDP', 'aaaa.example', 28), ('TCP', 'aaaa.example', 28)]
     questions = {}
     for row, wanted in zip(records, selected):
-        assert (row['transport'], row['name'], row['kind']) == wanted
-        assert row['port'] == 42010 and row['source'] == [GUEST_IP, 7002 if row['transport'] == 'UDP' else 7003, 0, 0]
+        _oracle_require(((row['transport'], row['name'], row['kind']) == wanted))
+        _oracle_require((row['port'] == 42010 and row['source'] == [GUEST_IP, 7002 if row['transport'] == 'UDP' else 7003, 0, 0]))
         query, answer = bytes.fromhex(row['query_hex']), bytes.fromhex(row['answer_hex'])
-        assert dns.question(query) == wanted[1:]
+        _oracle_require((dns.question(query) == wanted[1:]))
         if row['transport'] == 'UDP':
-            assert answer == truncated(query)
+            _oracle_require((answer == truncated(query)))
             questions[wanted[1:]] = query
         else:
-            assert query == questions[wanted[1:]] and answer == dns.answer(query)
+            _oracle_require((query == questions[wanted[1:]] and answer == dns.answer(query)))
     tcp = value['tcp']
-    assert tcp['source'] == [GUEST_IP, 7003, 0, 0] and tcp['connections'] == 1
-    assert tcp['read_eof'] is True and tcp['write_shutdown'] is True and tcp['closed'] is True
-    assert tcp['pending_hex'] == tcp['unsent_hex'] == ''
+    _oracle_require((tcp['source'] == [GUEST_IP, 7003, 0, 0] and tcp['connections'] == 1))
+    _oracle_require((tcp['read_eof'] is True and tcp['write_shutdown'] is True and tcp['closed'] is True))
+    _oracle_require((tcp['pending_hex'] == tcp['unsent_hex'] == ''))
     for stem, field in (('received', 'query_hex'), ('sent', 'answer_hex')):
         raw = bytes.fromhex(tcp[stem + '_hex'])
-        assert len(raw) <= 4096 and digest(raw)['sha256'] == tcp[stem + '_sha256']
+        _oracle_require((len(raw) <= 4096 and digest(raw)['sha256'] == tcp[stem + '_sha256']))
         messages = stream_messages(raw)
         expected = [bytes.fromhex(r[field]) for r in records if r['transport'] == 'TCP']
-        assert messages == expected and tcp[stem + '_frames'] == [b.hex() for b in expected]
+        _oracle_require((messages == expected and tcp[stem + '_frames'] == [b.hex() for b in expected]))
     io = value['io']
-    assert 9 <= len(io) <= 128
-    assert all(type(r['monotonic_ns']) is int and r['monotonic_ns'] > 0 and type(r['realtime_ns']) is int and r['realtime_ns'] > 0 for r in io)
-    assert all(a['monotonic_ns'] <= b['monotonic_ns'] for a,b in zip(io,io[1:]))
+    _oracle_require((9 <= len(io) <= 128))
+    _oracle_require((all(type(r['monotonic_ns']) is int and r['monotonic_ns'] > 0 and type(r['realtime_ns']) is int and r['realtime_ns'] > 0 for r in io)))
+    _oracle_require((all(a['monotonic_ns'] <= b['monotonic_ns'] for a,b in zip(io,io[1:]))))
     kinds = Counter(r['event'] for r in io)
-    assert set(kinds) == {'udp-recv','udp-send','tcp-accept','tcp-recv','tcp-send','tcp-write-shutdown','tcp-close'}
-    assert all(kinds[n] == count for n,count in [('udp-recv',2),('udp-send',2),('tcp-accept',1),('tcp-write-shutdown',1),('tcp-close',1)])
+    _oracle_require((set(kinds) == {'udp-recv','udp-send','tcp-accept','tcp-recv','tcp-send','tcp-write-shutdown','tcp-close'}))
+    _oracle_require((all(kinds[n] == count for n,count in [('udp-recv',2),('udp-send',2),('tcp-accept',1),('tcp-write-shutdown',1),('tcp-close',1)])))
     for event, field in [('udp-recv','query_hex'),('udp-send','answer_hex')]:
         observed = [r for r in io if r['event'] == event]
-        assert [r['hex'] for r in observed] == [r[field] for r in records if r['transport']=='UDP']
+        _oracle_require(([r['hex'] for r in observed] == [r[field] for r in records if r['transport']=='UDP']))
         for r in observed:
-            assert r['port'] == 42010
+            _oracle_require((r['port'] == 42010))
             if event == 'udp-recv':
-                assert r['source'] == [GUEST_IP,7002,0,0] and r['flags'] == 0
+                _oracle_require((r['source'] == [GUEST_IP,7002,0,0] and r['flags'] == 0))
             else:
-                assert r['destination'] == [GUEST_IP,7002,0,0] and r['requested'] == r['count'] == len(bytes.fromhex(r['hex']))
+                _oracle_require((r['destination'] == [GUEST_IP,7002,0,0] and r['requested'] == r['count'] == len(bytes.fromhex(r['hex']))))
     accepted = next(r for r in io if r['event']=='tcp-accept')
-    assert accepted['port'] == 42010 and accepted['source'] == [GUEST_IP,7003,0,0]
+    _oracle_require((accepted['port'] == 42010 and accepted['source'] == [GUEST_IP,7003,0,0]))
     for event, stem in [('tcp-recv','received'),('tcp-send','sent')]:
         events = [r for r in io if r['event']==event]
-        assert ''.join(r['hex'] for r in events) == tcp[stem+'_hex']
-        assert all(r['count'] == len(bytes.fromhex(r['hex'])) for r in events)
+        _oracle_require((''.join(r['hex'] for r in events) == tcp[stem+'_hex']))
+        _oracle_require((all(r['count'] == len(bytes.fromhex(r['hex'])) for r in events)))
         if event == 'tcp-recv':
-            assert sum(r['count']==0 for r in events) == 1 and events[-1]['count'] == 0
+            _oracle_require((sum(r['count']==0 for r in events) == 1 and events[-1]['count'] == 0))
         else:
-            assert all(0 < r['count'] <= r['requested'] for r in events)
+            _oracle_require((all(0 < r['count'] <= r['requested'] for r in events)))
     accepted_at = next(at for at,r in enumerate(io) if r['event']=='tcp-accept')
     eof_at = next(at for at,r in enumerate(io) if r['event']=='tcp-recv' and r['count']==0)
     shutdown_at = next(at for at,r in enumerate(io) if r['event']=='tcp-write-shutdown')
     close_at = next(at for at,r in enumerate(io) if r['event']=='tcp-close')
-    assert accepted_at < eof_at < shutdown_at < close_at
-    assert all(accepted_at < at < eof_at for at,r in enumerate(io) if r['event']=='tcp-send' or r['event']=='tcp-recv' and r['count']>0)
+    _oracle_require((accepted_at < eof_at < shutdown_at < close_at))
+    _oracle_require((all(accepted_at < at < eof_at for at,r in enumerate(io) if r['event']=='tcp-send' or r['event']=='tcp-recv' and r['count']>0)))
     pending = []
     for r in io:
         if r['event']=='udp-recv':pending.append(truncated(bytes.fromhex(r['hex'])).hex())
-        elif r['event']=='udp-send':assert pending and pending.pop(0)==r['hex']
-    assert not pending
+        elif r['event']=='udp-send':_oracle_require((pending and pending.pop(0)==r['hex']))
+    _oracle_require((not pending))
     return value
 
 
 def reassemble_tcp(rows, kind):
     packets = [r for r in rows if r['kind'] == kind]
     syn = [r for r in packets if r['flags'] & 2]
-    assert syn and len({r['sequence'] for r in syn}) == 1, 'one initial TCP sequence per direction'
-    assert all(not bytes.fromhex(r['tcp_hex']) for r in syn)
+    _oracle_require((syn and len({r['sequence'] for r in syn}) == 1), lambda: ('one initial TCP sequence per direction'))
+    _oracle_require((all(not bytes.fromhex(r['tcp_hex']) for r in syn)))
     if kind == 'tcp-query':
-        assert all(r['flags'] == 2 and r['acknowledgement'] == 0 for r in syn)
+        _oracle_require((all(r['flags'] == 2 and r['acknowledgement'] == 0 for r in syn)))
     else:
-        assert all(r['flags'] == 0x12 for r in syn)
+        _oracle_require((all(r['flags'] == 0x12 for r in syn)))
     initial = syn[0]['sequence']
     data, fin = {}, set()
     for row in packets:
@@ -408,15 +421,15 @@ def reassemble_tcp(rows, kind):
             continue
         offset = (row['sequence'] - initial - 1) & 0xffffffff
         body = bytes.fromhex(row['tcp_hex'])
-        assert offset <= 4096 and offset + len(body) <= 4096, 'TCP sequence outside bounded connection'
+        _oracle_require((offset <= 4096 and offset + len(body) <= 4096), lambda: ('TCP sequence outside bounded connection'))
         for at, byte in enumerate(body, offset):
-            assert at not in data or data[at] == byte, 'conflicting retransmission bytes'
+            _oracle_require((at not in data or data[at] == byte), lambda: ('conflicting retransmission bytes'))
             data[at] = byte
         if row['flags'] & 1:
             fin.add(offset + len(body))
-    assert data and set(data) == set(range(max(data) + 1)), 'gapped DNS stream'
+    _oracle_require((data and set(data) == set(range(max(data) + 1))), lambda: ('gapped DNS stream'))
     raw = bytes(data[n] for n in range(len(data)))
-    assert fin == {len(raw)}, 'exact EOF after complete stream required'
+    _oracle_require((fin == {len(raw)}), lambda: ('exact EOF after complete stream required'))
     return raw, initial, packets
 
 
@@ -428,88 +441,88 @@ def inspect(guest_capture, peer_capture, peer):
     expected_answer = Counter(r['answer_hex'] for r in udp)
     for link, data in (('guest', guest_capture), ('peer', peer_capture)):
         packets, complete = original.capture_records(data)
-        assert complete == len(data) and packets, 'empty/incomplete link capture'
-        assert all(a['timestamp'] <= b['timestamp'] for a,b in zip(packets, packets[1:])), 'non-monotone capture time'
+        _oracle_require((complete == len(data) and packets), lambda: ('empty/incomplete link capture'))
+        _oracle_require((all(a['timestamp'] <= b['timestamp'] for a,b in zip(packets, packets[1:]))), lambda: ('non-monotone capture time'))
         rows = [classify(p, link) for p in packets]
-        assert all(r['kind'] != 'unexplained' for r in rows), (link, rows)
-        assert not any(r['filter_refused'] and r['protocol_peer'] for r in rows)
+        _oracle_require((all(r['kind'] != 'unexplained' for r in rows)), lambda: ((link, rows)))
+        _oracle_require((not any(r['filter_refused'] and r['protocol_peer'] for r in rows)))
         queries = [r for r in rows if r['kind'] == 'dns-query']
         answers = [r for r in rows if r['kind'] == 'dns-answer']
-        assert Counter(r['dns_hex'] for r in queries) == expected_query, 'UDP socket/query correspondence'
-        assert Counter(r['dns_hex'] for r in answers) == expected_answer, 'UDP socket/TC correspondence'
+        _oracle_require((Counter(r['dns_hex'] for r in queries) == expected_query), lambda: ('UDP socket/query correspondence'))
+        _oracle_require((Counter(r['dns_hex'] for r in answers) == expected_answer), lambda: ('UDP socket/TC correspondence'))
         available = Counter()
         for row in rows:
             if row['kind'] == 'dns-query':
                 available[truncated(bytes.fromhex(row['dns_hex'])).hex()] += 1
             elif row['kind'] == 'dns-answer':
-                assert available[row['dns_hex']] > 0, 'TC without prior identical query'
+                _oracle_require((available[row['dns_hex']] > 0), lambda: ('TC without prior identical query'))
                 available[row['dns_hex']] -= 1
-        assert not +available
+        _oracle_require((not +available))
         sent, client_isn, client = reassemble_tcp(rows, 'tcp-query')
         received, server_isn, server = reassemble_tcp(rows, 'tcp-answer')
-        assert sent.hex() == peer['tcp']['received_hex'] and received.hex() == peer['tcp']['sent_hex'], 'complete TCP socket/wire stream correspondence'
-        assert stream_messages(sent) == [bytes.fromhex(r['query_hex']) for r in records if r['transport'] == 'TCP']
-        assert stream_messages(received) == [bytes.fromhex(r['answer_hex']) for r in records if r['transport'] == 'TCP']
-        assert all(r['acknowledgement'] == (client_isn + 1) & 0xffffffff for r in server if r['flags'] & 2)
+        _oracle_require((sent.hex() == peer['tcp']['received_hex'] and received.hex() == peer['tcp']['sent_hex']), lambda: ('complete TCP socket/wire stream correspondence'))
+        _oracle_require((stream_messages(sent) == [bytes.fromhex(r['query_hex']) for r in records if r['transport'] == 'TCP']))
+        _oracle_require((stream_messages(received) == [bytes.fromhex(r['answer_hex']) for r in records if r['transport'] == 'TCP']))
+        _oracle_require((all(r['acknowledgement'] == (client_isn + 1) & 0xffffffff for r in server if r['flags'] & 2)))
         client_fin = min(r['index'] for r in client if r['flags'] & 1)
         server_fin = min(r['index'] for r in server if r['flags'] & 1)
-        assert any(r['flags'] & 16 and r['index'] > server_fin and r['acknowledgement'] == ((server_isn + len(received) + 2) & 0xffffffff) for r in client), 'client never ACKed observed peer FIN'
-        assert any(r['flags'] & 16 and r['index'] > client_fin and r['acknowledgement'] == ((client_isn + len(sent) + 2) & 0xffffffff) for r in server), 'peer never ACKed observed client FIN'
+        _oracle_require((any(r['flags'] & 16 and r['index'] > server_fin and r['acknowledgement'] == ((server_isn + len(received) + 2) & 0xffffffff) for r in client)), lambda: ('client never ACKed observed peer FIN'))
+        _oracle_require((any(r['flags'] & 16 and r['index'] > client_fin and r['acknowledgement'] == ((client_isn + len(sent) + 2) & 0xffffffff) for r in server)), lambda: ('peer never ACKed observed client FIN'))
         first_syn = min(r['index'] for r in client if r['flags'] & 2)
         first_synack = min(r['index'] for r in server if r['flags'] & 2)
         handshake_acks = [r['index'] for r in client if r['flags'] & 16 and not r['flags'] & 2
                           and r['sequence'] == ((client_isn + 1) & 0xffffffff)
                           and r['acknowledgement'] == ((server_isn + 1) & 0xffffffff)
                           and r['index'] > first_synack]
-        assert first_syn < first_synack and handshake_acks, 'observed SYN/SYNACK/client ACK handshake required'
-        assert answers[0]['index'] < first_syn, 'TCP contact before UDP TC fallback'
+        _oracle_require((first_syn < first_synack and handshake_acks), lambda: ('observed SYN/SYNACK/client ACK handshake required'))
+        _oracle_require((answers[0]['index'] < first_syn), lambda: ('TCP contact before UDP TC fallback'))
         first_data = min(r['index'] for r in client if r['tcp_hex'])
-        assert first_data >= min(handshake_acks) and first_data > first_synack, 'TCP data preceded observed SYNACK/handshake ACK'
-        assert answers[0]['index'] < first_data
+        _oracle_require((first_data >= min(handshake_acks) and first_data > first_synack), lambda: ('TCP data preceded observed SYNACK/handshake ACK'))
+        _oracle_require((answers[0]['index'] < first_data))
         def byte_observed(flow, initial, offset):
             candidates = []
             for packet in flow:
                 start = (packet['sequence'] - initial - 1) & 0xffffffff
                 if start <= offset < start + len(bytes.fromhex(packet['tcp_hex'])):
                     candidates.append(packet['index'])
-            assert candidates, 'unobserved framed stream byte'
+            _oracle_require((candidates), lambda: ('unobserved framed stream byte'))
             return min(candidates)
         query_at = answer_at = 0
         for udp_record, tcp_record in zip(udp, [r for r in records if r['transport'] == 'TCP']):
             tc = [r for r in answers if r['dns_hex'] == udp_record['answer_hex']]
-            assert len(tc) == 1
+            _oracle_require((len(tc) == 1))
             question = bytes.fromhex(tcp_record['query_hex'])
             answer = bytes.fromhex(tcp_record['answer_hex'])
-            assert tc[0]['index'] < byte_observed(client, client_isn, query_at), 'TCP question prefix preceded its own UDP TC'
-            assert byte_observed(client, client_isn, query_at + 1 + len(question)) < byte_observed(server, server_isn, answer_at), 'TCP answer preceded complete matching question'
+            _oracle_require((tc[0]['index'] < byte_observed(client, client_isn, query_at)), lambda: ('TCP question prefix preceded its own UDP TC'))
+            _oracle_require((byte_observed(client, client_isn, query_at + 1 + len(question)) < byte_observed(server, server_isn, answer_at)), lambda: ('TCP answer preceded complete matching question'))
             query_at += 2 + len(question)
             answer_at += 2 + len(answer)
         ns = [r['index'] for r in rows if r['kind']=='neighbor-discovery' and r['icmpv6_type']==135 and r['direction']=='left-to-right']
         na = [r['index'] for r in rows if r['kind']=='neighbor-discovery' and r['icmpv6_type']==136 and r['direction']=='right-to-left']
-        assert ns and na and ns[0] < na[0] < queries[0]['index'], 'actual router/peer ND before valid query'
+        _oracle_require((ns and na and ns[0] < na[0] < queries[0]['index']), lambda: ('actual router/peer ND before valid query'))
         captures[link] = rows
     for direction, first, second in (('left-to-right','guest','peer'), ('right-to-left','peer','guest')):
         forwarded = Counter()
         for row in captures[first]:
             if row['direction']==direction and row['kind'] in ('dns-query','dns-answer','tcp-query','tcp-answer'):
-                packet = bytearray.fromhex(row['ipv6_hex']);assert packet[7] > 1;packet[7] -= 1;forwarded[bytes(packet).hex()] += 1
+                packet = bytearray.fromhex(row['ipv6_hex']);_oracle_require((packet[7] > 1));packet[7] -= 1;forwarded[bytes(packet).hex()] += 1
         actual = Counter(r['ipv6_hex'] for r in captures[second] if r['direction']==direction and r['kind'] in ('dns-query','dns-answer','tcp-query','tcp-answer'))
-        assert forwarded == actual, 'every complete UDP/TCP packet requires exact one-hop counterpart'
+        _oracle_require((forwarded == actual), lambda: ('every complete UDP/TCP packet requires exact one-hop counterpart'))
     return {'guest_census':captures['guest'],'peer_census':captures['peer'],'queries':2,'answers':2,'tcp_queries':2,'tcp_answers':2,'connections':1,
             'scope':'Two complete checksum-checked Linux forwarded link captures, exact UDP TC and complete two-message TCP streams/FIN/ACK correspondence; explicit1280MTU/MSS1220, no host/guest time mapping or PMTU claim'}
 
 
 def native_output(raw, status):
-    assert status == 3, "normal native debug exit required"
-    assert not any(word in raw for word in (b"PANIC", b"KERNEL FAULT", b"NIC DISABLED", b"init: FAILED"))
-    assert raw.count(b"NETWORK LINK OK rx_descriptors=32 tx_descriptors=16 buffer_bytes=2048\n") == 1
+    _oracle_require((status == 3), lambda: ("normal native debug exit required"))
+    _oracle_require((not any(word in raw for word in (b"PANIC", b"KERNEL FAULT", b"NIC DISABLED", b"init: FAILED"))))
+    _oracle_require((raw.count(b"NETWORK LINK OK rx_descriptors=32 tx_descriptors=16 buffer_bytes=2048\n") == 1))
     chunks = list(re.finditer(rb"(?m)^EXTERNAL OUTPUT CHUNK offset=([0-9a-f]{16}) data=([0-9a-f]*)\n", raw))
-    assert len(chunks) == raw.count(b"EXTERNAL OUTPUT CHUNK")
+    _oracle_require((len(chunks) == raw.count(b"EXTERNAL OUTPUT CHUNK")))
     output = bytearray()
     for match in chunks:
-        assert int(match[1], 16) == len(output)
+        _oracle_require((int(match[1], 16) == len(output)))
         output.extend(bytes.fromhex(match[2].decode()))
-        assert len(output) <= 16384
+        _oracle_require((len(output) <= 16384))
     lines = output.decode().splitlines()
     expected = [
         "ROUTE6TCP SELECTOR local=fd00:ab5d:1::15/64 router=fd00:ab5d:1::2 peer=fd00:ab5d:2::9 udp=42010 scope=1 dad=unrun",
@@ -524,40 +537,40 @@ def native_output(raw, status):
         "ROUTE6TCP DNS CLOSE PASS", None, "ROUTE6TCP RETIRE sockets=0", None,
         "ROUTE6TCP SERVICE PASS child=exited sockets=0 resources=restored",
     ]
-    assert len(lines) == len(expected) and all(wanted is None or actual == wanted for actual, wanted in zip(lines, expected))
+    _oracle_require((len(lines) == len(expected) and all(wanted is None or actual == wanted for actual, wanted in zip(lines, expected))))
     setup = re.fullmatch(r"ROUTE6TCP RX SETUP elapsed_ms=(\d+) continuous-vm=assumed", lines[5])
     drain = re.fullmatch(r"ROUTE6TCP CLOSE DRAIN observed-ms=(\d+)", lines[11])
-    assert setup and 1100 <= int(setup[1]) < 12000, "bounded pre-poll RX setup interval"
-    assert drain and 1000 <= int(drain[1]) < 12000, "observed bounded close/drain interval"
+    _oracle_require((setup and 1100 <= int(setup[1]) < 12000), lambda: ("bounded pre-poll RX setup interval"))
+    _oracle_require((drain and 1000 <= int(drain[1]) < 12000), lambda: ("observed bounded close/drain interval"))
     counts = []
     for at, label in ((1, "before"), (13, "after")):
         match = re.fullmatch(r"ROUTE6TCP CENSUS label=" + label + r" processes=(\d+) handles=(\d+) pipes=(\d+) cells=(\d+) frames=(\d+)", lines[at])
-        assert match
+        _oracle_require((match))
         counts.append([int(n) for n in match.groups()])
-    assert counts[0][:4] == counts[1][:4], "exact four-counter resource equality"
+    _oracle_require((counts[0][:4] == counts[1][:4]), lambda: ("exact four-counter resource equality"))
     value = 0x811c9dc5
     for byte in output:
         value = ((value ^ byte) * 0x01000193) & 0xffffffff
     end = re.findall(rb"(?m)^EXTERNAL OUTPUT END bytes=(\d+) digest=([0-9a-f]{8})\n", raw)
-    assert len(end) == 1 and int(end[0][0]) == len(output) and int(end[0][1], 16) == value
+    _oracle_require((len(end) == 1 and int(end[0][0]) == len(output) and int(end[0][1], 16) == value))
     stats = re.findall(rb"(?m)^NIC STATS ([^\n]+)\n", raw)
-    assert len(stats) == raw.count(b"NIC STATS ") == 1
+    _oracle_require((len(stats) == raw.count(b"NIC STATS ") == 1))
     fields = dict(part.split("=", 1) for part in stats[0].decode().split())
-    assert set(fields) == {"rx_frames", "rx_refused", "rx_missed", "tx_frames", "tx_refused", "tx_errors", "flags"}
-    assert all(re.fullmatch("[0-9]+", n) for n in fields.values())
-    assert fields["flags"] == "1" and int(fields["rx_frames"]) > 0 and int(fields["tx_frames"]) > 0
+    _oracle_require((set(fields) == {"rx_frames", "rx_refused", "rx_missed", "tx_frames", "tx_refused", "tx_errors", "flags"}))
+    _oracle_require((all(re.fullmatch("[0-9]+", n) for n in fields.values())))
+    _oracle_require((fields["flags"] == "1" and int(fields["rx_frames"]) > 0 and int(fields["tx_frames"]) > 0))
     for pid in (2, 3):
-        assert raw.count(f"USER EXIT pid={pid} status=0\n".encode()) == 1
-        assert len(re.findall(rb"(?m)^USER (?:EXIT pid=" + str(pid).encode() + rb" status=|KILLED pid=" + str(pid).encode() + rb" by=)", raw)) == 1
-    assert re.findall(rb"(?m)^SPAWN OK pid=(\d+) parent=2 program=image\n", raw) == [b"3"]
-    assert len(re.findall(rb"(?m)^SPAWN OK pid=\d+ parent=2 program=", raw)) == 1
-    assert raw.count(b"DURABLE WORKER OUTCOME generation=1 pid=2 status=0\n") == 1
+        _oracle_require((raw.count(f"USER EXIT pid={pid} status=0\n".encode()) == 1))
+        _oracle_require((len(re.findall(rb"(?m)^USER (?:EXIT pid=" + str(pid).encode() + rb" status=|KILLED pid=" + str(pid).encode() + rb" by=)", raw)) == 1))
+    _oracle_require((re.findall(rb"(?m)^SPAWN OK pid=(\d+) parent=2 program=image\n", raw) == [b"3"]))
+    _oracle_require((len(re.findall(rb"(?m)^SPAWN OK pid=\d+ parent=2 program=", raw)) == 1))
+    _oracle_require((raw.count(b"DURABLE WORKER OUTCOME generation=1 pid=2 status=0\n") == 1))
     terminal = re.findall(rb"(?m)^DURABLE status=0 frames=0 processes=0 cells=0 pipes=0 ([^\n]+)\n", raw)
-    assert len(terminal) == raw.count(b"DURABLE status=") == 1
+    _oracle_require((len(terminal) == raw.count(b"DURABLE status=") == 1))
     tail = dict(part.split("=", 1) for part in terminal[0].decode().split())
-    assert set(tail) == {"block_reads", "block_writes", "block_flushes", "block_errors", "block_waits", "block_irqs", "ticks"}
-    assert all(re.fullmatch("[0-9]+", n) for n in tail.values()) and all(n == "0" for k, n in tail.items() if k != "ticks")
-    assert b"\nDURABLE WORKLOAD OK\nABSD BOOT OK\n" in raw
+    _oracle_require((set(tail) == {"block_reads", "block_writes", "block_flushes", "block_errors", "block_waits", "block_irqs", "ticks"}))
+    _oracle_require((all(re.fullmatch("[0-9]+", n) for n in tail.values()) and all(n == "0" for k, n in tail.items() if k != "ticks")))
+    _oracle_require((b"\nDURABLE WORKLOAD OK\nABSD BOOT OK\n" in raw))
     return {"output": output.decode(), "NIC_counters": fields, "census_before": counts[0], "census_after": counts[1],
             "authority_limit": "nic=0/framed-denied markers require exact child/parent construction and checks; no separately sampled spawn authority telemetry",
             "controls": "unchanged UDP boundary fixtures plus three real framed TCP wrong-tuple CONNECT denials, paired DNS consumer and explicit close/drain. No malformed wire/child-kill claim"}
@@ -569,8 +582,8 @@ def reason_accounting(capture, serial, annotation_bytes, annotation, fields, cen
     Adapted from the first-party native-ipv6-reason-accounting.py evaluator;
     no original helper globals/source/classifier are modified.
     """
-    assert json.loads(annotation_bytes) == annotation, "serialized sidecar differs"
-    assert annotation["schema"] == "absd-ipv6-ready-capture-sidecar/1" and annotation["policy"] == original.POLICY
+    _oracle_require((json.loads(annotation_bytes) == annotation), lambda: ("serialized sidecar differs"))
+    _oracle_require((annotation["schema"] == "absd-ipv6-ready-capture-sidecar/1" and annotation["policy"] == original.POLICY))
     failures, ambiguities = [], []
     actual = {key: int(fields[key]) for key in ("rx_refused", "rx_missed", "tx_refused", "tx_errors")}
     if any(n < 0 for n in actual.values()):
@@ -658,54 +671,54 @@ def stop_owned(process):
 def seal_artifacts(work, result):
     artifacts = {}
     for path in work.rglob("*"):
-        assert not path.is_symlink(), "case artifact symlink refused"
+        _oracle_require((not path.is_symlink()), lambda: ("case artifact symlink refused"))
         if path.is_file():
             maximum = MAX_ISO if path.suffix == ".iso" else MAX_ELF if path.suffix in (".elf", ".tar") or path.name in ("absd-kernel", "external-parent") else MAX_LOG
             artifacts[str(path.relative_to(work))] = identity(path, bounded(path, maximum))
     for collection in ("evaluated_build_inputs", "evaluated_artifacts"):
         for name, expected in result[collection].items():
             wanted = {k: expected[k] for k in ("bytes", "sha256")}
-            assert {k: artifacts[name][k] for k in wanted} == wanted, "evaluated buffer changed before seal: " + name
-            assert digest(bounded(work / name, MAX_ISO)) == wanted, "evaluated buffer changed during seal: " + name
+            _oracle_require(({k: artifacts[name][k] for k in wanted} == wanted), lambda: ("evaluated buffer changed before seal: " + name))
+            _oracle_require((digest(bounded(work / name, MAX_ISO)) == wanted), lambda: ("evaluated buffer changed during seal: " + name))
     for row in result["proof_inputs"].values():
-        assert digest(bounded(row["path"], MAX_LOG)) == {k: row[k] for k in ("bytes", "sha256")}, "proof input changed before seal"
+        _oracle_require((digest(bounded(row["path"], MAX_LOG)) == {k: row[k] for k in ("bytes", "sha256")}), lambda: ("proof input changed before seal"))
     return artifacts
 
 
 def validate_topology(state):
-    assert state["transport"] == "Linux kernel IPv6 forwarding and AF_INET6 UDP/TCP; application DNS answers are controlled fixtures"
-    assert set(state["namespaces"]) == {"router", "peer"}
+    _oracle_require((state["transport"] == "Linux kernel IPv6 forwarding and AF_INET6 UDP/TCP; application DNS answers are controlled fixtures"))
+    _oracle_require((set(state["namespaces"]) == {"router", "peer"}))
     for role, interfaces in (("router", {"r6-tap": (ROUTER_IP, ROUTER_MAC), "r6-out": (UPLINK_IP, UPLINK_MAC)}),
                              ("peer", {"r6-peer": (PEER_IP, PEER_MAC)})):
         row = state["namespaces"][role]
-        assert type(row["inode"]) is int and row["inode"] > 0
-        assert all(value == ("1" if role == "router" and key.endswith(".forwarding") else "0") for key, value in row["sysctls"].items())
-        assert {r["ifname"] for r in row["links"]} == {"lo", *interfaces}
-        assert not any(r.get("dst") == "default" for r in row["routes"])
+        _oracle_require((type(row["inode"]) is int and row["inode"] > 0))
+        _oracle_require((all(value == ("1" if role == "router" and key.endswith(".forwarding") else "0") for key, value in row["sysctls"].items())))
+        _oracle_require(({r["ifname"] for r in row["links"]} == {"lo", *interfaces}))
+        _oracle_require((not any(r.get("dst") == "default" for r in row["routes"])))
         for device, (address, mac) in interfaces.items():
             found = [r for r in row["addresses"] if r["ifname"] == device]
             links = [r for r in row["links"] if r["ifname"] == device]
-            assert len(found) == len(links) == 1
+            _oracle_require((len(found) == len(links) == 1))
             index = found[0]["ifindex"]
-            assert type(index) is int and index > 0 and links[0]["ifindex"] == index
-            assert links[0]["address"] == mac.hex(":") and links[0]["mtu"] == IP_MTU and "UP" in links[0]["flags"]
+            _oracle_require((type(index) is int and index > 0 and links[0]["ifindex"] == index))
+            _oracle_require((links[0]["address"] == mac.hex(":") and links[0]["mtu"] == IP_MTU and "UP" in links[0]["flags"]))
             actual = found[0]["addr_info"]
             wanted = {address, UPLINK_LL_IP} if role == "router" and device == "r6-out" else {address}
-            assert len(actual) == len(wanted) and {item["local"] for item in actual} == wanted
+            _oracle_require((len(actual) == len(wanted) and {item["local"] for item in actual} == wanted))
             for item in actual:
-                assert item["family"] == "inet6" and item["prefixlen"] == 64
-                assert not any(flag in item.get("flags", []) for flag in ("tentative", "dadfailed"))
+                _oracle_require((item["family"] == "inet6" and item["prefixlen"] == 64))
+                _oracle_require((not any(flag in item.get("flags", []) for flag in ("tentative", "dadfailed"))))
                 if item["local"] == UPLINK_LL_IP:
-                    assert item["scope"] == "link"
-            assert all(text in row["offloads"][device] for text in ("tx-checksumming: off", "generic-segmentation-offload: off", "generic-receive-offload: off"))
+                    _oracle_require((item["scope"] == "link"))
+            _oracle_require((all(text in row["offloads"][device] for text in ("tx-checksumming: off", "generic-segmentation-offload: off", "generic-receive-offload: off"))))
         if role == "peer":
-            assert any(r.get("dst") == "fd00:ab5d:1::/64" and r.get("gateway") == UPLINK_IP and r.get("dev") == "r6-peer" for r in row["routes"])
+            _oracle_require((any(r.get("dst") == "fd00:ab5d:1::/64" and r.get("gateway") == UPLINK_IP and r.get("dev") == "r6-peer" for r in row["routes"])))
     return state
 
 
 def namespace_identity(name):
     info = os.lstat("/run/netns/" + name)
-    assert stat.S_ISREG(info.st_mode), "namespace handle is not an ordinary mounted file"
+    _oracle_require((stat.S_ISREG(info.st_mode)), lambda: ("namespace handle is not an ordinary mounted file"))
     return {"device": info.st_dev, "inode": info.st_ino}
 
 
@@ -713,16 +726,16 @@ def retire_namespace(name, expected, command):
     listing = command(["ip", "netns", "list"])
     if name not in [row.split()[0] for row in listing.splitlines()]:
         return True  # Actual absence clears an uncertain creation, without deletion.
-    assert expected is not None and namespace_identity(name) == expected, "unknown/replaced namespace retained"
-    assert not command(["ip", "netns", "pids", name]).strip(), "owned namespace retains processes"
-    assert namespace_identity(name) == expected, "namespace replaced before deletion; retained"
+    _oracle_require((expected is not None and namespace_identity(name) == expected), lambda: ("unknown/replaced namespace retained"))
+    _oracle_require((not command(["ip", "netns", "pids", name]).strip()), lambda: ("owned namespace retains processes"))
+    _oracle_require((namespace_identity(name) == expected), lambda: ("namespace replaced before deletion; retained"))
     command(["ip", "netns", "del", name])
     return name not in [row.split()[0] for row in command(["ip", "netns", "list"]).splitlines()]
 
 
 def run(args):
-    assert os.geteuid() == 0, "owned disposable Linux VM root required"
-    assert args.timeout + 45 < args.lease - time.time() <= 4 * 3600, "finite lease margin"
+    _oracle_require((os.geteuid() == 0), lambda: ("owned disposable Linux VM root required"))
+    _oracle_require((args.timeout + 45 < args.lease - time.time() <= 4 * 3600), lambda: ("finite lease margin"))
     work, deadline = args.work, time.monotonic() + args.timeout
     suffix = uuid.UUID(args.run_id).hex
     namespaces = {"router": "absdr6-r-" + suffix, "peer": "absdr6-p-" + suffix}
@@ -732,20 +745,20 @@ def run(args):
 
     def fact(name, value):
         data = write(work / name, value)
-        assert json.loads(data) == value
+        _oracle_require((json.loads(data) == value))
         evaluated[name] = identity(work / name, data)
         return data
 
     def left(maximum):
         for path, bound in bounds.items():
-            assert not path.exists() or path.stat().st_size <= bound, "output bound: " + path.name
+            _oracle_require((not path.exists() or path.stat().st_size <= bound), lambda: ("output bound: " + path.name))
         remaining = min(deadline - time.monotonic(), args.lease - time.time() - 45)
-        assert remaining > 0, "absolute case/lease deadline"
+        _oracle_require((remaining > 0), lambda: ("absolute case/lease deadline"))
         return min(maximum, remaining)
 
     def command(argv, timeout=5):
         result = subprocess.run(argv, capture_output=True, check=True, timeout=timeout, env=env)
-        assert len(result.stdout) + len(result.stderr) <= 65536
+        _oracle_require((len(result.stdout) + len(result.stderr) <= 65536))
         return result.stdout.decode()
 
     def checked(argv):
@@ -771,7 +784,7 @@ def run(args):
         process = processes[name]
         while process.poll() is None:
             left(timeout)
-            assert time.monotonic() < end, "bounded terminal wait: " + name
+            _oracle_require((time.monotonic() < end), lambda: ("bounded terminal wait: " + name))
             time.sleep(0.01)
         return process.returncode
 
@@ -780,7 +793,7 @@ def run(args):
                  "kernel": list(os.uname()), "namespaces": {}}
         for role, devices in (("router", ("r6-tap", "r6-out")), ("peer", ("r6-peer",))):
             observed_identity = namespace_identity(namespaces[role])
-            assert observed_identity == owned_namespaces[role], "namespace replaced before topology observation"
+            _oracle_require((observed_identity == owned_namespaces[role]), lambda: ("namespace replaced before topology observation"))
             state["namespaces"][role] = {
                 "name": namespaces[role], **observed_identity,
                 "sysctls": {key: net(role, ["sysctl", "-n", key]).strip() for key in settings},
@@ -815,7 +828,7 @@ def run(args):
                            *[(f"build-input-{i+1}.log", v) for i, v in enumerate(receipt["logs"])],
                            *[("external-" + n, v) for n, v in receipt["external"].items()]]:
             data = bounded(item["path"], MAX_ELF if name.endswith(".tar") or name == "external-parent" else MAX_LOG)
-            assert digest(data) == {k: item[k] for k in ("bytes", "sha256")}
+            _oracle_require((digest(data) == {k: item[k] for k in ("bytes", "sha256")}))
             path = work / name
             path.write_bytes(data)
             retained[name] = identity(path, data)
@@ -831,7 +844,7 @@ def run(args):
         temporary = work / "iso-tmp"
         temporary.mkdir()
         builder = start("iso-build", ["grub-mkrescue", "-o", str(iso), str(tree.parent.parent)], dict(env, TMPDIR=str(temporary)))
-        assert ended("iso-build", 60) == 0
+        _oracle_require((ended("iso-build", 60) == 0))
         iso_bytes = bounded(iso, MAX_ISO)
         extracted = iso_binding(iso_bytes, buffers["kernel"], boot)
         with disk.open("xb") as stream:
@@ -839,7 +852,7 @@ def run(args):
         settings = {"net.ipv6.conf.all.forwarding": "0", "net.ipv6.conf.default.forwarding": "0", "net.ipv6.conf.all.accept_ra": "0", "net.ipv6.conf.default.accept_ra": "0",
                     "net.ipv6.conf.all.autoconf": "0", "net.ipv6.conf.default.autoconf": "0", "net.ipv6.conf.default.accept_dad": "0"}
         existing = [row.split()[0] for row in checked(["ip", "netns", "list"]).splitlines()]
-        assert not any(ns in existing for ns in namespaces.values())
+        _oracle_require((not any(ns in existing for ns in namespaces.values())))
         for role, ns in namespaces.items():
             attempted.add(role)  # A timed-out mutating command still requires reconciliation.
             checked(["ip", "netns", "add", ns])
@@ -868,25 +881,25 @@ def run(args):
         bounds[work / "PEER-RESULT.json"] = MAX_LOG
         until = time.monotonic() + left(5)
         while not (work / "PEER-READY.json").exists():
-            assert peer.poll() is None and time.monotonic() < until
+            _oracle_require((peer.poll() is None and time.monotonic() < until))
             left(1)
             time.sleep(0.01)
         ready_bytes = bounded(work / "PEER-READY.json", 65536)
         ready = json.loads(ready_bytes)
-        assert ready == {"schema_version": 1, "pid": peer.pid, "bind": PEER_IP, "port": 42010, "forbidden_port": 42011, "udp_source": [GUEST_IP, 7002], "tcp_source": [GUEST_IP, 7003], "transport": "Linux AF_INET6 SOCK_DGRAM + SOCK_STREAM", "codec_sha256": DNS_HASH}
+        _oracle_require((ready == {"schema_version": 1, "pid": peer.pid, "bind": PEER_IP, "port": 42010, "forbidden_port": 42011, "udp_source": [GUEST_IP, 7002], "tcp_source": [GUEST_IP, 7003], "transport": "Linux AF_INET6 SOCK_DGRAM + SOCK_STREAM", "codec_sha256": DNS_HASH}))
         evaluated["PEER-READY.json"] = identity(work / "PEER-READY.json", ready_bytes)
         peer_capture = work / "peer-link.pcap"
         bounds[peer_capture] = MAX_CAPTURE
         start("capture", ["ip", "netns", "exec", namespaces["peer"], "tcpdump", "--immediate-mode", "-n", "-U", "-p", "-s", "1514", "-i", "r6-peer", "-w", str(peer_capture)])
         until = time.monotonic() + left(5)
         while not peer_capture.exists() or peer_capture.stat().st_size < 24:
-            assert processes["capture"].poll() is None and time.monotonic() < until
+            _oracle_require((processes["capture"].poll() is None and time.monotonic() < until))
             left(1)
             time.sleep(0.01)
         serial, capture = work / "native-ipv6-routed-tcp.serial.log", work / "guest-link.pcap"
         bounds[serial], bounds[capture] = MAX_LOG, MAX_CAPTURE
         selected = shutil.which(args.qemu or os.environ.get("ABSD_QEMU", "qemu-system-x86_64"))
-        assert selected, "QEMU unavailable"
+        _oracle_require((selected), lambda: ("QEMU unavailable"))
         selected = str(Path(selected).resolve())
         qemu_identity = identity(selected, bounded(selected, MAX_ELF))
         argv = served_qemu(["ip", "netns", "exec", namespaces["router"], selected, "-accel", "tcg,thread=single", "-cpu", "max,vendor=GenuineIntel,+rdrand",
@@ -914,23 +927,23 @@ def run(args):
         evaluated["NIC-READY-CAPTURE.json"] = identity(work / "NIC-READY-CAPTURE.json", sidecar_bytes)
         (work / "PEER-STOP").write_bytes(b"")
         evaluated["PEER-STOP"] = identity(work / "PEER-STOP", b"")
-        assert ended("peer", 3) == 0
+        _oracle_require((ended("peer", 3) == 0))
         capture_terminal = stop_owned(processes["capture"])
         fact("CAPTURE-TERMINAL.json", capture_terminal)
-        assert capture_terminal == {"status": 0, "group_absent": True, "forced": False}
+        _oracle_require((capture_terminal == {"status": 0, "group_absent": True, "forced": False}))
         peer_bytes = bounded(work / "PEER-RESULT.json", MAX_LOG)
         observed = peer_result(peer_bytes)
-        assert observed["pid"] == peer.pid
+        _oracle_require((observed["pid"] == peer.pid))
         evaluated["PEER-RESULT.json"] = identity(work / "PEER-RESULT.json", peer_bytes)
         after = topology()
-        assert all(after["namespaces"][role]["inode"] == before["namespaces"][role]["inode"] for role in namespaces)
+        _oracle_require((all(after["namespaces"][role]["inode"] == before["namespaces"][role]["inode"] for role in namespaces)))
         fact("LINUX-TOPOLOGY-AFTER.json", after)
         raw_serial, guest_bytes, remote_bytes = bounded(serial, MAX_LOG), bounded(capture, MAX_CAPTURE), bounded(peer_capture, MAX_CAPTURE)
         native = native_output(raw_serial, q.returncode)
         captured = inspect(guest_bytes, remote_bytes, observed)
         reasons = reason_accounting(guest_bytes, raw_serial, sidecar_bytes, annotation, native["NIC_counters"], captured["guest_census"])
         fact("NIC-REASON-ACCOUNTING.json", reasons)
-        assert reasons["disposition"] == "PASS", (reasons["failures"], reasons["ambiguities"])
+        _oracle_require((reasons["disposition"] == "PASS"), lambda: ((reasons["failures"], reasons["ambiguities"])))
         for name, data in (("iso-tree/boot/absd-kernel", buffers["kernel"]), ("iso-tree/boot/grub/grub.cfg", boot),
                            (iso.name, iso_bytes), (serial.name, raw_serial), (capture.name, guest_bytes), (peer_capture.name, remote_bytes)):
             evaluated[name] = identity(work / name, data)
@@ -962,7 +975,7 @@ def run(args):
             ns = namespaces[role]
             try:
                 absent[role] = retire_namespace(ns, owned_namespaces.get(role), command)
-                assert absent[role]
+                _oracle_require((absent[role]))
             except BaseException as error:
                 errors.append(role + " namespace " + repr(error))
         for path, maximum in bounds.items():
@@ -991,7 +1004,7 @@ def main():
     try:
         uuid.UUID(args.run_id)
         stamp = datetime.datetime.fromisoformat(args.lease_end.replace("Z", "+00:00"))
-        assert stamp.tzinfo is not None and 10 <= args.timeout <= 180
+        _oracle_require((stamp.tzinfo is not None and 10 <= args.timeout <= 180))
     except (ValueError, AssertionError):
         parser.error("fresh UUID, timezone-bearing lease and10..180 second timeout required")
     args.lease, args.work = stamp.timestamp(), args.work.resolve()
@@ -1003,7 +1016,7 @@ def main():
     try:
         result = run(args)
         result["artifacts"] = seal_artifacts(args.work, result)
-        assert time.monotonic() < result["case_deadline_monotonic"] and time.time() < args.lease, "case/lease expired before final seal"
+        _oracle_require((time.monotonic() < result["case_deadline_monotonic"] and time.time() < args.lease), lambda: ("case/lease expired before final seal"))
     except BaseException as error:
         write(args.work / "RESULT.json", {"schema": "absd-native-ipv6-mtu1280-proof/1", "disposition": "FAIL",
                                          "run": args.run_id, "case": CASE, "error": repr(error), "unrun": UNRUN})

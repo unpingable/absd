@@ -433,6 +433,9 @@ impl Link for DuringPollLink {
     fn read(&self) -> Option<LinkReading> {
         self.0.borrow().reading
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 
 #[test]

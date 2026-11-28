@@ -5,6 +5,21 @@ Source-only until exact product/proof pins and separately built input receipts
 exist. No build, key creation or source transfer occurs inside this runner.
 Existing on-link oracles and the native TLS engine are unchanged.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-tls-ipv6-routed-matrix: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 from collections import Counter
 import hashlib
@@ -33,10 +48,12 @@ ARCHIVES = {"platform": (24576000, "dcbd379647f5072f214dc86050abaa64e149cc679462
             "kernel": (12503040, "ba6af4a752eda3939c6c879d9326f4597824a85d886f35469207a3311179b0e3")}
 PINS = {
         "served_kernel.py": "e3822e288d37e49a4efff2e30e35178d4c895c944ce43b4b690179565c6d51d2",
-        "native-tls-ipv6-matrix.py": "6a277c5815230610fe312b7ad736403a23a47fd57fed44329c52ae87ae574cae",
-        "native-tls-ipv6-routed-peer.py": "e75629e357860145053aa297b82d8fa13b79159346daac86c5f7524231580cf6"
+        "native-tls-ipv6-matrix.py": "09de684b4e46d268b837490a7722ffffd1898b91efe9c248c51b4ef61880e19c",
+        "native-tls-ipv6-routed-peer.py": "d2c5cb05bfa86c101087546e98a78de756f4805ac5b33de054a53a7b59816409"
 }
 TLS_LOCK = "cb9ae1c849fe3f86196e2d0a162453b7f437d1e32be633a4ac02888c26dd42d9"
+# Historical c354 staged-std identity: this oracle checks receipts built at that std. It is deliberately
+# not scripts/staged_std.py's current pin; do not re-pin it when the std patch changes.
 STD = "c35493ccdf6cb87a81767902413ad4487caa1bff401d5ccecb1cce9e7a18760c"
 PROFILE = {"family": 6, "scope": 1, "peer": "fd00:ab5d:2::9", "port": 4443,
            "local_port": 7401, "mtu": 1500, "route": "explicit exact-peer /128",
@@ -50,14 +67,12 @@ UPLINK_LL = ipaddress.IPv6Address(UPLINK_LL_IP).packed
 GUEST_MAC, ROUTER_MAC, UPLINK_MAC, PEER_MAC = (bytes.fromhex(v) for v in ("525400ab5d15", "525500000202", "525500000203", "525500000209"))
 GM, HM, HOST = GUEST_MAC, ROUTER_MAC, PEER
 MAX_LOG, MAX_CAPTURE, MAX_ELF, MAX_ISO, MAX_WIRE = 8 << 20, 2 << 20, 32 << 20, 64 << 20, 65536
-if not __debug__ or os.environ.get("PYTHONOPTIMIZE"):
-    raise SystemExit("optimized Python refused")
 
 
 def load(name, filename):
     path = ROOT / "scripts" / filename
     data = path.read_bytes()
-    assert hashlib.sha256(data).hexdigest() == PINS[filename], "pinned first-party helper changed: " + filename
+    _oracle_require((hashlib.sha256(data).hexdigest() == PINS[filename]), lambda: ("pinned first-party helper changed: " + filename))
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -76,180 +91,180 @@ from served_ram import served_qemu
 
 
 def native_output(raw, status, case, anchor):
-    assert case in ("P01", "P02", "L07") and status == 3, "case/QEMU exit"
-    assert b"\nABSD BOOT OK\n" in raw and b"\nDURABLE WORKLOAD OK\n" in raw
+    _oracle_require((case in ("P01", "P02", "L07") and status == 3), lambda: ("case/QEMU exit"))
+    _oracle_require((b"\nABSD BOOT OK\n" in raw and b"\nDURABLE WORKLOAD OK\n" in raw))
     terminal = re.findall(rb"(?m)^DURABLE status=([^\n]+)\n", raw)
-    assert len(terminal) == 1 and raw.count(b"DURABLE status=") == 1
+    _oracle_require((len(terminal) == 1 and raw.count(b"DURABLE status=") == 1))
     pairs = [p.split("=", 1) for p in ("status=" + terminal[0].decode()).split()]
-    assert len({p[0] for p in pairs}) == len(pairs)
+    _oracle_require((len({p[0] for p in pairs}) == len(pairs)))
     durable = dict(pairs)
-    assert all(durable[k] == "0" for k in ("status", "frames", "processes", "cells", "pipes"))
+    _oracle_require((all(durable[k] == "0" for k in ("status", "frames", "processes", "cells", "pipes"))))
     for bad in (b"PANIC", b"KERNEL FAULT", b"init: FAILED", b"NIC DISABLED"):
-        assert bad not in raw
+        _oracle_require((bad not in raw))
     chunks = list(CHUNK.finditer(raw))
-    assert chunks and len(chunks) == raw.count(b"EXTERNAL OUTPUT CHUNK"), "malformed chunk"
+    _oracle_require((chunks and len(chunks) == raw.count(b"EXTERNAL OUTPUT CHUNK")), lambda: ("malformed chunk"))
     output = bytearray()
     for chunk in chunks:
-        assert int(chunk[1], 16) == len(output), "chunk offset/order"
+        _oracle_require((int(chunk[1], 16) == len(output)), lambda: ("chunk offset/order"))
         output.extend(bytes.fromhex(chunk[2].decode()))
-        assert len(output) <= 65536
+        _oracle_require((len(output) <= 65536))
     text = output.decode("utf-8")
-    assert "ERROR" not in text and "FAILED" not in text
+    _oracle_require(("ERROR" not in text and "FAILED" not in text))
     lines = text.splitlines()
     setup = one(lines, "TLS IPV6 RX SETUP ")
-    assert setup["continuous_vm_required"] == "1"
-    assert natural(setup["ready_ms"]) - natural(setup["nic_ready_ms"]) >= 1100
+    _oracle_require((setup["continuous_vm_required"] == "1"))
+    _oracle_require((natural(setup["ready_ms"]) - natural(setup["nic_ready_ms"]) >= 1100))
     route = one(lines, "TLS IPV6 ROUTE READY ")
-    assert route == {"local": "fd00:ab5d:1::15/64", "router": ROUTER_IP, "peer": PEER_IP,
-                     "scope": "1", "port": "4443", "path_mtu": "1500", "no_route_denied": "1"}
-    assert text.index("TLS IPV6 ROUTE READY ") < text.index("TLS IPV6 RESOURCES label=before ")
+    _oracle_require((route == {"local": "fd00:ab5d:1::15/64", "router": ROUTER_IP, "peer": PEER_IP,
+                     "scope": "1", "port": "4443", "path_mtu": "1500", "no_route_denied": "1"}))
+    _oracle_require((text.index("TLS IPV6 ROUTE READY ") < text.index("TLS IPV6 RESOURCES label=before ")))
     ready = one(lines, "TLS IPV6 SERVICE READY ")
-    assert ready["case"] == case and ready["local_port"] == "7401" and ready["scope"] == "1" and ready["peer_port"] == "4443"
+    _oracle_require((ready["case"] == case and ready["local_port"] == "7401" and ready["scope"] == "1" and ready["peer_port"] == "4443"))
     issued, expiry, end = [natural(ready[k]) for k in ("issued_ms", "expiry_ms", "invocation_deadline_ms")]
-    assert expiry == issued + 15000 and natural(setup["ready_ms"]) <= issued < expiry < end
+    _oracle_require((expiry == issued + 15000 and natural(setup["ready_ms"]) <= issued < expiry < end))
     before = one(lines, "TLS IPV6 RESOURCES label=before ")
     after = one(lines, "TLS IPV6 RESOURCES label=after ")
-    assert all(natural(before[k]) == natural(after[k]) for k in ("processes", "handles", "pipes", "cells"))
+    _oracle_require((all(natural(before[k]) == natural(after[k]) for k in ("processes", "handles", "pipes", "cells"))))
     authority = one(lines, "TLS IPV6 CLIENT AUTHORITY ")
-    assert authority["nic"] == "0" and authority["block"] == "false"
-    assert natural(authority["input"]) > 0 and natural(authority["output"]) > 0 and authority["input"] != authority["output"]
+    _oracle_require((authority["nic"] == "0" and authority["block"] == "false"))
+    _oracle_require((natural(authority["input"]) > 0 and natural(authority["output"]) > 0 and authority["input"] != authority["output"]))
     begin = one(lines, "TLS IPV6 BEGIN ")
-    assert begin["case"] == case and begin["unix_time"] == "Some(" + str(anchor) + ")" and begin["expected_body"] == "2048"
+    _oracle_require((begin["case"] == case and begin["unix_time"] == "Some(" + str(anchor) + ")" and begin["expected_body"] == "2048"))
     start = natural(begin["start_ms"])
     deadline = natural(begin["deadline_ms"])
-    assert issued <= start < expiry and natural(begin["grant_expiry_ms"]) == expiry and deadline == min(start + 10000, expiry)
+    _oracle_require((issued <= start < expiry and natural(begin["grant_expiry_ms"]) == expiry and deadline == min(start + 10000, expiry)))
     child = one(lines, "TLS IPV6 CHILD DONE ")
-    assert child == {"case": case, "kind": "1", "status": "0"}
+    _oracle_require((child == {"case": case, "kind": "1", "status": "0"}))
     done = one(lines, "TLS IPV6 SERVICE DONE ")
-    assert done["case"] == case and done["sockets"] == "0"
-    assert natural(done["rx_missed_before"]) == natural(done["rx_missed_after"])
+    _oracle_require((done["case"] == case and done["sockets"] == "0"))
+    _oracle_require((natural(done["rx_missed_before"]) == natural(done["rx_missed_after"])))
     done_at = natural(done["at_ms"])
-    assert start <= done_at < end
+    _oracle_require((start <= done_at < end))
     terminal_ms = natural(durable["ticks"]) * 1193 * 3000 // 3579545
-    assert done_at <= terminal_ms, "PIT ticks are not boot milliseconds"
+    _oracle_require((done_at <= terminal_ms), lambda: ("PIT ticks are not boot milliseconds"))
     cpu = one(lines, "TLS CPU ")
     eax, ecx = natural(cpu["leaf1_eax"]), natural(cpu["leaf1_ecx"])
-    assert cpu["vendor"] == "GenuineIntel" and cpu["rdrand"] == "1" and ecx & (1 << 30)
-    assert natural(cpu["family"]) == ((eax >> 8) & 15) == 6
-    assert natural(cpu["model"]) == ((eax >> 4) & 15) | (((eax >> 16) & 15) << 4) == 60
+    _oracle_require((cpu["vendor"] == "GenuineIntel" and cpu["rdrand"] == "1" and ecx & (1 << 30)))
+    _oracle_require((natural(cpu["family"]) == ((eax >> 8) & 15) == 6))
+    _oracle_require((natural(cpu["model"]) == ((eax >> 4) & 15) | (((eax >> 16) & 15) << 4) == 60))
     result = one(lines, "TLS RESULT case=")
-    assert sum(line.startswith("TLS RESULT") for line in lines) == 1
-    assert result["case"] == case and result["preauth_http_emitted"] == "0"
+    _oracle_require((sum(line.startswith("TLS RESULT") for line in lines) == 1))
+    _oracle_require((result["case"] == case and result["preauth_http_emitted"] == "0"))
     if case == "L07":
-        assert result["outcome"] == "NATIVE" and result["native_error"] == "Denied" and result["actor"] == "authority-control"
-        assert result["denied_connect_requests"] == "1" and result["http_emitted"] == result["http_body"] == "0"
+        _oracle_require((result["outcome"] == "NATIVE" and result["native_error"] == "Denied" and result["actor"] == "authority-control"))
+        _oracle_require((result["denied_connect_requests"] == "1" and result["http_emitted"] == result["http_body"] == "0"))
         denial = [line for line in lines if line.startswith("TLS DENIAL ")]
         expected = bytes([2, 16, 2, 6]) + HOST + struct.pack("!IH", 1, 4443) + bytes(2)
-        assert len(denial) == 1
+        _oracle_require((len(denial) == 1))
         match = re.fullmatch(r"TLS DENIAL reply_bytes=28 header=\[([0-9, ]+)\]", denial[0])
-        assert match and bytes(int(x.strip()) for x in match[1].split(",")) == expected
-        assert natural(result["end_ms"]) < deadline
+        _oracle_require((match and bytes(int(x.strip()) for x in match[1].split(",")) == expected))
+        _oracle_require((natural(result["end_ms"]) < deadline))
     else:
-        assert result["pipe_fenced"] == "true" and result["connect_calls"] == "1"
-        assert natural(result["start_ms"]) == start and natural(result["deadline_ms"]) == deadline
-        assert natural(result["grant_expiry_ms"]) == expiry and start <= natural(result["end_ms"]) < deadline
+        _oracle_require((result["pipe_fenced"] == "true" and result["connect_calls"] == "1"))
+        _oracle_require((natural(result["start_ms"]) == start and natural(result["deadline_ms"]) == deadline))
+        _oracle_require((natural(result["grant_expiry_ms"]) == expiry and start <= natural(result["end_ms"]) < deadline))
         if case == "P01":
-            assert result["outcome"] == "SUCCESS" and result["protocol_version"] == 'Some("TLSv1_3")'
-            assert result["http_body"] == "2048" and natural(result["http_emitted"]) == len(REQUEST)
-            assert all(result[k] == "true" for k in ("authenticated", "peer_closed", "local_close_drained", "native_close_accepted"))
-            assert result["cleanup_error"] == "None" and result["native_error"] == "None"
+            _oracle_require((result["outcome"] == "SUCCESS" and result["protocol_version"] == 'Some("TLSv1_3")'))
+            _oracle_require((result["http_body"] == "2048" and natural(result["http_emitted"]) == len(REQUEST)))
+            _oracle_require((all(result[k] == "true" for k in ("authenticated", "peer_closed", "local_close_drained", "native_close_accepted"))))
+            _oracle_require((result["cleanup_error"] == "None" and result["native_error"] == "None"))
         else:
-            assert result["outcome"] == "CERTIFICATE" and result["tls_error_code"] == 'Some("UNKNOWN_ISSUER")'
-            assert result["http_emitted"] == result["http_body"] == "0" and result["authenticated"] == "false"
-            assert natural(result["write_accepted"]) <= 1024, "pre-auth accepted writes exceed 1024 bytes"
+            _oracle_require((result["outcome"] == "CERTIFICATE" and result["tls_error_code"] == 'Some("UNKNOWN_ISSUER")'))
+            _oracle_require((result["http_emitted"] == result["http_body"] == "0" and result["authenticated"] == "false"))
+            _oracle_require((natural(result["write_accepted"]) <= 1024), lambda: ("pre-auth accepted writes exceed 1024 bytes"))
     positions = [text.index(prefix) for prefix in ("TLS IPV6 RX SETUP ", "TLS IPV6 RESOURCES label=before ",
                  "TLS IPV6 SERVICE READY ", "TLS IPV6 CLIENT AUTHORITY ", "TLS IPV6 BEGIN ",
                  "TLS RESULT case=", "TLS IPV6 CHILD DONE ", "TLS IPV6 RESOURCES label=after ", "TLS IPV6 SERVICE DONE ")]
-    assert positions == sorted(positions) and lines[-1].startswith("TLS IPV6 SERVICE DONE ")
+    _oracle_require((positions == sorted(positions) and lines[-1].startswith("TLS IPV6 SERVICE DONE ")))
     nic = re.findall(rb"(?m)^NIC STATS ([^\n]+)\n", raw)
-    assert len(nic) == 1 and raw.count(b"NIC STATS ") == 1
+    _oracle_require((len(nic) == 1 and raw.count(b"NIC STATS ") == 1))
     pairs = [p.split("=", 1) for p in nic[0].decode().split()]
-    assert len({p[0] for p in pairs}) == len(pairs)
+    _oracle_require((len({p[0] for p in pairs}) == len(pairs)))
     counters = dict(pairs)
-    assert counters["flags"] == "1", "NIC must report LINK_UP without DISABLED"
+    _oracle_require((counters["flags"] == "1"), lambda: ("NIC must report LINK_UP without DISABLED"))
     for key in ("rx_frames", "tx_frames", "rx_refused", "rx_missed", "tx_refused", "tx_errors"):
         natural(counters[key])
     if case != "L07":
-        assert natural(counters["rx_frames"]) > 0 and natural(counters["tx_frames"]) > 0
+        _oracle_require((natural(counters["rx_frames"]) > 0 and natural(counters["tx_frames"]) > 0))
     return {"output": text, "case": case, "result": result, "counters": counters,
             "done_boot_ms": done_at, "terminal_boot_ms": terminal_ms, "authority": authority,
             "resources_before": before, "resources_after": after}
 
 def actor_binding(item, child, root_der):
     """Bind each native actor to the same source, route, public root and child."""
-    assert item["source_revision"] == PRODUCT and item["source_tree"] == PRODUCT_TREE
-    assert item["tracked_dirty"] is False and item["untracked_source"] is False
-    assert {k: item["root_der"][k] for k in ("bytes", "sha256")} == digest(root_der)
-    assert item["transport_profile"] == PROFILE
-    assert item["staged_std_source_sha256"] == STD
-    assert item["explicit_environment"]["ABSD_TLS_IPV6_PROFILE"] == "routed"
+    _oracle_require((item["source_revision"] == PRODUCT and item["source_tree"] == PRODUCT_TREE))
+    _oracle_require((item["tracked_dirty"] is False and item["untracked_source"] is False))
+    _oracle_require(({k: item["root_der"][k] for k in ("bytes", "sha256")} == digest(root_der)))
+    _oracle_require((item["transport_profile"] == PROFILE))
+    _oracle_require((item["staged_std_source_sha256"] == STD))
+    _oracle_require((item["explicit_environment"]["ABSD_TLS_IPV6_PROFILE"] == "routed"))
     output = item["outputs"]["https_get_ipv6"]
-    assert {k: output[k] for k in ("bytes", "sha256")} == digest(child)
-    assert item["explicit_environment"]["ABSD_TLS_IPV6_CLIENT_ELF"] == output["path"]
-    assert item["cargo_lock_sha256"] == TLS_LOCK
+    _oracle_require(({k: output[k] for k in ("bytes", "sha256")} == digest(child)))
+    _oracle_require((item["explicit_environment"]["ABSD_TLS_IPV6_CLIENT_ELF"] == output["path"]))
+    _oracle_require((item["cargo_lock_sha256"] == TLS_LOCK))
 
 
 def build_binding(receipt, buffers, case):
-    assert receipt["schema"] == "absd-native-ipv6-routed-tls-build/1" and receipt["case"] == case
-    assert receipt["tls_lock_sha256"] == TLS_LOCK
+    _oracle_require((receipt["schema"] == "absd-native-ipv6-routed-tls-build/1" and receipt["case"] == case))
+    _oracle_require((receipt["tls_lock_sha256"] == TLS_LOCK))
     for role, revision, tree in (("platform", PRODUCT, PRODUCT_TREE), ("kernel", KERNEL, KERNEL_TREE)):
         item = receipt[role]
-        assert item["revision"] == revision and item["tree"] == tree and item["clean"] is True
-        assert item["archive"] == digest(buffers[role + "_tar"]) == dict(zip(("bytes", "sha256"), ARCHIVES[role]))
+        _oracle_require((item["revision"] == revision and item["tree"] == tree and item["clean"] is True))
+        _oracle_require((item["archive"] == digest(buffers[role + "_tar"]) == dict(zip(("bytes", "sha256"), ARCHIVES[role]))))
     for role in ("child", "parent", "kernel"):
         elf(buffers[role])
-        assert receipt["outputs"][role] == digest(buffers[role])
-    assert buffers["parent"].count(buffers["child"]) == 1
-    assert buffers["kernel"].count(buffers["parent"]) == buffers["kernel"].count(buffers["child"]) == 1
-    assert buffers["child"].count(buffers["root_der"]) == 1, "exact embedded validation root"
+        _oracle_require((receipt["outputs"][role] == digest(buffers[role])))
+    _oracle_require((buffers["parent"].count(buffers["child"]) == 1))
+    _oracle_require((buffers["kernel"].count(buffers["parent"]) == buffers["kernel"].count(buffers["child"]) == 1))
+    _oracle_require((buffers["child"].count(buffers["root_der"]) == 1), lambda: ("exact embedded validation root"))
     pki = json.loads(buffers["public_pki"])
-    assert pki["private_keys_in_evidence"] is False and pki["reference_name"] == "absd-fixture.test"
+    _oracle_require((pki["private_keys_in_evidence"] is False and pki["reference_name"] == "absd-fixture.test"))
     anchor = pki["validation_unix_time"]
-    assert type(anchor) is int and 0 < anchor <= (1 << 64) - 16
-    assert {k: pki["root_der"][k] for k in ("bytes", "sha256")} == digest(buffers["root_der"])
+    _oracle_require((type(anchor) is int and 0 < anchor <= (1 << 64) - 16))
+    _oracle_require(({k: pki["root_der"][k] for k in ("bytes", "sha256")} == digest(buffers["root_der"])))
     for leaf in ("valid", "untrusted"):
         item = pki["leaf_certificates"][leaf]
-        assert {k: item[k] for k in ("bytes", "sha256")} == digest(buffers[leaf + "_pem"])
-        assert ssl.PEM_cert_to_DER_cert(buffers[leaf + "_pem"].decode()), "public leaf PEM"
-    assert buffers["valid_pem"] != buffers["untrusted_pem"]
+        _oracle_require(({k: item[k] for k in ("bytes", "sha256")} == digest(buffers[leaf + "_pem"])))
+        _oracle_require((ssl.PEM_cert_to_DER_cert(buffers[leaf + "_pem"].decode())), lambda: ("public leaf PEM"))
+    _oracle_require((buffers["valid_pem"] != buffers["untrusted_pem"]))
     for role in ("client_build", "service_build"):
         item = json.loads(buffers[role])
         actor_binding(item, buffers["child"], buffers["root_der"])
         if role == "service_build":
-            assert item["reused_client_receipt"]["sha256"] == digest(buffers["client_build"])["sha256"]
-            assert item["service_selectors"] == {"ABSD_TLS_CASE": case, "ABSD_TLS_UNIX_SECONDS": str(anchor)}
-            assert item["explicit_environment"]["ABSD_TLS_IPV6_CASE"] == case
+            _oracle_require((item["reused_client_receipt"]["sha256"] == digest(buffers["client_build"])["sha256"]))
+            _oracle_require((item["service_selectors"] == {"ABSD_TLS_CASE": case, "ABSD_TLS_UNIX_SECONDS": str(anchor)}))
+            _oracle_require((item["explicit_environment"]["ABSD_TLS_IPV6_CASE"] == case))
             output = item["outputs"]["tls_ipv6_service_probe"]
-            assert {k: output[k] for k in ("bytes", "sha256")} == digest(buffers["parent"])
+            _oracle_require(({k: output[k] for k in ("bytes", "sha256")} == digest(buffers["parent"])))
     commands = receipt["commands"]
-    assert commands and all(isinstance(c, list) and c and all(isinstance(x, str) for x in c) for c in commands)
-    assert any(any(x.endswith("scripts/build-native-tls-fixture.py") for x in c) and {"--ipv6-routed", "--client-only"} <= set(c) for c in commands)
+    _oracle_require((commands and all(isinstance(c, list) and c and all(isinstance(x, str) for x in c) for c in commands)))
+    _oracle_require((any(any(x.endswith("scripts/build-native-tls-fixture.py") for x in c) and {"--ipv6-routed", "--client-only"} <= set(c) for c in commands)))
     service = json.loads(buffers["service_build"])
     child_receipt_path = service["reused_client_receipt"]["path"]
-    assert Path(child_receipt_path).is_absolute()
-    assert any(any(x.endswith("scripts/build-native-tls-fixture.py") for x in c)
+    _oracle_require((Path(child_receipt_path).is_absolute()))
+    _oracle_require((any(any(x.endswith("scripts/build-native-tls-fixture.py") for x in c)
                and {"--ipv6-routed", "--service-only", "--client-receipt"} <= set(c)
                and c.index("--client-receipt") + 1 < len(c)
-               and c[c.index("--client-receipt") + 1] == child_receipt_path for c in commands)
+               and c[c.index("--client-receipt") + 1] == child_receipt_path for c in commands)))
     external = receipt["external"]
-    assert set(external) == {"input", "expected", "parent"}
-    assert all({k: external[n][k] for k in ("bytes", "sha256")} == digest(b"") for n in ("input", "expected"))
-    assert {k: external["parent"][k] for k in ("bytes", "sha256")} == digest(buffers["parent"])
+    _oracle_require((set(external) == {"input", "expected", "parent"}))
+    _oracle_require((all({k: external[n][k] for k in ("bytes", "sha256")} == digest(b"") for n in ("input", "expected"))))
+    _oracle_require(({k: external["parent"][k] for k in ("bytes", "sha256")} == digest(buffers["parent"])))
     required = {"external-build", "EXTERNAL_USER_ELF=" + external["parent"]["path"],
                 "EXTERNAL_INPUT=" + external["input"]["path"], "EXTERNAL_EXPECTED=" + external["expected"]["path"]}
-    assert receipt["served_kernel_policy"] == {"features": "frame-admission-v0", "helper_sha256": PINS["served_kernel.py"]}
-    assert any(required <= set(c) and any(x.endswith("scripts/served_kernel.py") for x in c) for c in commands)
-    assert receipt["toolchain_receipt"] == digest(buffers["toolchain"])
+    _oracle_require((receipt["served_kernel_policy"] == {"features": "frame-admission-v0", "helper_sha256": PINS["served_kernel.py"]}))
+    _oracle_require((any(required <= set(c) and any(x.endswith("scripts/served_kernel.py") for x in c) for c in commands)))
+    _oracle_require((receipt["toolchain_receipt"] == digest(buffers["toolchain"])))
     tools = json.loads(buffers["toolchain"])["tools"]
     for name in ("rustc_platform", "cargo_platform", "rustc_kernel", "cargo_kernel", "clang", "llvm_ar", "openssl", "qemu", "ip", "ethtool", "tcpdump", "grub_mkrescue", "python"):
         item = tools[name]
-        assert item["bytes"] > 0 and re.fullmatch("[0-9a-f]{64}", item["sha256"]) and item["version"] and Path(item["path"]).is_absolute()
+        _oracle_require((item["bytes"] > 0 and re.fullmatch("[0-9a-f]{64}", item["sha256"]) and item["version"] and Path(item["path"]).is_absolute()))
     for name, key in (("clang", "compiler"), ("llvm_ar", "archiver")):
         for role in ("client_build", "service_build"):
             item = json.loads(buffers[role])["native_c_toolchain"][key]
-            assert item["sha256"] == tools[name]["sha256"] and item["version"] == tools[name]["version"]
-    assert 1 <= len(receipt["logs"]) <= 8
-    assert all(item == digest(buffers["log_" + str(i)]) and item["bytes"] > 0 for i, item in enumerate(receipt["logs"]))
+            _oracle_require((item["sha256"] == tools[name]["sha256"] and item["version"] == tools[name]["version"]))
+    _oracle_require((1 <= len(receipt["logs"]) <= 8))
+    _oracle_require((all(item == digest(buffers["log_" + str(i)]) and item["bytes"] > 0 for i, item in enumerate(receipt["logs"]))))
     return anchor
 
 def classify(record, link):
@@ -259,7 +274,7 @@ def classify(record, link):
     row.update(bytes=len(frame), sha256=digest(frame)["sha256"], source_mac=frame[6:12].hex(":"),
                destination_mac=frame[:6].hex(":"), kind="unexplained", protocol_peer=False,
                filter_refused=False, link=link)
-    assert link in ("guest", "peer")
+    _oracle_require((link in ("guest", "peer")))
     left, right, lm, rm = (GUEST, ROUTER, GUEST_MAC, ROUTER_MAC) if link == "guest" else (UPLINK, PEER, UPLINK_MAC, PEER_MAC)
     direction = "left-to-right" if frame[6:12] == lm else "right-to-left" if frame[6:12] == rm else "unknown"
     row["direction"] = direction
@@ -325,18 +340,18 @@ def classify(record, link):
             while at < len(options):
                 kind = options[at]
                 if kind == 0:
-                    assert not any(options[at + 1:]), "nonzero TCP option padding"
+                    _oracle_require((not any(options[at + 1:])), lambda: ("nonzero TCP option padding"))
                     break
                 if kind == 1:
                     at += 1
                     continue
-                assert at + 2 <= len(options) and options[at + 1] >= 2 and at + options[at + 1] <= len(options), "TCP option length"
+                _oracle_require((at + 2 <= len(options) and options[at + 1] >= 2 and at + options[at + 1] <= len(options)), lambda: ("TCP option length"))
                 if kind == 2:
-                    assert options[at + 1] == 4
+                    _oracle_require((options[at + 1] == 4))
                     mss.append(int.from_bytes(options[at + 2:at + 4], "big"))
                 at += options[at + 1]
             if flags & 2 and query:
-                assert mss == [1440], "explicit1500-byte path requires original guest MSS1440"
+                _oracle_require((mss == [1440]), lambda: ("explicit1500-byte path requires original guest MSS1440"))
             row.update(kind="tcp-query" if query else "tcp-answer", protocol_peer=True,
                        sequence=int.from_bytes(payload[4:8], "big"), acknowledgement=int.from_bytes(payload[8:12], "big"),
                        flags=flags, tcp_hex=payload[header:].hex(), mss=mss,
@@ -345,10 +360,10 @@ def classify(record, link):
 
 def inspect_link_capture(data, case, peer, link):
     records, complete = original.capture_records(data)
-    assert complete == len(data), "partial capture suffix"
-    assert all(a["timestamp"] <= b["timestamp"] for a, b in zip(records, records[1:])), "nonmonotone capture"
+    _oracle_require((complete == len(data)), lambda: ("partial capture suffix"))
+    _oracle_require((all(a["timestamp"] <= b["timestamp"] for a, b in zip(records, records[1:]))), lambda: ("nonmonotone capture"))
     rows = [classify(r, link) for r in records]
-    assert all(r["kind"] in ("linux-mldv2", "neighbor-discovery", "tcp-query", "tcp-answer") for r in rows), "unexplained complete capture frame"
+    _oracle_require((all(r["kind"] in ("linux-mldv2", "neighbor-discovery", "tcp-query", "tcp-answer") for r in rows)), lambda: ("unexplained complete capture frame"))
     nd = [{"index": r["index"], "type": r["icmpv6_type"], "direction": "outgoing" if r["direction"] == "left-to-right" else "incoming"} for r in rows if r["kind"] == "neighbor-discovery"]
     tcp = []
     for r, row in zip(records, rows):
@@ -357,29 +372,29 @@ def inspect_link_capture(data, case, peer, link):
         frame = r["frame"]; segment = frame[54:54 + int.from_bytes(frame[18:20], "big")]
         end = (segment[12] >> 4) * 4
         flags = segment[13]
-        assert flags in (2, 18, 16, 24, 17, 25, 4, 20), "unexpected TCP flag combination"
-        assert flags & 0xc0 == 0 and segment[12] & 1 == 0 and flags & 0x20 == 0 and segment[18:20] == bytes(2)
+        _oracle_require((flags in (2, 18, 16, 24, 17, 25, 4, 20)), lambda: ("unexpected TCP flag combination"))
+        _oracle_require((flags & 0xc0 == 0 and segment[12] & 1 == 0 and flags & 0x20 == 0 and segment[18:20] == bytes(2)))
         tcp.append({"index": r["index"], "direction": "outgoing" if row["direction"] == "left-to-right" else "incoming", "seq": int.from_bytes(segment[4:8], "big"),
                     "ack": int.from_bytes(segment[8:12], "big"), "flags": flags, "options": segment[20:end], "data": segment[end:]})
-    assert peer["case"]["id"] == case and peer["disposition"] == "PASS" and not peer["errors"]
-    assert peer["guard_accepts"] == 0 and peer["transport"] == "Linux routed AF_INET6 TCP / OpenSSL TLS1.3 / kernel ND"
+    _oracle_require((peer["case"]["id"] == case and peer["disposition"] == "PASS" and not peer["errors"]))
+    _oracle_require((peer["guard_accepts"] == 0 and peer["transport"] == "Linux routed AF_INET6 TCP / OpenSSL TLS1.3 / kernel ND"))
     if case == "L07":
-        assert not tcp and not nd and peer["accepts"] == peer["request_bytes"] == 0
-        assert peer["received_hex"] == peer["sent_hex"] == ""
+        _oracle_require((not tcp and not nd and peer["accepts"] == peer["request_bytes"] == 0))
+        _oracle_require((peer["received_hex"] == peer["sent_hex"] == ""))
         return {"census": rows, "tcp_frames": 0, "authority_denial": True}
-    assert peer["accepts"] == 1 and tcp
+    _oracle_require((peer["accepts"] == 1 and tcp))
     syns = {d: [r for r in tcp if r["direction"] == d and r["flags"] & 2] for d in ("outgoing", "incoming")}
-    assert all(1 <= len(v) <= 3 and len({r["seq"] for r in v}) == 1 and not any(r["data"] for r in v) for v in syns.values())
+    _oracle_require((all(1 <= len(v) <= 3 and len({r["seq"] for r in v}) == 1 and not any(r["data"] for r in v) for v in syns.values())))
     gs, hs = syns["outgoing"][0], syns["incoming"][0]
-    assert gs["flags"] == 2 and hs["flags"] == 18 and hs["ack"] == (gs["seq"] + 1) % (1 << 32)
-    assert all(r["flags"] == 2 for r in syns["outgoing"]) and all(r["flags"] == 18 for r in syns["incoming"])
-    assert gs["index"] < hs["index"]
+    _oracle_require((gs["flags"] == 2 and hs["flags"] == 18 and hs["ack"] == (gs["seq"] + 1) % (1 << 32)))
+    _oracle_require((all(r["flags"] == 2 for r in syns["outgoing"]) and all(r["flags"] == 18 for r in syns["incoming"])))
+    _oracle_require((gs["index"] < hs["index"]))
     guest_data = [r for r in tcp if r["direction"] == "outgoing" and r["data"]]
     linux_data = [r for r in tcp if r["direction"] == "incoming" and r["data"]]
-    assert guest_data and linux_data and hs["index"] < guest_data[0]["index"] < linux_data[0]["index"], "SYN/SYNACK/ClientHello/server order"
-    assert any(r["direction"] == "outgoing" and r["flags"] & 16 and r["ack"] == (hs["seq"] + 1) % (1 << 32)
-               and hs["index"] < r["index"] <= guest_data[0]["index"] for r in tcp), "completed three-way handshake"
-    assert any(a["direction"] == "outgoing" and a["type"] == 135 and any(b["direction"] == "incoming" and b["type"] == 136 and a["index"] < b["index"] < gs["index"] for b in nd) for a in nd), "actual selected-link NS/NA before first SYN"
+    _oracle_require((guest_data and linux_data and hs["index"] < guest_data[0]["index"] < linux_data[0]["index"]), lambda: ("SYN/SYNACK/ClientHello/server order"))
+    _oracle_require((any(r["direction"] == "outgoing" and r["flags"] & 16 and r["ack"] == (hs["seq"] + 1) % (1 << 32)
+               and hs["index"] < r["index"] <= guest_data[0]["index"] for r in tcp)), lambda: ("completed three-way handshake"))
+    _oracle_require((any(a["direction"] == "outgoing" and a["type"] == 135 and any(b["direction"] == "incoming" and b["type"] == 136 and a["index"] < b["index"] < gs["index"] for b in nd) for a in nd)), lambda: ("actual selected-link NS/NA before first SYN"))
     for syn in syns["outgoing"]:
         options, at, mss = syn["options"], 0, []
         while at < len(options):
@@ -388,56 +403,56 @@ def inspect_link_capture(data, case, peer, link):
             if kind == 1: at += 1; continue
             width = options[at + 1]
             if kind == 2:
-                assert width == 4; mss.append(int.from_bytes(options[at + 2:at + 4], "big"))
+                _oracle_require((width == 4)); mss.append(int.from_bytes(options[at + 2:at + 4], "big"))
             at += width
-        assert mss == [1440], "native IPv6 MSS1440"
+        _oracle_require((mss == [1440]), lambda: ("native IPv6 MSS1440"))
     streams, fins = {}, {}
     for direction, first in (("outgoing", gs), ("incoming", hs)):
         cells, finishes = {}, set()
         for row in tcp:
             if row["direction"] != direction: continue
-            assert row["index"] >= first["index"] and (case != "P01" or not row["flags"] & 4)
+            _oracle_require((row["index"] >= first["index"] and (case != "P01" or not row["flags"] & 4)))
             offset = (row["seq"] - first["seq"] - 1) % (1 << 32)
             if row["flags"] & 2: continue
-            assert offset <= MAX_WIRE and offset + len(row["data"]) <= MAX_WIRE
+            _oracle_require((offset <= MAX_WIRE and offset + len(row["data"]) <= MAX_WIRE))
             for i, byte in enumerate(row["data"], offset):
-                assert i not in cells or cells[i] == byte, "conflicting retransmission"
+                _oracle_require((i not in cells or cells[i] == byte), lambda: ("conflicting retransmission"))
                 cells[i] = byte
             if row["flags"] & 1: finishes.add(offset + len(row["data"]))
-        assert cells and set(cells) == set(range(max(cells) + 1)), "TCP stream gap"
+        _oracle_require((cells and set(cells) == set(range(max(cells) + 1))), lambda: ("TCP stream gap"))
         streams[direction] = bytes(cells[i] for i in range(len(cells)))
-        assert len(finishes) <= 1
+        _oracle_require((len(finishes) <= 1))
         fins[direction] = next(iter(finishes)) if finishes else None
-        assert not finishes or fins[direction] == len(streams[direction]), "FIN before stream end"
+        _oracle_require((not finishes or fins[direction] == len(streams[direction])), lambda: ("FIN before stream end"))
     for row in tcp:
         if not row["flags"] & 16: continue
         other = "incoming" if row["direction"] == "outgoing" else "outgoing"
         first = hs if other == "incoming" else gs
         relative = (row["ack"] - first["seq"] - 1) % (1 << 32)
-        assert relative <= len(streams[other]) + (fins[other] is not None), "ACK outside captured stream"
-    assert streams["outgoing"].hex() == peer["received_hex"] and streams["incoming"].hex() == peer["sent_hex"], "Linux recv/send versus full captured TCP bytes"
-    assert digest(streams["outgoing"])["sha256"] == peer["received_sha256"]
-    assert digest(streams["incoming"])["sha256"] == peer["sent_sha256"]
+        _oracle_require((relative <= len(streams[other]) + (fins[other] is not None)), lambda: ("ACK outside captured stream"))
+    _oracle_require((streams["outgoing"].hex() == peer["received_hex"] and streams["incoming"].hex() == peer["sent_hex"]), lambda: ("Linux recv/send versus full captured TCP bytes"))
+    _oracle_require((digest(streams["outgoing"])["sha256"] == peer["received_sha256"]))
+    _oracle_require((digest(streams["incoming"])["sha256"] == peer["sent_sha256"]))
     hello = client_hello(streams["outgoing"])
     tls.record_frames(streams["incoming"])
     if case == "P01":
-        assert peer["request_bytes"] == len(REQUEST)
-        assert peer["request_sha256"] == digest(REQUEST)["sha256"]
-        assert peer["server_handshake_complete"] and peer["client_close_notify_received"] and peer["server_close_notify_drained"]
+        _oracle_require((peer["request_bytes"] == len(REQUEST)))
+        _oracle_require((peer["request_sha256"] == digest(REQUEST)["sha256"]))
+        _oracle_require((peer["server_handshake_complete"] and peer["client_close_notify_received"] and peer["server_close_notify_drained"]))
         handshake = [e for e in peer["events"] if e["event"] == "tls-handshake-complete"]
-        assert len(handshake) == 1 and handshake[0]["version"] == "TLSv1.3" and handshake[0]["alpn"] == "http/1.1" and not handshake[0]["session_reused"]
+        _oracle_require((len(handshake) == 1 and handshake[0]["version"] == "TLSv1.3" and handshake[0]["alpn"] == "http/1.1" and not handshake[0]["session_reused"]))
         response = [e for e in peer["events"] if e["event"] == "http-response"]
         expected = tls.response(peer["case"])
-        assert len(response) == 1 and response[0]["bytes"] == len(expected) and response[0]["sha256"] == digest(expected)["sha256"]
+        _oracle_require((len(response) == 1 and response[0]["bytes"] == len(expected) and response[0]["sha256"] == digest(expected)["sha256"]))
         for direction, first in (("outgoing", gs), ("incoming", hs)):
-            assert fins[direction] == len(streams[direction]), "positive FIN absent"
+            _oracle_require((fins[direction] == len(streams[direction])), lambda: ("positive FIN absent"))
             wanted = (first["seq"] + 2 + len(streams[direction])) % (1 << 32)
-            assert any(r["direction"] != direction and r["flags"] & 16 and r["ack"] == wanted and r["index"] > min(x["index"] for x in tcp if x["direction"] == direction and x["flags"] & 1) for r in tcp), "FIN acknowledgement absent"
+            _oracle_require((any(r["direction"] != direction and r["flags"] & 16 and r["ack"] == wanted and r["index"] > min(x["index"] for x in tcp if x["direction"] == direction and x["flags"] & 1) for r in tcp)), lambda: ("FIN acknowledgement absent"))
     else:
-        assert len(streams["outgoing"]) <= 1024, "pre-auth guest stream exceeds 1024 bytes"
-        assert peer["request_bytes"] == 0 and not peer["server_handshake_complete"]
-        assert not any(e["event"] in ("http-request", "http-response") for e in peer["events"])
-        assert any(e["event"] == "connection-ended" for e in peer["events"])
+        _oracle_require((len(streams["outgoing"]) <= 1024), lambda: ("pre-auth guest stream exceeds 1024 bytes"))
+        _oracle_require((peer["request_bytes"] == 0 and not peer["server_handshake_complete"]))
+        _oracle_require((not any(e["event"] in ("http-request", "http-response") for e in peer["events"])))
+        _oracle_require((any(e["event"] == "connection-ended" for e in peer["events"])))
     return {"census": rows, "ND": nd, "tcp_frames": len(tcp), "client_hello": hello,
             "guest_stream": digest(streams["outgoing"]), "linux_stream": digest(streams["incoming"]),
             "guest_FIN": fins["outgoing"], "linux_FIN": fins["incoming"]}
@@ -450,12 +465,12 @@ def inspect_captures(guest, peer_link, case, peer):
         for row in results[first]["census"]:
             if row["direction"] == direction and row["kind"] in ("tcp-query", "tcp-answer"):
                 packet = bytearray.fromhex(row["ipv6_hex"])
-                assert packet[7] > 1
+                _oracle_require((packet[7] > 1))
                 packet[7] -= 1
                 forwarded[bytes(packet)] += 1
         actual = Counter(bytes.fromhex(row["ipv6_hex"]) for row in results[second]["census"]
                          if row["direction"] == direction and row["kind"] in ("tcp-query", "tcp-answer"))
-        assert forwarded == actual, "every complete TCP packet needs exact one-hop counterpart"
+        _oracle_require((forwarded == actual), lambda: ("every complete TCP packet needs exact one-hop counterpart"))
     results["scope"] = "Exact explicit1500MTU/MSS1440 topology and two full link captures versus actual Linux socket ciphertext. FIN/ACK only when actually observed; native CLOSE alone is not wire completion. No physical timing or guest/host clock mapping."
     return results
 
@@ -466,8 +481,8 @@ def reason_accounting(capture, serial, annotation_bytes, annotation, fields, cen
     Adapted from the first-party native-ipv6-reason-accounting.py evaluator;
     no original helper globals/source/classifier are modified.
     """
-    assert json.loads(annotation_bytes) == annotation, "serialized sidecar differs"
-    assert annotation["schema"] == "absd-ipv6-ready-capture-sidecar/1" and annotation["policy"] == original.POLICY
+    _oracle_require((json.loads(annotation_bytes) == annotation), lambda: ("serialized sidecar differs"))
+    _oracle_require((annotation["schema"] == "absd-ipv6-ready-capture-sidecar/1" and annotation["policy"] == original.POLICY))
     failures, ambiguities = [], []
     actual = {key: int(fields[key]) for key in ("rx_refused", "rx_missed", "tx_refused", "tx_errors")}
     if any(n < 0 for n in actual.values()):
@@ -519,47 +534,47 @@ def reason_accounting(capture, serial, annotation_bytes, annotation, fields, cen
             "annotation": digest(annotation_bytes), "limit": "Exhaustive logged reasons only at rx_refused<=4; captured destinations are compatible, not unique frame/DMA assignments. Readiness and counters are not synchronized. No deduction/tolerance or old strict post-ready PASS."}
 
 def validate_topology(state):
-    assert state["transport"] == "Linux kernel IPv6 forwarding and AF_INET6 TCP; HTTPS answers are controlled fixtures"
-    assert set(state["namespaces"]) == {"router", "peer"}
+    _oracle_require((state["transport"] == "Linux kernel IPv6 forwarding and AF_INET6 TCP; HTTPS answers are controlled fixtures"))
+    _oracle_require((set(state["namespaces"]) == {"router", "peer"}))
     for role, interfaces in (("router", {"r6-tap": (ROUTER_IP, ROUTER_MAC), "r6-out": (UPLINK_IP, UPLINK_MAC)}),
                              ("peer", {"r6-peer": (PEER_IP, PEER_MAC)})):
         row = state["namespaces"][role]
-        assert type(row["inode"]) is int and row["inode"] > 0
-        assert all(value == ("1" if role == "router" and key.endswith(".forwarding") else "0") for key, value in row["sysctls"].items())
-        assert {r["ifname"] for r in row["links"]} == {"lo", *interfaces}
-        assert not any(r.get("dst") == "default" for r in row["routes"])
+        _oracle_require((type(row["inode"]) is int and row["inode"] > 0))
+        _oracle_require((all(value == ("1" if role == "router" and key.endswith(".forwarding") else "0") for key, value in row["sysctls"].items())))
+        _oracle_require(({r["ifname"] for r in row["links"]} == {"lo", *interfaces}))
+        _oracle_require((not any(r.get("dst") == "default" for r in row["routes"])))
         for device, (address, mac) in interfaces.items():
             found = [r for r in row["addresses"] if r["ifname"] == device]
             links = [r for r in row["links"] if r["ifname"] == device]
-            assert len(found) == len(links) == 1
+            _oracle_require((len(found) == len(links) == 1))
             index = found[0]["ifindex"]
-            assert type(index) is int and index > 0 and links[0]["ifindex"] == index
-            assert links[0]["address"] == mac.hex(":") and links[0]["mtu"] == 1500 and "UP" in links[0]["flags"]
+            _oracle_require((type(index) is int and index > 0 and links[0]["ifindex"] == index))
+            _oracle_require((links[0]["address"] == mac.hex(":") and links[0]["mtu"] == 1500 and "UP" in links[0]["flags"]))
             actual = found[0]["addr_info"]
             wanted = {address, UPLINK_LL_IP} if role == "router" and device == "r6-out" else {address}
-            assert len(actual) == len(wanted) and {item["local"] for item in actual} == wanted
+            _oracle_require((len(actual) == len(wanted) and {item["local"] for item in actual} == wanted))
             for item in actual:
-                assert item["family"] == "inet6" and item["prefixlen"] == 64
-                assert not any(flag in item.get("flags", []) for flag in ("tentative", "dadfailed"))
+                _oracle_require((item["family"] == "inet6" and item["prefixlen"] == 64))
+                _oracle_require((not any(flag in item.get("flags", []) for flag in ("tentative", "dadfailed"))))
                 if item["local"] == UPLINK_LL_IP:
-                    assert item["scope"] == "link"
-            assert all(text in row["offloads"][device] for text in ("tx-checksumming: off", "generic-segmentation-offload: off", "generic-receive-offload: off"))
+                    _oracle_require((item["scope"] == "link"))
+            _oracle_require((all(text in row["offloads"][device] for text in ("tx-checksumming: off", "generic-segmentation-offload: off", "generic-receive-offload: off"))))
         if role == "peer":
-            assert any(r.get("dst") == "fd00:ab5d:1::/64" and r.get("gateway") == UPLINK_IP and r.get("dev") == "r6-peer" for r in row["routes"])
+            _oracle_require((any(r.get("dst") == "fd00:ab5d:1::/64" and r.get("gateway") == UPLINK_IP and r.get("dev") == "r6-peer" for r in row["routes"])))
     return state
 
 
 def namespace_identity(name):
     info = os.lstat("/run/netns/" + name)
-    assert stat.S_ISREG(info.st_mode)
+    _oracle_require((stat.S_ISREG(info.st_mode)))
     return {"device": info.st_dev, "inode": info.st_ino}
 
 def retire_namespace(name, expected, command):
     def present(): return name in [r.split()[0] for r in command(["ip", "netns", "list"]).splitlines() if r]
     if not present(): return True
-    assert expected is not None and namespace_identity(name) == expected, "unknown/replaced namespace retained"
-    assert not command(["ip", "netns", "pids", name]).strip(), "namespace has live PIDs"
-    assert namespace_identity(name) == expected, "namespace replaced during PID query"
+    _oracle_require((expected is not None and namespace_identity(name) == expected), lambda: ("unknown/replaced namespace retained"))
+    _oracle_require((not command(["ip", "netns", "pids", name]).strip()), lambda: ("namespace has live PIDs"))
+    _oracle_require((namespace_identity(name) == expected), lambda: ("namespace replaced during PID query"))
     command(["ip", "netns", "del", name])
     return not present()
 
@@ -582,23 +597,23 @@ def stop_owned(process):
     return {"status": process.poll(), "group_absent": not group_live(process.pid), "forced": forced}
 
 def run(args):
-    assert os.geteuid() == 0, "owned disposable Linux VM root required"
-    assert re.fullmatch(r"[0-9a-f]{40}", PRODUCT), "product is not sealed"
-    assert args.work.is_absolute() and not args.work.resolve().is_relative_to(ROOT)
-    assert 30 <= args.timeout <= 120 and args.timeout + 45 < args.lease - time.time() <= 14400
-    assert re.fullmatch(r"[0-9a-f]{40}", args.proof_revision)
+    _oracle_require((os.geteuid() == 0), lambda: ("owned disposable Linux VM root required"))
+    _oracle_require((re.fullmatch(r"[0-9a-f]{40}", PRODUCT)), lambda: ("product is not sealed"))
+    _oracle_require((args.work.is_absolute() and not args.work.resolve().is_relative_to(ROOT)))
+    _oracle_require((30 <= args.timeout <= 120 and args.timeout + 45 < args.lease - time.time() <= 14400))
+    _oracle_require((re.fullmatch(r"[0-9a-f]{40}", args.proof_revision)))
     uuid.UUID(args.run_id)
 
     def command(argv, timeout=5):
         value = subprocess.run(argv, check=True, capture_output=True, timeout=timeout)
-        assert len(value.stdout) + len(value.stderr) <= MAX_LOG
+        _oracle_require((len(value.stdout) + len(value.stderr) <= MAX_LOG))
         return value.stdout.decode()
 
-    assert command(["git", "-C", str(ROOT), "rev-parse", "HEAD"]).strip() == args.proof_revision
-    assert not command(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=all"])
+    _oracle_require((command(["git", "-C", str(ROOT), "rev-parse", "HEAD"]).strip() == args.proof_revision))
+    _oracle_require((not command(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=all"])))
     source = json.loads(bounded(args.inputs, MAX_LOG))
     expected = {"platform_tar", "kernel_tar", "child", "parent", "kernel", "root_der", "valid_pem", "untrusted_pem", "public_pki", "client_build", "service_build", "toolchain", "receipt"}
-    assert expected <= set(source) and set(source) - expected <= {"log_" + str(i) for i in range(8)}
+    _oracle_require((expected <= set(source) and set(source) - expected <= {"log_" + str(i) for i in range(8)}))
     args.work.mkdir(mode=0o700)
     work = args.work.resolve()
     args._owned_work = work
@@ -608,7 +623,7 @@ def run(args):
     inputs.mkdir()
     buffers, evaluated = {}, {}
     for role, path in source.items():
-        assert Path(path).is_absolute() and not Path(path).is_symlink()
+        _oracle_require((Path(path).is_absolute() and not Path(path).is_symlink()))
         buffers[role] = bounded(path, MAX_ELF if role.endswith("_tar") or role in ("child", "parent", "kernel") else MAX_LOG)
         suffix = ".elf" if role in ("child", "parent", "kernel") else ".tar" if role.endswith("_tar") else ".json" if role in ("receipt", "client_build", "service_build", "public_pki", "toolchain") else ".pem" if role.endswith("_pem") else ".der" if role == "root_der" else ".log"
         destination = inputs / (role + suffix)
@@ -619,12 +634,12 @@ def run(args):
     for name, executable in (("qemu", tools["qemu"]["path"]), ("ip", shutil.which("ip")),
                              ("ethtool", shutil.which("ethtool")), ("tcpdump", shutil.which("tcpdump")),
                              ("grub_mkrescue", shutil.which("grub-mkrescue")), ("python", sys.executable)):
-        assert executable is not None
+        _oracle_require((executable is not None))
         row = digest(bounded(executable, 128 << 20))
-        assert row == {k: tools[name][k] for k in ("bytes", "sha256")}, "actual executable differs: " + name
+        _oracle_require((row == {k: tools[name][k] for k in ("bytes", "sha256")}), lambda: ("actual executable differs: " + name))
         actual_tools[name] = {"path": str(Path(executable).resolve()), **row}
-    assert args.peer_key.is_absolute() and args.peer_key.is_file() and not args.peer_key.is_symlink()
-    assert args.peer_key.stat().st_mode & 0o077 == 0 and not args.peer_key.resolve().is_relative_to(work)
+    _oracle_require((args.peer_key.is_absolute() and args.peer_key.is_file() and not args.peer_key.is_symlink()))
+    _oracle_require((args.peer_key.stat().st_mode & 0o077 == 0 and not args.peer_key.resolve().is_relative_to(work)))
     pki = json.loads(buffers["public_pki"])
     pki["leaf_private_key_path"] = str(args.peer_key)
     pki["root_der"]["path"] = str(inputs / "root_der.der")
@@ -636,8 +651,8 @@ def run(args):
     for name in [*PINS, "native-tls-ipv6-routed-matrix.py"]:
         data = bounded(ROOT / "scripts" / name, MAX_LOG)
         if name in PINS:
-            assert digest(data)["sha256"] == PINS[name]
-        assert command(["git", "-C", str(ROOT), "show", args.proof_revision + ":scripts/" + name]).encode() == data
+            _oracle_require((digest(data)["sha256"] == PINS[name]))
+        _oracle_require((command(["git", "-C", str(ROOT), "show", args.proof_revision + ":scripts/" + name]).encode() == data))
         proof[name] = digest(data)
     suffix = uuid.UUID(args.run_id).hex
     namespaces = {"router": "absdtlsr-r-" + suffix, "peer": "absdtlsr-p-" + suffix}
@@ -660,9 +675,9 @@ def run(args):
         for path, bound in ((work / "native.serial.log", MAX_LOG), (work / "guest-link.pcap", MAX_CAPTURE),
                             (work / "peer-link.pcap", MAX_CAPTURE), (work / "peer.log", MAX_LOG),
                             (work / "qemu.log", MAX_LOG), (work / "capture.log", MAX_LOG)):
-            assert not path.exists() or path.stat().st_size <= bound, "output bound: " + path.name
+            _oracle_require((not path.exists() or path.stat().st_size <= bound), lambda: ("output bound: " + path.name))
         remaining = min(deadline - time.monotonic(), args.lease - time.time() - 45)
-        assert remaining > 0, "original case/lease deadline"
+        _oracle_require((remaining > 0), lambda: ("original case/lease deadline"))
         return min(maximum, remaining)
 
     def checked(argv):
@@ -693,7 +708,7 @@ def run(args):
                  "kernel": list(os.uname()), "namespaces": {}}
         for role, devices in (("router", ("r6-tap", "r6-out")), ("peer", ("r6-peer",))):
             identity = namespace_identity(namespaces[role])
-            assert identity == identities[role], "namespace identity changed"
+            _oracle_require((identity == identities[role]), lambda: ("namespace identity changed"))
             state["namespaces"][role] = {"name": namespaces[role], **identity,
                 "sysctls": {key: net(role, ["sysctl", "-n", key]).strip() for key in settings},
                 "addresses": json.loads(ip(role, ["-j", "-6", "addr", "show"])),
@@ -709,7 +724,7 @@ def run(args):
                            "DAD": "UNRUN", "canonical_TLS_oracles": "Unchanged engine/trust/name/time,10s child/15s grant/20s invocation"})
         fact("ACTUAL-TOOLS.json", actual_tools)
         existing = [row.split()[0] for row in checked(["ip", "netns", "list"]).splitlines()]
-        assert not any(ns in existing for ns in namespaces.values())
+        _oracle_require((not any(ns in existing for ns in namespaces.values())))
         for role, ns in namespaces.items():
             attempted.add(role)
             checked(["ip", "netns", "add", ns])
@@ -750,22 +765,22 @@ def run(args):
         peer_process = start("peer", peer_argv)
         ready_end = time.monotonic() + left(5)
         while not (work / "PEER-READY.json").exists():
-            assert peer_process.poll() is None and time.monotonic() < ready_end
+            _oracle_require((peer_process.poll() is None and time.monotonic() < ready_end))
             left(1)
             time.sleep(0.01)
         ready_bytes = bounded(work / "PEER-READY.json", MAX_LOG)
         ready = json.loads(ready_bytes)
         evaluated["PEER-READY.json"] = digest(ready_bytes)
-        assert ready["case"] == args.case and ready["pid"] == peer_process.pid and ready["family"] == "AF_INET6"
-        assert ready["listeners"] == [[PEER_IP, 4443, 0, 0], [PEER_IP, 4444, 0, 0]] and ready["v6only"] == [1, 1]
-        assert ready["canonical_sha256"] == tls6.PINS["native-tls-matrix.py"]
+        _oracle_require((ready["case"] == args.case and ready["pid"] == peer_process.pid and ready["family"] == "AF_INET6"))
+        _oracle_require((ready["listeners"] == [[PEER_IP, 4443, 0, 0], [PEER_IP, 4444, 0, 0]] and ready["v6only"] == [1, 1]))
+        _oracle_require((ready["canonical_sha256"] == tls6.PINS["native-tls-matrix.py"]))
         peer_capture = work / "peer-link.pcap"
         capture_argv = ["ip", "netns", "exec", namespaces["peer"], actual_tools["tcpdump"]["path"],
                                             "--immediate-mode", "-n", "-U", "-p", "-s", "1514", "-i", "r6-peer", "-w", str(peer_capture)]
         capture_process = start("capture", capture_argv)
         ready_end = time.monotonic() + left(5)
         while not peer_capture.exists() or peer_capture.stat().st_size < 24:
-            assert capture_process.poll() is None and time.monotonic() < ready_end
+            _oracle_require((capture_process.poll() is None and time.monotonic() < ready_end))
             left(1)
             time.sleep(0.01)
         serial, guest_capture = work / "native.serial.log", work / "guest-link.pcap"
@@ -788,7 +803,7 @@ def run(args):
         while qemu.poll() is None:
             marker.poll(True)
             left(1)
-            assert peer_process.poll() is None and capture_process.poll() is None
+            _oracle_require((peer_process.poll() is None and capture_process.poll() is None))
             time.sleep(0.01)
         left(1)
         marker.poll(False)
@@ -798,24 +813,24 @@ def run(args):
         raw = bounded(serial, MAX_LOG)
         native = native_output(raw, qemu.returncode, args.case, anchor)
         (work / "PEER-STOP").touch(exist_ok=False)
-        assert peer_process.wait(timeout=left(4)) == 0
+        _oracle_require((peer_process.wait(timeout=left(4)) == 0))
         # tcpdump handles SIGINT by flushing its capture; this planned stop is
         # distinct from the cleanup path's forced termination of a failed run.
         os.killpg(capture_process.pid, signal.SIGINT)
-        assert capture_process.wait(timeout=left(3)) == 0 and not group_live(capture_process.pid)
+        _oracle_require((capture_process.wait(timeout=left(3)) == 0 and not group_live(capture_process.pid)))
         fact("CAPTURE-TERMINAL.json", {"status": 0, "group_absent": True, "planned_signal": "SIGINT"})
         capture_log = bounded(work / "capture.log", MAX_LOG).decode()
         dropped = re.findall(r"(?m)^([0-9]+) packets dropped by kernel$", capture_log)
-        assert dropped == ["0"], "capture drop count absent/nonzero"
+        _oracle_require((dropped == ["0"]), lambda: ("capture drop count absent/nonzero"))
         peer_bytes = bounded(work / "PEER-RESULT.json", MAX_LOG)
         peer = json.loads(peer_bytes)
-        assert peer["python_openssl_version"] == ready["openssl"]
+        _oracle_require((peer["python_openssl_version"] == ready["openssl"]))
         guest_bytes, peer_link_bytes = bounded(guest_capture, MAX_CAPTURE), bounded(peer_capture, MAX_CAPTURE)
         for name, data in ((serial.name, raw), (guest_capture.name, guest_bytes), (peer_capture.name, peer_link_bytes), ("PEER-RESULT.json", peer_bytes)):
             evaluated[name] = digest(data)
         wire = inspect_captures(guest_bytes, peer_link_bytes, args.case, peer)
         reasons = reason_accounting(guest_bytes, raw, annotation_bytes, json.loads(annotation_bytes), native["counters"], wire["guest"]["census"])
-        assert reasons["disposition"] == "PASS"
+        _oracle_require((reasons["disposition"] == "PASS"))
         result.update(native=fact("NATIVE-EVIDENCE.json", native), wire=fact("WIRE-EVIDENCE.json", wire),
                       peer=peer, reason_accounting=fact("NIC-REASON-ACCOUNTING.json", reasons), validation_unix_time=anchor)
         fact("LINUX-TOPOLOGY-AFTER.json", topology())
@@ -840,7 +855,7 @@ def run(args):
                 continue
             try:
                 absent[role] = retire_namespace(namespaces[role], identities.get(role), command)
-                assert absent[role]
+                _oracle_require((absent[role]))
             except BaseException as error:
                 cleanup_errors.append(role + " namespace retirement: " + repr(error))
         fact("LOCAL-CLEANUP.json", {"namespaces": namespaces, "attempted": sorted(attempted), "expected_identities": identities,
@@ -851,11 +866,11 @@ def run(args):
             result["disposition"] = "FAIL"
     result["artifacts"] = seal_artifacts(work, evaluated)
     for name, expected in proof.items():
-        assert digest(bounded(ROOT / "scripts" / name, MAX_LOG)) == expected
+        _oracle_require((digest(bounded(ROOT / "scripts" / name, MAX_LOG)) == expected))
     for row in actual_tools.values():
-        assert digest(bounded(row["path"], 128 << 20)) == {k: row[k] for k in ("bytes", "sha256")}
-    assert command(["git", "-C", str(ROOT), "rev-parse", "HEAD"]).strip() == args.proof_revision
-    assert not command(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=all"])
+        _oracle_require((digest(bounded(row["path"], 128 << 20)) == {k: row[k] for k in ("bytes", "sha256")}))
+    _oracle_require((command(["git", "-C", str(ROOT), "rev-parse", "HEAD"]).strip() == args.proof_revision))
+    _oracle_require((not command(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=all"])))
     write(work / "RESULT.json", result)
     return result
 

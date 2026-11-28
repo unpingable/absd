@@ -1,0 +1,4 @@
+status 1
+--- stdout
+--- stderr
+usage: /bin/split [-a num] [-b num[k|m|g] | -l num] [-d] [file [prefix]]

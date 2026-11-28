@@ -40,6 +40,12 @@ sha256sum /tmp/absd-kernel.check           # must equal the kernel SHA-256 above
 sh scripts/physical-iso-gate.sh "$iso" build/physical/target/debug/absd-kernel  # no rebuild
 ```
 
+Since #185 the gate also requires the suite ELF the menus' `suite` entries
+boot (`/boot/absd-suite-kernel`, built `block-read-only test-init`) and takes
+it as a fourth argument: `physical-iso-gate.sh ISO KERNEL QEMU SUITE_KERNEL`.
+ISOs pinned before #185 carry no suite ELF; check them with the gate at the
+revision that built them.
+
 `make physical-iso-gate` rebuilds the ISO (so does `make laptop-test`),
 which is why the tested file is kept as a copy: the pinned file is the one
 the gate printed as `PHYSICAL ISO GATE OK iso_sha256=073467ab...`, and
@@ -69,11 +75,14 @@ milestone's and are unchanged by it.
 matched against serial, patterned NVMe image unchanged), then:
 
 1. Extracts `/boot/absd-kernel` and `grub.cfg` from the ISO file and
-   requires the kernel to be byte-identical to the `block-read-only` build
-   and to contain the `BLOCK WRITES DISABLED: read-only build` banner; no
+   requires the kernel to be the stripped boot copy bound to the
+   `block-read-only` build (`boot_kernel.py verify` against the ISO's
+   `.kernel.debug`/`.kernel.json`, and that full ELF byte-identical to the
+   build; scripts/check-iso-boot-kernel.sh) and to contain the `BLOCK WRITES DISABLED: read-only build` banner; no
    GRUB entry may mention `nvme-write`, and every entry must carry
    `halt-on-exit`.
-2. Boots that same kernel with write-requesting command lines,
+2. Boots that same kernel, byte for byte (each case ISO carries the source
+   ISO's bound sidecars), with write-requesting command lines,
    `nvme-qualify-write nvme-write=absd` and `block-probe nvme-write=absd`,
    against scratch images on an NVMe controller whose serial *is* `absd`,
    and `block-probe` against an ATA disk, with QEMU's own device traces on.

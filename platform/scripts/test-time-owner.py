@@ -26,6 +26,9 @@ def main():
 
     for name, directory in [('absd-net','net'),('absd-fs','fs'),('absd-fsd','fsd')]:
         manifest += name+'={path='+json.dumps(str(ROOT/directory))+'}\n'
+    # absd-net builds smoltcp with the ISN patch the root workspace stages (scripts/stage-smoltcp.sh;
+    # Cargo.toml [patch.crates-io]); without it set_isn_secret does not exist.
+    manifest += '[patch.crates-io]\nsmoltcp={path='+json.dumps(str(ROOT/'.staged-smoltcp/smoltcp'))+'}\n'
     manifest += '[profile.test]\ndebug=0\n'
     (work/'Cargo.toml').write_text(manifest)
     sources = [ROOT/'ssh/src/time_owner.rs', ROOT/'ssh/src/time_policy.rs', ROOT/'ssh/src/etc.rs', ROOT/'runtime/src/civil_clock.rs', ROOT/'tests/fixtures/time_owner.rs']

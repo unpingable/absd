@@ -1,4 +1,4 @@
-.Dd November 3, 2026
+.Dd November 8, 2026
 .Dt CP 1
 .Os ABSD
 .Sh NAME
@@ -12,7 +12,8 @@
 Copy one source to a destination path, or one or more sources into an
 existing destination directory under their own names.
 Multiple sources require a destination directory.
-An existing destination file is truncated and replaced.
+Each file is written to a fresh sibling, synced, then published by replacing rename.
+An existing destination stays complete until publication; open readers keep its old object.
 .Fl r
 copies a directory and all its descendants, visiting sorted names;
 without it, directory sources are refused.
@@ -31,21 +32,26 @@ ends option processing; use it or a
 prefix for a name beginning with a dash.
 Unknown leading options return status 2.
 .Pp
-The source must be readable and the destination writable through this
-process's view; copying does not grant authority.
+The source must be readable, the destination not read-only, and its parent
+directory writable through this process's view; copying does not grant authority.
+Space is needed for both versions.
 Source and destination referring to the same filesystem object are refused
-before truncation.
+before writing.
 A directory cannot be copied into itself.
 .Pp
 Failures are diagnosed on standard error; remaining sources and tree
 entries are still attempted.
-If copying bytes fails, a newly created destination is removed if possible.
-An already existing destination has lost its old bytes; it, or a new file
-that could not be removed, is reported as left incomplete.
+A failure before publication leaves the previous destination intact.
+A failed rename has an uncertain outcome and is reported; it is not retried.
+Only the copy's own temporary is cleaned; a crash or forced exit may leave it
+.Pq Pa .absd-replace-NNNN .
+Read-only and non-regular destinations are refused.
+Writing through a symbolic link is no longer supported; a symbolic-link
+destination is refused instead of following it.
 The operation has no transaction across files and no rollback of the tree.
-Close commits through the file server; use
-.Xr sync 1
-for an explicit barrier on accepted writes.
+For a previously synced destination, crash recovery exposes complete old or
+complete new bytes under the filesystem's qualified device law.
+This does not make ordinary in-place writes atomic.
 .Sh EXIT STATUS
 0 when every copy succeeded; 1 for a failed or refused copy; 2 for
 missing operands or an unknown leading option.

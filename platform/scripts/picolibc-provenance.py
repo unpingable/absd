@@ -29,8 +29,11 @@ label to, and its use:
 and c/picolibc/PROVENANCE.receipt.json, which binds the table to what it was
 generated from: the table's own sha256, its members and their row counts,
 and the sha256 of every repository file the generation depends on (the pins,
-the port table, the label map, this script). scripts/provenance.py checks
-the receipt on every run; provenance/config.toml pins the receipt's sha256.
+the port table, the label map, this script). Receipt schema 2 hashes each
+relinked map after replacing the supplied userland build, C kit and POSIX
+adapter paths with fixed tokens; every other map byte still contributes.
+scripts/provenance.py checks the receipt on every run; provenance/config.toml
+pins the receipt's sha256.
 
 An absolute host dependency that was only probed is recorded with its path
 and observed bytes' hash, use=probe and empty label/licence: no source or
@@ -208,6 +211,13 @@ def host_input(dep, use, reviewed):
     return where, where, mapped[1], digest
 
 
+def map_sha256(text, roots):
+    """Hash a linker map with each supplied build path replaced by its fixed token."""
+    for token, root in sorted(roots.items(), key=lambda item: len(str(item[1])), reverse=True):
+        text = text.replace(str(root), token)
+    return sha256(text.encode())
+
+
 def port_link(name, upstream, elf, gated, userland, kit, posix, out_dir):
     """(libc.a members the port's ELF retains, members loaded but not
     retained, sha256 of the relink's map). The gated ELF must be the bytes
@@ -223,7 +233,8 @@ def port_link(name, upstream, elf, gated, userland, kit, posix, out_dir):
     retained = set(re.findall(r"/libc\.a\(([^)]+)\)", text))
     if re.search(r"/libm\.a\(|libclang_rt", text):
         raise Refused(f"{name}: its link retains libm.a or clang builtins members: extend this record first")
-    return retained, set(re.findall(r"/libc\.a\(([^)]+)\)", trace)) - retained, sha256(text.encode())
+    roots = {"<USERLAND_BUILD>": userland, "<C_KIT>": kit, "<POSIX_ADAPTER>": posix}
+    return retained, set(re.findall(r"/libc\.a\(([^)]+)\)", trace)) - retained, map_sha256(text, roots)
 
 
 def relink(port, upstream, obj_dir, kit, posix, toolchain, out_dir):
@@ -235,7 +246,23 @@ def relink(port, upstream, obj_dir, kit, posix, toolchain, out_dir):
     if sha256(Path(builtins).read_bytes()) != builtins_sha:
         raise Refused(f"{port}: the clang builtins archive differs from the one its link recorded")
     linker = tools["ld.lld"].split(" ", 1)[0]
-    objs = [obj_dir / f"{port}.o"] + ([] if upstream.startswith("toybox-") else [obj_dir / "libutil.a", obj_dir / "libutf.a"])
+    if upstream.startswith("pdpmake-"):
+        # userland/Makefile PDPMAKE_OBJS: the sorted upstream sources, then the
+        # adapter's two files and the shared spawn unit. A different order
+        # cannot reproduce the gated ELF.
+        tail = ["pd_metadata.o", "pd_process.o", "absd_spawn.o"]
+        names = sorted(p.name for p in (obj_dir / "pdpmake").glob("*.o") if p.name not in tail)
+        objs = [obj_dir / "pdpmake" / n for n in names + tail]
+    elif port in ("xargs", "env"):
+        # userland/Makefile SPAWN_UTILS: the port's object, the spawn unit's
+        # two in SPAWN_OBJS order, then sbase's archives. Any other object in
+        # the unit's directory is refused, as for make.
+        spawn = [obj_dir / "spawn" / n for n in ("absd_spawn.o", "absd_spawn_path.o")]
+        if sorted((obj_dir / "spawn").glob("*.o")) != sorted(spawn):
+            raise Refused(f"{port}: the spawn unit's objects are not exactly {[p.name for p in spawn]}")
+        objs = [obj_dir / f"{port}.o", *spawn, obj_dir / "libutil.a", obj_dir / "libutf.a"]
+    else:
+        objs = [obj_dir / f"{port}.o"] + ([] if upstream.startswith("toybox-") else [obj_dir / "libutil.a", obj_dir / "libutf.a"])
     out = out_dir / port
     cmd = [linker, "-static", "-no-pie", "--gc-sections", "-T", str(kit / "absd-c.ld"), f"-Map={out}.map", "--trace",
            "-o", str(out), str(kit / "lib/crt0.o"), *map(str, objs), str(posix), "--start-group",
@@ -303,7 +330,7 @@ def receipt_for(rows, linked, extra):
     for r in rows:
         coverage[r[0]] = coverage.get(r[0], 0) + 1
     receipt = {
-        "schema": "absd-member-table-receipt/1",
+        "schema": "absd-member-table-receipt/2",
         "table": TABLE,
         "table_sha256": sha256(table.encode()),
         "rows": len(rows),

@@ -24,7 +24,7 @@
 //! (Control, Status, the live EFR) is not observed here.
 
 use crate::mmio;
-use crate::serial::{Serial, finish_output as serial_finish_output, inb, write};
+use crate::serial::{Serial, finish_output as serial_finish_output, write};
 use absd_kernel::acpi::{self, Access, Memory};
 use absd_kernel::ivrs::{self, Entries, Placement, Source, Unit, Variety};
 use absd_kernel::survey_facts::{TAG_ACPI_NEW, TAG_ACPI_OLD, TAG_MEMORY_MAP, tags};
@@ -87,6 +87,56 @@ struct PowerOff {
 
 static ARMED: AtomicBool = AtomicBool::new(false);
 static mut POWER: Option<PowerOff> = None;
+static BUTTON_ARMED: AtomicBool = AtomicBool::new(false);
+// Published before userspace; subsequently used only by BSP with the BKL held.
+static mut BUTTON: Option<absd_kernel::power_button::Button> = None;
+
+struct ButtonIo;
+impl absd_kernel::power_button::Io for ButtonIo {
+    fn read(&mut self, port: u16) -> u16 {
+        inw(port)
+    }
+    fn write(&mut self, port: u16, value: u16) {
+        outw(port, value);
+    }
+    fn enable_acpi(&mut self, port: u16, value: u8) {
+        unsafe {
+            crate::serial::outb(port, value);
+        }
+    }
+}
+
+/// Fixed status is sticky, so BSP scheduler polling needs no SCI unmasking
+/// or interrupt routing. Never call this from an AP or inside an IRQ writer.
+/// Called on every scheduler pass; `Button::pass` reads PM1 once per tick,
+/// with tick-independent fallbacks while the tick is not advancing. The SCI
+/// stays masked, so a press does not wake a halted CPU: with the timer
+/// stalled it is seen on the first pass, among those something else causes,
+/// for which a fallback (64 passes or 2^24 cycles) is due.
+pub fn button_progress() {
+    if !BUTTON_ARMED.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(button) = (unsafe { &mut *core::ptr::addr_of_mut!(BUTTON) }) else {
+        return;
+    };
+    let now = crate::sched::now();
+    let progress = button.pass(&mut ButtonIo, now, crate::kernel_lock::cycles());
+    if progress.first {
+        write("ACPI POWER BUTTON event=fixed request=halt\n");
+    }
+    if progress.offer {
+        use absd_kernel::{kernel_log, power_button};
+        kernel_log::LOG.emit(power_button::SOURCE, 5, Some(now), power_button::REQUEST, 0);
+    }
+    if progress.expired {
+        // This terminal cause must be visible even after managed startup
+        // capture ended and journal persistence is no longer available.
+        crate::serial::emergency_presentation();
+        write("ACPI POWER BUTTON outcome=unclean reason=lifecycle-timeout fallback=stop\n");
+        crate::exit_qemu(1);
+    }
+}
 
 // Written only by BSP discovery before AP startup; immutable afterward.
 // No borrowed table storage survives.
@@ -204,7 +254,9 @@ pub fn report(
         highest: 0,
         refusals: 0,
     };
-    let ok = walk(&mut memory, &rsdp, smp, poweroff, reset);
+    let button =
+        poweroff && !crate::contain::active() && crate::has_option(info, total_size, b"served");
+    let ok = walk(&mut memory, &rsdp, smp, poweroff, reset, button);
     mmio::scratch_clear();
     let lowest = if memory.lowest == u64::MAX {
         0
@@ -236,6 +288,7 @@ fn walk(
     smp: SmpView,
     poweroff: bool,
     reset: bool,
+    button: bool,
 ) -> bool {
     let root = match acpi::read_root(memory, rsdp) {
         Ok(root) => root,
@@ -366,6 +419,20 @@ fn walk(
     if poweroff && !ARMED.load(Ordering::Acquire) {
         write("ACPI POWEROFF REFUSED fallback=halt\n");
     }
+    if button && ARMED.load(Ordering::Acquire) {
+        match absd_kernel::power_button::Button::arm(&fadt, &mut ButtonIo) {
+            Ok(button) => {
+                unsafe {
+                    *core::ptr::addr_of_mut!(BUTTON) = Some(button);
+                }
+                BUTTON_ARMED.store(true, Ordering::Release);
+                write("ACPI POWER BUTTON ARMED mechanism=fixed delivery=bsp-poll\n");
+            }
+            Err(error) => {
+                let _ = writeln!(Serial, "ACPI POWER BUTTON REFUSED reason={error:?}");
+            }
+        }
+    }
     if reset && madt_ok {
         let plan = acpi::qemu_reset_plan(true, Some(&fadt));
         match plan {
@@ -402,9 +469,24 @@ fn s5(memory: &mut Physical, fadt: &acpi::Fadt) -> Option<(u8, u8)> {
         }
     };
     match acpi::s5_sleep_types(dsdt) {
-        Ok(types) => Some(types),
+        Ok(types) => {
+            write(
+                "ACPI S5 IDENTITY observation=root-name-termlist decision=accept outcome=sleep-types\n",
+            );
+            Some(types)
+        }
+        Err(acpi::S5Error::RootIdentity { opcode, offset }) => {
+            let _ = writeln!(
+                Serial,
+                "ACPI S5 REFUSED reason=RootIdentity opcode=0x{opcode:x} offset=0x{offset:x} observation=unsupported-dsdt decision=refuse outcome=unarmed fallback=halt"
+            );
+            None
+        }
         Err(error) => {
-            let _ = writeln!(Serial, "ACPI S5 REFUSED reason={error:?} fallback=halt");
+            let _ = writeln!(
+                Serial,
+                "ACPI S5 REFUSED reason={error:?} observation=unsupported-dsdt decision=refuse outcome=unarmed fallback=halt"
+            );
             None
         }
     }
@@ -541,13 +623,9 @@ pub fn poweroff_if_armed() {
         power.typ_b
     );
     serial_finish_output();
-    // Let the UART drain its FIFO and shift register (bounded).
-    for _ in 0..1_000_000 {
-        if unsafe { inb(0x3f8 + 5) } & 0x40 != 0 {
-            break;
-        }
-        core::hint::spin_loop();
-    }
+    // Let the UART drain its FIFO and shift register, within the ending's
+    // serial budget (orderly: about 0.1 s in total).
+    crate::serial::settle_line();
     // SLP_TYP first, then SLP_TYP|SLP_EN, to PM1a and then PM1b, as ACPICA
     // does; every other bit of each register is preserved.
     let a = inw(power.pm1a);

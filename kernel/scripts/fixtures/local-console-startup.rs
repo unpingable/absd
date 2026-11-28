@@ -42,7 +42,9 @@ thread_local! {
     static EOF_PIPE: Cell<u64> = const { Cell::new(0) };
     static ERROR_PIPE: Cell<u64> = const { Cell::new(0) };
     static RETAINED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static NOW: Cell<u64> = const { Cell::new(0) };
 }
+pub fn time() -> u64 { NOW.with(Cell::get) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum Error { Timeout, Other }
 #[derive(Clone, Copy)] pub struct Console;
 #[derive(Clone, Copy)] pub struct Pipe(u64);
@@ -73,6 +75,20 @@ impl Pipe {
     pub fn create() -> Result<Self, Error> { Ok(Self(10)) }
     pub fn from_raw(raw: u64) -> Self { Self(raw) }
     pub fn raw(self) -> u64 { self.0 }
+    // Observe the existing finite queue, using the actual ABI result shape.
+    // This fixture has one modeled reader and writer per pipe; EOF/failed
+    // transports are programmed below. It does not exercise kernel handle
+    // accounting, concurrent physical input, or a native pipe observation.
+    pub fn info(self) -> Result<absd_abi::syscall::PipeInfo, Error> {
+        if ERROR_PIPE.with(Cell::get) == self.0 { return Err(Error::Other); }
+        let available = PIPES.with(|p| p.borrow().get(&self.0).map_or(0, VecDeque::len));
+        Ok(absd_abi::syscall::PipeInfo {
+            available: available as u64,
+            space: 1024usize.saturating_sub(available) as u64,
+            readers: 1,
+            writers: u64::from(EOF_PIPE.with(Cell::get) != self.0),
+        })
+    }
     pub fn read_timeout(self, bytes: &mut [u8], _: u64) -> Result<usize, Error> {
         if ERROR_PIPE.with(Cell::get) == self.0 { return Err(Error::Other); }
         if EOF_PIPE.with(Cell::get) == self.0 { return Ok(0); }
@@ -98,6 +114,41 @@ fn main() {
     let fsd = std::fs::read(out.join("fsd.input")).unwrap();
     let worker = std::fs::read(out.join("worker.input")).unwrap();
     let mut worker_output = worker_console::Output::new(Console, 0, 0x811c9dc5);
+    if args[2] == "prefix-expiry" {
+        let mut terminal = local_console::Terminal::new().unwrap();
+        terminal.spawned();
+        NOW.with(|now| now.set(100));
+        INPUT.with(|q| q.borrow_mut().extend(b"\x1d"));
+        terminal.step(Console, Pipe(3));
+        assert!(queued(3).is_empty());
+        terminal.capture_worker(1, b"SSH LISTENING port=22 authorized_keys=1 preauth_per_source=2\n");
+        terminal.startup_drained(true);
+        NOW.with(|now| now.set(1100));
+        INPUT.with(|q| q.borrow_mut().extend(b"\x1dr"));
+        terminal.step(Console, Pipe(3));
+        let mut expected = b"\x1dr".to_vec();
+        assert_eq!(queued(3), expected, "stale prefix poisoned the next redraw");
+
+        NOW.with(|now| now.set(3000));
+        INPUT.with(|q| q.borrow_mut().extend(b"\x1d"));
+        terminal.step(Console, Pipe(3));
+        NOW.with(|now| now.set(3999));
+        INPUT.with(|q| q.borrow_mut().extend(b"r"));
+        terminal.step(Console, Pipe(3));
+        expected.extend_from_slice(b"\x1dr");
+        assert_eq!(queued(3), expected, "valid fragmented redraw refused");
+
+        NOW.with(|now| now.set(5000));
+        INPUT.with(|q| q.borrow_mut().extend(b"\x1d"));
+        terminal.step(Console, Pipe(3));
+        NOW.with(|now| now.set(6000));
+        INPUT.with(|q| q.borrow_mut().extend(b"echo safe\n"));
+        terminal.step(Console, Pipe(3));
+        expected.extend_from_slice(b"echo safe\n");
+        assert_eq!(queued(3), expected, "stale control byte reached shell input");
+        println!("actual Terminal/Router/Relay: abandoned prefix expiry, fragmented redraw and fresh shell input PASS");
+        return;
+    }
     let mut terminal = if local { Some(local_console::Terminal::new().unwrap()) } else { None };
     unsafe { FSD_LOG_READERS = [1, 2]; }
     Console.write_str("ABSD KERNEL BOOT\nEXTERNAL OUTPUT BEGIN encoding=hex\n").unwrap();

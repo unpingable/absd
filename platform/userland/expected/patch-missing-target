@@ -1,0 +1,5 @@
+status 1
+--- stdout
+patching pt-none.c
+--- stderr
+/bin/patch: cannot find "pt-none.c"

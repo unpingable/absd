@@ -4,6 +4,21 @@
 The actor sends only its five source-defined ICMP inputs. Linux owns TCP/ARP.
 The matching ICMP is a raw fixture, never claimed to be router-generated.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-tcp-mtu-boundary-peer: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 import hashlib
 import json
@@ -50,19 +65,19 @@ def write(path, value):
 
 
 def checked_submission(frame):
-    assert 14 + 40 <= len(frame) <= 1514 and frame[:14] == ROUTER_MAC + GUEST_MAC + b"\x08\0"
+    _oracle_require((14 + 40 <= len(frame) <= 1514 and frame[:14] == ROUTER_MAC + GUEST_MAC + b"\x08\0"))
     ip = frame[14:]
-    assert ip[0] == 0x45 and len(ip) == int.from_bytes(ip[2:4], "big") > 576
-    assert ip[6:8] == b"\x40\0" and ip[9] == 6 and ip[12:20] == GUEST + PEER and checksum(ip[:20]) == 0
+    _oracle_require((ip[0] == 0x45 and len(ip) == int.from_bytes(ip[2:4], "big") > 576))
+    _oracle_require((ip[6:8] == b"\x40\0" and ip[9] == 6 and ip[12:20] == GUEST + PEER and checksum(ip[:20]) == 0))
     tcp = ip[20:]
     header = (tcp[12] >> 4) * 4
-    assert 20 <= header <= 60 and tcp[:4] == struct.pack("!HH", 7100, 42100)
-    assert tcp[header:] == BODY and checksum(ip[12:20] + b"\0\6" + len(tcp).to_bytes(2, "big") + tcp) == 0
+    _oracle_require((20 <= header <= 60 and tcp[:4] == struct.pack("!HH", 7100, 42100)))
+    _oracle_require((tcp[header:] == BODY and checksum(ip[12:20] + b"\0\6" + len(tcp).to_bytes(2, "big") + tcp) == 0))
     return ip
 
 
 def control(submitted, case):
-    assert case in CASES
+    _oracle_require((case in CASES))
     ip = checked_submission(submitted)
     quote = bytearray(ip[:28])
     mtu = len(ip) if case == "equal-mtu" else 576
@@ -81,16 +96,16 @@ def serial_output(path):
     if not path.exists():
         return b""
     raw = path.read_bytes()
-    assert len(raw) <= 8 * 1024 * 1024
+    _oracle_require((len(raw) <= 8 * 1024 * 1024))
     output = bytearray()
     for line in raw.splitlines(keepends=True):
         if not line.endswith(b"\n"):
             break
         match = re.fullmatch(rb"EXTERNAL OUTPUT CHUNK offset=([0-9a-f]{16}) data=([0-9a-f]*)\r?\n", line)
         if match:
-            assert int(match[1], 16) == len(output) and len(match[2]) % 2 == 0
+            _oracle_require((int(match[1], 16) == len(output) and len(match[2]) % 2 == 0))
             output.extend(bytes.fromhex(match[2].decode()))
-            assert len(output) <= 3 * 1024 * 1024
+            _oracle_require((len(output) <= 3 * 1024 * 1024))
     return bytes(output)
 
 
@@ -100,11 +115,11 @@ def records(output, kind):
         if line.endswith("\n") and line.startswith("TCP MTU BOUNDARY " + kind + " "):
             row = {}
             for word in line.rstrip("\r\n").split()[4:]:
-                assert word.count("=") == 1
+                _oracle_require((word.count("=") == 1))
                 key, value = word.split("=")
-                assert key not in row
+                _oracle_require((key not in row))
                 row[key] = value
-            assert row.get("v") == "1"
+            _oracle_require((row.get("v") == "1"))
             rows.append(row)
     return rows
 
@@ -116,15 +131,15 @@ def acknowledgement(output, index, frame):
         rows = [row for row in records(output, "CASE") if row.get("index") == str(index)]
     if not rows:
         return None
-    assert len(rows) == 1
+    _oracle_require((len(rows) == 1))
     row = rows[0]
     expected = {"code": "17", "mtu": "576", "sockets": "1", "logical": "1", "effects": "unknown"} if index == 3 else {
         "case": CASES[index], "code": "0", "connected": "0" if index == 4 else "1",
         "sockets": "0" if index == 4 else "2", "logical": "3" if index == 4 else "1"}
-    assert all(row.get(key) == value for key, value in expected.items()), "native boundary acknowledgement"
+    _oracle_require((all(row.get(key) == value for key, value in expected.items())), lambda: ("native boundary acknowledgement"))
     receives = [value for value in records(output, "FRAME") if value.get("direction") == "rx" and value.get("ordinal") == row["receive_ordinal"]]
-    assert len(receives) == 1 and receives[0]["hex"] == frame.hex() and receives[0]["bytes"] == str(len(frame))
-    assert int(receives[0]["at_ms"]) <= int(row["at_ms"])
+    _oracle_require((len(receives) == 1 and receives[0]["hex"] == frame.hex() and receives[0]["bytes"] == str(len(frame))))
+    _oracle_require((int(receives[0]["at_ms"]) <= int(row["at_ms"])))
     return row
 
 
@@ -132,7 +147,7 @@ def actor(args, report):
     end = time.monotonic() + args.timeout
 
     def left():
-        assert time.monotonic() < end, "raw actor absolute deadline"
+        _oracle_require((time.monotonic() < end), lambda: ("raw actor absolute deadline"))
         return min(0.01, end - time.monotonic())
 
     report.update(network_namespace_inode=os.stat("/proc/self/ns/net").st_ino, tap=args.tap,
@@ -147,7 +162,7 @@ def actor(args, report):
                 value, address = link.recvfrom(2048)
             except socket.timeout:
                 continue
-            assert len(report["reads"]) < 256, "selected raw socket read bound"
+            _oracle_require((len(report["reads"]) < 256), lambda: ("selected raw socket read bound"))
             report["reads"].append({"at_monotonic_ns": time.monotonic_ns(), "packet_type": address[2], "frame": identity(value)})
             if address[2] != 4 and len(value) >= 54 and value[6:12] == GUEST_MAC and value[12:14] == b"\x08\0" and value[23] == 6:
                 ip = value[14:]
@@ -164,7 +179,7 @@ def actor(args, report):
                 time.sleep(0.002)
             frame = control(submitted, "matching" if index == 4 else case)
             row = {"index": index, "case": case, "frame": identity(frame), "send_monotonic_ns": time.monotonic_ns()}
-            assert link.send(frame) == len(frame), "complete raw control send"
+            _oracle_require((link.send(frame) == len(frame)), lambda: ("complete raw control send"))
             report["cases"].append(row)
             while True:
                 left()
@@ -182,7 +197,7 @@ def tcp_server(args, report):
     report.update(network_namespace_inode=os.stat("/proc/self/ns/net").st_ino, connections=[], events=events)
 
     def event(kind, port, **values):
-        assert len(events) < 128
+        _oracle_require((len(events) < 128))
         events.append({"event": kind, "port": port, "monotonic_ns": time.monotonic_ns(), **values})
 
     try:
@@ -195,7 +210,7 @@ def tcp_server(args, report):
         write(args.output.with_suffix(".ready.json"), {"schema": "absd-tcp-mtu-boundary-server-ready/1", "pid": os.getpid(),
             "network_namespace_inode": report["network_namespace_inode"], "ports": [42100, 42101], "bind": "198.51.100.2"})
         while not args.stop_file.exists():
-            assert time.monotonic() < end, "TCP server absolute deadline"
+            _oracle_require((time.monotonic() < end), lambda: ("TCP server absolute deadline"))
             readable, writable, _ = select.select(list(listeners) + [s for s, r in streams.items() if not r["eof"]],
                 [s for s, r in streams.items() if r["port"] == 42101 and r["sent"] < len(r["body"])], [], 0.01)
             for current in readable:
@@ -203,7 +218,7 @@ def tcp_server(args, report):
                     port = listeners[current]
                     stream, source = current.accept()
                     try:
-                        assert port not in rows and source == ("192.0.2.100", 7100 if port == 42100 else 7101)
+                        _oracle_require((port not in rows and source == ("192.0.2.100", 7100 if port == 42100 else 7101)))
                     except BaseException:
                         stream.close()
                         raise
@@ -223,17 +238,17 @@ def tcp_server(args, report):
                 if value:
                     row["body"].extend(value)
                     expected = BODY if row["port"] == 42100 else ECHO
-                    assert len(row["body"]) <= len(expected) and expected.startswith(row["body"])
+                    _oracle_require((len(row["body"]) <= len(expected) and expected.startswith(row["body"])))
                 else:
                     row["eof"] = True
-                    assert row["port"] == 42101 and row["body"] == ECHO, "target socket must remain open through empty-history stage"
+                    _oracle_require((row["port"] == 42101 and row["body"] == ECHO), lambda: ("target socket must remain open through empty-history stage"))
             for current in writable:
                 row = streams[current]
                 try:
                     count = current.send(bytes(row["body"])[row["sent"]:])
                 except BlockingIOError:
                     continue
-                assert count > 0
+                _oracle_require((count > 0))
                 value = bytes(row["body"])[row["sent"]:row["sent"] + count]
                 event("write", 42101, offset=row["sent"], bytes=count, hex=value.hex())
                 row["sent"] += count
@@ -242,8 +257,8 @@ def tcp_server(args, report):
                     stream.shutdown(socket.SHUT_WR)
                     row["write_closed"] = True
                     event("shutdown-write", 42101, bytes=64)
-        assert set(rows) == {42100, 42101} and rows[42100]["body"] == BODY and rows[42100]["sent"] == 0 and not rows[42100]["eof"]
-        assert rows[42101]["body"] == ECHO and rows[42101]["sent"] == 64 and rows[42101]["eof"] and rows[42101]["write_closed"]
+        _oracle_require((set(rows) == {42100, 42101} and rows[42100]["body"] == BODY and rows[42100]["sent"] == 0 and not rows[42100]["eof"]))
+        _oracle_require((rows[42101]["body"] == ECHO and rows[42101]["sent"] == 64 and rows[42101]["eof"] and rows[42101]["write_closed"]))
         report["runner_stop_received"] = True
     finally:
         for current in list(streams) + list(listeners):

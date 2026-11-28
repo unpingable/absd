@@ -75,6 +75,9 @@ impl<L: Link> Link for ObservedLink<L> {
     fn mac(&self) -> [u8; 6] {
         self.inner.mac()
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        self.inner.fill_entropy(bytes)
+    }
     fn send(&mut self, frame: &[u8]) -> Result<(), i64> {
         self.inner.send(frame)?;
         self.submitted(frame);
@@ -171,6 +174,11 @@ mod tests {
         }
         fn read(&self) -> Option<LinkReading> {
             None
+        }
+        fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+            // PREDICTABLE: this host test link has no entropy source.
+            bytes.fill(0x5a);
+            Ok(())
         }
     }
     fn frame(value: u16) -> [u8; 54] {

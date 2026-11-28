@@ -3,11 +3,12 @@ use super::*;
 use alloc::vec;
 #[path = "../../../src/echo_wire_fixture.rs"]
 mod fixture;
-fn opened_wire() -> (
+type WireParts = (
     Owner<fixture::ReceiptLink<TestLink>>,
     Rc<RefCell<State>>,
     Rc<RefCell<fixture::Trace>>,
-) {
+);
+fn opened_wire() -> WireParts {
     let (_, state) = opened();
     let trace = Rc::new(RefCell::new(fixture::Trace::default()));
     let owner = Owner::open(
@@ -26,13 +27,14 @@ fn opened_wire() -> (
     .unwrap();
     (owner, state, trace)
 }
-fn submitted() -> (
+type SubmittedParts = (
     Owner<fixture::ReceiptLink<TestLink>>,
     Rc<RefCell<State>>,
     Rc<RefCell<fixture::Trace>>,
     Endpoint,
     Vec<u8>,
-) {
+);
+fn submitted() -> SubmittedParts {
     let (mut owner, state, trace) = opened_wire();
     let endpoint = owner.grant(PEER, 1000, entropy).unwrap();
     owner.start(endpoint, PEER).unwrap();

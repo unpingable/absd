@@ -1,0 +1,63 @@
+#![allow(dead_code)]
+extern crate alloc;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+#[path="@CHILD_ENDPOINTS@"]mod child_endpoints;
+#[path="@SESSION@"]mod session;
+#[path="@KEYBOARD_WIRE@"]mod keyboard_wire;
+#[path="@FOREGROUND@"]mod foreground;
+#[path="@NETCHAN@"]mod netchan;
+#[path="@TERMINAL@"]mod terminal;
+fn ticks()->u64{0}
+fn read_within(_:u64,_:&mut[u8],_:u64)->Result<usize,i64>{Err(-110)}
+fn write_within(_:u64,_:&[u8],_:u64)->Result<usize,i64>{Err(-110)}
+const RIGHT_READ:u64=4;const RIGHT_WRITE:u64=1;
+#[derive(Default)]struct Facts{next:u64,object:u64,allocations:usize,fail_at:usize,handles:BTreeMap<u64,(u64,u64)>,cells:BTreeMap<u64,(u64,u64)>,cell_allocations:usize,fail_duplicate:bool,calls:Vec<(u64,u64)>}
+thread_local!{static FACTS:RefCell<Facts>=RefCell::new(Facts{next:100,..Default::default()});}
+unsafe fn syscall3(op:u64,token:u64,class:u64,reserved:u64)->i64{
+ FACTS.with(|f|{let mut f=f.borrow_mut();match op{
+ 59=>{assert_eq!((token,reserved),(123,0));f.calls.push((token,class));f.allocations+=1;if f.allocations==f.fail_at{return -12;}f.object+=1;f.next+=1;let(handle,object)=(f.next,f.object);f.handles.insert(handle,(object,RIGHT_READ|RIGHT_WRITE));handle as i64},
+ 10=>{assert_eq!((class,reserved),(0,0));f.cell_allocations+=1;f.object+=1;f.next+=1;let(handle,object)=(f.next,f.object);f.handles.insert(handle,(object,RIGHT_READ|RIGHT_WRITE));f.cells.insert(object,(0,token));handle as i64},
+ 11=>{let Some(&(object,_))=f.handles.get(&token)else{return -9;};let &(version,value)=f.cells.get(&object).unwrap();unsafe{*(class as *mut[u64;2])=[version,value];}0},
+ 12=>{let &(object,rights)=f.handles.get(&token).unwrap();if rights&RIGHT_WRITE==0{return -13;}let &(version,_)=f.cells.get(&object).unwrap();if version!=class{return -11;}f.cells.insert(object,(version+1,reserved));(version+1)as i64},
+ _=>panic!("unexpected syscall {op}"),
+ }})
+}
+fn duplicate(handle:u64,rights:u64)->Result<u64,i64>{FACTS.with(|f|{let mut f=f.borrow_mut();if f.fail_duplicate{return Err(-12);}let(object,held)=*f.handles.get(&handle).unwrap();assert_eq!(rights&held,rights);f.next+=1;let new=f.next;f.handles.insert(new,(object,rights));Ok(new)})}
+fn close(handle:u64)->Result<(),i64>{FACTS.with(|f|{let mut f=f.borrow_mut();let(object,_)=f.handles.remove(&handle).unwrap_or_else(||panic!("close exact live owned handle {handle}"));if !f.handles.values().any(|(other,_)|*other==object){f.cells.remove(&object);}});Ok(())}
+fn reset(fail_at:usize){FACTS.with(|f|{assert!(f.borrow().handles.is_empty());*f.borrow_mut()=Facts{next:100,fail_at,..Default::default()};});}
+static SLOT:child_endpoints::Slot<2>=child_endpoints::Slot::new();
+#[test]fn intent_and_capture_allocate_nothing_before_actual_created_token(){
+ reset(usize::MAX);let ticket=SLOT.arm(1,3,child_endpoints::Direction::Receiver).unwrap();let mut child=SLOT.capture().unwrap();assert_eq!(child.count(),1);FACTS.with(|f|assert!(f.borrow().calls.is_empty()));child.materialize(123).unwrap();
+ let parent=ticket.finish().unwrap();FACTS.with(|f|{let f=f.borrow();assert_eq!(f.calls,[(123,3),(123,3)]);let child=child.pairs()[0];let parent=parent.pairs()[0];assert_eq!(f.handles[&child.0].1,RIGHT_READ);assert_eq!(f.handles[&child.1].1,RIGHT_WRITE);assert_eq!(f.handles[&parent.0].1,RIGHT_WRITE);assert_eq!(f.handles[&parent.1].1,RIGHT_READ);});drop(child);drop(parent);FACTS.with(|f|assert!(f.borrow().handles.is_empty()));
+}
+#[test]fn cancelled_capture_cannot_allocate_into_successor_arm(){
+ reset(usize::MAX);let ticket=SLOT.arm(1,2,child_endpoints::Direction::Receiver).unwrap();let mut stale=SLOT.capture().unwrap();drop(ticket);let fresh=SLOT.arm(1,4,child_endpoints::Direction::Requester).unwrap();assert_eq!(stale.materialize(123),Err(-116));FACTS.with(|f|assert!(f.borrow().calls.is_empty()));let mut child=SLOT.capture().unwrap();child.materialize(123).unwrap();drop(stale);FACTS.with(|f|assert_eq!(f.borrow().handles.len(),4));let parent=fresh.finish().unwrap();assert_eq!(parent.pairs().len(),1);assert!(parent.pairs()[0].0!=0 && parent.pairs()[0].1!=0);drop(child);drop(parent);FACTS.with(|f|assert!(f.borrow().handles.is_empty()));
+}
+#[test]fn partial_materialization_refuses_and_releases_only_its_owned_ends(){
+ for fail_at in 1..=4{reset(fail_at);let ticket=SLOT.arm(2,4,child_endpoints::Direction::Requester).unwrap();let mut child=SLOT.capture().unwrap();assert_eq!(child.materialize(123),Err(-12));assert!(ticket.finish().is_err());drop(child);FACTS.with(|f|assert!(f.borrow().handles.is_empty(),"allocation {fail_at}"));}
+}
+#[test]fn unmaterialized_finish_refuses_and_spends_the_arm(){
+ reset(usize::MAX);let ticket=SLOT.arm(1,3,child_endpoints::Direction::Receiver).unwrap();assert!(ticket.finish().is_err());assert!(SLOT.capture().is_none());FACTS.with(|f|assert!(f.borrow().calls.is_empty()));
+}
+
+#[test]fn actual_session_arm_is_consumed_once_and_returns_only_materialized_parent_ends(){
+ reset(usize::MAX);let ticket=session::arm_next_child().unwrap();FACTS.with(|f|assert!(f.borrow().calls.is_empty()));let mut child=session::take_next().unwrap();assert!(child.is_deferred());assert!(session::take_next().is_none());child.materialize(123).unwrap();let parent=ticket.finish().unwrap();assert_eq!(parent.pairs().len(),1);drop(child);drop(parent);FACTS.with(|f|assert!(f.borrow().handles.is_empty()));
+}
+
+#[test]fn actual_foreground_and_network_arms_keep_distinct_charged_classes(){
+ reset(usize::MAX);let foreground_ticket=foreground::arm_next_child().unwrap();let network_ticket=netchan::arm_fresh_next_child(2).unwrap();FACTS.with(|f|assert!(f.borrow().calls.is_empty()));
+ let mut foreground=foreground::take_next().unwrap();let mut network=netchan::take_next().unwrap();assert!(foreground.is_deferred());assert!(network.is_deferred());foreground.materialize(123).unwrap();network.materialize(123).unwrap();let fp=foreground_ticket.finish().unwrap();let np=network_ticket.finish().unwrap();
+ FACTS.with(|f|{let f=f.borrow();assert_eq!(f.calls,[(123,2),(123,2),(123,4),(123,4),(123,4),(123,4)]);assert_eq!(f.handles[&network.pairs()[0].0].1,RIGHT_WRITE);assert_eq!(f.handles[&network.pairs()[0].1].1,RIGHT_READ);});drop(foreground);drop(network);drop(fp);drop(np);FACTS.with(|f|assert!(f.borrow().handles.is_empty()));
+}
+
+#[test]fn terminal_publisher_arm_defers_cell_creation_until_created(){
+ reset(usize::MAX);let ticket=terminal::Publisher::arm_next_child(terminal::Size{columns:80,rows:24,source:terminal::SSH}).unwrap();let mut child=terminal::take_next().unwrap();assert!(child.is_deferred());FACTS.with(|f|assert_eq!(f.borrow().cell_allocations,0));child.materialize(123).unwrap();let mut publisher=ticket.finish().unwrap();terminal::install(child.handle);assert_eq!(terminal::size().unwrap().columns,80);publisher.update(terminal::Size{columns:90,rows:30,source:terminal::SSH}).unwrap();assert_eq!(terminal::size().unwrap().columns,90);FACTS.with(|f|{let f=f.borrow();assert_eq!(f.cell_allocations,1);assert_eq!(f.handles[&child.handle].1,RIGHT_READ);});terminal::install(0);drop(child);drop(publisher);FACTS.with(|f|{assert!(f.borrow().handles.is_empty());assert!(f.borrow().cells.is_empty());});
+}
+
+#[test]fn terminal_cancelled_capture_cannot_create_a_successor_cell(){
+ reset(usize::MAX);let size=terminal::Size{columns:80,rows:24,source:terminal::SSH};let old=terminal::Publisher::arm_next_child(size).unwrap();let mut stale=terminal::take_next().unwrap();drop(old);let new=terminal::Publisher::arm_next_child(size).unwrap();assert_eq!(stale.materialize(123),Err(-116));FACTS.with(|f|assert_eq!(f.borrow().cell_allocations,0));let mut child=terminal::take_next().unwrap();child.materialize(123).unwrap();drop(stale);let publisher=new.finish().unwrap();drop(child);drop(publisher);FACTS.with(|f|assert!(f.borrow().handles.is_empty()));
+}
+#[test]fn terminal_partial_copy_failure_closes_the_new_cell(){
+ reset(usize::MAX);FACTS.with(|f|f.borrow_mut().fail_duplicate=true);let ticket=terminal::Publisher::arm_next_child(terminal::Size{columns:80,rows:24,source:terminal::SSH}).unwrap();let mut child=terminal::take_next().unwrap();assert_eq!(child.materialize(123),Err(-12));assert!(ticket.finish().is_err());drop(child);FACTS.with(|f|{assert!(f.borrow().handles.is_empty());assert!(f.borrow().cells.is_empty());});
+}

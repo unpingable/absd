@@ -65,6 +65,9 @@ impl Link for Mock {
             frame.len()
         }))
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 fn state() -> Rc<RefCell<State>> {
     Rc::new(RefCell::new(State {
@@ -384,7 +387,7 @@ fn malformed_and_off_peer_frames_cannot_consume_or_expand_authority() {
             15 => bad[54] = 129,
             _ => unreachable!(),
         }
-        if !matches!(which, 9 | 10 | 11) {
+        if !matches!(which, 9..=11) {
             checksum(&mut bad);
         }
         assert!(!owner.admission.borrow_mut().admit(&bad), "case {which}");
@@ -639,6 +642,9 @@ impl Link for RecordingMock {
             self.trace.borrow_mut().send(bytes);
         }
         result
+    }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
     }
 }
 #[test]

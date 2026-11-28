@@ -1,0 +1,104 @@
+// The image open a spawn performs, from the actual runtime source: storage's
+// ImageFile::open and __absd_std_fs_open (up to its ledger fallback), with the
+// actual cwd module. Only the FSD client, the mounted filesystem and fstat are
+// stubs, and each records the path it was handed. A relative image path must
+// reach either backend resolved against the caller's working directory
+// (SPAWN-UNIT-DESIGN P2b).
+#![allow(dead_code, unused_imports, irrefutable_let_patterns)]
+extern crate alloc;
+extern crate self as absd_fs;
+pub enum Kind {
+    Dir,
+    File,
+}
+use std::sync::Mutex;
+#[path = "@CWD@"]
+mod cwd;
+use cwd::{normalize, resolve};
+
+static OPENED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static FSD_ACTIVE: Mutex<bool> = Mutex::new(false);
+
+mod fsd {
+    pub fn active() -> bool {
+        *super::FSD_ACTIVE.lock().unwrap()
+    }
+    pub fn open(path: &[u8], _flags: u32) -> i64 {
+        super::OPENED.lock().unwrap().push(path.to_vec());
+        5
+    }
+}
+mod storage {
+    // cwd.rs's chdir checks the directory here; this fixture never calls it.
+    pub fn stat_kind(_: &[u8]) -> Option<Result<super::Kind, i64>> {
+        None
+    }
+}
+mod staged_image {
+    pub const MAX_IMAGE_BYTES: u64 = 1 << 30;
+}
+struct OpenFlags {
+    read: bool,
+    write: bool,
+    create: bool,
+    create_new: bool,
+    truncate: bool,
+}
+struct Fs;
+impl Fs {
+    fn open(&mut self, path: &[u8], _flags: OpenFlags) -> Result<u64, i64> {
+        OPENED.lock().unwrap().push(path.to_vec());
+        Ok(5)
+    }
+}
+enum Backend {
+    Fs(Fs),
+}
+fn backend() -> &'static mut Backend {
+    Box::leak(Box::new(Backend::Fs(Fs)))
+}
+fn errno(error: i64) -> i64 {
+    error
+}
+#[derive(Default)]
+struct RawAttr {
+    kind: u32,
+    size: u64,
+}
+unsafe fn __absd_std_fs_fstat(_handle: u64, attr: &mut RawAttr) -> i64 {
+    attr.kind = 1;
+    attr.size = 128;
+    0
+}
+unsafe fn slice<'a>(bytes: *const u8, length: usize) -> &'a [u8] {
+    if length == 0 { &[] } else { unsafe { core::slice::from_raw_parts(bytes, length) } }
+}
+pub(crate) struct ImageFile {
+    handle: u64,
+    length: u64,
+}
+const LEDGER_NAME: &[u8] = b"\0ledger";
+
+@IMAGE_FILE@
+
+@FS_OPEN@
+
+fn opened(path: &[u8], fsd_active: bool) -> Vec<u8> {
+    *FSD_ACTIVE.lock().unwrap() = fsd_active;
+    OPENED.lock().unwrap().clear();
+    assert!(ImageFile::open(path).is_ok());
+    let seen = OPENED.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    seen[0].clone()
+}
+
+#[test]
+fn relative_image_paths_resolve_against_the_working_directory_on_both_backends() {
+    cwd::set(b"/w/src".to_vec());
+    for fsd_active in [true, false] {
+        assert_eq!(opened(b"./tool", fsd_active), b"/w/src/tool", "fsd={fsd_active}");
+        assert_eq!(opened(b"sub/tool", fsd_active), b"/w/src/sub/tool", "fsd={fsd_active}");
+        assert_eq!(opened(b"../bin/tool", fsd_active), b"/w/bin/tool", "fsd={fsd_active}");
+        assert_eq!(opened(b"/bin/tool", fsd_active), b"/bin/tool", "fsd={fsd_active}");
+    }
+}

@@ -1,0 +1,14 @@
+# sshd's terminal components (tty line discipline, bracketed paste and
+# source records, plain-input recovery, foreground keyboard producer). They
+# have no dependencies, so they are their own workspace and lock: tested on
+# a fresh checkout without staging sunset or the tree's crates. sshd (ssh/,
+# which excludes this directory from its workspace) depends on them by path.
+[package]
+name = "absd-terminal"
+version = "0.1.0"
+edition = "2024"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("absd"))'] }
+
+[workspace]

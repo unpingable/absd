@@ -26,6 +26,7 @@ import served_ram
 
 LAUNCHERS = {
     'app-a-vm-runner.py': 1,
+    'maintenance-native.py': 2,
     'app-replacement-qualification.py': 1,
     'qualify-operator-binding.py': 1,
     'recovery-point-matrix.py': 1,
@@ -72,6 +73,7 @@ LAUNCHERS = {
     'native-tcp-mtu-matrix.py': 1,
     'native-tcp-mtu-boundary-matrix.py': 1,
     'native-tcp-mtu-delegated-matrix.py': 1,
+    'native-netstack-dns-matrix.py': 1,
 }
 
 
@@ -88,7 +90,7 @@ def audit(name, source):
                 continue
             if '-cdrom ' in line or re.search(r'\bdurable-boot\.sh\b', line):
                 count += 1
-                if 'python3 "$root/scripts/served_ram.py" --' not in line:
+                if not re.search(r'\bpython3 (?:-I )?"\$root/scripts/served_ram\.py" --', line):
                     raise ValueError(f'{name}: shell QEMU launch bypasses RAM policy')
         return count
     tree = ast.parse(source)
@@ -391,7 +393,9 @@ class ServedRamTests(unittest.TestCase):
                 self.assertEqual(argv[5:], ['qemu', '-m', '512M', '-netdev', 'user,id=n0',
                                            '-device', 'e1000,netdev=n0'])
                 text = b'sshd: entropy: refused\n'
-                Path(argv[3]).write_text(f'EXTERNAL OUTPUT CHUNK offset=0000000000000000 data={text.hex()}\n')
+                Path(argv[3]).write_text('SPAWN OK pid=3 parent=1 program=external-workload\nUSER EXIT pid=3 status=1\n'
+                                         f'EXTERNAL OUTPUT CHUNK offset=0000000000000000 data={text.hex()}\n'
+                                         'DURABLE status=99 frames=0 processes=0\n')
                 return SimpleNamespace(stdout='7')
             def check(label, ok, detail):
                 self.assertTrue(ok, label + detail)
@@ -411,8 +415,12 @@ class ServedRamTests(unittest.TestCase):
                    (valid + 'MACHINE RECOVER RESET\n', '7', False)]
         for serial, status, accepted in samples:
             with self.subTest(status=status, serial=serial), tempfile.TemporaryDirectory() as tmp:
+                # The probe image must use the release feature set.
+                def sshd_iso(release=False):
+                    self.assertIs(release, True)
+                    return '/no-iso'
                 target = SimpleNamespace(work=Path(tmp), kernel=Path('/no-kernel'), image=Path('/no-image'),
-                                         qemu='qemu -m 1G', sshd_iso=lambda: '/no-iso')
+                                         qemu='qemu -m 1G', sshd_iso=sshd_iso)
                 def run(argv, **kw):
                     self.assertEqual(argv[argv.index('-m') + 1], '128M')
                     self.assertEqual(argv.count('-m'), 1)

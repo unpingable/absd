@@ -1,6 +1,6 @@
 # MWM G1 bounded presentation experiment
 
-Status: **private `mwm-experiment` component source is integrated at `412d6eda`; whole-G1 runtime acceptance remains open**. The current observer correction is evidence-apparatus only. This is not supported ABI, a production compositor, or a claim that QEMU, physical hardware, timing, or client composition has been qualified. coordination record #128 owns the experiment. `KERNEL_ABI` and ordinary program routing do not change.
+Status: **private `mwm-experiment` component source is integrated at `412d6eda`; whole-G1 runtime acceptance remains open**. The current observer correction is evidence-apparatus only. This is not supported ABI, a production compositor, or a claim that QEMU, physical hardware, timing, or client composition has been qualified. absd-coord #128 owns the experiment. `KERNEL_ABI` and ordinary program routing do not change.
 
 ## Boundary and build selection
 

@@ -1,0 +1,18 @@
+status 2
+--- stdout
+--- stderr
+make: can't open missing.mk: No such file or directory
+--- files
+file capture.mk 23
+X != echo hi
+all: $(X)
+file in.txt 3
+in
+file plan.mk 101
+OUT = out.txt
+all: $(OUT)
+$(OUT): in.txt
+	cat in.txt > $(OUT)
+clean:
+	rm -f $(OUT)
+.PHONY: all clean

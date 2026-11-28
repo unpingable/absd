@@ -85,12 +85,40 @@ impl Device for Disk {
         Ok(())
     }
     fn write(&mut self, sector: u64, buffer: &[u8; SECTOR]) -> Result<(), Error> {
+        if DEVICE_FAILS.with(|fails| fails.get()) {
+            return Err(Error::Device(-5));
+        }
         self.0.borrow_mut()[sector as usize] = *buffer;
+        DEVICE_WRITES.with(|count| count.set(count.get() + 1));
         Ok(())
     }
     fn flush(&mut self) -> Result<(), Error> {
+        DEVICE_FLUSHES.with(|count| count.set(count.get() + 1));
         Ok(())
     }
+}
+
+std::thread_local! {
+    /// Sector writes and flushes every `Disk` on this thread received
+    /// (a counter, so counting never allocates).
+    static DEVICE_WRITES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static DEVICE_FLUSHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static DEVICE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// From now on every sector write on this thread's disks fails.
+pub fn fail_device_writes(fail: bool) {
+    DEVICE_FAILS.with(|fails| fails.set(fail));
+}
+
+/// Sector writes on this thread's disks so far.
+pub fn device_writes() -> u64 {
+    DEVICE_WRITES.with(|count| count.get())
+}
+
+/// Flushes on this thread's disks so far.
+pub fn device_flushes() -> u64 {
+    DEVICE_FLUSHES.with(|count| count.get())
 }
 
 const SEED: &[u8] = b"0123456789abcdef0123456789abcdef";
@@ -266,6 +294,9 @@ impl Harness {
                     continue;
                 }
                 Event::DeriveRefused { owner, status } => format!("FSD DERIVE REFUSED owner={owner} status={status}"),
+                Event::Effect(record) => format!("{record}"),
+                // CONTROL transport custody (lane fsd-release): rare lines.
+                Event::ControlFenced { .. } | Event::Rebound { .. } | Event::StandbyRefused { .. } | Event::Recycled { .. } | Event::RebindBusy { .. } => format!("{event:?}"),
                 Event::Notice(text) => {
                     drop(text);
                     continue;
@@ -298,7 +329,7 @@ pub enum Step {
 const PIPE_ROOM: usize = proto::MAX_FRAME;
 /// What the loop reads from a request pipe at a time
 /// (`ssh/src/fsd_server.rs` `MAX_TRANSFER`).
-pub const MAX_TRANSFER: usize = 256;
+pub const MAX_TRANSFER: usize = 1_024;
 
 /// The loop of `ssh/src/fsd_server.rs` over fake pipes (copied from
 /// `fsd/src/tests.rs`; the pipes' buffers are reserved once and reused).

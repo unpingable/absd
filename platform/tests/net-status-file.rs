@@ -30,7 +30,6 @@ fn one_day_of_publications_preserves_startup_logs_and_file_size() {
     assert!(!dir.join("sshd.0").exists());
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
     assert_eq!(Record::parse(&fs::read(&path).unwrap()), Some(record));
-    drop(writer);
     fs::remove_file(path).unwrap();
     fs::remove_file(dir.join("sshd")).unwrap();
     fs::remove_dir(dir).unwrap();
@@ -42,6 +41,7 @@ fn sample() -> Record {
         recovery: 7,
         start: 0,
         end: 0,
+        ipv4_source: absd_fsd::net_status::Ipv4Source::Requested,
         address: [10, 0, 2, 15],
         prefix: 24,
         gateway: Some([10, 0, 2, 2]),
@@ -78,7 +78,6 @@ fn draining_publishes_before_period_with_unchanged_carrier() {
     record.end = 1300;
     assert!(!writer.publish_fresh_at(&path, &record, false).unwrap());
     assert_eq!(Record::parse(&fs::read(&path).unwrap()), Some(retained));
-    drop(writer);
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
 }
@@ -102,7 +101,6 @@ fn failed_publication_consumes_retry_interval_without_rejuvenating_file() {
     record.end = record.start;
     assert!(writer.publish_fresh_at(&path, &record, false).unwrap());
     assert_eq!(Record::parse(&fs::read(&path).unwrap()), Some(record));
-    drop(writer);
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
 }
@@ -126,7 +124,6 @@ fn stable_fresh_reads_limit_successful_writes_to_hourly_heartbeat() {
     }
     assert_eq!(publications, 26); // readiness + 25 hourly heartbeats
     assert_eq!(Record::parse(&fs::read(&path).unwrap()), Some(record));
-    drop(writer);
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
 }
@@ -330,7 +327,6 @@ fn publications_release_the_sample_handle_before_returning() {
     assert!(writer.publish_at(&path, &record).is_err());
     assert_eq!(open_samples(), 0);
     assert_eq!(fs::read(&path).unwrap(), retained);
-    drop(writer);
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
 }

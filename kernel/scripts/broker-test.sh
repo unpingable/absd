@@ -22,10 +22,17 @@ printf '\177ELF\002' > "$legacy"
 head -c 59 /dev/zero >> "$legacy"
 test -f "$probe"
 
+# Only pressure case9 needs the extra producers; other slot oracles keep
+# their existing four-slot policy.
+pressure_policy=$work/pipe-pressure-policy.txt
+sed 's/^slots worker 4$/slots worker 8/' scripts/broker-policy-test.txt > "$pressure_policy"
+
 boot() {
     step=$1
+    policy=scripts/broker-policy-test.txt
+    if [ "$step" -eq 9 ]; then policy=$pressure_policy; fi
     make --no-print-directory durable-iso DURABLE_STEP=$step EXTERNAL_USER_ELF="$probe" \
-        EXTERNAL_INPUT="$work/empty" BROKER_POLICY=scripts/broker-policy-test.txt \
+        EXTERNAL_INPUT="$work/empty" BROKER_POLICY="$policy" \
         OWNER_4_ELF="$legacy" >/dev/null
     truncate -s 2M "$work/$step.img"
     scripts/durable-boot.sh "build/durable/absd-durable-$step.iso" "$work/$step.img" "$work/$step.log" 180 $qemu
@@ -47,7 +54,7 @@ BROKER PROBE fault=-1006 exit=7
 BROKER PROBE nest status=0 NESTED echo=deep status=0 grandchild=true
 BROKER PROBE slots-exhausted=refused
 OUT
-python3 scripts/check-external-output.py "$work/1.log" "$work/expected-1"
+python3 -I scripts/check-external-output.py "$work/1.log" "$work/expected-1"
 clean 1
 grep -q '^DURABLE status=0 .* block_writes=0 ' "$work/1.log"
 grep -q 'BROKER SUMMARY generation=1 requests=12 dropped=0 started=5 refused=7 exited=5 reclaimed=0 idle=true' "$work/1.log"
@@ -58,7 +65,7 @@ status=$(boot 4)
 test "$status" -eq 3
 grep -q 'BROKER REFUSED requester=worker code=3' "$work/4.log"
 printf 'BROKER PROBE malformed refused=true then-silent=true\n' > "$work/expected-4"
-python3 scripts/check-external-output.py "$work/4.log" "$work/expected-4"
+python3 -I scripts/check-external-output.py "$work/4.log" "$work/expected-4"
 clean 4
 echo 'INIT BROKER REFUSAL OK not-permitted=3 slot=3 unstartable=1 malformed=1'
 
@@ -94,12 +101,12 @@ echo 'INIT BROKER ABORT RECLAIM OK outcome=failed reclaimed=1 processes=0'
 status=$(boot 8)
 test "$status" -eq 3
 printf 'BROKER PROBE reply-flood whole=42 end=closed\n' > "$work/expected-8"
-python3 scripts/check-external-output.py "$work/8.log" "$work/expected-8"
+python3 -I scripts/check-external-output.py "$work/8.log" "$work/expected-8"
 clean 8
 status=$(boot 9)
 test "$status" -eq 3
 printf 'BROKER PROBE pipe-pressure refused=true recovered=true\n' > "$work/expected-9"
-python3 scripts/check-external-output.py "$work/9.log" "$work/expected-9"
+python3 -I scripts/check-external-output.py "$work/9.log" "$work/expected-9"
 clean 9
 echo 'INIT BROKER CHANNEL BOUNDS OK replies=whole pipes=recovered'
 rm -rf "$work"

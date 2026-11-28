@@ -259,7 +259,13 @@ pub fn map_direct(frames: &mut FrameAllocator, installed: &mut Installed) -> boo
                 unsafe { core::ptr::write_volatile(slot, entry) };
                 created |= 1 << gib;
                 next += PAGE_SIZE;
-            } else if created & (1 << gib) == 0 {
+            } else if created & (1 << gib) == 0
+                && !absd_kernel::boot_info::owns_directory(
+                    gib,
+                    entry,
+                    crate::early_boot::directories(),
+                )
+            {
                 // Someone else owns this GiB of the kernel half: refuse.
                 ok = false;
                 return;
@@ -277,8 +283,10 @@ pub fn map_direct(frames: &mut FrameAllocator, installed: &mut Installed) -> boo
             *mapped += 1;
         },
     );
-    // Entries only went from not-present to present; reload CR3 anyway so
-    // no paging-structure cache can hold a stale PDPT entry.
+    // Sparse bootstrap directories and their info leaves survive. A boot
+    // leaf in usable RAM gets the same WB/NX attributes and is counted in
+    // DIRECT; a non-usable leaf stays mapped but never enters the free pool.
+    // Reload so no paging-structure cache can hold a stale entry.
     unsafe {
         asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack, preserves_flags));
     }

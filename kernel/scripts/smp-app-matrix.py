@@ -85,7 +85,6 @@ class Campaign:
         require(not (self.multicore_pressure or self.bsp_pressure) or self.build_feature == "smp-scheduler-test",
                 "multicore pressure requires the smp-scheduler-test build feature")
         self.cargo = shutil.which("cargo") or "cargo"
-        self.grub_mkrescue = shutil.which("grub-mkrescue") or "grub-mkrescue"
         self.inputs_copy = self.work / "inputs"
         self.input_hashes = {}
         self.boot_count = 0
@@ -259,7 +258,7 @@ class Campaign:
         )
         image = out / "boot.iso"
         with (out / "grub-mkrescue.log").open("wb") as log:
-            result = subprocess.run([self.grub_mkrescue, "-o", str(image), str(iso_root)],
+            result = subprocess.run([sys.executable, "-I", str(self.kernel / "scripts/boot_iso.py"), "-o", str(image), str(iso_root)],
                                     stdout=log, stderr=subprocess.STDOUT, check=False)
         require(result.returncode == 0 and image.is_file(), f"ISO creation failed in {out}")
         return image

@@ -8,7 +8,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import operator_boot_binding as binding
 
 
-def elf(payload=b''):
+def elf(payload=b'', sections=None):
+    """A minimal x86_64 ET_EXEC with one PT_LOAD at 0x100000 covering header and
+    payload; with `sections` = (symbols, ) a .symtab/.strtab/.shstrtab and the
+    section headers follow the segment. `symbols` is [(name, value, size)]."""
     data = bytearray(128 + len(payload))
     data[:7] = b'\x7fELF\x02\x01\x01'
     struct.pack_into('<HH', data, 16, 2, 62)
@@ -16,20 +19,63 @@ def elf(payload=b''):
     struct.pack_into('<HH', data, 54, 56, 1)
     struct.pack_into('<IIQQQQQQ', data, 64, 1, 4, 0, 0x100000, 0, len(data), len(data), 4096)
     data[128:] = payload
+    if sections is None:
+        return data
+    symbols, = sections
+    strtab = bytearray(b'\0')
+    symtab = bytearray(24)
+    for name, value, size in symbols:
+        struct.pack_into('<IBBHQQ', symtab := symtab + bytes(24), len(symtab) - 24, len(strtab), 1, 0, 1, value, size)
+        strtab += name.encode() + b'\0'
+    shstrtab = b'\0.symtab\0.strtab\0.shstrtab\0'
+    while len(data) % 8:
+        data += b'\0'
+    sym_off = len(data); data += symtab
+    str_off = len(data); data += strtab
+    shs_off = len(data); data += shstrtab
+    while len(data) % 8:
+        data += b'\0'
+    shoff = len(data)
+    headers = [(0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+               (1, 2, 0, 0, sym_off, len(symtab), 2, 1, 8, 24),
+               (9, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0),
+               (17, 3, 0, 0, shs_off, len(shstrtab), 0, 0, 1, 0)]
+    for header in headers:
+        data += struct.pack('<IIQQQQIIQQ', *header)
+    struct.pack_into('<Q', data, 40, shoff)
+    struct.pack_into('<HHH', data, 58, 64, len(headers), 3)
     return data
 
 
-def fixture():
-    body = bytearray(32 * len(binding.NAMES))
+PROGRAMS_SYMBOL = '_RNvNtCs2QAjmDViTPL_11absd_kernel12user_program8PROGRAMS'
+TABLE_ADDRESS = 0x100000 + 128
+
+
+def fixture(reserved=(), count=None, empty_named=(), reserved_with_image=(), extra=(), declared_rows=None,
+            symbol=PROGRAMS_SYMBOL, symbol_address=TABLE_ADDRESS):
+    """A catalog table. Reserved rows are named "reserved" with no image;
+    `empty_named` keeps the ABI name with no image, `reserved_with_image`
+    keeps the name "reserved" with an image; `count` truncates the table;
+    `extra` appends (name, image) rows; the PROGRAMS symbol declares
+    `declared_rows` rows (default: every row present)."""
+    names = list(binding.NAMES[:count] if count else binding.NAMES)
+    rows = [(name, None) for name in names] + list(extra)
+    body = bytearray(32 * max(len(binding.NAMES), len(rows)))
     table = 128
-    for index, name in enumerate(binding.NAMES):
+    for index, (name, image_override) in enumerate(rows):
+        shown = 'reserved' if index in reserved or index in reserved_with_image else name
         np = 0x100000 + 128 + len(body)
-        body += name.encode()
-        image = elf(name.encode())
+        body += shown.encode()
+        if image_override is not None:
+            image = image_override
+        else:
+            image = b'' if index in reserved or index in empty_named else elf(name.encode())
         ip = 0x100000 + 128 + len(body)
         body += image
-        struct.pack_into('<QQQQ', body, index * 32, np, len(name), ip, len(image))
-    return elf(body), table
+        struct.pack_into('<QQQQ', body, index * 32, np, len(shown), ip, len(image))
+    declared = len(rows) if declared_rows is None else declared_rows
+    symbols = [(symbol, symbol_address, declared * 32)] if symbol else []
+    return elf(body, sections=(symbols,)), table
 
 
 class CatalogTests(unittest.TestCase):
@@ -39,6 +85,147 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual([r['index'] for r in result['selected']], [44])
         with self.assertRaises(binding.BindingError):
             binding.verify_kernel_catalog(kernel, {'logd': bytes(elf(b'file-server'))})
+
+    # The kernel keeps slots 18, 40-42 and (since #188 slice 4) every
+    # removed suite program empty and named "reserved" in ordinary builds.
+    RESERVED = (1, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18, 19, 20, 21, 22, 23, 24, 25,
+                26, 27, 28, 29, 40, 41, 42)
+
+    def test_reserved_empty_rows_are_accepted_and_reported(self):
+        kernel, _ = fixture(reserved=self.RESERVED)
+        expected = {name: bytes(elf(name.encode())) for name in ('init', 'external-workload', 'file-server', 'logd')}
+        result = binding.verify_kernel_catalog(kernel, expected)
+        self.assertEqual([r['index'] for r in result['selected']], [0, 30, 38, 44])
+        self.assertEqual(result['reserved'], list(self.RESERVED))
+        self.assertEqual(result['catalog_entries'], len(binding.NAMES))
+        self.assertEqual(binding.verify_kernel_catalog(fixture()[0], expected)['reserved'], [])
+
+    def test_required_production_slots_cannot_be_reserved(self):
+        # A reserved empty row may not hide a missing required program,
+        # whether or not the caller binds it.
+        for name in binding.REQUIRED_AVAILABLE:
+            index = binding.NAMES.index(name)
+            for bound in ('external-workload', 'logd'):
+                if name == bound:
+                    continue
+                with self.subTest(reserved=name, bound=bound):
+                    kernel, _ = fixture(reserved=self.RESERVED + (index,))
+                    with self.assertRaisesRegex(binding.BindingError, 'unique complete'):
+                        binding.verify_kernel_catalog(kernel, {bound: bytes(elf(bound.encode()))})
+        self.assertEqual(set(binding.REQUIRED_AVAILABLE) & {binding.NAMES[i] for i in self.RESERVED}, set())
+
+    def test_every_other_slot_may_be_reserved(self):
+        optional = tuple(i for i, name in enumerate(binding.NAMES) if name not in binding.REQUIRED_AVAILABLE)
+        kernel, _ = fixture(reserved=optional)
+        result = binding.verify_kernel_catalog(kernel, {'external-workload': bytes(elf(b'external-workload'))})
+        self.assertEqual(result['reserved'], list(optional))
+
+    def test_a_bound_slot_cannot_be_reserved(self):
+        # An optional slot a caller binds anyway is refused as reserved; a
+        # required slot never parses as reserved at all.
+        kernel, _ = fixture(reserved=(1,))
+        with self.assertRaisesRegex(binding.BindingError, 'reserved: hello-a'):
+            binding.verify_kernel_catalog(kernel, {'hello-a': bytes(elf(b'hello-a'))})
+        kernel, _ = fixture(reserved=(30,))
+        with self.assertRaisesRegex(binding.BindingError, 'unique complete'):
+            binding.verify_kernel_catalog(kernel, {'external-workload': bytes(elf(b'external-workload'))})
+
+    def test_named_row_without_an_image_is_refused(self):
+        kernel, _ = fixture(empty_named=(5,))
+        with self.assertRaisesRegex(binding.BindingError, 'unique complete'):
+            binding.verify_kernel_catalog(kernel, {'init': bytes(elf(b'init'))})
+
+    def test_reserved_row_with_an_image_is_refused(self):
+        kernel, _ = fixture(reserved_with_image=(5,))
+        with self.assertRaisesRegex(binding.BindingError, 'unique complete'):
+            binding.verify_kernel_catalog(kernel, {'init': bytes(elf(b'init'))})
+
+    def test_reserved_cannot_hide_a_wrong_or_missing_elf(self):
+        kernel, table = fixture(reserved=self.RESERVED)
+        # A named row whose image is not an ELF, and a named row with the
+        # wrong ABI name, are both refused even with reserved rows present.
+        bad, table = fixture(reserved=self.RESERVED)
+        _, _, ip, _ = struct.unpack_from('<QQQQ', bad, table + 2 * 32)
+        bad[ip - 0x100000:ip - 0x100000 + 4] = b'\0\0\0\0'
+        with self.assertRaisesRegex(binding.BindingError, 'unique complete'):
+            binding.verify_kernel_catalog(bad, {'init': bytes(elf(b'init'))})
+        swapped, table = fixture(reserved=self.RESERVED)
+        swapped[table + 2 * 32:table + 3 * 32], swapped[table + 3 * 32:table + 4 * 32] = (
+            swapped[table + 3 * 32:table + 4 * 32], swapped[table + 2 * 32:table + 3 * 32])
+        with self.assertRaisesRegex(binding.BindingError, 'unique complete'):
+            binding.verify_kernel_catalog(swapped, {'init': bytes(elf(b'init'))})
+        # A reserved row moved to another ABI number is a different catalog.
+        moved, table = fixture(reserved=self.RESERVED)
+        moved[table + 4 * 32:table + 5 * 32], moved[table + 18 * 32:table + 19 * 32] = (
+            moved[table + 18 * 32:table + 19 * 32], moved[table + 4 * 32:table + 5 * 32])
+        # Both are reserved rows with equal shape: the binder cannot tell the
+        # slot, only that every named row sits at its ABI number.
+        binding.verify_kernel_catalog(moved, {'init': bytes(elf(b'init'))})
+
+    def test_short_catalog_is_refused(self):
+        kernel, _ = fixture(reserved=self.RESERVED, count=len(binding.NAMES) - 1)
+        with self.assertRaisesRegex(binding.BindingError, 'unique complete'):
+            binding.verify_kernel_catalog(kernel, {'init': bytes(elf(b'init'))})
+
+    def test_reserved_name_alone_is_not_a_reserved_row(self):
+        kernel, table = fixture(reserved=(5,))
+        # Give the reserved row a nonzero length: no longer an empty slot.
+        np, nl, ip, il = struct.unpack_from('<QQQQ', kernel, table + 5 * 32)
+        struct.pack_into('<QQQQ', kernel, table + 5 * 32, np, nl, ip, 1)
+        with self.assertRaisesRegex(binding.BindingError, 'unique complete'):
+            binding.verify_kernel_catalog(kernel, {'init': bytes(elf(b'init'))})
+
+    def test_inspector_slot_is_the_last_required_row(self):
+        # Codex review-09: a 46-row catalog is bound in full, and the inspector
+        # binds exactly like the other consumers.
+        kernel, _ = fixture()
+        self.assertEqual(binding.NAMES[45], 'maintenance-inspector')
+        self.assertIn('maintenance-inspector', binding.REQUIRED_AVAILABLE)
+        result = binding.verify_kernel_catalog(kernel, {'maintenance-inspector': bytes(elf(b'maintenance-inspector'))})
+        self.assertEqual(result['catalog_entries'], 46)
+        self.assertEqual([r['index'] for r in result['selected']], [45])
+        with self.assertRaisesRegex(binding.BindingError, 'catalog image differs: maintenance-inspector'):
+            binding.verify_kernel_catalog(kernel, {'maintenance-inspector': bytes(elf(b'logd'))})
+
+    def test_inspector_slot_garbage_is_refused(self):
+        # Codex review-09: invalid pointers and lengths in slot 45 passed a 45-name binder.
+        kernel, table = fixture()
+        struct.pack_into('<QQQQ', kernel, table + 45 * 32, 0x90000000, 7, 0x90000100, 9)
+        with self.assertRaisesRegex(binding.BindingError, 'unique complete'):
+            binding.verify_kernel_catalog(kernel, {'init': bytes(elf(b'init'))})
+        kernel, table = fixture(reserved=(45,))
+        with self.assertRaisesRegex(binding.BindingError, 'unique complete'):
+            binding.verify_kernel_catalog(kernel, {'init': bytes(elf(b'init'))})
+
+    def test_longer_catalog_is_refused_by_its_declared_extent(self):
+        # Codex review-10: the three appended rows a next-row heuristic accepted,
+        # and the one it refused. The kernel's PROGRAMS symbol declares 47 rows.
+        for name, image in (('future-program', elf(b'future-program')), ('reserved', b''),
+                            ('future-program', b''), ('x' * 65, elf(b'x'))):
+            with self.subTest(name=name[:16], image=len(image)):
+                kernel, _ = fixture(extra=((name, image),))
+                with self.assertRaisesRegex(binding.BindingError, 'declares 47 rows, this binder knows 46'):
+                    binding.verify_kernel_catalog(kernel, {'init': bytes(elf(b'init'))})
+
+    def test_catalog_extent_comes_from_the_symbol_table(self):
+        kernel, _ = fixture()
+        self.assertEqual(binding.catalog_extent(kernel), (TABLE_ADDRESS, 46))
+        # No symbol table, a missing or duplicated symbol, a size that is not
+        # whole rows, or a symbol naming another address: refused, never inferred.
+        headerless, _ = fixture()
+        struct.pack_into('<Q', headerless, 40, 0)
+        struct.pack_into('<HHH', headerless, 58, 0, 0, 0)
+        with self.assertRaisesRegex(binding.BindingError, 'catalog symbol absent: no section headers'):
+            binding.verify_kernel_catalog(headerless, {'init': bytes(elf(b'init'))})
+        with self.assertRaisesRegex(binding.BindingError, 'catalog symbol absent'):
+            binding.verify_kernel_catalog(fixture(symbol=None)[0], {'init': bytes(elf(b'init'))})
+        with self.assertRaisesRegex(binding.BindingError, 'not the PROGRAMS symbol'):
+            binding.verify_kernel_catalog(fixture(symbol_address=TABLE_ADDRESS + 32)[0], {'init': bytes(elf(b'init'))})
+        with self.assertRaisesRegex(binding.BindingError, 'declares 45 rows'):
+            binding.verify_kernel_catalog(fixture(declared_rows=45)[0], {'init': bytes(elf(b'init'))})
+        # The legacy mangling spells the same symbol.
+        legacy, _ = fixture(symbol='_ZN11absd_kernel12user_program8PROGRAMS17h0123456789abcdefE')
+        self.assertEqual(binding.catalog_extent(legacy)[1], 46)
 
     def test_exact_named_slots(self):
         kernel, _ = fixture()
@@ -136,6 +323,48 @@ menuentry "ABSD durable step" {
                        self.CONFIG.replace(b'  boot', b'  boot; reboot')):
             with self.assertRaises(binding.BindingError):
                 binding.validate_operator_grub(config)
+
+    def test_acpi_poweroff_line_is_canonical_in_one_place_only(self):
+        self.assertFalse(binding.validate_operator_grub(self.CONFIG)['acpi_poweroff'])
+        armed = self.CONFIG.replace(b'served nvme', b'served acpi-poweroff nvme')
+        self.assertTrue(binding.validate_operator_grub(armed)['acpi_poweroff'])
+        for count in (2, 4, 6):
+            config = self.CONFIG.replace(b'served nvme', f'served acpi-poweroff smp-operator={count} nvme'.encode())
+            self.assertTrue(binding.validate_operator_grub(config, count)['acpi_poweroff'])
+            with self.assertRaises(binding.BindingError):
+                binding.validate_operator_grub(config)
+        for words in (b'smp-operator=2 acpi-poweroff', b'acpi-poweroff acpi-poweroff', b'acpi acpi-poweroff',
+                      b'acpi', b'acpi-test', b'acpi-reset-qemu', b'acpi-poweroff halt-on-exit', b'acpi-poweroff=1'):
+            config = self.CONFIG.replace(b'served nvme', b'served ' + words + b' nvme')
+            with self.subTest(words=words), self.assertRaises(binding.BindingError):
+                binding.validate_operator_grub(config, 2 if b'smp' in words else 1)
+        with self.assertRaises(binding.BindingError):
+            binding.validate_operator_grub(self.CONFIG.replace(b'durable=0 net', b'durable=0 acpi-poweroff net'))
+
+
+class OrderlyEndTests(unittest.TestCase):
+    S5 = b'ACPI S5 POWEROFF pm1a=0x604 slp-typa=0 pm1b=0x0 slp-typb=0\n'
+    BOOT = b'ABSD KERNEL BOOT\nACPI POWEROFF ARMED\nSSH LISTENING\n'
+
+    def test_debug_exit_halt_and_s5_power_off(self):
+        self.assertEqual(binding.orderly_end(3, b''), 'halt')
+        self.assertEqual(binding.orderly_end(0, self.BOOT + self.S5), 'poweroff')
+        self.assertEqual(binding.orderly_end(0, self.BOOT + self.S5.replace(b'\n', b'\r\n')), 'poweroff')
+
+    def test_status_zero_needs_a_clean_s5_in_the_latest_boot(self):
+        for status, console in (
+                (0, b''),                                      # SIGTERM'd QEMU exits 0 too
+                (0, self.BOOT),                                # no S5 line
+                (0, self.S5 + self.BOOT),                      # S5 only before this boot
+                (0, self.BOOT + self.S5 + b'ACPI S5 POWEROFF FAILED fallback=halt\n'),
+                (0, self.BOOT + b'ABSD PANIC x\n' + self.S5),
+                (0, self.BOOT + b'KERNEL FAULT vector=13\n' + self.S5),
+                (0, self.BOOT + b'echo ACPI S5 POWEROFF pm1a=0x604 slp-typa=0 pm1b=0x0 slp-typb=0\n'),
+                (0, self.BOOT + self.S5.replace(b'slp-typa=0', b'slp-typa=9')),
+                (1, self.BOOT + self.S5), (7, self.BOOT + self.S5), (-15, self.BOOT + self.S5),
+                (130, self.BOOT + self.S5), (None, self.BOOT + self.S5)):
+            with self.subTest(status=status, console=console):
+                self.assertIsNone(binding.orderly_end(status, console))
 
 
 if __name__ == '__main__':

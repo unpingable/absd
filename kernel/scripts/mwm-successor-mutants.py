@@ -1,5 +1,20 @@
 #!/usr/bin/env python3
 """Bounded fault controls against the actual successor host tests."""
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 from pathlib import Path
 import subprocess
 import tempfile
@@ -33,7 +48,7 @@ def run():
             if name != 'baseline':
                 changes = [(old, new)] if isinstance(old, str) else zip(old, new, strict=True)
                 for before, after in changes:
-                    assert before in source, name
+                    _require((before in source), (name))
                     source = source.replace(before, after)
             (directory / 'mwm_successor.rs').write_text(source)
             subprocess.run(['rustc', '--edition', '2024', '--test', '-O', str(directory / 'mwm_successor_tests.rs'), '-o', str(directory / 'test')], check=True)
@@ -44,7 +59,7 @@ def run():
             print(name, 'PASS' if name == 'baseline' and result.returncode == 0 else 'DIED' if result.returncode else 'SURVIVED', flush=True)
             print(result.stdout, end='')
             print(result.stderr, end='')
-            assert (result.returncode == 0) == (name == 'baseline'), name
+            _require(((result.returncode == 0) == (name == 'baseline')), (name))
 
 
 if __name__ == '__main__':

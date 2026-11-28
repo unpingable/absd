@@ -22,8 +22,8 @@ def main():
     args = parser.parse_args()
     root, kernel = args.root.resolve(), args.kernel.resolve()
     for path, name, value in [
-        (kernel / 'abi/src/lib.rs', 'KERNEL_ABI', '1'),
-        (root / 'release/src/lib.rs', 'KERNEL_ABI', '1'),
+        (kernel / 'abi/src/lib.rs', 'KERNEL_ABI', '2'),
+        (root / 'release/src/lib.rs', 'KERNEL_ABI', '2'),
         (kernel / 'abi/src/syscall.rs', 'SYS_WAIT_READABLE', '0x7fa8'),
         (root / 'runtime/src/lib.rs', 'SYS_WAIT_READABLE', '0x7fa8'),
         (kernel / 'abi/src/syscall.rs', 'WAIT_READABLE_MAX', '11'),
@@ -63,7 +63,7 @@ int64_t probe(const uint64_t *handles, uint64_t count, uint64_t ticks) {
         code = subprocess.check_output(['objdump', '-d', str(work / 'consumer.o')], text=True)
         if not re.search(r'\bint\s+\$0x80', code) or '$0x7fa8,%eax' not in code:
             raise SystemExit('compiled C wrapper lacks the expected int80 syscall number')
-    print('WAIT READABLE CONTRACT OK ABI=1 number=0x7fa8 max=11 log=0x7fc0'
+    print('WAIT READABLE CONTRACT OK ABI=2 number=0x7fa8 max=11 log=0x7fc0'
           + (' installed_header=checked' if args.kit else ' installed_header=not_checked'))
 
 

@@ -1,6 +1,6 @@
 //! Owned native capability adapter. Unknown completion spends the pipe.
 use crate::engine::{Hooks, Outcome};
-use absd_net::{datagram::channel::Pipe, ipv6, stream};
+use absd_net::{appnet, datagram::channel::Pipe, ipv6, stream};
 use std::{fmt, io};
 
 // Family selection is explicit at construction and never retried with another
@@ -8,43 +8,77 @@ use std::{fmt, io};
 enum Client<P: Pipe> {
     V4(stream::Client<P>),
     V6(ipv6::stream::Client<P>),
+    Application(appnet::Client<P>, appnet::Connection),
 }
 impl<P: Pipe> Client<P> {
     fn now_ms(&self) -> u64 {
         match self {
             Self::V4(client) => client.now_ms(),
             Self::V6(client) => client.now_ms(),
+            Self::Application(client, _) => client.now_ms(),
         }
     }
     fn connect(&mut self, deadline: u64) -> Result<(), stream::Error> {
         match self {
             Self::V4(client) => client.connect(deadline),
             Self::V6(client) => client.connect(deadline),
+            Self::Application(client, c) => client.connect(c, deadline).map_err(application_error),
         }
     }
     fn read(&mut self, bytes: &mut [u8], deadline: u64) -> Result<usize, stream::Error> {
         match self {
             Self::V4(client) => client.read(bytes, deadline),
             Self::V6(client) => client.read(bytes, deadline),
+            Self::Application(client, c) => client.read(c, bytes).map_err(application_error),
         }
     }
     fn write(&mut self, bytes: &[u8], deadline: u64) -> Result<usize, stream::Error> {
         match self {
             Self::V4(client) => client.write(bytes, deadline),
             Self::V6(client) => client.write(bytes, deadline),
+            Self::Application(client, c) => {
+                let n = client.write(c, bytes).map_err(application_error)?;
+                if n > bytes.len() {
+                    return Err(stream::Error::Invalid);
+                }
+                Ok(n)
+            }
         }
     }
     fn close(&mut self, deadline: u64) -> Result<(), stream::Error> {
         match self {
             Self::V4(client) => client.close(deadline),
             Self::V6(client) => client.close(deadline),
+            Self::Application(client, c) => client.close(c).map_err(application_error),
+        }
+    }
+    fn max_read(&self) -> usize {
+        match self {
+            Self::Application(..) => appnet::STREAM_READ_SINGLE_TRANSFER_BYTES,
+            _ => self.max_io(),
         }
     }
     fn max_io(&self) -> usize {
         match self {
             Self::V4(_) => stream::MAX_IO,
             Self::V6(_) => ipv6::stream::MAX_IO,
+            Self::Application(..) => stream::MAX_IO,
         }
+    }
+}
+
+fn application_error(error: appnet::Error) -> stream::Error {
+    match error {
+        appnet::Error::Stream(error) => error,
+        appnet::Error::Channel(code) => stream::Error::Channel(code),
+        appnet::Error::Refused(refusal, _) => match refusal {
+            appnet::Refusal::Expired => stream::Error::Timeout,
+            appnet::Refusal::Bytes | appnet::Refusal::Lookups | appnet::Refusal::Opens => {
+                stream::Error::Exhausted
+            }
+            appnet::Refusal::Stale => stream::Error::Stale,
+            _ => stream::Error::Denied,
+        },
     }
 }
 
@@ -101,6 +135,7 @@ impl std::error::Error for Failure {}
 pub struct NativeTransport<P: Pipe> {
     client: Option<Client<P>>,
     deadline: u64,
+    rx_limit: u64,
     last: u64,
     hooks: Hooks,
     pub metrics: Metrics,
@@ -149,11 +184,25 @@ impl<P: Pipe> NativeTransport<P> {
             hooks,
         )
     }
+    pub(crate) fn new_application(
+        client: appnet::Client<P>,
+        connection: appnet::Connection,
+        rx_limit: u64,
+        deadline: u64,
+        hooks: Hooks,
+    ) -> Self {
+        let mut transport =
+            Self::from_client(Client::Application(client, connection), deadline, hooks);
+        transport.rx_limit = rx_limit;
+        transport
+    }
+
     fn from_client(client: Client<P>, deadline: u64, hooks: Hooks) -> Self {
         let last = client.now_ms();
         Self {
             client: Some(client),
             deadline,
+            rx_limit: RX_LIMIT,
             last,
             hooks,
             metrics: Metrics::default(),
@@ -198,7 +247,11 @@ impl<P: Pipe> NativeTransport<P> {
     }
     fn native_failure(&mut self, error: stream::Error) -> io::Error {
         let now = self.client.as_ref().map(|client| client.now_ms());
-        let outcome = if error == stream::Error::Clock || now.is_some_and(|now| now < self.last) {
+        let outcome = if matches!(self.client, Some(Client::Application(..)))
+            && (self.hooks.cancelled)()
+        {
+            Outcome::Cancelled
+        } else if error == stream::Error::Clock || now.is_some_and(|now| now < self.last) {
             Outcome::Clock
         } else if error == stream::Error::Timeout || now.is_some_and(|now| now >= self.deadline) {
             Outcome::Timeout
@@ -264,13 +317,13 @@ impl<P: Pipe> io::Read for NativeTransport<P> {
         if self.metrics.native_eof {
             return Ok(0);
         }
-        if self.metrics.read_accepted == RX_LIMIT {
+        if self.metrics.read_accepted == self.rx_limit {
             return Err(self.error(Outcome::WireBudget, None));
         }
         let count = bytes
             .len()
-            .min(self.client.as_ref().unwrap().max_io())
-            .min((RX_LIMIT - self.metrics.read_accepted) as usize);
+            .min(self.client.as_ref().unwrap().max_read())
+            .min((self.rx_limit - self.metrics.read_accepted) as usize);
         self.metrics.read_calls += 1;
         self.metrics.read_requested += count as u64;
         let result = self
@@ -515,6 +568,113 @@ mod tests {
             Ok(Some(n))
         }
     }
+    struct AppNetReadPipe {
+        requests: Rc<RefCell<Vec<usize>>>,
+        replies: VecDeque<Reply>,
+        output: VecDeque<u8>,
+    }
+
+    impl Pipe for AppNetReadPipe {
+        fn now_ms(&self) -> u64 {
+            now()
+        }
+
+        fn write(&mut self, bytes: &[u8]) -> Result<Option<usize>, i64> {
+            assert!(self.output.is_empty());
+            assert_eq!(
+                usize::from(u16::from_be_bytes([bytes[0], bytes[1]])),
+                bytes.len() - 2
+            );
+            let (header, request) = appnet::decode(&bytes[2..]).unwrap();
+            assert_eq!(header.op, appnet::STREAM);
+            assert_eq!(request.len(), stream::MAX_MESSAGE - stream::MAX_IO);
+            assert_eq!(request[1], stream::READ);
+            self.requests.borrow_mut().push(usize::from(u16::from_be_bytes([
+                request[10], request[11],
+            ])));
+            let mut reply = request.to_vec();
+            reply[10..12].fill(0);
+            match self.replies.pop_front().expect("unexpected AppNet READ") {
+                Reply::Bytes(payload) => {
+                    reply[10..12].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+                    reply.extend_from_slice(payload);
+                }
+                Reply::Error(error) => reply[2] = error.code(),
+                _ => panic!("invalid AppNet READ fixture"),
+            }
+            let frame = appnet::encode(header, &reply);
+            self.output.extend((frame.len() as u16).to_be_bytes());
+            self.output.extend(frame);
+            Ok(Some(bytes.len()))
+        }
+
+        fn read(&mut self, bytes: &mut [u8]) -> Result<Option<usize>, i64> {
+            // A full reply arrives in one transfer. Fragment smaller replies.
+            let n = bytes.len().min(self.output.len());
+            let n = if n == appnet::CHANNEL_TRANSFER_BYTES {
+                n
+            } else {
+                n.min(5)
+            };
+            for byte in &mut bytes[..n] {
+                *byte = self.output.pop_front().unwrap();
+            }
+            Ok(Some(n))
+        }
+    }
+
+    #[test]
+    fn application_reads_fit_one_transfer_and_preserve_short_reads_and_eof() {
+        let _lock = LOCK.lock().unwrap();
+        reset();
+        const LIMIT: usize = appnet::STREAM_READ_SINGLE_TRANSFER_BYTES;
+        static FULL: [u8; LIMIT] = [0xd2; LIMIT];
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let pipe = AppNetReadPipe {
+            requests: requests.clone(),
+            replies: [
+                Reply::Bytes(&FULL),
+                Reply::Bytes(b"xyz"),
+                Reply::Error(stream::Error::Eof),
+            ]
+            .into(),
+            output: VecDeque::new(),
+        };
+        let connection = appnet::Connection {
+            slot: 1,
+            generation: 2,
+            peer: crate::PEER,
+        };
+        let mut transport = NativeTransport::new_application(
+            appnet::Client::new(pipe, hooks().pause_ms),
+            connection,
+            RX_LIMIT,
+            100,
+            hooks(),
+        );
+        let mut bytes = [0; stream::MAX_IO * 2];
+        assert_eq!(transport.read(&mut bytes).unwrap(), LIMIT);
+        assert_eq!(&*requests.borrow(), &[LIMIT]);
+        assert_eq!(&bytes[..LIMIT], &FULL);
+        assert!(bytes[LIMIT..].iter().all(|&b| b == 0));
+
+        assert_eq!(transport.read(&mut bytes[..7]).unwrap(), 3);
+        assert_eq!(&bytes[..4], b"xyz\xd2");
+        assert_eq!(transport.read(&mut bytes).unwrap(), 0);
+        assert_eq!(transport.read(&mut bytes).unwrap(), 0);
+        assert_eq!(&*requests.borrow(), &[LIMIT, 7, LIMIT]);
+        assert_eq!(transport.metrics.read_requested, (2 * LIMIT + 7) as u64);
+        assert_eq!(transport.metrics.read_accepted, (LIMIT + 3) as u64);
+        assert!(transport.metrics.native_eof);
+
+        NOW.store(100, Ordering::Relaxed);
+        assert_eq!(
+            transport.read(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(&*requests.borrow(), &[LIMIT, 7, LIMIT]);
+    }
+
     fn reset() {
         NOW.store(1, Ordering::Relaxed);
         CANCELLED.store(false, Ordering::Relaxed);

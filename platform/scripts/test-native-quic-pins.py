@@ -17,8 +17,8 @@ class PinControls(unittest.TestCase):
 
     def test_real_declared_pins_and_path_patched_ring_agree(self):
         result = check.verify(*self.data)
-        self.assertEqual(len(result["checked_registry_packages"]), 49)
-        self.assertEqual(len(result["path_patched_packages"]), 1)
+        self.assertEqual(len(result["checked_registry_packages"]), 48)
+        self.assertEqual(len(result["path_patched_packages"]), 2)
         self.assertEqual(len(result["lock_only_registry_packages"]), 27)
 
     def test_changed_registry_checksum_refuses(self):
@@ -47,6 +47,17 @@ class PinControls(unittest.TestCase):
         name = next(iter(self.data[4]))
         self.data[4][name] = "0" * 64
         with self.assertRaisesRegex(ValueError, "ring patches differ"):
+            check.verify(*self.data)
+
+    def test_smoltcp_registry_substitution_refuses(self):
+        smoltcp = next(p for p in self.data[1]["package"] if p["name"] == "smoltcp")
+        smoltcp.update(source=check.REGISTRY, checksum="0" * 64)
+        with self.assertRaisesRegex(ValueError, "smoltcp must remain path patched"):
+            check.verify(*self.data)
+
+    def test_smoltcp_patch_mutation_refuses(self):
+        self.data[4][check.SMOLTCP_PATCH] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "smoltcp patch differs"):
             check.verify(*self.data)
 
     def test_ring_tls_archive_disagreement_refuses(self):

@@ -1,0 +1,2 @@
+FSD CAPACITY boot=7499ea1585fcbc1f0c27da8571a0039d settled_releases=124 fs_objects=158 rotated_logs=0 bound=0 opens=2 logger_opens=2 draining=0 heap_pages_peak=20 heap_free_pages=4
+FSD CAPACITY boot=7499ea1585fcbc1f0c27da8571a0039d settled_releases=125 fs_objects=158 rotated_logs=0 bound=0 opens=2 logger_opens=2 draining=0 heap_pages_peak=20 heap_ [console partial]

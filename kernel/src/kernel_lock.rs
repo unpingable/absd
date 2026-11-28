@@ -5,7 +5,7 @@
 //! waits, then reacquires and validates the continuation before touching
 //! shared kernel state again. AP code cannot enter a device path.
 
-use absd_kernel::process::{CpuClaim, ProcessState, StopState};
+use absd_kernel::process::{CpuClaim, StopState};
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
@@ -70,7 +70,7 @@ fn current_wait_pin() -> Option<WaitPin> {
         return None;
     }
     let process = &unsafe { crate::sched::table() }.entries[slot];
-    assert_eq!(process.state, ProcessState::Running);
+    assert!(process.has_execution_claim());
     let claim = process.cpu_owner.expect("device wait without CPU owner");
     assert_eq!(claim.cpu, BSP);
     Some(WaitPin {
@@ -246,6 +246,12 @@ pub extern "C" fn bsp_kernel_leave() {
     release(BSP);
 }
 
+/// An uncalibrated cycle counter that does not depend on the timer tick
+/// (`poll_gate`). The TSC is assumed present, as `device_wait` assumes.
+pub fn cycles() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
 /// PIC devices and the COM1 console belong to the BSP throughout this gate.
 /// The AP has no device-call path even while the BSP has yielded its lock.
 pub fn assert_bsp_device_access() {
@@ -276,6 +282,32 @@ pub fn current_stop_requested() -> bool {
 /// bounded handler finishes or explicitly disables the device. No mutable
 /// process-table reference may cross this call.
 pub fn wait_for_irq(site: WaitSite) {
+    // Qualification first-poll hooks also precede the drivers' timeout loops.
+    // Their void interface must fail the fixture rather than hide a clock stall.
+    if matches!(
+        site,
+        WaitSite::Nvme | WaitSite::NicProbe | WaitSite::NicSend
+    ) {
+        assert!(poll_for_tick(site), "device fixture clock stalled");
+        return;
+    }
+    wait_window(site, || {
+        unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+        true
+    });
+}
+
+/// Tick-dependent polls must return even when no IRQ can wake HLT.
+/// Preserve exactly the same resource pins and lock revalidation as IRQ waits.
+pub fn poll_for_tick(site: WaitSite) -> bool {
+    let progress = wait_window(site, crate::device_wait::tick);
+    if !progress {
+        crate::device_wait::report_stall();
+    }
+    progress
+}
+
+fn wait_window(site: WaitSite, wait: impl FnOnce() -> bool) -> bool {
     assert_bsp_device_access();
     assert!(site != WaitSite::None && site != WaitSite::Idle);
     if active() {
@@ -297,7 +329,7 @@ pub fn wait_for_irq(site: WaitSite) {
         #[cfg(feature = "smp-operator-controls")]
         crate::smp_operator::bsp_panic_control();
         crate::smp_user::device_window(site as usize, ap_before);
-        unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+        let progress = wait();
         acquire(BSP);
         crate::smp_measure::tag(crate::smp_measure::DEVICE);
         assert_eq!(bsp_wait_site(), site, "device continuation changed");
@@ -329,9 +361,9 @@ pub fn wait_for_irq(site: WaitSite) {
         }
         WAIT_REVALIDATED[site as usize].fetch_add(1, Ordering::AcqRel);
         BSP_WAIT.store(WaitSite::None as u8, Ordering::Release);
-        return;
+        return progress;
     }
-    unsafe { asm!("sti", "hlt", "cli", options(nomem, nostack)) };
+    wait()
 }
 
 /// Idle owns no task or device continuation. Returning from the interrupt

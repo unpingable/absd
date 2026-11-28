@@ -1,0 +1,23 @@
+# The SSH sftp subsystem's stdio worker (`absd-sftp`), installed as
+# /bin/absd-sftp. sshd starts it as an ordinary restricted session program;
+# it shares no code with sshd and is built and tested on its own, in the
+# root workspace (no sunset, no SSH server sources).
+[package]
+name = "absd-sftp"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+# Stdio SFTP worker; no listener, spawn right or session control.
+[[bin]]
+name = "absd-sftp"
+path = "src/main.rs"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "absd")'.dependencies]
+absd-runtime = { path = "../runtime" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("absd"))'] }

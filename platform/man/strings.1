@@ -1,0 +1,33 @@
+.Dd November 16, 2026
+.Dt STRINGS 1
+.Os ABSD
+.Sh NAME
+.Nm strings
+.Nd print the printable character runs in a file
+.Sh SYNOPSIS
+.Nm
+.Op Fl a
+.Op Fl n Ar length
+.Op Fl t Cm d | o | x
+.Op Ar file ...
+.Sh DESCRIPTION
+Print every run of at least four printable characters in each file, or
+in standard input when none is named, one run per line.
+The whole file is scanned;
+.Fl a
+is accepted and changes nothing.
+.Fl n
+sets the minimum run length.
+.Fl t
+prefixes each run with its byte offset in decimal, octal or hexadecimal.
+A file that cannot be opened is reported and the others are still read.
+.Sh EXIT STATUS
+Zero when every file was read, nonzero otherwise.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+strings -t x hello.o
+.Ed
+.Sh SEE ALSO
+.Xr hexdump 1 ,
+.Xr od 1 ,
+.Xr sbase 7

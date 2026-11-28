@@ -5,11 +5,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import operator_image as oi
 import release_manifest as rm
 
@@ -87,7 +89,9 @@ class PublicSourceIdentity(unittest.TestCase):
         release = self.base / 'release'
         write(release / 'release', 'release=fixture\n')
         write(release / rm.ISO, 'ISO fixture; content extraction held outside identity test\n')
-        with patch.object(rm, 'iso_contents', return_value={}), patch.object(rm, 'toolchain_tables', return_value={}):
+        with patch.object(rm, 'iso_contents', return_value={}), \
+                patch.object(rm, 'kernel_artifacts', return_value={}), \
+                patch.object(rm, 'toolchain_tables', return_value={}):
             text = rm.build(release, self.platform, self.run / 'kernel', partial=True)
         doc = tomllib.loads(text)
         self.assertEqual(doc['source']['kernel_commit'], 'a' * 40)

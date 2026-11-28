@@ -1,8 +1,8 @@
 //! Uncached kernel mappings for device memory.
 //!
 //! The boot page tables identity-map the first GiB and, above it, tracked
-//! RAM (`whole_ram`), all write-back; device ranges overlapping either are
-//! refused.
+//! RAM (`whole_ram`) and the Multiboot info block, all write-back; device
+//! ranges overlapping these are refused.
 //! A framebuffer or a PCI BAR can be anywhere in the physical address space
 //! (firmware often places 64-bit BARs far above 512 GiB), so device ranges
 //! are mapped into a kernel window at 256..260 GiB virtual: 2 MiB
@@ -60,6 +60,8 @@ pub enum MapError {
     /// Part of the range is tracked RAM, direct-mapped write-back
     /// (`whole_ram`); an uncached alias would conflict with it.
     TrackedRam,
+    /// A permanent bootstrap mapping covers the Multiboot information.
+    BootInfo,
 }
 
 #[repr(C, align(4096))]
@@ -235,6 +237,9 @@ pub fn map(physical: u64, length: u64, cache: Cache) -> Result<u64, MapError> {
     }
     let start = physical & !(TWO_MIB - 1);
     let end = end.next_multiple_of(TWO_MIB);
+    if crate::early_boot::overlaps(start, end) {
+        return Err(MapError::BootInfo);
+    }
     if crate::whole_ram::overlaps_direct_map(start, end) {
         return Err(MapError::TrackedRam);
     }

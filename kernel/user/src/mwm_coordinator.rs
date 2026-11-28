@@ -3,8 +3,11 @@
 #[cfg(not(feature = "mwm-successor"))]
 #[path = "mwm_coordinator_g1.rs"]
 mod selected;
-#[cfg(feature = "mwm-successor")]
+#[cfg(all(feature = "mwm-successor", not(feature = "mwm-session")))]
 #[path = "mwm_successor_guest.rs"]
+mod selected;
+#[cfg(feature = "mwm-session")]
+#[path = "mwm_session_guest.rs"]
 mod selected;
 
 pub use selected::run;

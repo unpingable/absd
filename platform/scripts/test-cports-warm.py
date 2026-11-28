@@ -12,6 +12,7 @@ import tempfile
 import types
 import unittest
 sys.dont_write_bytecode=True
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import cports_warm as cw
 import warm_baseline as wb
 spec=importlib.util.spec_from_file_location('cports_test',pathlib.Path(__file__).with_name('cports-matrix.py'))
@@ -149,13 +150,15 @@ class Cases(unittest.TestCase):
         def make(changed_kernel=False):
             m=cp.CportsMatrix.__new__(cp.CportsMatrix)
             m.steps=0
-            before=dict(images=0,kernel='handles=0',objects=[],fsd=10,memory='(1 + 100 frames of 4096 bytes)')
-            after=dict(before,memory='(1 + 120 frames of 4096 bytes)',kernel='handles=1' if changed_kernel else 'handles=0')
+            before=dict(images=0,kernel='kernel: 4 process slots, 0 handles, 1 pipes, 1 cells',objects=[],fsd=10,
+                        memory='memory: 4 KiB free, 400 KiB allocated (1 + 100 frames of 4096 bytes)')
+            after=dict(before,memory='memory: 4 KiB free, 480 KiB allocated (1 + 120 frames of 4096 bytes)',
+                       kernel='kernel: 4 process slots, 1 handles, 1 pipes, 1 cells' if changed_kernel else before['kernel'])
             reads=iter([before,after]);m.stable=lambda *args:next(reads)
             m.rest_kernel=lambda *args:None;m.rest_opens=lambda *args:None
             m.t=types.SimpleNamespace(spawn_count=lambda:0,await_spawns=lambda *a:None,all_images=lambda:0)
             m.hold=lambda text:types.SimpleNamespace(communicate=lambda *a,**kw:(b'',b''),returncode=0)
-            m.ssh=lambda text:(0,b'memory: fixture',b'')
+            m.ssh=lambda text:(1,(pathlib.Path(__file__).parent/'fixtures/sysinfo-net-fsd.txt').read_bytes(),b'')
             def check(label,ok,*args):
                 if not ok:raise cp.sm.Failed(label)
             m.check=check
@@ -227,7 +230,7 @@ class Cases(unittest.TestCase):
                      'run_shell_case','judge','judge_limit_prefix','limit_case','timed_out','check_outputs']:
             self.assertEqual(body(old,name),body(new,name),name)
         # cut(): the stop, the copy and its CPORTS CUT line stay frozen
-        # byte-for-AST. Under the owner's storage fence (coordination record #63 (b))
+        # byte-for-AST. Under the owner's storage fence (absd-coord #63 (b))
         # the writable restart that followed is replaced by the strict cold
         # refusal: cut() never calls self.t.start and refuses through
         # storage_fence_guest.refused_cold_boot as plain fsd (served=False).

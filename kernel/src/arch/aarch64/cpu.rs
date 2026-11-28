@@ -11,6 +11,9 @@ pub struct CpuLocal {
     preempt: bool,
     fp: FpuState,
     fault: (u64, u64, u64),
+    /// The faulting EL0 context (x0..x30, SP_EL0, ELR, SPSR), copied before
+    /// the trap stack is abandoned; zeroed when consumed (#231).
+    crash_frame: [u64; absd_kernel::syscall::CRASH_REGS_AARCH64_WORDS],
     entry_stack: [u8; STACK_BYTES],
     transition_stack: [u8; STACK_BYTES],
 }
@@ -20,6 +23,7 @@ impl CpuLocal {
         preempt: false,
         fp: FpuState::INITIAL,
         fault: (0, 0, 0),
+        crash_frame: [0; absd_kernel::syscall::CRASH_REGS_AARCH64_WORDS],
         entry_stack: [0; STACK_BYTES],
         transition_stack: [0; STACK_BYTES],
     };
@@ -92,6 +96,20 @@ pub fn user_fpu() -> *mut FpuState {
 pub fn set_fault(v: (u64, u64, u64)) {
     unsafe {
         (*local()).fault = v;
+    }
+}
+pub fn set_crash_frame(words: [u64; absd_kernel::syscall::CRASH_REGS_AARCH64_WORDS]) {
+    unsafe {
+        (*local()).crash_frame = words;
+    }
+}
+/// The registers saved for this CPU's EL0 fault, zeroing the staging copy.
+pub fn take_crash_regs() -> absd_kernel::syscall::CrashRegs {
+    unsafe {
+        let frame = core::ptr::addr_of_mut!((*local()).crash_frame);
+        let words = core::ptr::replace(frame, [0; absd_kernel::syscall::CRASH_REGS_AARCH64_WORDS]);
+        absd_kernel::syscall::CrashRegs::new(absd_kernel::syscall::CRASH_ARCH_AARCH64, &words)
+            .expect("AArch64 crash frame width")
     }
 }
 pub fn fault() -> (u64, u64, u64) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""QEMU qualification of the AHCI block backend (coordination record #45, #123 step 3).
+"""QEMU qualification of the AHCI block backend (absd-coord #45, #123 step 3).
 
 Every boot attaches QEMU's `ich9-ahci` with two `ide-hd` disks on
 disposable images under build/: port 0 serial `other` (never selected; its

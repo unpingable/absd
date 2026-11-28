@@ -85,15 +85,39 @@ controls = {
     'stale cancellation epoch': stale_cancel_epoch,
     'duplicate cancellation': duplicate_cancel,
 }
+# The check each negative control must fail (scripts/check-modern-smp.py message text).
+EXPECTED = {
+    'reordered same-task transfers': 'transfer sequence gap or reorder',
+    'stale transfer epoch': 'transfer predates last userspace witness',
+    'duplicate user witness': "f['stage'] == previous['stage'] + 1",
+    'lost transfer membership evidence': 'user placement changed without transfer',
+    'queued membership at quiescence': 'SMP QUEUE QUIESCENT registered=0 queued=0 running=0',
+    'lost membership failure text': 'PANIC|KERNEL FAULT|FAILED',
+    'stale cancellation epoch': 'cancel lacks matching defer',
+    'duplicate cancellation': 'cancel lacks matching defer',
+}
+assert set(EXPECTED) == set(controls)
+
+
+def rejected(name, expected, call):
+    """A negative control counts only when the oracle rejects it by its own check: an AssertionError naming
+    EXPECTED. Any other exception is the oracle crashing on the input, not rejecting it."""
+    try:
+        call()
+    except AssertionError as error:
+        if expected not in str(error):
+            raise AssertionError(f'negative control {name!r} rejected for another reason: {error}') from None
+        return
+    except Exception as error:
+        raise AssertionError(f'oracle crashed on negative control {name!r}: {type(error).__name__}: {error}') from None
+    raise AssertionError(f'oracle accepted negative control {name!r}')
+
+
 with tempfile.TemporaryDirectory(prefix='modern-smp-oracle-') as directory:
     path = Path(directory) / 'serial.log'
     for name, mutate in controls.items():
         changed = mutate(source)
         assert changed != source, name
         path.write_text(changed)
-        try:
-            check(path, report=False)
-        except (AssertionError, KeyError, StopIteration, ValueError):
-            continue
-        raise AssertionError(f'accepted negative control: {name}')
+        rejected(name, EXPECTED[name], lambda: check(path, report=False))
 print(f'Modern SMP oracle: accepted original, rejected {len(controls)} negative controls')

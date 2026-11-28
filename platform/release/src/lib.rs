@@ -48,9 +48,9 @@ const _: () = assert!(
 /// The kernel syscall ABI generation this build's runtime was written for.
 /// It must equal the kernel's `absd_abi::KERNEL_ABI`: the runtime compares
 /// it to the kernel's `abi_version` answer (syscall 42) at every start.
-pub const KERNEL_ABI: u32 = 1;
-/// The file-server wire protocol generation: the `FSD2` frame and its ops.
-pub const FSD_PROTOCOL: u32 = 2;
+pub const KERNEL_ABI: u32 = 2;
+/// The file-server wire protocol generation: the `FSD3` frame and its ops.
+pub const FSD_PROTOCOL: u32 = 3;
 /// The filesystem format the file server's library mounts.
 pub const FS_FORMAT: u32 = 2;
 /// The startup record, broker, and session-control conventions.
@@ -283,14 +283,43 @@ pub fn verify(bytes: &[u8], mine: &Record) -> Result<Record, Refusal> {
     Ok(record)
 }
 
-/// The id in `/absd/selected`: one valid id, then at most one `\n`.
-pub fn parse_selected(bytes: &[u8]) -> Result<&[u8], Refusal> {
-    let id = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+/// Current selected markers can require the configuration-generation reader.
+/// Legacy readers reject this multi-line marker before the file server serves.
+pub const CONFIG_SELECTED_PREFIX: &[u8] = b"absd-selected 2\nrelease=";
+pub const CONFIG_SELECTED_SUFFIX: &[u8] = b"\nrequires-config=1\n";
+pub fn parse_selection(bytes: &[u8]) -> Result<(&[u8], bool), Refusal> {
+    let (id, required) = if let Some(rest) = bytes.strip_prefix(CONFIG_SELECTED_PREFIX) {
+        (
+            rest.strip_suffix(CONFIG_SELECTED_SUFFIX)
+                .ok_or(Refusal::MalformedSelected)?,
+            true,
+        )
+    } else {
+        (bytes.strip_suffix(b"\n").unwrap_or(bytes), false)
+    };
     if valid_id(id) {
-        Ok(id)
+        Ok((id, required))
     } else {
         Err(Refusal::MalformedSelected)
     }
+}
+pub fn parse_selected(bytes: &[u8]) -> Result<&[u8], Refusal> {
+    Ok(parse_selection(bytes)?.0)
+}
+pub fn selected_bytes(id: &[u8], requires_config: bool) -> Result<Vec<u8>, Refusal> {
+    if !valid_id(id) {
+        return Err(Refusal::MalformedSelected);
+    }
+    let mut out = Vec::new();
+    if requires_config {
+        out.extend_from_slice(CONFIG_SELECTED_PREFIX);
+        out.extend_from_slice(id);
+        out.extend_from_slice(CONFIG_SELECTED_SUFFIX);
+    } else {
+        out.extend_from_slice(id);
+        out.push(b'\n');
+    }
+    Ok(out)
 }
 
 /// `ABI REFUSED kernel=<answer> required=<KERNEL_ABI>` and a newline,

@@ -469,6 +469,9 @@ impl crate::Link for LocalLink {
         100
     }
     fn pause(&self, _: u64) {}
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 fn stack() -> crate::Stack<LocalLink> {
     let mut s = crate::Stack::open(LocalLink, crate::Config::qemu_user()).unwrap();
@@ -724,6 +727,9 @@ fn feedback_write_straddling_link_loss_keeps_possible_first_bytes_and_blocks_lat
                 disabled: false,
                 rx_missed: 0,
             })
+        }
+        fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+            crate::predictable_test_entropy(bytes)
         }
     }
     for limit in [3, usize::MAX] {

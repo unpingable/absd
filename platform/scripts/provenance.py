@@ -684,11 +684,16 @@ def compute_inventory(rec, artifact):
                     continue
                 version, url, digest, declared = pins[upstream]
                 notice_files = c_port_notice_files(unit, upstream)
-                rows[(f"{upstream.rsplit('-', 1)[0]}-{name}", version)] = {
-                    "component": f"{upstream.rsplit('-', 1)[0]}-{name}", "version": version,
+                component = f"{upstream.rsplit('-', 1)[0]}-{name}"
+                # As for crates, policy.decisions names one exact
+                # "component VERSION" the preference order cannot settle.
+                decision = rec.policy.get("decisions", {}).get(f"{component} {version}")
+                rows[(component, version)] = {
+                    "component": component, "version": version,
                     "origin": "upstream-tarball", "source": f"{url} sha256:{digest} {source_file}",
                     "license": declared,
-                    "elected": " AND ".join(elect(declared, rec.policy) or ["DECISION_REQUIRED"]) if declared
+                    "elected": (decision if decision and decision == declared
+                                else " AND ".join(elect(declared, rec.policy) or ["DECISION_REQUIRED"])) if declared
                     else "UNDECLARED",
                     "use": "linked", "units": {unit["name"]},
                     "texts": ",".join(Path(f).name for f in notice_files) or "MISSING",
@@ -1365,7 +1370,8 @@ def full(rec, out_dir, peer=None):
 # manifest that has no Cargo license field. This is not a missing-license default.
 DOCUMENT_PROC_MACRO_DECLARATION = {
     "manifest_sha256": "7aba4b48b58473181856588046a32222b420c17e257cfcb7813b218f2958f9ee",
-    "std_sha256": "3961aa8abb13677871f3febc67b5d651da0cd195fd1711abccf288f0164f940c",
+    # The staged std identity scripts/staged_std.py pins (test_fetch_notices.py holds the two equal).
+    "std_sha256": "97a1d995639ac6c51b8163d3251f161768f6c239962285eef0930106c28e085d",
     "rustc_sha256": "bff349e72704ff70bc08a234a3847338e797065bbedde5e556808bc87b7bf7c6",
     "copyright_sha256": "90567e2718bf7fd65a71a3a43c5596488e80e5f51ed02bfea6fec54458b5f3d1",
 }
@@ -1419,6 +1425,7 @@ def document_toolchain_notices(library, receipt):
 
 def document_artifact(rec, release_dir, build_receipt, deps_dir):
     """Select the opt-in artifact only after binding actual build inputs."""
+    label, target = "document", "https_document"
     cfg = rec.config["document_application"]
     release_dir, build_receipt, deps_dir = map(Path, (release_dir, build_receipt, deps_dir))
     try:
@@ -1448,50 +1455,151 @@ def document_artifact(rec, release_dir, build_receipt, deps_dir):
                 or receipt["cargo_lock_sha256"] != hashlib.sha256((rec.root / "tls/Cargo.lock").read_bytes()).hexdigest()
                 or receipt["target_sha256"] != hashlib.sha256((rec.root / "targets/x86_64-unknown-absd.json").read_bytes()).hexdigest()):
             raise Problem("document release, native build receipt, lock or target identity differs")
-        stage = (rec.root / "tls/tree/ring").resolve().parent
-        staged = json.loads((stage / "STAGE.json").read_text())
-        files = (stage / "STAGED-FILES.json").read_bytes()
-        expected_files = json.loads(files)
-        actual_files = {}
-        for path in (stage / "ring").rglob("*"):
-            if path.is_symlink() or not (path.is_file() or path.is_dir()):
-                raise Problem("document ring stage contains a non-regular source object")
-            if path.is_file():
-                actual_files[path.relative_to(stage / "ring").as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
-        pins = json.loads((rec.root / "tls/PIN.json").read_text())
-        ring_pin = next(p["checksum"] for p in pins["packages"] if p["name"] == "ring")
-        patches = {p: hashlib.sha256((rec.root / "patches" / p).read_bytes()).hexdigest()
-                   for p in ("ring-absd.patch", "ring-absd-tls-fixture-rng.patch")}
-        if (staged != receipt["ring_stage"] or staged["ring_archive_sha256"] != ring_pin
-                or staged["patches"] != patches
-                or staged["source_manifest_sha256"] != hashlib.sha256(files).hexdigest()
-                or expected_files != actual_files):
-            raise Problem("document patched ring stage differs from its exact build receipt")
-        library = rec.root / ".staged-sysroot/lib/rustlib/src/rust/library"
-        library_files = sorted((p for p in library.rglob("*") if p.is_file()),
-                               key=lambda p: p.relative_to(library).as_posix().encode())
-        if not library_files or any(p.is_symlink() for p in library.rglob("*")):
-            raise Problem("document staged standard library missing or contains symlinks")
-        library_hash = hashlib.sha256("".join(
-            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  library/{p.relative_to(library).as_posix()}\n"
-            for p in library_files).encode()).hexdigest()
-        if library_hash != receipt["staged_std_source_sha256"]:
-            raise Problem("document staged standard library differs from native receipt")
-        dep_files = sorted(deps_dir.glob("*.d"))
-        if not dep_files or deps_dir.parts[-3:] != ("x86_64-unknown-absd", "release", "deps"):
-            raise Problem("document notices require actual x86_64-unknown-absd/release/deps/*.d")
-        dep_text = "\n".join(document_dep_sources(p.read_text()) for p in dep_files)
-        if not re.search(r"(?:^|/)https_document-[^/ ]+\.d$", "\n".join(str(p) for p in dep_files), re.M):
-            raise Problem("document target dep-info has no https_document binary")
-        dep_identity = {p.name: {"sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
-                                "bytes": p.stat().st_size} for p in dep_files}
-        if any(p.is_symlink() for p in dep_files) or receipt["application"]["target_dep_info"] != dep_identity:
-            raise Problem("document target dep-info differs from native build receipt")
+        bound = application_build(rec, receipt, deps_dir, target, label)
     except (OSError, ValueError, KeyError, TypeError, StopIteration) as error:
-        raise Problem(f"document notice inputs unavailable or malformed: {error}") from None
+        raise Problem(f"{label} notice inputs unavailable or malformed: {error}") from None
+    return application_artifact(
+        rec, cfg, receipt, bound, deps_dir, target, label,
+        {"name": "https-document", "version": manifest["release"]["id"],
+         "origin": "first-party", "use": "included", "source": f"{cfg['binary']} sha256:{digest}",
+         "texts": "First-party command; exact native build receipt bound in DOCUMENT-COMPOSITION.json"},
+        {"schema": "absd-document-notice-composition/2", "binary": cfg["binary"], "sha256": digest,
+         "bytes": len(binary), "platform_revision": receipt["source_revision"],
+         "release_manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+         "build_receipt_sha256": hashlib.sha256(build_receipt.read_bytes()).hexdigest()})
+
+
+def fetch_artifact(rec, image_manifest, build_receipt, deps_dir):
+    """The operator image's https-fetch, by the same closure as the document
+    command's. The image's MANIFEST names the installed bytes; the receipt and
+    this clean checkout name what they were built from."""
+    label, target = "fetch", "https_fetch"
+    cfg = rec.config["fetch_application"]
+    image_manifest, build_receipt, deps_dir = map(Path, (image_manifest, build_receipt, deps_dir))
+    try:
+        receipt = json.loads(build_receipt.read_text())
+        binary = (rec.root / cfg["binary"]).read_bytes()
+        digest = hashlib.sha256(binary).hexdigest()
+        head, files = {}, {}
+        for line in image_manifest.read_text().splitlines():
+            words = line.split(" ")
+            if words[0] == "file" and len(words) == 3 and words[2] not in files:
+                files[words[2]] = words[1]
+            elif words[0] != "file" and len(words) == 2 and words[0] not in head:
+                head[words[0]] = words[1]
+            else:
+                raise ValueError("malformed image manifest line")
+        # scripts/release_record.py says where a release keeps a logical path
+        # (this file runs under python3 -I, which omits its own directory).
+        spec = importlib.util.spec_from_file_location("release_record", Path(__file__).with_name("release_record.py"))
+        release_record = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release_record)
+        if not release_record.valid_id(head["release"]):
+            raise ValueError("malformed image manifest release id")
+        # The builder wrote its own tree's identity; an image of another
+        # Platform commit is not this checkout's inventory, whatever it holds.
+        spec = importlib.util.spec_from_file_location("operator_image", Path(__file__).with_name("operator_image.py"))
+        operator_image = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(operator_image)
+        if head["platform"] != operator_image.identity(rec.root):
+            raise Problem("fetch image manifest names another Platform commit than this checkout")
+        installed = release_record.physical(cfg["installed"], head["release"])
+        if (files.get(installed) != digest or not binary.startswith(b"\x7fELF")
+                or set(receipt["outputs"]) != {target}
+                or receipt["outputs"][target]["sha256"] != digest
+                or receipt["outputs"][target]["bytes"] != len(binary)
+                or receipt["application"]["schema"] != "absd-https-fetch-build/1"
+                or receipt["application"]["fixture_selectors"] is not False
+                or receipt["root_der"] is not None or receipt["service_selectors"] is not None
+                or receipt["reused_client_sha256"] is not None
+                or receipt["source_revision"] != git("rev-parse", "HEAD", root=rec.root).strip()
+                or receipt["source_tree"] != git("rev-parse", "HEAD^{tree}", root=rec.root).strip()
+                # As the client build and the image builder judge it: this tree only.
+                or bool(git("status", "--porcelain", "--untracked-files=all", "--", ".", root=rec.root).strip())
+                or receipt["tracked_dirty"] is not False or receipt["untracked_source"] is not False
+                or receipt["cargo_lock_sha256"] != hashlib.sha256((rec.root / "tls/Cargo.lock").read_bytes()).hexdigest()
+                or receipt["target_sha256"] != hashlib.sha256((rec.root / "targets/x86_64-unknown-absd.json").read_bytes()).hexdigest()):
+            raise Problem("fetch image manifest, native build receipt, lock or target identity differs")
+        bound = application_build(rec, receipt, deps_dir, target, label)
+    except (OSError, ValueError, KeyError, TypeError, StopIteration) as error:
+        raise Problem(f"{label} notice inputs unavailable or malformed: {error}") from None
+    return application_artifact(
+        rec, cfg, receipt, bound, deps_dir, target, label,
+        {"name": "https-fetch", "version": head["release"],
+         "origin": "first-party", "use": "included", "source": f"{installed} sha256:{digest}",
+         "texts": "First-party command; exact native build receipt bound in FETCH-COMPOSITION.json"},
+        {"schema": "absd-fetch-notice-composition/1", "binary": installed, "sha256": digest,
+         "bytes": len(binary), "platform_revision": receipt["source_revision"],
+         "image_manifest_sha256": hashlib.sha256(image_manifest.read_bytes()).hexdigest(),
+         "build_receipt_sha256": hashlib.sha256(build_receipt.read_bytes()).hexdigest()})
+
+
+def fetch_missing_texts(missing, base_missing, closure):
+    """Which missing notice texts refuse the fetch bundle, and which are
+    recorded as the base image's own. `closure` is the client's compiled
+    (component, version) pairs: a text one of those lacks always refuses,
+    even when the base image lacks it too."""
+    owned = tuple(f"{component} {version} (" for component, version in closure)
+    refused = [text for text in missing if text not in base_missing or text.startswith(owned)]
+    return refused, sorted(text for text in missing if text not in refused)
+
+
+def application_build(rec, receipt, deps_dir, target, label):
+    """What both TLS applications share before any inventory is computed:
+    the patched ring stage, the staged standard library and the target
+    dep-info are the ones the build receipt records."""
+    stage = (rec.root / "tls/tree/ring").resolve().parent
+    staged = json.loads((stage / "STAGE.json").read_text())
+    files = (stage / "STAGED-FILES.json").read_bytes()
+    expected_files = json.loads(files)
+    actual_files = {}
+    for path in (stage / "ring").rglob("*"):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise Problem(label + " ring stage contains a non-regular source object")
+        if path.is_file():
+            actual_files[path.relative_to(stage / "ring").as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    pins = json.loads((rec.root / "tls/PIN.json").read_text())
+    ring_pin = next(p["checksum"] for p in pins["packages"] if p["name"] == "ring")
+    patches = {p: hashlib.sha256((rec.root / "patches" / p).read_bytes()).hexdigest()
+               for p in ("ring-absd.patch", "ring-absd-tls-fixture-rng.patch")}
+    if (staged != receipt["ring_stage"] or staged["ring_archive_sha256"] != ring_pin
+            or staged["patches"] != patches
+            or staged["source_manifest_sha256"] != hashlib.sha256(files).hexdigest()
+            or expected_files != actual_files):
+        raise Problem(label + " patched ring stage differs from its exact build receipt")
+    library = rec.root / ".staged-sysroot/lib/rustlib/src/rust/library"
+    library_files = sorted((p for p in library.rglob("*") if p.is_file()),
+                           key=lambda p: p.relative_to(library).as_posix().encode())
+    if not library_files or any(p.is_symlink() for p in library.rglob("*")):
+        raise Problem(label + " staged standard library missing or contains symlinks")
+    library_hash = hashlib.sha256("".join(
+        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  library/{p.relative_to(library).as_posix()}\n"
+        for p in library_files).encode()).hexdigest()
+    if library_hash != receipt["staged_std_source_sha256"]:
+        raise Problem(label + " staged standard library differs from native receipt")
+    dep_files = sorted(deps_dir.glob("*.d"))
+    if not dep_files or deps_dir.parts[-3:] != ("x86_64-unknown-absd", "release", "deps"):
+        raise Problem(label + " notices require actual x86_64-unknown-absd/release/deps/*.d")
+    dep_text = "\n".join(document_dep_sources(p.read_text()) for p in dep_files)
+    if not re.search(r"(?:^|/)" + target + r"-[^/ ]+\.d$", "\n".join(str(p) for p in dep_files), re.M):
+        raise Problem(f"{label} target dep-info has no {target} binary")
+    dep_identity = {p.name: {"sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+                            "bytes": p.stat().st_size} for p in dep_files}
+    if any(p.is_symlink() for p in dep_files) or receipt["application"]["target_dep_info"] != dep_identity:
+        raise Problem(label + " target dep-info differs from native build receipt")
+    return stage, staged, library, dep_files, dep_text
+
+
+def application_artifact(rec, cfg, receipt, bound, deps_dir, target, label, component, record):
+    """Adds the application's artifact to the configuration and returns its
+    composition record: `record`'s identity fields, then the closure."""
+    stage, staged, library, dep_files, dep_text = bound
     base = next(a for a in rec.config["artifact"] if a["name"] == cfg["base"])
     artifact = copy.deepcopy(base)
     artifact["name"] = cfg["artifact"]
+    # The bundle is the base image's plus the application: in-tree
+    # declarations and member tables recorded for the base apply to it.
+    artifact["_base"] = cfg["base"]
     artifact["_compiler_coverage"] = True
     notice_files, toolchain_proof = document_toolchain_notices(library, receipt)
     document_unit = copy.deepcopy(cfg["unit"])
@@ -1511,21 +1619,26 @@ def document_artifact(rec, release_dir, build_receipt, deps_dir):
             unit["roots"] = list(dict.fromkeys(unit.get("roots", []) + ["panic_unwind", "proc_macro"]))
     # -Z build-std emits its target dep-info beside the application crates.
     # Include that same existing standard-library unit in the comparison.
-    app_only = {"name": "document-target-closure", "unit": [document_unit] +
+    app_only = {"name": label + "-target-closure", "unit": [document_unit] +
                 [u for u in artifact["unit"] if u["name"] == "std"]}
     app_rows, notes = compute_inventory(rec, app_only)
     if notes or any(r["elected"] in ("UNKNOWN", "UNDECLARED", "DECISION_REQUIRED")
                     or r["texts"] in ("UNKNOWN", "MISSING") for r in app_rows if shipped(r)):
-        raise Problem("document target dependency sources, licence decisions or notice texts are incomplete")
+        raise Problem(label + " target dependency sources, licence decisions or notice texts are incomplete")
     compiled = set(re.findall(r"/registry/src/[^/]+/([^/ \n]+)/", dep_text))
     # ring is compiled from the exact verified patched stage, not registry/src.
     if any(re.search(r"(?:^|[ \t\n])" + re.escape(marker), dep_text)
            for marker in document_ring_source_markers(rec.root, stage / "ring")):
         compiled.add("ring-0.17.14")
+    # So is smoltcp, from the stage every workspace shares.
+    smoltcp = document_smoltcp_stage(rec.root, registries(rec.config))
+    if smoltcp is not None and any(re.search(r"(?:^|[ \t\n])" + re.escape(marker), dep_text)
+                                   for marker in document_smoltcp_source_markers(rec.root, smoltcp)):
+        compiled.add("smoltcp-0.14.0")
     expected = {f"{r['component']}-{r['version']}" for r in app_rows
                 if r["use"] in ("linked", "compiler-input") and r["origin"] == "registry"}
     if compiled != expected:
-        raise Problem(f"document target compiler closure differs: missing={sorted(expected - compiled)} extra={sorted(compiled - expected)}")
+        raise Problem(f"{label} target compiler closure differs: missing={sorted(expected - compiled)} extra={sorted(compiled - expected)}")
     toolchain_manifests = {}
     for unit in app_only["unit"]:
         if "sources" not in unit:
@@ -1539,19 +1652,20 @@ def document_artifact(rec, release_dir, build_receipt, deps_dir):
             if row["use"] in ("linked", "compiler-input") and row["origin"] == "toolchain" and unit["name"] in row["units"]:
                 source_manifest = graph.manifest(key)
                 if source_manifest is None:
-                    raise Problem("document toolchain manifest unresolved: " + key[0])
+                    raise Problem(label + " toolchain manifest unresolved: " + key[0])
                 toolchain_manifests[key] = source_manifest.path
     compiled_crates = document_path_closure(app_rows, dep_files, rec.root, library,
-                                           registries(rec.config), stage / "ring", toolchain_manifests)
+                                           registries(rec.config), stage / "ring", toolchain_manifests, binary=target,
+                                           smoltcp=smoltcp)
     fingerprints = {}
     missing_fingerprints = []
     for entry in compiled_crates:
         for name in entry["dep_info"]:
-            target, suffix = name[:-2].rsplit("-", 1)
-            kind = "bin" if target == "https_document" else "lib"
-            path = deps_dir.parent / ".fingerprint" / (entry["component"] + "-" + suffix) / (kind + "-" + target + ".json")
+            unit_target, suffix = name[:-2].rsplit("-", 1)
+            kind = "bin" if unit_target == target else "lib"
+            path = deps_dir.parent / ".fingerprint" / (entry["component"] + "-" + suffix) / (kind + "-" + unit_target + ".json")
             if path.is_symlink():
-                raise Problem("document compiler fingerprint is a symlink")
+                raise Problem(label + " compiler fingerprint is a symlink")
             if not path.is_file():
                 missing_fingerprints.append(name)
                 continue
@@ -1561,18 +1675,13 @@ def document_artifact(rec, release_dir, build_receipt, deps_dir):
                 if not isinstance(observed, dict) or not isinstance(observed.get("deps"), list) or type(observed.get("compile_kind")) is not int:
                     raise ValueError("not a Cargo unit fingerprint")
             except (ValueError, TypeError) as error:
-                raise Problem("document compiler fingerprint malformed: " + path.name) from error
+                raise Problem(label + " compiler fingerprint malformed: " + path.name) from error
             fingerprints[name] = {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(),
                                   "unit_dependencies": observed.get("deps", []), "compile_kind": observed.get("compile_kind")}
-    artifact.setdefault("component", []).append({"name": "https-document", "version": manifest["release"]["id"],
-        "origin": "first-party", "use": "included", "source": f"{cfg['binary']} sha256:{digest}",
-        "texts": "First-party command; exact native build receipt bound in DOCUMENT-COMPOSITION.json"})
+    artifact.setdefault("component", []).append(component)
     rec.config["artifact"].append(artifact)
     rec.__dict__.pop("_inventory", None)
-    return {"schema": "absd-document-notice-composition/2", "binary": cfg["binary"], "sha256": digest,
-            "bytes": len(binary), "platform_revision": receipt["source_revision"],
-            "release_manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
-            "build_receipt_sha256": hashlib.sha256(build_receipt.read_bytes()).hexdigest(),
+    return {**record,
             "coverage": "exact target compiler inputs; not final ELF code membership",
             "configured_compiler_unit_roots": {u["name"]: [u["package"], *u.get("roots", [])] for u in app_only["unit"]},
             "toolchain_declaration_sources": toolchain_proof,
@@ -1613,6 +1722,25 @@ def document_tls_entry_marker(root, source, entry):
     return path.as_posix() if source == tls and actual.is_relative_to(tls) and actual.is_file() else None
 
 
+def document_tree_link_marker(root, source):
+    """Cargo's `tree/<crate>/` spelling of a first-party crate, or None.
+
+    tls/Cargo.toml reaches the tree's crates through tls/tree/ links
+    (scripts/stage-native-tls-fixture.py), and native dep-info keeps that
+    relative spelling. It names the crate only while the link is a symlink
+    resolving to the crate's own directory in this tree."""
+    root, source = Path(root), Path(source)
+    try:
+        relative = source.relative_to(root).as_posix()
+        alias = root / "tls/tree" / relative
+        if relative == "." or (root / "tls/tree").is_symlink() or not alias.is_symlink():
+            return None
+        same = alias.resolve(strict=True) == source.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return "tree/" + relative + "/" if same else None
+
+
 def document_ring_source_markers(root, ring):
     """Known absolute/remapped paths, plus the actual Cargo patch spelling.
 
@@ -1637,7 +1765,63 @@ def document_ring_source_markers(root, ring):
     return markers
 
 
-def document_path_closure(rows, dep_files, root, library, registry_roots=None, ring=None, toolchain_manifests=None):
+def document_smoltcp_stage(root, registry_roots):
+    """This tree's staged smoltcp (scripts/stage-smoltcp.sh), or None.
+
+    Every workspace compiles smoltcp from that patched copy, so its dep-info
+    never names registry/src. The copy counts as the pinned crate only if it
+    is exactly the registry source the inventory reads with the pinned patch
+    applied: same files, same bytes."""
+    root = Path(root)
+    stage = root / ".staged-smoltcp/smoltcp"
+    if not stage.is_dir():
+        return None
+    patch = root / "patches/smoltcp-0.14-absd-isn.patch"
+    pin = re.search(r"(?m)^patch_expected=([0-9a-f]{64})$", (root / "scripts/stage-smoltcp.sh").read_text())
+    if pin is None or hashlib.sha256(patch.read_bytes()).hexdigest() != pin[1]:
+        raise Problem("staged smoltcp: the patch differs from its pin in scripts/stage-smoltcp.sh")
+    upstream = [Path(p) / "smoltcp-0.14.0" for p in registry_roots if (Path(p) / "smoltcp-0.14.0/Cargo.toml").is_file()][:1]
+    if not upstream:
+        raise Problem("staged smoltcp: the pinned registry source is not expanded")
+
+    def listing(directory):
+        files = {}
+        for path in directory.rglob("*"):
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                raise Problem("staged smoltcp: a source tree contains a non-regular object")
+            if path.is_file() and path.name != ".cargo-ok":
+                files[path.relative_to(directory).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return files
+
+    with tempfile.TemporaryDirectory(prefix="absd-smoltcp-") as scratch:
+        copy_ = Path(scratch) / "smoltcp"
+        shutil.copytree(upstream[0], copy_)
+        applied = subprocess.run(["git", "apply", str(patch)], cwd=copy_, capture_output=True,
+                                 env={**os.environ, "GIT_CEILING_DIRECTORIES": scratch})
+        if applied.returncode or listing(copy_) != listing(stage):
+            raise Problem("staged smoltcp differs from its pinned registry source with the pinned patch applied")
+    return stage
+
+
+def document_smoltcp_source_markers(root, stage):
+    """The stage's own path, and Cargo's `tree/smoltcp/` spelling when
+    tls/Cargo.toml declares that patch path and the link is this stage."""
+    root, stage = Path(root), Path(stage)
+    markers = [str(stage) + "/"]
+    manifest = root / "tls/Cargo.toml"
+    if manifest.is_file():
+        patch = tomllib.loads(manifest.read_text()).get("patch", {}).get("crates-io", {}).get("smoltcp", {})
+        try:
+            same = (root / "tls/tree/smoltcp").resolve(strict=True) == stage.resolve(strict=True)
+        except (OSError, RuntimeError):
+            same = False
+        if patch.get("path") == "tree/smoltcp" and same:
+            markers.append("tree/smoltcp/")
+    return markers
+
+
+def document_path_closure(rows, dep_files, root, library, registry_roots=None, ring=None, toolchain_manifests=None,
+                          binary="https_document", smoltcp=None):
     """Bind each target dep-info file to an actual selected Cargo target.
 
     Source roots are exact build paths or the builder's explicit remaps.
@@ -1671,6 +1855,7 @@ def document_path_closure(rows, dep_files, root, library, registry_roots=None, r
             candidates = [root / row["source"] / "Cargo.toml"]
         elif origin == "registry":
             candidates = ([Path(ring) / "Cargo.toml"] if key[0] == "ring" and ring is not None else
+                          [Path(smoltcp) / "Cargo.toml"] if key == ("smoltcp", "0.14.0") and smoltcp is not None else
                           [p / (key[0] + "-" + key[1]) / "Cargo.toml" for p in registry_roots
                            if (p / (key[0] + "-" + key[1]) / "Cargo.toml").is_file()][:1])
         else:
@@ -1690,8 +1875,13 @@ def document_path_closure(rows, dep_files, root, library, registry_roots=None, r
         elif origin in ("first-party", "vendored"):
             relative = source.relative_to(root).as_posix()
             markers.append("/absd/" + (relative + "/" if relative != "." else ""))
+            link = document_tree_link_marker(root, source)
+            if link is not None:
+                markers.append(link)
         elif key[0] == "ring" and ring is not None:
             markers = document_ring_source_markers(root, source)
+        elif key == ("smoltcp", "0.14.0") and smoltcp is not None:
+            markers = document_smoltcp_source_markers(root, source)
         else:
             markers += ["/cargo/registry/src/" + p.name + "/" + key[0] + "-" + key[1] + "/"
                         for p in registry_roots if source == p / (key[0] + "-" + key[1])]
@@ -1707,14 +1897,14 @@ def document_path_closure(rows, dep_files, root, library, registry_roots=None, r
                          "source": str(source), "target": alias, "dep_info": []}
         targets.setdefault(alias, []).append((key, markers))
         if key[0] == "absd-native-tls-fixture" or (origin == "first-party" and row["source"] == "tls"):
-            bins = [entry for entry in doc.get("bin", []) if entry.get("name") == "https_document"]
+            bins = [entry for entry in doc.get("bin", []) if entry.get("name") == binary]
             if len(bins) != 1:
                 raise Problem("document Cargo binary target missing or ambiguous")
             binary_markers = list(base_markers)
-            entry = document_tls_entry_marker(root, source, bins[0].get("path", "src/bin/https_document.rs"))
+            entry = document_tls_entry_marker(root, source, bins[0].get("path", f"src/bin/{binary}.rs"))
             if entry is not None:
                 binary_markers.append(entry)
-            targets.setdefault("https_document", []).append((key, binary_markers))
+            targets.setdefault(binary, []).append((key, binary_markers))
     for path in dep_files:
         match = re.fullmatch(r"([A-Za-z_][A-Za-z_0-9]*)-([0-9a-f]{16})\.d", path.name)
         if match is None:
@@ -2233,12 +2423,20 @@ def pre_identities(rec, policy, gate):
     identity, and their own expressions parse. Returns the usable entries."""
     exceptions = []
     for e in policy_entries(policy, gate, "exception", ("id", "licence", "scope", "decision")):
-        if e.get("component") and not (e.get("version") and e.get("artifacts") and
-                                       (e.get("source") or HEX64.fullmatch(e.get("sha256", "")))):
+        if e.get("component") and not (isinstance(e.get("artifacts"), list) and e["artifacts"] and
+                                       all(isinstance(a, str) and a for a in e["artifacts"])):
+            # A string would make `artifact in artifacts` a substring test.
+            gate.unmet("O3", "provenance/config.toml", f"exception {e['id']}",
+                       "a component exception's artifacts must be a list of non-empty artifact names")
+        elif e.get("component") and not (e.get("version") and
+                                         (e.get("source") or HEX64.fullmatch(e.get("sha256", "")))):
             gate.unmet("O3", "provenance/config.toml", f"exception {e['id']}",
                        "a component exception names version, artifacts and source or sha256")
         elif not (e.get("component") or e.get("paths")):
             gate.unmet("O3", "provenance/config.toml", f"exception {e['id']}", "names no component or paths")
+        elif "closure" in e and not (e["closure"] is True and e.get("component") and e.get("source")):
+            gate.unmet("O3", "provenance/config.toml", f"exception {e['id']}",
+                       "closure = true is the only closure setting, and it needs a component and an exact source")
         else:
             exceptions.append(e)
     elections = []
@@ -2742,8 +2940,19 @@ def licence_closure(rec, policy, resolved, tables, exceptions, elections, accept
             if row["elected"] in ("UNKNOWN", "UNDECLARED") or not row["license"] or row["license"].startswith("file:"):
                 gate.unknown_input(source, component, "licence not read: " + (row["license"] or row["elected"]))
                 continue
-            ok, taken, why = judge_licence(row["license"], policy, cargo=row["origin"] in ("registry", "toolchain"))
-            if not ok:
+            # Only an exception that opts in (closure = true) can cover a
+            # closure row, and only by its exact component, version, artifact
+            # and source string: never the sha256 fallback. Every other
+            # exception still covers declared components only.
+            named = [e for e in exception_for(exceptions, {"name": row["component"], "version": row["version"],
+                                                           "source": row.get("source", "")}, artifact["name"])
+                     if e.get("closure") is True and e.get("source") == row.get("source")]
+            ok, taken, why = judge_licence(row["license"], policy, [e["licence"] for e in named],
+                                           cargo=row["origin"] in ("registry", "toolchain"))
+            if ok and row["license"] in [e["licence"] for e in named] and row["license"] not in policy["allowed"]:
+                e = next(e for e in named if e["licence"] == row["license"])
+                gate.ok_entry(source, component, row["license"], f"exception {e['id']}: {e['scope']} ({e['decision']})")
+            elif not ok:
                 gate.fail(source, component, row["license"], why)
             else:
                 licence_election(row["component"], row["version"], row["license"], taken, why, elections, gate,
@@ -3513,9 +3722,10 @@ def notices(rec, name, out_dir, quiet=False):
                      f"{', '.join(copied) or stated or 'MISSING'} |")
     intree = []
     files = tracked(rec)
+    names = {name, artifact.get("_base", name)}
     for d in rec.declarations:
         present = any(rec.rules.match(f) is d["rule"] for f in files)
-        if present and d["kind"] in THIRD_PARTY and d["in_artifacts"] is not None and name in d["in_artifacts"]:
+        if present and d["kind"] in THIRD_PARTY and d["in_artifacts"] is not None and names & set(d["in_artifacts"]):
             actions += [f"{d['id']} ({d['origin']}): {a}" for a in d["binary_actions"]]
             intree.append(f"| {d['id']} | {d['origin']} | {d['license']} | {d['notice'] or 'none recorded'} |")
             for f in d["license_files"]:
@@ -3525,7 +3735,7 @@ def notices(rec, name, out_dir, quiet=False):
                     copy_notice(rec.root / f, target / Path(f).name)
     acknowledgements = []
     for table in rec.config.get("licence_policy", {}).get("member_table", []):
-        if table.get("artifact") == name and table.get("notice") and (rec.root / table["notice"]).is_file():
+        if table.get("artifact") in names and table.get("notice") and (rec.root / table["notice"]).is_file():
             target = out_dir / "licenses" / re.sub(r"[^A-Za-z0-9._-]+", "_", f"{table.get('name')}-{table.get('version')}")
             target.mkdir(exist_ok=True)
             copy_notice(rec.root / table["notice"], target / Path(table["notice"]).name)
@@ -3697,6 +3907,9 @@ def main(argv=None):
     p.add_argument("--document-release")
     p.add_argument("--document-build-receipt")
     p.add_argument("--document-deps")
+    p.add_argument("--fetch-image-manifest")
+    p.add_argument("--fetch-build-receipt")
+    p.add_argument("--fetch-deps")
     p.add_argument("--out", required=True)
     p = sub.add_parser("report")
     p.add_argument("--require", choices=["source", "binary", "site"])
@@ -3743,11 +3956,28 @@ def main(argv=None):
                 binding = document_artifact(rec, args.document_release, args.document_build_receipt, args.document_deps)
             elif selected:
                 raise Problem("document inputs require the document-enabled artifact")
+            fetch = (args.fetch_image_manifest, args.fetch_build_receipt, args.fetch_deps)
+            composition = "DOCUMENT-COMPOSITION.json"
+            if args.artifact == rec.config.get("fetch_application", {}).get("artifact"):
+                if not all(fetch):
+                    raise Problem("fetch artifact needs --fetch-image-manifest, --fetch-build-receipt and --fetch-deps")
+                binding = fetch_artifact(rec, *fetch)
+                composition = "FETCH-COMPOSITION.json"
+            elif any(fetch):
+                raise Problem("fetch inputs require the fetch-enabled artifact")
             _, missing, _ = notices(rec, args.artifact, args.out)
             if binding is not None:
+                if composition.startswith("FETCH"):
+                    # The image exists without the client too. A text its own
+                    # inventory already lacks is that inventory's finding:
+                    # record it here, and refuse only what the client adds.
+                    with tempfile.TemporaryDirectory(prefix="absd-base-notices-") as scratch:
+                        _, base_missing, _ = notices(rec, rec.config["fetch_application"]["base"], scratch, quiet=True)
+                    closure = [(row["component"], row["version"]) for row in binding["target_compiled_crates"]]
+                    missing, binding["base_image_missing_texts"] = fetch_missing_texts(missing, base_missing, closure)
                 if missing:
-                    raise Problem("document notices incomplete: " + "; ".join(missing))
-                (Path(args.out) / "DOCUMENT-COMPOSITION.json").write_text(json.dumps(binding, indent=2) + "\n")
+                    raise Problem(composition.split("-")[0].lower() + " notices incomplete: " + "; ".join(missing))
+                (Path(args.out) / composition).write_text(json.dumps(binding, indent=2) + "\n")
             return 0
         if args.command == "report":
             out = Findings()

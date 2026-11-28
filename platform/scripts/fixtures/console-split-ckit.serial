@@ -1,0 +1,12 @@
+FSD HOST KEY GENERATED path=/ssh/host_ed25519_seed
+FSD SWEEP scratch_removed=0
+RELEASE OK release=dev
+FSD RECOVERY seq=1 streak=0 previous=none
+FSD STORAGE FENCE fence=none previous=none assessed=none
+FSD READY channels=20 slots=18 fs_seq=641 formatted=false fs_objects=163
+FSD CAPACITY boot=890553b42ff24c79b72932b4d8327362 settled_releases=0 fs_objects=163 [console partial]
+EXTERNAL OUTPUT CHUNK offset=0000000000000000 data=5353482052454c45415345204f4b2072656c656173653d646576206673645f70726f746f636f6c3d330a
+ rotated_logs=0 bound=0 opens=0 logger_opens=0 draining=0 heap_pages_peak=16 heap_free_pages=1
+FSD STATS phase=ready heap_pages=16 heap_peak_pages=29 heap_free_pages=1 commits=27 image_bytes=400384 superblock_sectors=27 timing=none data_blocks=2394 free_blocks=553 fs_objects=163
+EXTERNAL OUTPUT CHUNK offset=000000000000002a data=5353482053544f52414745205649412046494c4520534552564552204f4b20626c6f636b3d6e6f6e6520636f6e74726f6c3d2f7373683a726f2c2f62696e3a726f2c2f6574633a726f2c2f7661722f6c6f673a72772c2f7661722f6c6f672f6a
+EXTERNAL OUTPUT CHUNK offset=000000000000008a data=6f75726e616c3a726f2c2f7661722f6c6f672f6a6f75726e616c2d6865616c74683a726f2c2f7661722f73746174653a726f2c2f7661722f73746174652f66616374733a727720736c6f74733d31380a

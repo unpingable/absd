@@ -9,7 +9,7 @@ write may apply later, independently of boot/reset. The fixed marker's
 allocation never moves and only the authorized current writer changes it.
 This model proves no physical-device or repeated-effect guarantee.
 
-Operator-authorized resume (coordination record #63, fsd/src/resume.rs,
+Operator-authorized resume (absd-coord #63, fsd/src/resume.rs,
 scripts/storage_fence_resume.py): the host act writes a record naming the
 exact committed state it saw (here: the marker and ledger), only on an
 unclean charged history and only when no retained filesystem command is

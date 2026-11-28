@@ -134,6 +134,12 @@ class RecoveryControls(unittest.TestCase):
         # profile; patch the shared write policy as well as the old aliases.
         policy_bounds = mock.patch.object(resume.operator_geometry, "DEFAULT_IMAGE_BYTES", size)
         policy_bounds.start(); self.addCleanup(policy_bounds.stop)
+        # is_writable_size() reads PROFILES, not DEFAULT_IMAGE_BYTES: map the
+        # default profile to the fixture size so the image_size policy is
+        # exercised unchanged (512m and 2g stay real, so they stay admitted).
+        profile_bounds = mock.patch.dict(resume.operator_geometry.PROFILES,
+                                         {resume.operator_geometry.DEFAULT_PROFILE: size})
+        profile_bounds.start(); self.addCleanup(profile_bounds.stop)
         (self.source / rel.TARGET).write_text("qualification-machine-a\n")
         boot = self.source / "releases/rel-a" / rel.ISO
         boot.parent.mkdir(parents=True)
@@ -184,6 +190,21 @@ class RecoveryControls(unittest.TestCase):
         self.assertEqual(sha(self.source / rel.IMAGE), sha(self.backup / rel.IMAGE))
         self.assertEqual(stat.S_IMODE(self.backup.stat().st_mode), 0o700)
 
+    def test_managed_recovery_point_preserves_reader_fence_and_authority_bytes(self):
+        import config_generation as cfg
+        extra={rr.SELECTED:rr.selected_bytes('rel-a',True),cfg.SELECTOR:cfg.State(2,1,0,0,2).encode()}
+        for index,data in enumerate((b'address 192.0.2.100\nnetmask 255.255.255.0\n',b'port 22\n',b'selected public authority\n',b'absd\n')):
+            extra[cfg.generation_path(1,index)]=data
+        disk(self.source / rel.IMAGE,extra=extra)
+        self.backup=self.work/'managed-point'
+        rel.cmd_backup(Args(target=str(self.source),backup=str(self.backup),recovery_point=True),log=self.logs.append)
+        self.pin=sha(self.backup/'backup.toml')
+        rel.cmd_restore(self.args(),log=lambda line:None)
+        self.assertEqual(sha(self.output / rel.IMAGE),sha(self.backup / rel.IMAGE))
+        tree=rel.Target(self.output).tree()
+        self.assertEqual(rr.parse_selection(tree[rr.SELECTED]),('rel-a',True))
+        self.assertEqual(cfg.boot_view(tree)['/ssh/authorized_keys'],b'selected public authority\n')
+
     def test_fresh_restore_preserves_exact_image_state_and_identity(self):
         rel.cmd_restore(self.args(), log=lambda _: None)
         self.assertEqual(sha(self.output / rel.IMAGE), sha(self.backup / rel.IMAGE))
@@ -214,7 +235,7 @@ class RecoveryControls(unittest.TestCase):
         self.refuse_input("recovery_point_image_digest")
 
     def test_truncated_image_is_refused_before_destination_changes(self):
-        # The point is read at its image's own size (coordination record #28): a
+        # The point is read at its image's own size (absd-coord #28): a
         # truncated image fails the pinned digest, an oversized one the cap.
         with (self.backup / rel.IMAGE).open("r+b") as f:f.truncate(512)
         self.refuse_input("recovery_point_image_digest")
@@ -323,7 +344,7 @@ class RecoveryControls(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     def bad_release_record(self):
-        body = rr.record_text("rel-a").split("check=")[0].replace("kernel_abi=1", "kernel_abi=9")
+        body = rr.record_text("rel-a").split("check=")[0].replace("kernel_abi=2", "kernel_abi=9")
         return (body + "check=" + hashlib.sha256(body.encode()).hexdigest() + "\n").encode()
 
     def test_incompatible_source_record_cannot_produce_point(self):

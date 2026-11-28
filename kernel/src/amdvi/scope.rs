@@ -5,7 +5,7 @@
 //! observations by comparing the [`Scope`] it returns; [`admit_ordering`]
 //! judges Device Control, which the driver itself corrects.
 //!
-//! The AHCI sibling entry rests on facts read from reference_host under Linux and on
+//! The AHCI sibling entry rests on facts read from larry under Linux and on
 //! the per-boot re-check here. They do not show that the function can never
 //! issue a request, or how internal routing behaves; the owner accepted that
 //! residual on 2026-11-04, and no claim of isolation from it is made.

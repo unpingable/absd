@@ -6,9 +6,12 @@ import json
 import os
 import shutil
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import provenance as pv
 import release_manifest as rm
 from test_provenance import Repo, lock

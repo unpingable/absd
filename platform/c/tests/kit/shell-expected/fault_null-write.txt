@@ -1,0 +1,5 @@
+about to write 0x10 at pc {pc}
+--
+absd-sh: /bin/fault: fault: page fault writing 0x10 (not permitted, error 0x7) at pc {pc}, vector 14
+--
+status=128

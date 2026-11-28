@@ -31,22 +31,35 @@ extern crate alloc;
 extern crate std;
 
 pub mod civil;
+pub mod exact_exchange;
 pub mod client_startup;
+pub mod control;
+pub mod config;
+pub mod console_text;
+pub mod delimit;
+pub mod effects;
 pub mod inbox;
-pub mod log;
 pub mod journal;
 pub mod journal_rpc;
+pub mod lease_status;
+pub mod lease_service;
+pub mod lease_request;
+pub mod log;
+pub mod maintenance;
 pub mod net_status;
 pub mod proto;
-pub mod recovery;
 pub mod readiness;
-pub mod resume;
-pub mod write_guard;
+pub mod recovery;
 pub mod release;
+pub mod resume;
 mod server;
-pub mod version;
+pub mod slow;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod split_commit_tests;
+pub mod version;
+pub mod write_guard;
 
 pub use inbox::{Inbox, Taken};
-pub use server::{CONTROL, Event, PipeState, Server};
+pub use server::{CONTROL, CommitWork, Event, PipeState, Released, Retry, Server};

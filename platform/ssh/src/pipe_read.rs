@@ -13,7 +13,7 @@ pub(crate) fn read<P>(
     // Querying readiness does not consume bytes. Only skip an empty pipe
     // that still has a writer; buffered data and EOF retain the timed read.
     // Query failures also use the existing read/error path.
-    if matches!(info(p), Ok([0, _, _, writers]) if writers > 0) {
+    if !worth_reading(info(p)) {
         return Ok(None);
     }
     match transfer(p, bytes) {
@@ -30,9 +30,25 @@ pub(crate) fn read<P>(
     }
 }
 
+/// Whether a bounded read can do anything but wait out its tick: buffered
+/// bytes, end of stream (no writer), or a pipe that could not be inspected.
+/// An empty pipe with a live writer has nothing for this pass.
+pub(crate) fn worth_reading(info: Result<[u64; 4], i64>) -> bool {
+    !matches!(info, Ok([0, _, _, writers]) if writers > 0)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::read;
+    use super::{read, worth_reading};
+    #[test]
+    fn only_an_empty_pipe_with_a_live_writer_is_skipped() {
+        assert!(!worth_reading(Ok([0, 256, 1, 1])));
+        assert!(!worth_reading(Ok([0, 256, 1, 2])));
+        assert!(worth_reading(Ok([1, 255, 1, 1])), "buffered bytes");
+        assert!(worth_reading(Ok([0, 256, 1, 0])), "end of stream");
+        assert!(worth_reading(Ok([3, 253, 1, 0])), "bytes left by a writer that closed");
+        assert!(worth_reading(Err(-9)), "an unknown pipe keeps the existing read");
+    }
     use std::{cell::Cell, rc::Rc};
     struct Pipe(Rc<Cell<usize>>);
     impl Drop for Pipe {

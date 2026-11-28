@@ -33,7 +33,7 @@
 //! ([`UNVALIDATED_FIELDS`]), and DMA admission, which increment 2 never
 //! establishes. Conformance is not capability: a table with deviations
 //! could later be admitted under a named, reviewed quirk for an exact
-//! deviation (owner decision, coordination record#111, 2026-10-30; none exists),
+//! deviation (owner decision, absd-coord#111, 2026-10-30; none exists),
 //! and a table with none may still be refused as unsupported. "No
 //! deviation" means none *within the validated subset*, not conformance
 //! to rev 3.11 in every field.

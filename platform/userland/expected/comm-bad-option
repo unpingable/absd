@@ -1,0 +1,4 @@
+status 1
+--- stdout
+--- stderr
+usage: /bin/comm [-123] file1 file2

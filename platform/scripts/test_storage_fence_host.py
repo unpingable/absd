@@ -4,9 +4,13 @@ import importlib.util
 import os
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import absd_fs
 import storage_fence_host as host
 import storage_fence_state as guard

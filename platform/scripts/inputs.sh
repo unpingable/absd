@@ -31,6 +31,7 @@ absd_given_pulse=${ABSD_PULSE_SOURCE:-}
 absd_given_ag=${ABSD_AG_SOURCE:-}
 absd_given_nightshift=${ABSD_NIGHTSHIFT_SOURCE:-}
 absd_given_nq=${ABSD_NQ_SOURCE:-}
+absd_given_utils=${ABSD_UTILS_SOURCE:-}
 absd_release_manifest=$(dirname "$root")/SOURCE-MANIFEST.toml
 ABSD_KERNEL_PROTECTED=${ABSD_KERNEL_PROTECTED:-}
 if [ ! -f "$absd_release_manifest" ] && [ -f "$(dirname "$root")/absd-inputs.local.sh" ]; then
@@ -41,6 +42,7 @@ if [ ! -f "$absd_release_manifest" ] && [ -f "$(dirname "$root")/absd-inputs.loc
         ABSD_AG_SOURCE) ABSD_AG_SOURCE=$absd_value ;;
         ABSD_NIGHTSHIFT_SOURCE) ABSD_NIGHTSHIFT_SOURCE=$absd_value ;;
         ABSD_NQ_SOURCE) ABSD_NQ_SOURCE=$absd_value ;;
+        ABSD_UTILS_SOURCE) ABSD_UTILS_SOURCE=$absd_value ;;
         ABSD_KERNEL_PROTECTED) ABSD_KERNEL_PROTECTED=$absd_value ;;
         ABSD_REFERENCE_LINUX) ABSD_REFERENCE_LINUX=${ABSD_REFERENCE_LINUX:-$absd_value} ;;
         ''|'#'*) ;;
@@ -88,9 +90,58 @@ ABSD_PULSE_SOURCE=$(absd_input "$absd_given_pulse" "" "${ABSD_PULSE_SOURCE:-}")
 ABSD_AG_SOURCE=$(absd_input "$absd_given_ag" "" "${ABSD_AG_SOURCE:-}")
 ABSD_NIGHTSHIFT_SOURCE=$(absd_input "$absd_given_nightshift" "" "${ABSD_NIGHTSHIFT_SOURCE:-}")
 ABSD_NQ_SOURCE=$(absd_input "$absd_given_nq" "" "${ABSD_NQ_SOURCE:-}")
-export ABSD_KERNEL_SOURCE ABSD_PULSE_SOURCE ABSD_AG_SOURCE ABSD_NIGHTSHIFT_SOURCE ABSD_NQ_SOURCE
+ABSD_UTILS_SOURCE=$(absd_input "$absd_given_utils" "$root/../absd-utils" "${ABSD_UTILS_SOURCE:-}")
+ABSD_UTILS_COMMIT=ed288eefc9d7322f4ff7c1aaf19b5a779a9e9542
+ABSD_UTILS_TREE=044f72892095f4907c50a809213b0b0bab2a4f12
+# Preview 3 ships the exact runtime subset of this adjacent input.
+if [ -f "$absd_release_manifest" ] && [ ! -e "$root/.git" ] && [ ! -L "$root/.git" ] &&
+   [ -d "$root/../absd-utils" ] &&
+   [ ! -L "$root/../absd-utils" ] && [ ! -e "$ABSD_UTILS_SOURCE/.git" ] &&
+   [ ! -L "$ABSD_UTILS_SOURCE/.git" ] &&
+   [ "$ABSD_UTILS_SOURCE" = "$(CDPATH= cd -- "$root/../absd-utils" && pwd -P)" ]; then
+    ABSD_UTILS_TREE=$(python3 -I -B - "$absd_release_manifest" "$root" "$ABSD_UTILS_COMMIT" "$ABSD_UTILS_TREE" <<'PY'
+import sys
+import tomllib
+from pathlib import Path
 
-# absd_source NAME (KERNEL, PULSE, AG, NIGHTSHIFT, NQ): the location, or a
+manifest, platform = map(Path, sys.argv[1:3])
+commit, original_tree = sys.argv[3:]
+curated_tree = "2db78c91ab01ca9b6c2122ccb0b5b402ea0cb58e"
+expected = {"path": "absd-utils", "commit": commit, "source_tree": original_tree,
+            "tree": curated_tree, "files": 11, "exclude": ["AGENTS.md", "docs/*", "spikes/*"]}
+try:
+    if manifest.is_symlink() or platform.resolve() != manifest.parent.resolve() / "platform":
+        raise ValueError("the source manifest must be adjacent to the canonical platform")
+    with manifest.open("rb") as stream:
+        release = tomllib.load(stream)
+    rows = [row for row in release["component"] if row["name"] == "utils"]
+    if (release["release"]["id"] != "absd-preview-3" or len(rows) != 1
+            or any(rows[0].get(key) != value for key, value in expected.items())):
+        raise ValueError("manifest does not bind the exact curated Utils input")
+except (OSError, ValueError, KeyError, TypeError) as error:
+    sys.exit(f"Utils source refused: {error}")
+print(curated_tree)
+PY
+    ) || return 1 2>/dev/null || exit 1
+fi
+export ABSD_KERNEL_SOURCE ABSD_PULSE_SOURCE ABSD_AG_SOURCE ABSD_NIGHTSHIFT_SOURCE ABSD_NQ_SOURCE ABSD_UTILS_SOURCE ABSD_UTILS_COMMIT ABSD_UTILS_TREE
+
+absd_require_clean_utils() {
+    if absd_is_checkout "$1"; then
+        input_git=$(git -C "$1" rev-parse HEAD) || return 1
+        test "$input_git" = "$ABSD_UTILS_COMMIT" || {
+            printf '%s\n' "Utils source is not $ABSD_UTILS_COMMIT" >&2
+            return 1
+        }
+        input_git=$(git -C "$1" status --porcelain --untracked-files=all) || return 1
+        test -z "$input_git" || {
+            printf '%s\n' "Utils source is not clean" >&2
+            return 1
+        }
+    fi
+}
+
+# absd_source NAME (KERNEL, PULSE, AG, NIGHTSHIFT, NQ, UTILS): the location, or a
 # failure that names the variable. Only a script that needs an input asks.
 absd_source() {
     eval "absd_found=\${ABSD_$1_SOURCE:-}"
@@ -132,20 +183,20 @@ absd_is_checkout() {
 absd_snapshot() (
     set -eu
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_NAMESPACE GIT_CEILING_DIRECTORIES
-    odd=$(find "$1" \( -name .git -o -type d -empty -o ! \( -type f -o -type d -o -type l \) \) -print -quit)
+    odd=$(find "$1" \( -name .git -o -type d -empty -o ! \( -type f -o -type d -o -type l \) \) -print -quit) || exit 1
     test -z "$odd" || { printf '%s\n' "not a clean snapshot: $odd" >&2; exit 1; }
-    scratch=$(mktemp -d)
+    scratch=$(mktemp -d) || exit 1
     trap 'rm -rf "$scratch"' EXIT
     export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
-    git init --quiet --bare "$scratch/git"
+    git init --quiet --bare "$scratch/git" || exit 1
     export GIT_DIR="$scratch/git" GIT_INDEX_FILE="$scratch/index"
     set -- "$1" "${2:-}" -c core.autocrlf=false -c core.fileMode=true -c core.symlinks=true \
         -c core.attributesFile=/dev/null
     directory=$1 destination=$2
     shift 2
-    git "$@" --work-tree="$directory" add -A -f .
+    git "$@" --work-tree="$directory" add -A -f . || exit 1
     if [ -n "$destination" ]; then
-        git "$@" --work-tree="$destination" checkout-index -a --prefix="$destination/"
+        git "$@" --work-tree="$destination" checkout-index -a --prefix="$destination/" || exit 1
     fi
     git write-tree
 )
@@ -173,11 +224,15 @@ absd_check_snapshot() {
 # Either way what lands in DESTINATION is hashed and must be TREE.
 absd_stage_input() {
     if absd_is_checkout "$2"; then
-        test "$(git -C "$2" rev-parse "$3^{tree}")" = "$4" || {
+        input_git=$(git -C "$2" rev-parse "$3^{tree}") || return 1
+        test "$input_git" = "$4" || {
             printf '%s\n' "$1 commit $3 does not have the pinned tree $4" >&2
             return 1
         }
-        git -C "$2" archive "$3" | tar -x -C "$5" || return 1
+        absd_archive=$(mktemp) || return 1
+        git -C "$2" archive "$3" > "$absd_archive" || return 1
+        tar -xf "$absd_archive" -C "$5" || return 1
+        rm -f "$absd_archive" || return 1
         absd_found_tree=$(absd_snapshot "$5") || return 1
     else
         absd_found_tree=$(absd_snapshot "$2" "$5") || return 1
@@ -197,7 +252,7 @@ absd_kernel_identity() {
     absd_manifest=$(dirname "$1")/SOURCE-MANIFEST.toml
     absd_want=
     if [ -f "$absd_manifest" ]; then
-        absd_want=$(python3 -c 'import sys, tomllib
+        absd_want=$(python3 -I -c 'import sys, tomllib
 entries = tomllib.load(open(sys.argv[1], "rb")).get("component", [])
 print(next((e[sys.argv[3]] for e in entries if e.get("path") == sys.argv[2]), ""))' \
             "$absd_manifest" "$(basename "$1")" tree) || return 1
@@ -207,7 +262,8 @@ print(next((e[sys.argv[3]] for e in entries if e.get("path") == sys.argv[2]), ""
     # ignored files and do not count. Without Git, the directory is hashed.
     if git -C "$1" rev-parse --show-toplevel >/dev/null 2>&1; then
         absd_found_tree=$(git -C "$1" rev-parse HEAD:./) || return 1
-        test -z "$(git -C "$1" status --porcelain -- .)" || absd_found_tree=modified
+        input_git=$(git -C "$1" status --porcelain -- .) || return 1
+        test -z "$input_git" || absd_found_tree=modified
     else
         absd_found_tree=$(absd_snapshot "$1") || absd_found_tree=unreadable
     fi
@@ -227,29 +283,34 @@ print(next((e[sys.argv[3]] for e in entries if e.get("path") == sys.argv[2]), ""
 # release only committed files are copied.
 absd_kernel_run() {
     if absd_is_checkout "$1"; then
-        git clone --quiet --shared --no-checkout "$1" "$3"
-        git -C "$3" checkout --quiet --detach "$2"
-        test "$(git -C "$3" rev-parse HEAD)" = "$2"
+        git clone --quiet --shared --no-checkout "$1" "$3" || return 1
+        git -C "$3" checkout --quiet --detach "$2" || return 1
+        input_git=$(git -C "$3" rev-parse HEAD) || return 1
+        test "$input_git" = "$2"
     else
         test -f "$1/Makefile" || { printf '%s\n' "kernel source is absent: $1" >&2; return 1; }
         absd_identity=$(absd_kernel_identity "$1") || return 1
         if [ "$absd_identity" = manifest-verified ] && git -C "$1" rev-parse --show-toplevel >/dev/null 2>&1; then
             # From the top of the work tree: in a subdirectory `git archive`
             # would take that subdirectory's path within the tree it is given.
-            git -C "$(git -C "$1" rev-parse --show-toplevel)" archive "$(git -C "$1" rev-parse HEAD:./)" |
-                tar -x -C "$3"
+            absd_top=$(git -C "$1" rev-parse --show-toplevel) || return 1
+            absd_tree=$(git -C "$1" rev-parse HEAD:./) || return 1
+            absd_archive=$(mktemp) || return 1
+            git -C "$absd_top" archive "$absd_tree" > "$absd_archive" || return 1
+            tar -xf "$absd_archive" -C "$3" || return 1
+            rm -f "$absd_archive" || return 1
         else
-            cp -a "$1/." "$3/"
-            rm -rf "$3/target" "$3/build"
+            cp -a "$1/." "$3/" || return 1
+            rm -rf "$3/target" "$3/build" || return 1
         fi
         # What this copy is, for whatever records it (scripts/operator_image.py).
         if [ "$absd_identity" = manifest-verified ]; then
-            python3 -c 'import sys, tomllib
+            python3 -I -c 'import sys, tomllib
 entries = tomllib.load(open(sys.argv[1], "rb")).get("component", [])
 print(next(e["commit"] for e in entries if e.get("path") == sys.argv[2]))' \
                 "$(dirname "$1")/SOURCE-MANIFEST.toml" "$(basename "$1")" > "$3/.absd-identity" || return 1
         else
-            printf '%s\n' modified > "$3/.absd-identity"
+            printf '%s\n' modified > "$3/.absd-identity" || return 1
         fi
         test -f "$3/Makefile" || { printf '%s\n' "kernel copy at $3 is incomplete" >&2; return 1; }
         printf '%s\n' "ABSD KERNEL SNAPSHOT source=$1 identity=$absd_identity"
@@ -286,7 +347,7 @@ absd_rust_remap() {
 # Keep absd_rust_remap's existing zero-argument callers unchanged. This only
 # supplies flags; it does not establish Cargo metadata or artifact independence.
 absd_full_rustflags() {
-    ABSD_FULL_RUSTFLAGS=$(python3 - "$root" "${CARGO_HOME:-$HOME/.cargo}" "$@" <<'PY'
+    ABSD_FULL_RUSTFLAGS=$(python3 -I - "$root" "${CARGO_HOME:-$HOME/.cargo}" "$@" <<'PY'
 import os
 from pathlib import Path
 import sys

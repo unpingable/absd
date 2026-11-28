@@ -1,6 +1,8 @@
 //! Experimental, explicit-grant TCP fragmentation-needed refusal.
 //! No MSS mutation, recovery, retransmission, route cache or peer authentication.
+#[cfg(feature = "smoltcp")]
 use super::{Address, MAX_ENDPOINTS};
+#[cfg(feature = "smoltcp")]
 use smoltcp::wire::{Ipv4Packet, TcpPacket};
 pub const VERSION: u8 = 4;
 pub const STATUS: u8 = 17;
@@ -8,10 +10,12 @@ pub const RECENT_MS: u64 = 1000;
 pub const HISTORY: usize = 4;
 pub const MIN_MTU: u16 = 576;
 #[derive(Clone, Copy)]
+#[cfg(feature = "smoltcp")]
 struct Submitted {
     key: [u8; 22],
     at: u64,
 }
+#[cfg(feature = "smoltcp")]
 struct Flow {
     epoch: u64,
     local: [u8; 4],
@@ -25,11 +29,13 @@ struct Flow {
     stopped: bool,
     clock_failed: bool,
 }
+#[cfg(feature = "smoltcp")]
 pub(crate) struct Feedback {
     flows: [Option<Flow>; MAX_ENDPOINTS],
     last: u64,
     mac: [u8; 6],
 }
+#[cfg(feature = "smoltcp")]
 impl Feedback {
     pub(crate) fn new(mac: [u8; 6]) -> Self {
         Self {
@@ -41,6 +47,8 @@ impl Feedback {
     pub(crate) fn active(&self) -> bool {
         self.flows.iter().any(Option::is_some)
     }
+    // One argument per independent flow field; a parameter struct would only restate Flow.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn bind(
         &mut self,
         slot: usize,
@@ -234,9 +242,11 @@ impl Feedback {
             .is_none_or(|f| !f.stopped)
     }
 }
+#[cfg(feature = "smoltcp")]
 fn word(bytes: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([bytes[at], bytes[at + 1]])
 }
+#[cfg(feature = "smoltcp")]
 fn key(ip: &[u8]) -> [u8; 22] {
     let mut result = [0; 22];
     result[..6].copy_from_slice(&ip[2..8]);
@@ -244,6 +254,7 @@ fn key(ip: &[u8]) -> [u8; 22] {
     result[14..].copy_from_slice(&ip[20..28]);
     result
 }
+#[cfg(feature = "smoltcp")]
 fn unicast(ip: &[u8]) -> bool {
     ip[0] != 0 && ip[0] != 127 && ip[0] < 224
 }

@@ -1,0 +1,149 @@
+.Dd November 19, 2026
+.Dt XARGS 1
+.Os ABSD
+.Sh NAME
+.Nm xargs
+.Nd run a command with arguments read from standard input
+.Sh SYNOPSIS
+.Nm
+.Op Fl rtx
+.Op Fl E Ar eofstr
+.Op Fl I Ar replstr
+.Op Fl n Ar num
+.Op Fl s Ar num
+.Op Ar cmd Op Ar arg ...
+.Sh DESCRIPTION
+.Nm
+reads blank- and newline-separated words from standard input and runs
+.Ar cmd ,
+with the given
+.Ar arg
+operands followed by as many words as fit, until the input ends.
+The default
+.Ar cmd
+is
+.Pa /bin/echo .
+Quotes
+.Pq Ql ' Ns , Ql \(dq
+keep blanks in a word, but not newlines; a backslash keeps any one
+character.
+No shell is involved: each word reaches the command as one argument,
+whatever it contains.
+When the input holds no words the command is not run.
+.Pp
+A
+.Ar cmd
+containing
+.Ql /
+is used as given; otherwise the directories of
+.Ev PATH
+are searched in order
+.Po unset:
+.Pa /bin ;
+an empty entry: the working directory
+.Pc
+and the first regular file of that name is run.
+There is no execute bit: a regular file that is not a program is found,
+then refused.
+.Pp
+Commands run one at a time, with the environment, working directory,
+standard output and error of
+.Nm .
+Each command reads standard input from the null device, so it cannot consume
+words that
+.Nm
+has not parsed yet.
+Commands get crash-record capture only if
+.Nm
+itself has it; on a kernel without crash-record inheritance nothing runs.
+One command line holds at most 32 arguments after the command name,
+within an 8 KiB start-up record that also carries the environment, so a long
+input runs the command several times: 32 words per run at most.
+The command's own name
+.Pq argv[0]
+is the path it was found at, such as
+.Pa /bin/echo ,
+not the name as given.
+.Sh OPTIONS
+.Bl -tag -width Ds
+.It Fl n Ar num
+Use at most
+.Ar num
+words per command line.
+.It Fl r
+Do not run the command when the input holds no words (the default here).
+.It Fl E Ar eofstr
+Stop reading at a word equal to
+.Ar eofstr .
+.It Fl I Ar replstr
+Run the command once per input line, with each
+.Ar replstr
+in the operands replaced by the line.
+Implies
+.Fl x
+and one line per command.
+.It Fl s Ar num
+Use at most
+.Ar num
+bytes per command line.
+.It Fl t
+Write each command line to standard error before running it.
+.It Fl x
+With
+.Fl n ,
+stop if
+.Ar num
+words do not fit one command line.
+.El
+.Sh EXIT STATUS
+.Bl -tag -width Ds
+.It 0
+Every command exited 0.
+.It 123
+A command exited 1 to 254; the rest still ran.
+.It 124
+A command exited 255; nothing more ran.
+.It 125
+A command faulted or was killed
+.Pq Dq terminated ,
+or a command could not be started for another reason, such as an argument
+list or environment too large, or no right to run commands here
+.Pq Dq cannot run commands here: process accounting is not enabled .
+Nothing more ran.
+.It 126
+The command was found but is not a program or not a regular file.
+.It 127
+The command was not found.
+.It 1
+A word that fits no command line
+.Pq Dq insufficient argument space ,
+an unterminated quote, or a usage error.
+.El
+.Pp
+After any failure to start a command,
+.Nm
+starts nothing more.
+.Sh EXAMPLES
+Search every C source below the working directory:
+.Bd -literal -offset indent
+find . -name '*.c' | xargs grep -n TODO
+.Ed
+.Sh SEE ALSO
+.Xr env 1 ,
+.Xr find 1 ,
+.Xr make 1 ,
+.Xr sbase 7
+.Sh STANDARDS
+POSIX
+.Nm
+without
+.Fl p ,
+.Fl L
+and
+.Fl 0 ;
+.Fl r
+is an extension.
+ABSD carries one patch (commands start through the platform's spawn unit,
+not fork and exec; command lines sized by the platform's per-spawn bounds);
+see
+.Pa userland/README.md .

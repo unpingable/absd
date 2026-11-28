@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The first ABSD disk installer (coordination record #123 step 5): one GPT disk with
+"""The first ABSD disk installer (absd-coord #123 step 5): one GPT disk with
 an EFI System Partition that boots the kernel and one blank 2 GiB ABSD
 partition that the guest formats on its first writable mount.
 

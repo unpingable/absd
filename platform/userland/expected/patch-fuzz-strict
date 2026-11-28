@@ -1,0 +1,6 @@
+status 1
+--- stdout
+patching pt-fuzz.c
+--- stderr
+Hunk #1 FAILED at 1.
+/bin/patch: "pt-fuzz.c" not changed: a hunk failed

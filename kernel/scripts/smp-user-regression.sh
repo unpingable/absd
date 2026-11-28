@@ -1,4 +1,5 @@
 #!/bin/sh
+boot_iso_tool=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/boot_iso.py
 # Run one bounded CPU1 userspace regression against an existing kernel ELF.
 set -eu
 
@@ -33,6 +34,12 @@ case "$mode" in
     *) die "unknown mode: $mode" ;;
 esac
 
+# RT scenarios and the mode-0 suite (`default`, #185) use the explicitly built
+# test init; all other cases exercise the actual production init. Refuse wrong
+# artifacts before touching QEMU.
+case "$mode" in rt-test|rt-class|default) init_profile=test ;; *) init_profile=production ;; esac
+python3 -I scripts/check-init-profile.py --kernel "$init_profile" "$kernel"
+
 test -c /dev/kvm || die '/dev/kvm is unavailable'
 test -r /dev/kvm && test -w /dev/kvm || die '/dev/kvm is not accessible'
 sha256sum "$kernel" > "$out/kernel.sha256"
@@ -49,7 +56,7 @@ make_iso() {
     printf '%s\n' 'set timeout=0' "menuentry \"$title\" {" \
         "  multiboot2 /boot/absd-kernel $options" '  boot' '}' \
         > "$case_dir/iso/boot/grub/grub.cfg"
-    grub-mkrescue -o "$case_dir/boot.iso" "$case_dir/iso" \
+    python3 -I "$boot_iso_tool" -o "$case_dir/boot.iso" "$case_dir/iso" \
         > "$case_dir/iso.log" 2>&1
 }
 
@@ -58,7 +65,7 @@ run_pinned() {
     expected=$2
     shift 2
     status=0
-    timeout 140s python3 scripts/smp-user-qemu.py "$case_dir" "$@" \
+    timeout 140s python3 -I scripts/smp-user-qemu.py "$case_dir" "$@" \
         > "$case_dir/runner.log" 2>&1 || status=$?
     printf '%s\n' "$status" > "$case_dir/runner.status"
     test "$status" -eq "$expected" || die "$case_dir: QEMU status $status, expected $expected"
@@ -76,37 +83,79 @@ check_pressure_records() {
     device=$2
     case_log=$case_dir/serial.log
     if [ "$preempt" != cooperative ]; then
-        python3 - "$case_log" > "$case_dir/timer-oracle.log" <<'PY'
+        python3 -I - "$case_log" > "$case_dir/timer-oracle.log" <<'PY'
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 import re, sys
 from pathlib import Path
 lines = Path(sys.argv[1]).read_text().splitlines()
 records = [line for line in lines if line.startswith('SMP TIMER SUMMARY cpu=1 ')]
-assert len(records) == 1
+_require((len(records) == 1), ('scripts/smp-user-regression.sh: len(records) == 1'))
 values = {key: int(value) for key, value in re.findall(r'([a-z0-9-]+)=(\d+)', records[0])}
-assert values['user-irqs'] > 0 and values['switches1'] > 0, records
+_require((values['user-irqs'] > 0 and values['switches1'] > 0), (records))
 print(records[0])
 PY
     fi
     if [ "$preempt" = startup ]; then
-        python3 - "$case_log" "$device" > "$case_dir/startup-oracle.log" <<'PY'
+        python3 -I - "$case_log" "$device" > "$case_dir/startup-oracle.log" <<'PY'
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 import re, sys
 from pathlib import Path
 lines = Path(sys.argv[1]).read_text().splitlines()
-assert lines.count('SMP STARTUP AP READY cpu=1') == 1
-assert lines.count('SMP MMIO FROZEN new-map=refused') == 1
+_require((lines.count('SMP STARTUP AP READY cpu=1') == 1), ("scripts/smp-user-regression.sh: lines.count('SMP STARTUP AP READY cpu=1') == 1"))
+_require((lines.count('SMP MMIO FROZEN new-map=refused') == 1), ("scripts/smp-user-regression.sh: lines.count('SMP MMIO FROZEN new-map=refused') == 1"))
 records = [line for line in lines if line.startswith('SMP STARTUP SUMMARY ')]
-assert len(records) == 1 and records[0].endswith('mappings=unchanged reclaimed=1 pid-rewind=fenced')
+_require((len(records) == 1 and records[0].endswith('mappings=unchanged reclaimed=1 pid-rewind=fenced')), ("scripts/smp-user-regression.sh: len(records) == 1 and records[0].endswith('mappings=unchanged reclaimed=1 pid-rewind=fenced')"))
 values = {key: int(value) for key, value in re.findall(r'([a-z0-9-]+)=(\d+)', records[0])}
 site = {'ata': ('ata', 1), 'nvme': ('nvme', 2), 'net': ('nic-probe', 3)}.get(sys.argv[2])
 if site:
-    assert values[site[0]] > 0, records
-    assert lines.count(f'SMP STARTUP FIRST POLL site={site[1]} revalidated=1 completion=unchecked') == 1
+    _require((values[site[0]] > 0), (records))
+    _require((lines.count(f'SMP STARTUP FIRST POLL site={site[1]} revalidated=1 completion=unchecked') == 1), ("scripts/smp-user-regression.sh: lines.count(f'SMP STARTUP FIRST POLL site={site[1]} revalidated=1 completion=unchecked') == 1"))
 print(records[0])
 PY
     fi
     grep -Eq '^SMP USER TRAP seq=[0-9]+ cpu=1 slot=[0-9]+ pid=[0-9]+ epoch=[0-9]+$' "$case_log" \
         || die "$case_log has no CPU1 ring-3 trap record"
-    python3 - "$case_log" "$device" > "$case_dir/pressure-oracle.log" <<'PY'
+    python3 -I - "$case_log" "$device" > "$case_dir/pressure-oracle.log" <<'PY'
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 import re
 import sys
 from pathlib import Path
@@ -114,18 +163,18 @@ from pathlib import Path
 path, device = sys.argv[1:]
 lines = Path(path).read_text().splitlines()
 records = [line for line in lines if line.startswith('SMP USER PRESSURE ')]
-assert len(records) == 1, records
+_require((len(records) == 1), (records))
 fields = dict((key, int(value)) for key, value in re.findall(r'([a-z0-9-]+)=([0-9]+)', records[0]))
-assert {'calls1', 'ata', 'nvme', 'nic-probe', 'nic-send', 'idle'} <= fields.keys(), records[0]
-assert fields.get('calls1', 0) > 0, records[0]
+_require(({'calls1', 'ata', 'nvme', 'nic-probe', 'nic-send', 'idle'} <= fields.keys()), (records[0]))
+_require((fields.get('calls1', 0) > 0), (records[0]))
 if device == 'ata':
-    assert fields.get('ata', 0) > 0, records[0]
+    _require((fields.get('ata', 0) > 0), (records[0]))
 elif device == 'nvme':
-    assert lines.count('SMP USER DEVICE WAIT site=nvme mode=injected-first-poll revalidated=1 completion=unchecked') == 1, 'missing NVMe first-poll witness'
-    assert fields.get('nvme', 0) > 0, records[0]
+    _require((lines.count('SMP USER DEVICE WAIT site=nvme mode=injected-first-poll revalidated=1 completion=unchecked') == 1), ('missing NVMe first-poll witness'))
+    _require((fields.get('nvme', 0) > 0), (records[0]))
 if device == 'net':
-    assert fields.get('nic-send', 0) > 0, records[0]
-    assert lines.count('SMP USER DEVICE WAIT site=nic-send mode=injected-first-poll revalidated=1 completion=unchecked') == 1
+    _require((fields.get('nic-send', 0) > 0), (records[0]))
+    _require((lines.count('SMP USER DEVICE WAIT site=nic-send mode=injected-first-poll revalidated=1 completion=unchecked') == 1), ("scripts/smp-user-regression.sh: lines.count('SMP USER DEVICE WAIT site=nic-send mode=injected-first-poll revalidated=1 completion=unchecked') == 1"))
     for site in ('nic-probe', 'nic-send'):
         disposition = 'exercised' if fields[site] > 0 else 'unexercised'
         print(f"NIC {site} wait during AP pressure: {disposition} ({site}={fields[site]})")
@@ -151,7 +200,7 @@ case "$mode" in
                 title='ABSD block probe with AP pressure'
                 truncate -s 2M "$case_dir/block.img"
                 ;;
-            default) options='smp-user-pressure'; title='ABSD suite with AP pressure' ;;
+            default) options='smp-user-pressure'; title='ABSD test-init suite with AP pressure' ;;
         esac
         if [ "$preempt" != cooperative ]; then options="$options smp-user-preempt"; fi
         if [ "$preempt" = startup ]; then options="$options smp-user-startup"; fi
@@ -176,7 +225,21 @@ case "$mode" in
                 # Pressure consumes PID 2. Identify the sole ordinary rt-probe
                 # from publication/configuration evidence rather than weaken
                 # the displacement obligation or assume a replacement PID.
-                normal_pid=$(python3 - "$case_dir/serial.log" <<'PY'
+                normal_pid=$(python3 -I - "$case_dir/serial.log" <<'PY'
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 import re
 import sys
 from pathlib import Path
@@ -184,16 +247,16 @@ text = Path(sys.argv[1]).read_text()
 published = {int(p) for p in re.findall(r'^SPAWN OK pid=(\d+) parent=1 program=rt-probe$', text, re.M)}
 configured = {int(p) for p in re.findall(r'^RT CONFIG pid=(\d+) ', text, re.M)}
 normal = published - configured
-assert len(normal) == 1 and len(configured) == 2, (normal, configured)
+_require((len(normal) == 1 and len(configured) == 2), ((normal, configured)))
 print(normal.pop())
 PY
                 )
-                python3 scripts/check-rt.py "$case_dir/serial.log" "$normal_pid" > "$case_dir/workload-oracle.log"
+                python3 -I scripts/check-rt.py "$case_dir/serial.log" "$normal_pid" > "$case_dir/workload-oracle.log"
                 check_pressure_records "$case_dir" none
                 ;;
             rt-class)
                 check_success_boot "$case_dir/serial.log"
-                python3 scripts/check-rt-class.py "$case_dir/serial.log" > "$case_dir/workload-oracle.log"
+                python3 -I scripts/check-rt-class.py "$case_dir/serial.log" > "$case_dir/workload-oracle.log"
                 check_pressure_records "$case_dir" none
                 ;;
             block-ata|block-nvme)
@@ -204,7 +267,7 @@ PY
                     || die 'block probe did not report 4096 sectors'
                 grep -qx "BLOCK BACKEND $backend access=read-write" "$case_dir/serial.log" \
                     || die "block probe did not select writable $backend"
-                python3 scripts/check-external-output.py "$case_dir/serial.log" \
+                python3 -I scripts/check-external-output.py "$case_dir/serial.log" \
                     tests/block-probe-expected.txt > "$case_dir/workload-oracle.log"
                 if [ "$backend" = ata ]; then irq='[1-9][0-9]*'; else irq='[0-9]*'; fi
                 grep -Eq "^DURABLE status=0 frames=0 processes=0 cells=0 pipes=0 block_reads=[1-9][0-9]* block_writes=[1-9][0-9]* block_flushes=3 block_errors=[0-9]* block_waits=[0-9]* block_irqs=$irq ticks=[0-9]*$" \
@@ -230,7 +293,7 @@ PY
         printf 'options=%s\nvCPU pinning=not enforced by nic-reflect harness\n' "$options" >> "$out/identity"
         printf '%s\n' running-net-reflector > "$out/phase"
         status=0
-        timeout 180s python3 scripts/nic-reflect.py "$out/reflect" "$out/serial.log" \
+        timeout 180s python3 -I scripts/nic-reflect.py "$out/reflect" "$out/serial.log" \
             qemu-system-x86_64 -accel kvm -cpu host -smp 2 -m 256M \
             -cdrom "$out/boot.iso" -display none -no-reboot -no-shutdown \
             -device isa-debug-exit,iobase=0xf4,iosize=0x04 \

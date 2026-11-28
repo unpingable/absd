@@ -19,12 +19,22 @@ version = "0.1.0"
 dependencies = [
  "absd-fs",
  "absd-release",
+ "sha2",
 ]
 
 [[package]]
 name = "absd-net"
 version = "0.1.0"
 dependencies = [
+ "absd-runtime",
+ "smoltcp",
+]
+
+[[package]]
+name = "absd-netstack"
+version = "0.1.0"
+dependencies = [
+ "absd-net",
  "absd-runtime",
  "smoltcp",
 ]
@@ -47,6 +57,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "absd-sftp"
+version = "0.1.0"
+dependencies = [
+ "absd-runtime",
+ "libc",
+]
+
+[[package]]
 name = "absd-sqlite"
 version = "0.1.0"
 dependencies = [
@@ -63,8 +81,10 @@ dependencies = [
  "absd-fs",
  "absd-fsd",
  "absd-net",
+ "absd-netstack",
  "absd-release",
  "absd-runtime",
+ "absd-utils",
  "conch-parser",
  "getrandom",
  "glob",
@@ -73,6 +93,10 @@ dependencies = [
  "serde_json",
  "sha2",
 ]
+
+[[package]]
+name = "absd-utils"
+version = "0.1.0"
 
 [[package]]
 name = "bitflags"
@@ -364,8 +388,6 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "smoltcp"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f"
 dependencies = [
  "bitflags",
  "byteorder",

@@ -1,5 +1,20 @@
 #!/usr/bin/env python3
 """Bounded fixture construction, not RT scheduling policy or public admission."""
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 from dataclasses import dataclass, replace
 import json
 @dataclass(frozen=True)
@@ -28,11 +43,11 @@ def properties(mutant=''):
     n=0
     for mode in [1,8,9,10,11,13]:
       for tick in [0,10,20,25,100]:
-        c=Child(2,41,41,mode); assert release(c,tick,mutant).seq==0
-        assert not wake(c,tick,mutant)
-        a=arm(c,True,100,mutant);assert a.first==110+(4 if mode==13 else 0)
-        assert a.wake==a.first+(15 if mode==8 else 20 if mode==11 else 0)
-        assert arm(a,True,200,mutant)==a
+        c=Child(2,41,41,mode); _require((release(c,tick,mutant).seq==0), ('scripts/models/rt-fixture.py: release(c, tick, mutant).seq == 0'))
+        _require((not wake(c,tick,mutant)), ('scripts/models/rt-fixture.py: not wake(c, tick, mutant)'))
+        a=arm(c,True,100,mutant);_require((a.first==110+(4 if mode==13 else 0)), ('scripts/models/rt-fixture.py: a.first == 110 + (4 if mode == 13 else 0)'))
+        _require((a.wake==a.first+(15 if mode==8 else 20 if mode==11 else 0)), ('scripts/models/rt-fixture.py: a.wake == a.first + (15 if mode == 8 else 20 if mode == 11 else 0)'))
+        _require((arm(a,True,200,mutant)==a), ('scripts/models/rt-fixture.py: arm(a, True, 200, mutant) == a'))
         try:arm(c,False,100,mutant)
         except ValueError:pass
         else:raise AssertionError('armed while parent runnable')
@@ -40,8 +55,8 @@ def properties(mutant=''):
         try:arm(stale,True,100,mutant)
         except ValueError:pass
         else:raise AssertionError('stale slot armed successor')
-        assert cancel(stale,41,mutant)==stale
-        assert cancel(c,41,mutant) is None
+        _require((cancel(stale,41,mutant)==stale), ('scripts/models/rt-fixture.py: cancel(stale, 41, mutant) == stale'))
+        _require((cancel(c,41,mutant) is None), ('scripts/models/rt-fixture.py: cancel(c, 41, mutant) is None'))
         n+=1
     return n
 out={'scope':'closed RT fixture; unique boot PIDs, same kernel serialization, no public authority or real hardware proof','positive_states':properties(),'controls':{}}

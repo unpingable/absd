@@ -1,10 +1,9 @@
-//! The one block device, behind one of three backends.
+//! Device-bound block access for the ordinary RAM identity and, when
+//! explicitly requested, one read-only AHCI maintenance target.
 //!
-//! This layer knows sectors, requests, completion, and flush. It does not
-//! know what any sector contains, and nothing above it (syscalls, init,
-//! workloads) knows which backend is present: the sector size is always
-//! 512 bytes, the counters are the same, and errors are the same
-//! `BlockError` values.
+//! Every operation resolves the handle's `BlockId`, boot and target
+//! generations, and partition range before reaching a backend. The sector
+//! size is always 512 bytes and errors use the same `BlockError` values.
 //!
 //! Backend selection is deterministic: an NVMe namespace (`src/nvme.rs`)
 //! if a controller is present and usable, otherwise the primary ATA master
@@ -16,6 +15,19 @@
 //! `src/ahci_block.rs`) uses the AHCI backend and nothing else: NVMe and
 //! ATA are not probed, so a disk that is missing or refused leaves the boot
 //! with no device instead of another, possibly writable, one.
+//!
+//! A boot that names a virtio disk (`virtio-blk=SERIAL` or
+//! `virtio-blk-write=SERIAL`, `src/virtio_blk_pci.rs`, #232) uses that
+//! virtio-blk device and nothing else, exactly like the AHCI selection.
+//!
+//! A boot with the `block-module` option (experimental, served-from-RAM
+//! profile: `src/ram_block.rs`, docs/hardware/IGNER-CONTAINMENT.md) uses the
+//! Multiboot2 module named `absd-block` as the device and probes no
+//! controller at all. It is the one device that a `dma-contain` boot may
+//! have without naming an AHCI target: the module is CPU-written RAM, so
+//! the "no storage fallback" rule, which keeps a contained boot from
+//! starting a controller it did not name, has nothing to guard. A module
+//! and a SATA selection together are refused.
 //!
 //! A boot may name one GPT partition (`block-partition=GUID`,
 //! docs/hardware/GPT-PARTITION.md). The device is then that partition:
@@ -35,13 +47,19 @@ use core::fmt::Write;
 use absd_kernel::amdvi::scope::Driver;
 use absd_kernel::syscall::{BLOCK_MAX_TRANSFER_SECTORS, BLOCK_SECTOR_BYTES};
 
+pub use absd_kernel::maintenance_target::BlockId;
+use absd_kernel::maintenance_target::{
+    DeviceIdentity, MaintenanceInfo, PartitionRange, Registry, ResolveError,
+};
 use absd_kernel::storage_fence::{self, Declaration, Fence};
 
 use crate::kernel_lock::{self, WaitSite};
 use crate::serial::{self, Serial};
-use crate::{ahci_block, ata, nvme};
+use crate::{ahci_block, ata, nvme, virtio_blk_pci};
 use absd_kernel::ahci_command;
 use absd_kernel::gpt;
+use absd_kernel::handle::Object;
+use absd_kernel::ram_block;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BlockError {
@@ -55,6 +73,8 @@ pub enum BlockError {
     Timeout,
     /// The device was not selected as writable at boot.
     ReadOnly,
+    /// The target generation carried by the handle has been retired.
+    Retired,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,6 +82,10 @@ pub enum Backend {
     Ata,
     Nvme,
     Ahci,
+    /// A boot module in RAM (`block-module`).
+    Ram,
+    /// A virtio-blk device named by `virtio-blk=` or `virtio-blk-write=`.
+    Virtio,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,7 +103,39 @@ struct Device {
     fence: Fence,
 }
 
-static mut DEVICE: Option<Device> = None;
+static mut REGISTRY: Registry<Device> = Registry::new(1);
+static mut MAINTENANCE_ID: Option<BlockId> = None;
+static mut AHCI_IDENTITY: Option<ahci_block::Identity> = None;
+static mut MAINTENANCE_WRITES: u64 = 0;
+static mut MAINTENANCE_FLUSHES: u64 = 0;
+
+/// The RAM backend's module, set by `probe_ram` before the device is
+/// published and never changed afterwards.
+static mut RAM: Option<ram_block::Module> = None;
+
+/// The RAM backend's image. Every byte has an existing kernel RAM mapping
+/// (`ram_block::find` checked boot.S's first GiB or the installed whole-RAM
+/// direct-map pages, both physical == virtual), and `whole_ram::reserve`
+/// took its frames out of the allocator before any allocation, so no
+/// other mapping aliases it; the BSP device-access assertion in `device()`
+/// is the only access path, like every other backend's registers.
+fn ram_image() -> &'static mut [u8] {
+    kernel_lock::assert_bsp_device_access();
+    let module = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(RAM)) }
+        .expect("RAM block image accessed before the module was probed");
+    unsafe {
+        core::slice::from_raw_parts_mut(
+            module.start as usize as *mut u8,
+            (module.end - module.start) as usize,
+        )
+    }
+}
+
+fn ram_error(error: ram_block::Error) -> BlockError {
+    match error {
+        ram_block::Error::OutOfRange => BlockError::OutOfRange,
+    }
+}
 
 /// False in the `block-read-only` build: no write or flush reaches any
 /// backend, and no boot option can change that.
@@ -143,16 +199,119 @@ fn counted<T>(result: Result<T, BlockError>, update: fn(&mut BlockStats)) -> Res
 }
 
 /// Sleeps until the next interrupt (a device completion, or the timer).
-/// Spinning on a device register instead starves QEMU's main loop, which is
-/// what delivers the completion, so every backend's poll ends here.
+/// Legacy ATA uses this IRQ wait. NVMe uses `poll_for_tick`, whose cycle
+/// bound still permits refusal when PIT delivery stops.
 pub fn wait_for_interrupt(site: WaitSite) {
     count(|stats| stats.waits += 1);
     kernel_lock::wait_for_irq(site);
 }
 
+/// Count a bounded, non-halting tick wait for polled NVMe commands.
+pub fn poll_for_tick(site: WaitSite) -> bool {
+    count(|stats| stats.waits += 1);
+    kernel_lock::poll_for_tick(site)
+}
+
 fn device() -> Option<Device> {
     kernel_lock::assert_bsp_device_access();
-    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(DEVICE)) }
+    unsafe { &*core::ptr::addr_of!(REGISTRY) }
+        .resolve(BlockId::RAM)
+        .ok()
+        .copied()
+}
+
+pub fn ram_id() -> BlockId {
+    unsafe { &*core::ptr::addr_of!(REGISTRY) }.ram_id()
+}
+
+pub fn maintenance_id() -> Option<BlockId> {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(MAINTENANCE_ID)) }
+}
+
+/// The published maintenance target as the registry still resolves it:
+/// `None` when none was published or the generation is retired. The boot's
+/// `MAINTENANCE TARGET HELD` check observes this, not the cached identity.
+pub fn maintenance_target_live() -> Option<BlockId> {
+    let id = maintenance_id()?;
+    unsafe { &*core::ptr::addr_of!(REGISTRY) }
+        .resolve(id)
+        .ok()
+        .map(|_| id)
+}
+
+/// A block handle was released. When it was the last handle anywhere to
+/// the live maintenance target, the target generation is retired: every
+/// copy of its identity resolves `Retired` from here on, and the port is
+/// withdrawn so no later command reaches the disk in this boot.
+pub fn released(id: BlockId) {
+    let BlockId::MaintenanceTarget { .. } = id else {
+        return;
+    };
+    if maintenance_id() != Some(id) || crate::sched::any_live_process_holds(Object::Block(id)) {
+        return;
+    }
+    kernel_lock::assert_bsp_device_access();
+    let registry = unsafe { &mut *core::ptr::addr_of_mut!(REGISTRY) };
+    let retired = registry.retire_target();
+    unsafe {
+        *core::ptr::addr_of_mut!(MAINTENANCE_ID) = None;
+    }
+    if retired.is_some() {
+        ahci_block::withdraw_retired_target();
+        if let BlockId::MaintenanceTarget {
+            target_generation, ..
+        } = id
+        {
+            serial::write("MAINTENANCE TARGET retired target_generation=");
+            serial::decimal(target_generation);
+            serial::write("\n");
+        }
+    }
+}
+
+pub fn maintenance_info_for(id: BlockId) -> Result<MaintenanceInfo, BlockError> {
+    kernel_lock::assert_bsp_device_access();
+    let BlockId::MaintenanceTarget {
+        boot_generation,
+        target_generation,
+        range,
+    } = id
+    else {
+        return Err(BlockError::Device);
+    };
+    unsafe { &*core::ptr::addr_of!(REGISTRY) }
+        .resolve(id)
+        .map_err(resolve_error)?;
+    let found = unsafe { *core::ptr::addr_of!(AHCI_IDENTITY) }.ok_or(BlockError::Device)?;
+    let mut serial = [0u8; 20];
+    serial[..found.serial().len()].copy_from_slice(found.serial());
+    let mut model = [0u8; 40];
+    model[..found.model().len()].copy_from_slice(found.model());
+    Ok(MaintenanceInfo {
+        identity: DeviceIdentity {
+            boot_generation,
+            target_generation,
+            pci_bus: found.pci.bus,
+            pci_device: found.pci.device,
+            pci_function: found.pci.function,
+            vendor: found.vendor,
+            device: found.device,
+            port: found.port,
+            serial,
+            serial_len: found.serial().len(),
+            model,
+            model_len: found.model().len(),
+            device_sectors: range.device_sectors,
+            first_lba: range.first_lba,
+            sectors: range.sectors,
+            disk_guid: range.disk_guid,
+            partition_guid: range.partition_guid,
+        },
+        target_writes: unsafe { core::ptr::read_volatile(core::ptr::addr_of!(MAINTENANCE_WRITES)) },
+        target_flushes: unsafe {
+            core::ptr::read_volatile(core::ptr::addr_of!(MAINTENANCE_FLUSHES))
+        },
+    })
 }
 
 /// Sector count of the probed device, if any.
@@ -207,6 +366,17 @@ fn ahci_error(error: ahci_block::AhciError) -> BlockError {
     }
 }
 
+fn virtio_error(error: virtio_blk_pci::VirtioError) -> BlockError {
+    match error {
+        virtio_blk_pci::VirtioError::Absent => BlockError::Absent,
+        virtio_blk_pci::VirtioError::OutOfRange => BlockError::OutOfRange,
+        virtio_blk_pci::VirtioError::ReadOnly => BlockError::ReadOnly,
+        virtio_blk_pci::VirtioError::Refused(_)
+        | virtio_blk_pci::VirtioError::Device(_)
+        | virtio_blk_pci::VirtioError::Failed => BlockError::Device,
+    }
+}
+
 fn print_field(bytes: &[u8]) {
     for &byte in bytes {
         serial::byte_out(if byte.is_ascii_graphic() || byte == b' ' {
@@ -229,6 +399,13 @@ pub struct AhciOptions<'a> {
     pub pretend_decode_off: bool,
 }
 
+/// The virtio disk a boot names, from `virtio-blk=` and `virtio-blk-write=`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VirtioOptions<'a> {
+    pub disk: Option<&'a [u8]>,
+    pub write: Option<&'a [u8]>,
+}
+
 /// Selects the backend. `nvme_write` is the serial number named by the
 /// `nvme-write=` boot option, the only way an NVMe namespace becomes
 /// writable; `ahci` names a SATA disk, which then is the only candidate;
@@ -238,14 +415,27 @@ pub struct AhciOptions<'a> {
 /// `partition` is the `block-partition=` value: the backend is selected
 /// and proved exactly as without it, then the device becomes that GPT
 /// partition or, if it cannot be validated, no device at all.
+///
+/// `module` is the `block-module` boot module (`ram_block::find`, run by
+/// the caller on the Multiboot2 information): when present it is the
+/// device, no controller is probed, and any disk selection beside it is
+/// refused rather than ignored.
 pub fn probe(
     nvme_write: Option<&[u8]>,
     ahci: AhciOptions,
+    virtio: VirtioOptions,
     declaration: Declaration,
     partition: Option<&[u8]>,
+    module: Option<ram_block::Module>,
 ) -> Result<u64, BlockError> {
     // A `dma-contain` boot has no storage fallback: only the named target.
-    if crate::contain::active()
+    // The experimental RAM module is exempt on purpose: the gate keeps a
+    // contained boot from starting a storage controller it did not name,
+    // and a module is RAM the CPU writes, not a controller. AHCI stays
+    // unadmitted (dma_contain::check_options refuses the words together;
+    // the device-layer check below is the same rule).
+    if module.is_none()
+        && crate::contain::active()
         && (crate::contain::named(Driver::Ahci).is_none()
             || (ahci.disk.is_none() && ahci.write.is_none()))
     {
@@ -262,6 +452,24 @@ pub fn probe(
             return Err(BlockError::Absent);
         }
     };
+    let virtio_named = virtio.disk.is_some() || virtio.write.is_some();
+    if let Some(module) = module {
+        if ahci.disk.is_some() || ahci.write.is_some() || nvme_write.is_some() || virtio_named {
+            serial::write("BLOCK MODULE REFUSED another-device-selected\n");
+            return Err(BlockError::Absent);
+        }
+        return probe_ram(module, declaration, partition);
+    }
+    if virtio_named {
+        if ahci.disk.is_some() || ahci.write.is_some() {
+            serial::write("VIRTIO BLK REFUSED another-device-selected\n");
+            return Err(BlockError::Absent);
+        }
+        if nvme_write.is_some() {
+            serial::write("NVME WRITE OPTION IGNORED: a virtio disk is selected\n");
+        }
+        return probe_virtio(virtio, declaration, partition);
+    }
     if ahci.disk.is_some() || ahci.write.is_some() {
         if nvme_write.is_some() {
             serial::write("NVME WRITE OPTION IGNORED: an AHCI disk is selected\n");
@@ -367,10 +575,152 @@ pub fn probe(
     )
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Publication {
+    Ram,
+    Maintenance,
+}
+
+/// The RAM backend: the module is the whole device, writable in every
+/// build that writes at all (nothing but RAM is written), proved by one
+/// read of sector 0 like the controllers' probes.
+fn probe_ram(
+    module: ram_block::Module,
+    declaration: Declaration,
+    partition: Option<gpt::Guid>,
+) -> Result<u64, BlockError> {
+    kernel_lock::assert_bsp_device_access();
+    unsafe {
+        *core::ptr::addr_of_mut!(RAM) = Some(module);
+    }
+    serial::write("BLOCK MODULE start=");
+    serial::hex(module.start);
+    serial::write(" end=");
+    serial::hex(module.end);
+    serial::write(" lba_bytes=512 sectors=");
+    serial::decimal(module.sectors());
+    serial::write(if WRITES_BUILT {
+        " access=read-write (RAM; nothing survives a halt)\n"
+    } else {
+        " access=read-only\n"
+    });
+    let mut sector = [0u8; BLOCK_SECTOR_BYTES];
+    ram_block::read(ram_image(), 0, &mut sector).map_err(ram_error)?;
+    serial::write("BLOCK MODULE READ OK lba=0 fnv1a=");
+    serial::hex(fnv1a(&sector));
+    serial::write("\n");
+    publish(
+        Device {
+            backend: Backend::Ram,
+            base: 0,
+            partitioned: false,
+            sectors: module.sectors(),
+            writable: WRITES_BUILT,
+            // No controller, no predecessor: classified like the rest,
+            // which is `none` (storage_fence::Backend::Ram).
+            fence: storage_fence::classify(
+                storage_fence::Backend::Ram,
+                WRITES_BUILT,
+                declaration,
+                false,
+            ),
+        },
+        partition,
+    )
+}
+
+/// The virtio-blk backend (#232): the named device or no device.
+fn probe_virtio(
+    options: VirtioOptions,
+    declaration: Declaration,
+    partition: Option<gpt::Guid>,
+) -> Result<u64, BlockError> {
+    if !WRITES_BUILT && options.write.is_some() {
+        serial::write("VIRTIO BLK WRITE OPTION IGNORED: read-only build\n");
+    }
+    let selection = match ahci_command::select(options.disk, options.write, WRITES_BUILT) {
+        Ok(Some(selection)) => selection,
+        Ok(None) => return Err(BlockError::Absent),
+        Err(error) => {
+            let _ = writeln!(Serial, "VIRTIO BLK UNAVAILABLE Selection({error:?})");
+            return Err(BlockError::Absent);
+        }
+    };
+    let identity = match virtio_blk_pci::probe(selection) {
+        Ok(identity) => identity,
+        Err(error) => {
+            let _ = writeln!(Serial, "VIRTIO BLK UNAVAILABLE {error:?}");
+            return Err(BlockError::Absent);
+        }
+    };
+    serial::write("VIRTIO BLK DEVICE pci=");
+    serial::hex_digits(u64::from(identity.pci.bus), 2);
+    serial::write(":");
+    serial::hex_digits(u64::from(identity.pci.device), 2);
+    serial::write(".");
+    serial::hex_digits(u64::from(identity.pci.function), 1);
+    serial::write(" device=");
+    serial::hex_digits(u64::from(identity.device), 4);
+    serial::write(" serial=");
+    print_field(identity.serial());
+    serial::write(" flush=");
+    serial::decimal(u64::from(identity.flush));
+    serial::write(" device_ro=");
+    serial::decimal(u64::from(identity.device_read_only));
+    serial::write("\n");
+    serial::write("VIRTIO BLK DISK lba_bytes=512 sectors=");
+    serial::decimal(identity.sectors);
+    serial::write(if identity.writable {
+        " access=read-write (selected by virtio-blk-write)\n"
+    } else {
+        " access=read-only\n"
+    });
+    let mut sector = [0u8; BLOCK_SECTOR_BYTES];
+    match virtio_blk_pci::read_sector(0, &mut sector) {
+        Ok(()) => {
+            serial::write("VIRTIO BLK READ OK lba=0 fnv1a=");
+            serial::hex(fnv1a(&sector));
+            serial::write("\n");
+        }
+        Err(error) => {
+            let _ = writeln!(Serial, "VIRTIO BLK READ FAILED lba=0 {error:?}");
+            virtio_blk_pci::withdraw_failed_probe();
+            return Err(virtio_error(error));
+        }
+    }
+    publish(
+        Device {
+            backend: Backend::Virtio,
+            base: 0,
+            partitioned: false,
+            sectors: identity.sectors,
+            writable: identity.writable,
+            // A probe that returned the identity read status 0 back after
+            // its reset, before building the queue.
+            fence: storage_fence::classify(
+                storage_fence::Backend::Virtio,
+                identity.writable,
+                declaration,
+                true,
+            ),
+        },
+        partition,
+    )
+}
+
 fn probe_ahci(
     options: AhciOptions,
     declaration: Declaration,
     partition: Option<gpt::Guid>,
+) -> Result<u64, BlockError> {
+    probe_ahci_as(options, declaration, partition, Publication::Ram)
+}
+
+fn probe_ahci_as(
+    options: AhciOptions,
+    declaration: Declaration,
+    partition: Option<gpt::Guid>,
+    publication: Publication,
 ) -> Result<u64, BlockError> {
     if !WRITES_BUILT && options.write.is_some() {
         serial::write("AHCI WRITE OPTION IGNORED: read-only build\n");
@@ -408,6 +758,9 @@ fn probe_ahci(
             return Err(BlockError::Absent);
         }
     };
+    unsafe {
+        *core::ptr::addr_of_mut!(AHCI_IDENTITY) = Some(identity);
+    }
     serial::write("AHCI CONTROLLER pci=");
     serial::hex_digits(u64::from(identity.pci.bus), 2);
     serial::write(":");
@@ -447,7 +800,21 @@ fn probe_ahci(
             return Err(ahci_error(error));
         }
     }
-    publish(
+    // The target must be the controller's only present disk: a second
+    // present port, whatever it holds, could carry the same serial and
+    // GUIDs, and the port walk takes the first match. Ordinary selection
+    // keeps its behaviour.
+    if publication == Publication::Maintenance {
+        let present = ahci_block::present_ports().unwrap_or(0);
+        if present != 1 {
+            serial::write("MAINTENANCE TARGET REFUSED ambiguous-ports present=");
+            serial::decimal(u64::from(present));
+            serial::write("\n");
+            ahci_block::withdraw_failed_probe();
+            return Err(BlockError::Absent);
+        }
+    }
+    publish_as(
         Device {
             backend: Backend::Ahci,
             base: 0,
@@ -463,6 +830,38 @@ fn probe_ahci(
             ),
         },
         partition,
+        publication,
+    )
+}
+
+/// Probes exactly the contained AHCI target named by the maintenance profile.
+/// There is no ATA/NVMe fallback and no whole-disk or writable publication.
+pub fn probe_maintenance(serial: &[u8], partition: &[u8]) -> Result<u64, BlockError> {
+    if !crate::contain::active() || crate::contain::named(Driver::Ahci).is_none() {
+        serial::write("MAINTENANCE TARGET REFUSED containment-required\n");
+        return Err(BlockError::Absent);
+    }
+    // The ordinary device was probed first and keeps whatever it got. One
+    // AHCI port state exists; a boot whose ordinary device is already that
+    // controller's disk cannot also publish a target on it.
+    if backend() == Some(Backend::Ahci) {
+        serial::write("MAINTENANCE TARGET REFUSED ahci-in-use\n");
+        return Err(BlockError::Absent);
+    }
+    let Some(partition) = gpt::Guid::parse(partition) else {
+        serial::write("MAINTENANCE TARGET REFUSED malformed-guid\n");
+        return Err(BlockError::Absent);
+    };
+    probe_ahci_as(
+        AhciOptions {
+            disk: Some(serial),
+            write: None,
+            pretend_pending: None,
+            pretend_decode_off: false,
+        },
+        Declaration::None,
+        Some(partition),
+        Publication::Maintenance,
     )
 }
 
@@ -473,17 +872,32 @@ fn read_whole_device(backend: Backend, lba: u64, buffer: &mut [u8]) -> Result<()
         Backend::Ata => ata::read_sectors(lba, buffer),
         Backend::Nvme => nvme::read_sectors(lba, buffer).map_err(nvme_error),
         Backend::Ahci => ahci_block::read_sectors(lba, buffer).map_err(ahci_error),
+        Backend::Ram => ram_block::read(ram_image(), lba, buffer).map_err(ram_error),
+        Backend::Virtio => virtio_blk_pci::read_sectors(lba, buffer).map_err(virtio_error),
     }
 }
 
-/// Publishes the probed whole device or, with `partition`, the partition
-/// it names. A refusal publishes nothing: the boot has no device, and the
-/// backend, proved but unpublished, is never issued another command.
+/// Publishes the ordinary RAM identity or the one maintenance target. A
+/// maintenance publication always names a validated GPT partition and is
+/// read-only even if another boot option could select a writer.
 fn publish(whole: Device, partition: Option<gpt::Guid>) -> Result<u64, BlockError> {
+    publish_as(whole, partition, Publication::Ram)
+}
+
+fn publish_as(
+    whole: Device,
+    partition: Option<gpt::Guid>,
+    publication: Publication,
+) -> Result<u64, BlockError> {
     let Some(target) = partition else {
-        unsafe {
-            *core::ptr::addr_of_mut!(DEVICE) = Some(whole);
+        if publication == Publication::Maintenance {
+            serial::write("MAINTENANCE TARGET REFUSED partition-required\n");
+            return Err(BlockError::Absent);
         }
+        let registry = unsafe { &mut *core::ptr::addr_of_mut!(REGISTRY) };
+        registry
+            .publish_ram(whole)
+            .map_err(|_| BlockError::Device)?;
         return Ok(whole.sectors);
     };
     let found = match gpt::locate(whole.sectors, &target, |lba, buffer: &mut [u8]| {
@@ -499,6 +913,10 @@ fn publish(whole: Device, partition: Option<gpt::Guid>) -> Result<u64, BlockErro
     for byte in found.guid.text() {
         serial::byte_out(byte);
     }
+    serial::write(" disk_guid=");
+    for byte in found.disk_guid.text() {
+        serial::byte_out(byte);
+    }
     serial::write(" first_lba=");
     serial::decimal(found.first_lba);
     serial::write(" sectors=");
@@ -506,10 +924,7 @@ fn publish(whole: Device, partition: Option<gpt::Guid>) -> Result<u64, BlockErro
     serial::write(" (of device_sectors=");
     serial::decimal(whole.sectors);
     serial::write(")\n");
-    // The partition is writable exactly when the backend was selected
-    // writable by the existing rules; every request is still bounded to it
-    // by `check_range`/`check_span` before the base is added.
-    let writable = whole.writable;
+    let writable = publication == Publication::Ram && whole.writable;
     serial::write(if !writable {
         "BLOCK PARTITION access=read-only\n"
     } else {
@@ -522,6 +937,10 @@ fn publish(whole: Device, partition: Option<gpt::Guid>) -> Result<u64, BlockErro
             }
             Backend::Ata => {
                 "BLOCK PARTITION access=read-write (selected writable by the ATA default)\n"
+            }
+            Backend::Ram => "BLOCK PARTITION access=read-write (a RAM module is writable)\n",
+            Backend::Virtio => {
+                "BLOCK PARTITION access=read-write (selected writable by virtio-blk-write)\n"
             }
         }
     });
@@ -537,8 +956,30 @@ fn publish(whole: Device, partition: Option<gpt::Guid>) -> Result<u64, BlockErro
         },
         ..whole
     };
-    unsafe {
-        *core::ptr::addr_of_mut!(DEVICE) = Some(selected);
+    let registry = unsafe { &mut *core::ptr::addr_of_mut!(REGISTRY) };
+    let id = match publication {
+        Publication::Ram => registry.publish_ram(selected),
+        Publication::Maintenance => {
+            let range = PartitionRange::new(
+                whole.sectors,
+                found.first_lba,
+                found.sectors,
+                found.disk_guid.0,
+                found.guid.0,
+            )
+            .map_err(resolve_error)?;
+            let id = registry.publish_target(range, selected);
+            if id.is_ok() {
+                serial::write("MAINTENANCE TARGET published access=read-only\n");
+            }
+            id
+        }
+    }
+    .map_err(|_| BlockError::Device)?;
+    if publication == Publication::Maintenance {
+        unsafe {
+            *core::ptr::addr_of_mut!(MAINTENANCE_ID) = Some(id);
+        }
     }
     Ok(found.sectors)
 }
@@ -552,21 +993,35 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Checks that `lba` lies on the device (the partition, if one is
-/// selected); returns the device and the LBA the backend is given.
-fn check_range(lba: u64) -> Result<(Device, u64), BlockError> {
-    crate::contain::poll();
-    let found = device().ok_or(BlockError::Absent)?;
-    if lba >= found.sectors {
-        return Err(BlockError::OutOfRange);
+fn resolve_error(error: ResolveError) -> BlockError {
+    match error {
+        ResolveError::Absent => BlockError::Absent,
+        ResolveError::Retired => BlockError::Retired,
+        ResolveError::Identity => BlockError::Device,
+        ResolveError::OutOfRange => BlockError::OutOfRange,
     }
-    Ok((found, absolute(&found, lba)?))
 }
 
-/// The backend's LBA for the device's `lba`, already checked relative to
-/// the device. With no partition `base` is 0 and this is `lba` itself.
-fn absolute(found: &Device, lba: u64) -> Result<u64, BlockError> {
-    found.base.checked_add(lba).ok_or(BlockError::OutOfRange)
+/// Resolves one handle identity and bounds its span before any backend call.
+fn check_span_for(id: BlockId, lba: u64, sectors: usize) -> Result<(Device, u64), BlockError> {
+    crate::contain::poll();
+    kernel_lock::assert_bsp_device_access();
+    let resolved = unsafe { &*core::ptr::addr_of!(REGISTRY) }
+        .resolve_span(id, lba, sectors as u64)
+        .map_err(resolve_error)?;
+    let found = *resolved.device;
+    let end = lba
+        .checked_add(sectors as u64)
+        .ok_or(BlockError::OutOfRange)?;
+    if end > found.sectors {
+        return Err(BlockError::OutOfRange);
+    }
+    let absolute = match id {
+        BlockId::Ram { .. } => found.base.checked_add(lba),
+        BlockId::MaintenanceTarget { .. } => Some(resolved.absolute_lba),
+    }
+    .ok_or(BlockError::OutOfRange)?;
+    Ok((found, absolute))
 }
 
 /// The sector count a whole-sector buffer of `bytes` describes, bounded to
@@ -580,35 +1035,40 @@ pub fn transfer_sectors(bytes: usize) -> Result<usize, BlockError> {
     Ok(sectors)
 }
 
-/// Checks that `sectors` consecutive sectors from `lba` lie on the device
-/// (the partition, if one is selected); returns the device and the LBA the
-/// backend is given.
-fn check_span(lba: u64, sectors: usize) -> Result<(Device, u64), BlockError> {
-    crate::contain::poll();
-    let found = device().ok_or(BlockError::Absent)?;
-    let end = lba
-        .checked_add(sectors as u64)
-        .ok_or(BlockError::OutOfRange)?;
-    if end > found.sectors {
-        return Err(BlockError::OutOfRange);
-    }
-    Ok((found, absolute(&found, lba)?))
+pub fn sector_count_for(id: BlockId) -> Result<u64, BlockError> {
+    kernel_lock::assert_bsp_device_access();
+    unsafe { &*core::ptr::addr_of!(REGISTRY) }
+        .resolve(id)
+        .map(|found| found.sectors)
+        .map_err(resolve_error)
 }
 
-/// Reads one sector into `buffer`.
-pub fn read_sector(lba: u64, buffer: &mut [u8; BLOCK_SECTOR_BYTES]) -> Result<(), BlockError> {
-    let result = check_range(lba).and_then(|(found, lba)| match found.backend {
+pub fn read_sector_for(
+    id: BlockId,
+    lba: u64,
+    buffer: &mut [u8; BLOCK_SECTOR_BYTES],
+) -> Result<(), BlockError> {
+    let result = check_span_for(id, lba, 1).and_then(|(found, lba)| match found.backend {
         Backend::Ata => ata::read_sector(lba, buffer),
         Backend::Nvme => nvme::read_sector(lba, buffer).map_err(nvme_error),
         Backend::Ahci => ahci_block::read_sector(lba, buffer).map_err(ahci_error),
+        Backend::Ram => ram_block::read(ram_image(), lba, buffer).map_err(ram_error),
+        Backend::Virtio => virtio_blk_pci::read_sector(lba, buffer).map_err(virtio_error),
     });
     counted(result, |stats| stats.reads += 1)
 }
 
-/// Writes one sector from `buffer`. Returns only once the device reports
-/// the command complete.
-pub fn write_sector(lba: u64, buffer: &[u8; BLOCK_SECTOR_BYTES]) -> Result<(), BlockError> {
-    let result = check_range(lba).and_then(|(found, lba)| {
+/// Reads one sector from the ordinary RAM identity.
+pub fn read_sector(lba: u64, buffer: &mut [u8; BLOCK_SECTOR_BYTES]) -> Result<(), BlockError> {
+    read_sector_for(ram_id(), lba, buffer)
+}
+
+pub fn write_sector_for(
+    id: BlockId,
+    lba: u64,
+    buffer: &[u8; BLOCK_SECTOR_BYTES],
+) -> Result<(), BlockError> {
+    let result = check_span_for(id, lba, 1).and_then(|(found, lba)| {
         if !WRITES_BUILT || !found.writable {
             return Err(BlockError::ReadOnly);
         }
@@ -616,34 +1076,44 @@ pub fn write_sector(lba: u64, buffer: &[u8; BLOCK_SECTOR_BYTES]) -> Result<(), B
             Backend::Ata => ata::write_sector(lba, buffer),
             Backend::Nvme => nvme::write_sector(lba, buffer).map_err(nvme_error),
             Backend::Ahci => ahci_block::write_sector(lba, buffer).map_err(ahci_error),
+            Backend::Ram => ram_block::write(ram_image(), lba, buffer).map_err(ram_error),
+            Backend::Virtio => virtio_blk_pci::write_sector(lba, buffer).map_err(virtio_error),
         }
     });
+    if result.is_ok() && matches!(id, BlockId::MaintenanceTarget { .. }) {
+        unsafe {
+            *core::ptr::addr_of_mut!(MAINTENANCE_WRITES) += 1;
+        }
+    }
     counted(result, |stats| stats.writes += 1)
 }
 
-/// Reads `buffer.len() / 512` consecutive sectors from `lba` in one device
-/// command (`transfer_sectors` bounds the buffer). One result covers the
-/// request: on an error the buffer's content is unspecified.
-pub fn read_sectors(lba: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+/// Writes one sector to the ordinary RAM identity.
+pub fn write_sector(lba: u64, buffer: &[u8; BLOCK_SECTOR_BYTES]) -> Result<(), BlockError> {
+    write_sector_for(ram_id(), lba, buffer)
+}
+
+pub fn read_sectors_for(id: BlockId, lba: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
     let result = transfer_sectors(buffer.len())
-        .and_then(|sectors| check_span(lba, sectors))
+        .and_then(|sectors| check_span_for(id, lba, sectors))
         .and_then(|(found, lba)| match found.backend {
             Backend::Ata => ata::read_sectors(lba, buffer),
             Backend::Nvme => nvme::read_sectors(lba, buffer).map_err(nvme_error),
             Backend::Ahci => ahci_block::read_sectors(lba, buffer).map_err(ahci_error),
+            Backend::Ram => ram_block::read(ram_image(), lba, buffer).map_err(ram_error),
+            Backend::Virtio => virtio_blk_pci::read_sectors(lba, buffer).map_err(virtio_error),
         });
     counted(result, |stats| stats.reads += 1)
 }
 
-/// Writes `buffer.len() / 512` consecutive sectors from `lba` in one device
-/// command. Returns only once the device reports the whole command
-/// complete; on an error some subset of the sectors may have reached the
-/// device (a leading run on ATA PIO and QEMU's NVMe; indeterminate by the
-/// NVMe specification). Completion is acceptance, not durability: `flush`
-/// is still the barrier.
-pub fn write_sectors(lba: u64, buffer: &[u8]) -> Result<(), BlockError> {
+/// Reads consecutive sectors from the ordinary RAM identity.
+pub fn read_sectors(lba: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+    read_sectors_for(ram_id(), lba, buffer)
+}
+
+pub fn write_sectors_for(id: BlockId, lba: u64, buffer: &[u8]) -> Result<(), BlockError> {
     let result = transfer_sectors(buffer.len())
-        .and_then(|sectors| check_span(lba, sectors))
+        .and_then(|sectors| check_span_for(id, lba, sectors))
         .and_then(|(found, lba)| {
             if !WRITES_BUILT || !found.writable {
                 return Err(BlockError::ReadOnly);
@@ -652,23 +1122,56 @@ pub fn write_sectors(lba: u64, buffer: &[u8]) -> Result<(), BlockError> {
                 Backend::Ata => ata::write_sectors(lba, buffer),
                 Backend::Nvme => nvme::write_sectors(lba, buffer).map_err(nvme_error),
                 Backend::Ahci => ahci_block::write_sectors(lba, buffer).map_err(ahci_error),
+                Backend::Ram => ram_block::write(ram_image(), lba, buffer).map_err(ram_error),
+                Backend::Virtio => virtio_blk_pci::write_sectors(lba, buffer).map_err(virtio_error),
             }
         });
+    if result.is_ok() && matches!(id, BlockId::MaintenanceTarget { .. }) {
+        unsafe {
+            *core::ptr::addr_of_mut!(MAINTENANCE_WRITES) += 1;
+        }
+    }
     counted(result, |stats| stats.writes += 1)
 }
 
-/// Asks the device to make every completed write durable.
-pub fn flush() -> Result<(), BlockError> {
+/// Writes consecutive sectors to the ordinary RAM identity.
+pub fn write_sectors(lba: u64, buffer: &[u8]) -> Result<(), BlockError> {
+    write_sectors_for(ram_id(), lba, buffer)
+}
+
+pub fn flush_for(id: BlockId) -> Result<(), BlockError> {
     crate::contain::poll();
-    let result = device().ok_or(BlockError::Absent).and_then(|found| {
-        if !WRITES_BUILT || !found.writable {
-            return Err(BlockError::ReadOnly);
+    kernel_lock::assert_bsp_device_access();
+    let result = unsafe { &*core::ptr::addr_of!(REGISTRY) }
+        .resolve(id)
+        .copied()
+        .map_err(resolve_error)
+        .and_then(|found| {
+            if !WRITES_BUILT || !found.writable {
+                return Err(BlockError::ReadOnly);
+            }
+            match found.backend {
+                Backend::Ata => ata::flush(),
+                Backend::Nvme => nvme::flush().map_err(nvme_error),
+                Backend::Ahci => ahci_block::flush().map_err(ahci_error),
+                // Every completed write is already in the image; there is
+                // no cache between the CPU and it, and nothing more durable
+                // to reach.
+                Backend::Ram => Ok(()),
+                // VIRTIO_BLK_T_FLUSH; a writable virtio device always
+                // negotiated VIRTIO_BLK_F_FLUSH (src/virtio_blk_pci.rs).
+                Backend::Virtio => virtio_blk_pci::flush().map_err(virtio_error),
+            }
+        });
+    if result.is_ok() && matches!(id, BlockId::MaintenanceTarget { .. }) {
+        unsafe {
+            *core::ptr::addr_of_mut!(MAINTENANCE_FLUSHES) += 1;
         }
-        match found.backend {
-            Backend::Ata => ata::flush(),
-            Backend::Nvme => nvme::flush().map_err(nvme_error),
-            Backend::Ahci => ahci_block::flush().map_err(ahci_error),
-        }
-    });
+    }
     counted(result, |stats| stats.flushes += 1)
+}
+
+/// Asks the ordinary RAM device to make every completed write durable.
+pub fn flush() -> Result<(), BlockError> {
+    flush_for(ram_id())
 }

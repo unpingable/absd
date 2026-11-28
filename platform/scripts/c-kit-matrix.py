@@ -101,6 +101,7 @@ import time
 here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
 import ssh_absd  # noqa: E402
+import sysinfo_text  # noqa: E402
 import warm_baseline as wb  # noqa: E402
 import importlib.util  # noqa: E402
 
@@ -117,9 +118,18 @@ RETAINED = {"stdio write": (STDIO_FILE,), "stdio verify": (STDIO_FILE,)}
 # sshd starts a session in `/`, a read-only ancestor (contract 6); a case
 # starts in a writable directory and names its scratch relative to it.
 SCRATCH = "cd /home/operator; "
+# A session's TMPDIR names its own /tmp/session-<n> (ab214911, #176): the
+# number is the SSH session's, which the Linux reference cannot reproduce.
+# Outputs are compared with it as "the session's own directory", and only
+# when ABSD's value really has that form.
+SESSION_TMPDIR = re.compile(rb"TMPDIR=/tmp/session-[1-9][0-9]*\]")
+
+
+def session_neutral(result):
+    rc, out, err = result
+    return rc, SESSION_TMPDIR.sub(b"TMPDIR=/tmp/session-<own>]", out), err
 PRETOUCH_PAGES = 256 * 1024 // 4096    # c/include/absd/kit.h ABSD_STACK_PRETOUCH_BYTES
 WRITER = re.compile(rb"write failed after (\d+) bytes\n")
-FRAMES = re.compile(r"\((\d+) \+ (\d+) frames of 4096 bytes\)")
 # sshd's quiescent capacity line (ssh/src/absd.rs report_quiescent_capacity).
 SERVED = re.compile(r"^SERVED CAPACITY boot=\S+ accepted_reclaimed=(\d+) .*?processes=(\d+) handles=(\d+) "
                     r"pipes=(\d+) cells=(\d+) frames=(\d+) ", re.M)
@@ -127,14 +137,47 @@ QUIESCE_SECONDS = 60
 CONFIRM_SECONDS = 60
 # Pinned cases whose ABSD end is a fault Linux reports as a signal: each is
 # judged by the kernel's serial line for the program's pid, not by Linux's
-# status. stack overflow: a page fault (vector 14), which absd-sh reports
-# as 128; exit abort: abort()'s raise(SIGABRT) ends the process with 134.
+# status. stack overflow and fault *: a CPU fault, which absd-sh reports as
+# status 128 with the kernel's vector, address and error code (#231);
+# exit abort: abort()'s raise(SIGABRT) ends the process with 134.
+USER_FAULT = r"USER FAULT pid={pid} vector=(\d+) address=0x([0-9a-f]{{16}}) error=0x([0-9a-f]{{16}})"
 FAULTS = {
-    "stack overflow": ("the kernel reports the program's fault with vector 14",
-                       r"USER FAULT pid={pid} vector=(\d+)", ["14"]),
+    "stack overflow": ("the kernel reports the program's page fault (vector 14)", USER_FAULT, "14"),
+    "fault page": ("the kernel reports the program's page fault at 0x10000000010 (vector 14)", USER_FAULT, "14"),
+    "fault null-write": ("the kernel reports the program's page fault writing 0x10 (vector 14)", USER_FAULT, "14"),
+    "fault null-read": ("the kernel reports the program's page fault reading 0x10 (vector 14)", USER_FAULT, "14"),
+    "fault opcode": ("the kernel reports the program's invalid opcode (vector 6)", USER_FAULT, "6"),
+    "fault divide": ("the kernel reports the program's divide error (vector 0)", USER_FAULT, "0"),
     "exit abort": ("the kernel reports the program's exit with status 134 (128 + SIGABRT)",
-                   r"USER EXIT pid={pid} status=(-?\d+)", ["134"]),
+                   r"USER EXIT pid={pid} status=(-?\d+)", "134"),
 }
+
+
+# Kernel abi/src/layout.rs USER_IMAGE_MIN..USER_IMAGE_MAX: where user code is loaded.
+IMAGE_WINDOW = (0x80_0040_0000, 0x80_0400_0000)
+DECLARED_PC = re.compile(rb" at pc (0x[0-9a-f]+)\n")
+REPORTED_PC = re.compile(rb" at pc (0x[0-9a-f]+), vector \d+\n")
+
+
+def fault_pin(pin, seen, out=b"", err=b""):
+    """A fault pin names the kernel's address and error code as {address}
+    and {error}; they are filled from that program's own USER FAULT line,
+    so absd-sh's report must agree with the kernel's record. {pc} (#231,
+    kernel wait_outcome_pc) is the address the program itself printed for
+    its faulting instruction ("at pc 0x..." on stdout), so the shell's PC
+    must equal it; a program that cannot name it (stack overflow) leaves
+    only the weaker check that the shell's PC lies in the image window.
+    A PC outside the window is never filled in."""
+    if len(seen) != 1 or not isinstance(seen[0], tuple):
+        return pin
+    _, address, error = seen[0]
+    pin = (pin.replace(b"{address}", f"{int(address, 16):#x}".encode())
+           .replace(b"{error}", f"{int(error, 16):#x}".encode()))
+    if b"{pc}" in pin:
+        found = DECLARED_PC.search(out) or REPORTED_PC.search(err)
+        if found and IMAGE_WINDOW[0] <= int(found.group(1), 16) < IMAGE_WINDOW[1]:
+            pin = pin.replace(b"{pc}", found.group(1))
+    return pin
 
 
 def cases(text):
@@ -165,6 +208,10 @@ def pin_bytes(rc, out, err):
 
 def ignore_sigpipe():
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+
+# The common reader owns the net-fsd Diagnostics refusal and all text shapes.
+net_fsd_sysinfo = sysinfo_text.measured_lines
 
 
 class KitTarget(ssh_absd.AbsdTarget):
@@ -255,16 +302,14 @@ class KitMatrix(sm.Matrix):
 
     def sysinfo(self):
         rc, out, err = self.ssh("/bin/sysinfo")
-        self.check("sysinfo answers", rc == 0, f"{rc} {out!r} {err!r}")
-        lines = out.decode().splitlines()
-        memory = [l for l in lines if l.startswith("memory: ")]
-        kernel = [l for l in lines if l.startswith("kernel: ")]
-        self.check("sysinfo has memory and kernel lines", len(memory) == 1 and len(kernel) == 1, out.decode())
+        reading = net_fsd_sysinfo(rc, out, err)
+        self.check("sysinfo answers", reading is not None, f"{rc} {out!r} {err!r}")
+        memory, kernel = reading
         # The measuring session itself must be gone before anything is read.
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and self.t.all_images() != 0:
             time.sleep(0.2)
-        return memory[0], kernel[0]
+        return memory, kernel
 
     def census(self):
         """One reading whose sysinfo session opens at quiescence. The
@@ -356,9 +401,9 @@ class KitMatrix(sm.Matrix):
 
     @staticmethod
     def allocated(memory):
-        m = FRAMES.search(memory)
-        sm.require(m is not None, f"no frame counts in {memory!r}")
-        return int(m.group(2))
+        row = sysinfo_text.memory(memory)
+        sm.require(row is not None, f"no frame counts in {memory!r}")
+        return row["allocated_frames"]
 
     def live_frames(self, label, words, warmup=False, rehearsal=False):
         """Allocated frames while one session holds `words` alive, blocked
@@ -378,9 +423,10 @@ class KitMatrix(sm.Matrix):
         try:
             self.t.await_spawns(spawned, 2)
             rc, out, err = self.ssh("/bin/sysinfo")
-            self.check(f"sysinfo answers while {words[0]} is held", rc == 0, f"{rc} {out!r} {err!r}")
-            memory = [l for l in out.decode().splitlines() if l.startswith("memory: ")]
-            self.check("sysinfo has a memory line", len(memory) == 1, out.decode())
+            reading = net_fsd_sysinfo(rc, out, err)
+            self.check(f"sysinfo answers while {words[0]} is held", reading is not None,
+                       f"{rc} {out!r} {err!r}")
+            memory, _ = reading
             alive = self.t.live_images()
         finally:
             out, err = held.communicate(b"", timeout=120)
@@ -405,8 +451,8 @@ class KitMatrix(sm.Matrix):
             self._settled_census = after
         else:
             self.compare_census(f"frames {label}", rest, after)
-        live = self.allocated(memory[0]) - self.allocated(rest["memory"])
-        print(f"C KIT FRAMES {label} {' '.join(words)} :: rest {rest['memory']} | held {memory[0]} | "
+        live = self.allocated(memory) - self.allocated(rest["memory"])
+        print(f"C KIT FRAMES {label} {' '.join(words)} :: rest {rest['memory']} | held {memory} | "
               f"held-session frames={live}", flush=True)
         return live, self.allocated(rest["memory"])
 
@@ -439,15 +485,17 @@ class KitMatrix(sm.Matrix):
         self.check("printenv in a shell session", rc == 0 and err == b"", f"{rc} {out!r} {err!r}")
         env = dict(line.split("=", 1) for line in out.decode().splitlines() if "=" in line)
         print(f"C KIT SESSION ENV count={len(env)} {' '.join(sorted(env))}", flush=True)
-        # Quoting (ruling R4): single quotes are literal; double quotes
-        # group, and an empty pair is an empty word.
-        rc, out, err, _, _ = self.shell_ssh("echo 'a b';")
-        self.check("absd-sh: single quotes are literal characters", (rc, out, err) == (0, b"'a b'\n", b""),
+        # Quoting. Ruling R4 (10-11) made single quotes literal characters;
+        # 05cff077 (11-04) gave absd-sh POSIX single quotes (absd-sh(1):
+        # "Single quotes preserve literal text, including dollar signs").
+        # Double quotes group, and an empty pair is an empty word.
+        rc, out, err, _, _ = self.shell_ssh("echo 'a b' '$HOME';")
+        self.check("absd-sh: single quotes group and keep $ literal", (rc, out, err) == (0, b"a b $HOME\n", b""),
                    f"{rc} {out!r} {err!r}")
         rc, out, err, _, _ = self.shell_ssh('echo "a b" "" x')
         self.check('absd-sh: double quotes group words, "" is an empty word', (rc, out, err) == (0, b"a b  x\n", b""),
                    f"{rc} {out!r} {err!r}")
-        print("C KIT SESSION QUOTING double=yes single=literal", flush=True)
+        print("C KIT SESSION QUOTING double=yes single=posix", flush=True)
         return env
 
     def run_case(self, route, program, stdin_name, args, env, cwd):
@@ -463,21 +511,29 @@ class KitMatrix(sm.Matrix):
             ref = self.linux_writer(env, cwd)
         else:
             text = SCRATCH + " ".join(quote(w) for w in [f"/bin/{program}", *args])
-            ref = self.linux_run(program, args, data, env, cwd)
+            # absd-sh's cd updates PWD (05cff077, absd-sh(1)), so after the
+            # scratch cd the program's PWD is the operator home.
+            ref = self.linux_run(program, args, data, dict(env, PWD="/home/operator"), cwd)
         rc, out, err, shell, pids = self.shell_ssh(text, stdin=data)
         self.check(f"{key}: the program ran as the shell's child", len(pids) == (2 if writer else 1),
                    f"shell={shell} children={pids}")
         return key, (rc, out, err), ref, pids
 
     def judge(self, key, program, got, ref, pids):
+        pinned_got = got
+        got, ref = session_neutral(got), session_neutral(ref)
         rc, out, err = got
         pin = self.expected / pin_name(key)
+        # A fault pin names the address and error as {address} and {error}:
+        # writing this run's numbers into it would make it layout-bound.
+        sm.require(not (key in self.pin and key in FAULTS),
+                   f"--pin {key}: a fault pin is edited by hand (its {{address}}/{{error}} placeholders)")
         if key in self.pin:
-            pin.write_bytes(pin_bytes(*got))
+            pin.write_bytes(pin_bytes(*pinned_got))
             print(f"C KIT PIN WRITTEN {pin}: review it before committing", flush=True)
         reason = self.divergences.get(key) or self.divergences.get(program)
         if key in self.defects:
-            self.check(f"{key}: defect output unchanged (pinned)", pin.exists() and pin.read_bytes() == pin_bytes(*got),
+            self.check(f"{key}: defect output unchanged (pinned)", pin.exists() and pin.read_bytes() == pin_bytes(*pinned_got),
                        f"ABSD {got!r}")
             print(f"C KIT DEFECT {key} :: {self.defects[key]}", flush=True)
             return "defect"
@@ -493,17 +549,20 @@ class KitMatrix(sm.Matrix):
             return "diverge"
         if reason:
             self.check(f"{key}: pinned ABSD output matches and differs from Linux",
-                       pin.exists() and pin.read_bytes() == pin_bytes(*got) and got != ref,
+                       pin.exists() and pin.read_bytes() == pin_bytes(*pinned_got) and got != ref,
                        f"ABSD {got!r}\nLinux {ref!r}")
             print(f"C KIT DIVERGES {key} :: {reason}", flush=True)
             return "diverge"
         if pin.exists():
-            self.check(f"{key}: pinned ABSD-only observation", pin.read_bytes() == pin_bytes(*got), f"ABSD {got!r}")
+            pinned = pin.read_bytes()
             if key in FAULTS:
                 what, pattern, want = FAULTS[key]
                 seen = re.findall(pattern.format(pid=pids[0]), self.t.serial())
-                self.check(f"{key}: {what}", seen == want, f"pid={pids[0]} {seen}")
-            else:
+                first = [s[0] if isinstance(s, tuple) else s for s in seen]
+                self.check(f"{key}: {what}", first == [want], f"pid={pids[0]} {seen}")
+                pinned = fault_pin(pinned, seen, out, err)
+            self.check(f"{key}: pinned ABSD-only observation", pinned == pin_bytes(*pinned_got), f"ABSD {got!r}")
+            if key not in FAULTS:
                 self.check(f"{key}: stdout and status equal Linux (only the shell's stderr line differs)",
                            (rc, out) == ref[:2], f"ABSD {got!r}\nLinux {ref!r}")
             print(f"C KIT PINNED {key} (stdout{' =' if out == ref[1] else ' !='} Linux, status {rc} vs Linux "
@@ -531,7 +590,8 @@ class KitMatrix(sm.Matrix):
             expected += f"envc={len(session_env)}\n".encode()
             self.check(f"vector {vector.stem}: argc and argv exact (argv[0] is the shell's path, not "
                        f"{want['argv'][0]!r}); environment is the session's",
-                       (rc, out, err) == (0, expected, b"") and len(pids) == 1 and want["argc"] == len(argv),
+                       session_neutral((rc, out, err)) == session_neutral((0, expected, b"")) and len(pids) == 1
+                       and want["argc"] == len(argv),
                        f"rc={rc} out={out[:400]!r} err={err!r}")
             executed.append("vector:" + vector.stem)
             print(f"C KIT VECTOR OK {vector.stem} argc={len(argv)} vector_env={len(want['env'])} "

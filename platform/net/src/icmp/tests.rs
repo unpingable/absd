@@ -535,6 +535,9 @@ fn failed_nic_submission_never_records_a_quote_candidate() {
             1
         }
         fn pause(&self, _: u64) {}
+        fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+            crate::predictable_test_entropy(bytes)
+        }
     }
     let sent = submitted(b"query");
     let mut f = feedback();

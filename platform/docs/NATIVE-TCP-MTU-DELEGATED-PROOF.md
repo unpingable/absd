@@ -1,9 +1,9 @@
 # Delegated native IPv4 TCP MTU refusal
 
 This source-only fixture closes the LocalPipe-only consumer gap in existing
-#34 and reuses the bounded
+absd-coord #34 and reuses the bounded
 parent/child capability construction from
-#29. No build, artifact
+absd-coord #29. No build, artifact
 control, native execution or acceptance is implied by source preparation.
 The existing genuine-router and malformed-advice proofs remain unchanged.
 

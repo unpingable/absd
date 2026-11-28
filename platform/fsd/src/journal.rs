@@ -65,13 +65,16 @@ pub const MEMORY_LIMIT: usize = 64 * 1024;
 pub const MAX_SOURCES: usize = 16;
 /// Admission slots for actual managed producers and diagnostic routing. Other
 /// typed labels share the remaining slots; they cannot displace these names.
-pub const RESERVED_SOURCES: [&str; 6] = [
+/// `service.svcmgr` is the service manager's kernel source (diag-231 G8b):
+/// its records are custody evidence and never compete for the shared slots.
+pub const RESERVED_SOURCES: [&str; 7] = [
     "kernel",
     "unknown",
     "collector",
     "service.sshd",
     "service.fsd",
     "service.logd",
+    "service.svcmgr",
 ];
 const _: () = assert!(RESERVED_SOURCES.len() <= MAX_SOURCES);
 pub const SUPPRESSED: u64 = 1 << 32;
@@ -622,11 +625,10 @@ impl HealthPublisher {
         }
         self.next = now.saturating_add(1000);
         let result = (|| {
-            if let Some(error) = journal.sink_error {
-                if journal.pending() != 0 {
+            if let Some(error) = journal.sink_error
+                && journal.pending() != 0 {
                     return Err(error);
                 }
-            }
             if journal.written != journal.flushed || journal.sink_error.is_some() {
                 journal.sync(store)?;
             }

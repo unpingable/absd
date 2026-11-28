@@ -1,0 +1,13 @@
+status 0
+--- stdout
+--- stderr
+--- files
+file part.aa 5
+b
+a
+afile part.ab 5
+
+c
+c
+file part.ac 2
+c

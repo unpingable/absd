@@ -16,18 +16,23 @@ use std::boxed::Box;
 
 use super::*;
 
+type SectorLog = Vec<(u64, [u8; SECTOR])>;
+
 #[derive(Clone)]
 struct Disk {
     sectors: u64,
     base: Rc<RefCell<BTreeMap<u64, [u8; SECTOR]>>>,
-    log: Rc<RefCell<Vec<(u64, [u8; SECTOR])>>>,
+    log: Rc<RefCell<SectorLog>>,
     /// Refuse writes after this many (device failure injection).
     fail_after: Option<usize>,
+    /// Refuse flushes after this many have succeeded.
+    fail_flush_after: Option<usize>,
+    flushes: Rc<RefCell<usize>>,
 }
 
 impl Disk {
     fn new(sectors: u64) -> Self {
-        Self { sectors, base: Rc::default(), log: Rc::default(), fail_after: None }
+        Self { sectors, base: Rc::default(), log: Rc::default(), fail_after: None, fail_flush_after: None, flushes: Rc::default() }
     }
 
     /// The device after the first `count` logged writes, as a fresh disk.
@@ -36,7 +41,7 @@ impl Disk {
         for (lba, sector) in &self.log.borrow()[..count] {
             map.insert(*lba, *sector);
         }
-        Disk { sectors: self.sectors, base: Rc::new(RefCell::new(map)), log: Rc::default(), fail_after: None }
+        Disk { sectors: self.sectors, base: Rc::new(RefCell::new(map)), log: Rc::default(), fail_after: None, fail_flush_after: None, flushes: Rc::default() }
     }
 
     fn settle(&self) -> Disk {
@@ -80,6 +85,11 @@ impl Device for Disk {
         Ok(())
     }
     fn flush(&mut self) -> Result<(), Error> {
+        let mut flushes = self.flushes.borrow_mut();
+        if self.fail_flush_after.is_some_and(|limit| *flushes >= limit) {
+            return Err(Error::Device(-5));
+        }
+        *flushes += 1;
         Ok(())
     }
 }
@@ -507,7 +517,7 @@ fn write_stats_count_commits_only() {
     fs.mkdir(b"/d").unwrap();
     let after_mkdir = fs.write_stats();
     assert_eq!((after_mkdir.commits, after_mkdir.superblock_sectors), (1, 1));
-    assert!(after_mkdir.image_bytes >= SECTOR as u64 && after_mkdir.image_bytes % SECTOR as u64 == 0);
+    assert!(after_mkdir.image_bytes >= SECTOR as u64 && after_mkdir.image_bytes.is_multiple_of(SECTOR as u64));
     let handle = fs.open(b"/d/f", create_new()).unwrap();
     fs.write_at(handle, 0, &pattern(1, 20_000)).unwrap();
     // Data writes are not commits; the sync that makes them durable is.
@@ -528,6 +538,103 @@ fn device_failure_poisons() {
     assert_eq!(error, Error::Device(-5));
     assert_eq!(fs.stat(b"/"), Err(Error::Poisoned));
     assert_eq!(fs.sync(), Err(Error::Poisoned));
+}
+
+#[test]
+fn replacement_publishes_a_new_object_and_preserves_open_readers() {
+    let mut fs = Fs::mount(fresh(), true).unwrap();
+    put(&mut fs, b"/save", b"old bytes");
+    put(&mut fs, b"/.absd-replace-0000", b"unrelated collision");
+    let old = fs.open(b"/save", OpenFlags { read: true, ..Default::default() }).unwrap();
+    let identity = fs.fstat(old).unwrap();
+    fs.replace_file(b"/save", b"new").unwrap();
+    assert_ne!(identity.serial, fs.stat(b"/save").unwrap().serial);
+    let mut bytes = [0; 9];
+    assert_eq!(fs.read_at(old, 0, &mut bytes).unwrap(), 9);
+    assert_eq!(&bytes, b"old bytes");
+    fs.close(old).unwrap();
+    assert_eq!(read_all(&mut fs, b"/save"), Some(b"new".to_vec()));
+    assert_eq!(read_all(&mut fs, b"/.absd-replace-0000"), Some(b"unrelated collision".to_vec()));
+    fs.replace_file(b"/empty", b"").unwrap();
+    assert_eq!(read_all(&mut fs, b"/empty"), Some(vec![]));
+    fs.set_readonly_path(b"/save", true).unwrap();
+    assert_eq!(fs.replace_file(b"/save", b"forbidden"), Err(Error::Denied));
+    assert_eq!(read_all(&mut fs, b"/save"), Some(b"new".to_vec()));
+    assert_eq!(fs.replace_file(b"/", b"bad"), Err(Error::IsDir));
+}
+
+#[test]
+fn replacement_recovers_whole_old_or_new_bytes_at_every_write_cut() {
+    let old = pattern(1, 6000);
+    let new = pattern(2, 9000);
+    let points = every_crash_point(
+        |fs| { fs.mkdir(b"/d").unwrap(); put(fs, b"/d/save", &old); },
+        |fs| fs.replace_file(b"/d/save", &new).unwrap(),
+        |_, _, fs| {
+            let bytes = read_all(fs, b"/d/save").unwrap();
+            assert!(bytes == old || bytes == new, "destination must be a complete version");
+        },
+    );
+    assert!(points > 20);
+}
+
+#[test]
+fn replacement_survives_unflushed_loss_and_reordering() {
+    let old = pattern(3, 5000);
+    let new = pattern(4, 7000);
+    for unit in [1, 8] {
+        let mut disk = CacheDisk::new(REGION);
+        format(&mut disk, 0x198).unwrap();
+        let mut fs = Fs::mount(disk.clone(), true).unwrap();
+        put(&mut fs, b"/save", &old);
+        let from = disk.log().len();
+        fs.replace_file(b"/save", &new).unwrap();
+        let log = disk.log();
+        let mut replay = Replay::new(unit);
+        let mut outcomes = 0;
+        for point in 0..=log.len() {
+            if point > 0 { replay.apply(&log[point - 1]); }
+            if point < from { continue; }
+            for choice in replay.outcomes(point as u64) {
+                let mut recovered = Fs::mount(replay.cut(&choice), true).unwrap();
+                recovered.check().unwrap();
+                let bytes = read_all(&mut recovered, b"/save").unwrap();
+                assert!(bytes == old || bytes == new, "unit={unit} cut={point}");
+                outcomes += 1;
+            }
+        }
+        std::println!("REPLACE unit={unit} cuts={} outcomes={outcomes}", log.len() + 1 - from);
+    }
+}
+
+#[test]
+fn replacement_device_failure_keeps_old_or_publishes_complete_new() {
+    let disk = fresh();
+    {
+        let mut fs = Fs::mount(disk.clone(), true).unwrap();
+        put(&mut fs, b"/save", b"old");
+    }
+    let base = disk.settle();
+    let new = pattern(9, 9000);
+    let writes = {
+        let mut fs = Fs::mount(base.clone(), true).unwrap();
+        fs.replace_file(b"/save", &new).unwrap();
+        base.writes()
+    };
+    base.log.borrow_mut().clear();
+    for allowed in 0..=writes {
+        let mut device = base.clone();
+        device.fail_after = Some(allowed);
+        let mut fs = Fs::mount(device.clone(), true).unwrap();
+        if fs.replace_file(b"/save", &new).is_err() {
+            assert_eq!(fs.sync(), Err(Error::Poisoned));
+            let mut remounted = Fs::mount(device.settle(), true).unwrap();
+            let bytes = read_all(&mut remounted, b"/save").unwrap();
+            assert!(bytes == b"old" || bytes == new);
+        }
+        // Each failure limit has its own write log and identical stable base.
+        base.log.borrow_mut().clear();
+    }
 }
 
 /// Runs `operation` on a mounted copy, then remounts after every prefix of
@@ -592,7 +699,7 @@ fn crash_during_rename_noclobber_install() {
                 (Some(Some(bytes)), None) => {
                     // A temp file may hold any prefix of unsynced data, but
                     // nothing other than the written bytes.
-                    assert!(bytes.len() == 0 || bytes.len() == new.len());
+                    assert!(bytes.is_empty() || bytes.len() == new.len());
                     assert!(bytes.iter().zip(&new).all(|(a, b)| a == b || *a == 0));
                 }
                 (None, Some(Some(bytes))) => {
@@ -668,11 +775,10 @@ fn synced_data_survives_every_later_crash() {
         match read_all(&mut fs, b"/db-wal") {
             None => assert!(durable.is_none()),
             Some(bytes) => {
-                if let Some(len) = durable {
-                    if len > 0 {
+                if let Some(len) = durable
+                    && len > 0 {
                         assert!(bytes.len() as u64 >= len || point == total, "synced bytes lost");
                     }
-                }
                 assert!(bytes.len() <= all.len());
                 assert_eq!(bytes[..], all[..bytes.len()], "bytes never written");
             }
@@ -748,7 +854,8 @@ fn resign(disk: &Disk, geometry: &Geometry, change: impl FnOnce(&mut Image)) {
 #[test]
 fn corruption_is_refused_never_repaired() {
     assert!(corrupt_mount(|_, _| {}).is_ok());
-    let cases: Vec<(&str, Box<dyn Fn(&Disk, &Geometry)>)> = vec![
+    type CorruptionCase = (&'static str, Box<dyn Fn(&Disk, &Geometry)>);
+    let cases: Vec<CorruptionCase> = vec![
         ("newest superblock byte", Box::new(|disk, _| {
             let mut device = disk.clone();
             let (superblock, _) = select(&mut device).unwrap();
@@ -886,7 +993,8 @@ fn full_tree<D: Device>(fs: &mut Fs<D>) -> Tree {
 
 /// Namespace, serials, kinds, read-only flags, and sizes: what a commit
 /// fixes, without the content unsynced writes may still change.
-fn shape(tree: &Tree) -> Vec<(Vec<u8>, u64, Kind, bool, Option<usize>)> {
+type Shape = Vec<(Vec<u8>, u64, Kind, bool, Option<usize>)>;
+fn shape(tree: &Tree) -> Shape {
     tree.iter()
         .map(|(p, e)| (p.clone(), e.serial, e.kind, e.readonly, e.content.as_ref().map(Vec::len)))
         .collect()
@@ -970,11 +1078,10 @@ impl<D: Counted> Run<D> {
     fn legal_at(&self, point: usize) -> Vec<&Commit> {
         let k = self.commits.iter().rposition(|commit| commit.done <= point).unwrap();
         let mut legal = vec![&self.commits[k]];
-        if let Some(next) = self.commits.get(k + 1) {
-            if point + 1 >= next.done {
+        if let Some(next) = self.commits.get(k + 1)
+            && point + 1 >= next.done {
                 legal.push(next);
             }
-        }
         legal
     }
 
@@ -1064,16 +1171,20 @@ fn random_histories_recover_the_last_commit() {
 // unit's images since the last completed flush; `CutDisk` is one outcome.
 // ---------------------------------------------------------------------
 
+// Test-only event log; a boxed write would only add noise to the transcript.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 enum Event {
     Write(u64, [u8; SECTOR]),
     Flush,
 }
 
+type CacheState = (BTreeMap<u64, [u8; SECTOR]>, Vec<Event>);
+
 #[derive(Clone)]
 struct CacheDisk {
     sectors: u64,
-    state: Rc<RefCell<(BTreeMap<u64, [u8; SECTOR]>, Vec<Event>)>>,
+    state: Rc<RefCell<CacheState>>,
 }
 
 impl CacheDisk {
@@ -1216,13 +1327,12 @@ impl Device for CutDisk<'_> {
             *buffer = *written;
             return Ok(());
         }
-        if let Some((unit, garbage)) = self.torn {
-            if sector / self.unit == unit {
+        if let Some((unit, garbage)) = self.torn
+            && sector / self.unit == unit {
                 *buffer = garbage;
                 buffer[..8].copy_from_slice(&sector.to_le_bytes());
                 return Ok(());
             }
-        }
         *buffer = match self.overlay.get(&(sector / self.unit)) {
             Some(image) => image[(sector % self.unit) as usize],
             None => self.stable.get(&sector).copied().unwrap_or([0; SECTOR]),
@@ -1502,7 +1612,7 @@ fn torn_unit_refuses_or_stays_legal() {
     }
     // A torn superblock write is always refused: the old slot alone never
     // mounts (no fallback) and the torn one never validates.
-    for ((_, _, region, outcome), _) in &table {
+    for (_, _, region, outcome) in table.keys() {
         if *region == "superblock" {
             assert_eq!(*outcome, "refused");
         }
@@ -2135,6 +2245,22 @@ fn a_run_that_fails_part_way_is_not_atomic_and_poisons() {
     assert_eq!(read_all(&mut later, b"/old"), Some(old));
 }
 
+#[test]
+fn synced_overwrite_replaces_the_previous_synced_content() {
+    let disk = fresh();
+    let old = pattern(7, 4096);
+    let new = pattern(9, 4096);
+    let mut fs = Fs::mount(disk.clone(), true).unwrap();
+    put(&mut fs, b"/file", &old);
+    let handle = fs.open(b"/file", rw()).unwrap();
+    fs.write_at(handle, 0, &new).unwrap();
+    fs.sync().unwrap();
+    fs.close(handle).unwrap();
+
+    let mut later = Fs::mount(disk.settle(), false).unwrap();
+    assert_eq!(read_all(&mut later, b"/file"), Some(new));
+}
+
 /// SPEC A13 (R11): `O_NOFOLLOW` as a no-op, `lstat` == `stat` and `readlink`
 /// EINVAL are honest only while the filesystem has no link kind. This match
 /// has no wildcard arm, so adding a `Kind` variant fails compilation here;
@@ -2169,4 +2295,373 @@ fn canonical_invalid_is_a_long_component_or_a_dot_component() {
     assert_eq!(fs.canonical(b"/d/../d/f"), Err(Error::Invalid));
     assert_eq!(fs.canonical(b"/d/./f"), Err(Error::Invalid));
     assert_eq!(fs.canonical(b"/d//f").unwrap(), b"/d/f".to_vec());
+}
+
+// Split commit cycles (docs/fsd-split-commit-20261120/CONTRACT.md).
+
+/// Enough directories that the image takes more than `RUNS_PER_STEP` runs.
+fn many_directories<D: Device>(fs: &mut Fs<D>) {
+    fs.set_deferred_commits(true);
+    for index in 0..400 {
+        fs.mkdir(std::format!("/dir{index:0>40}").as_bytes()).unwrap();
+    }
+    fs.set_deferred_commits(false);
+    fs.sync().unwrap();
+}
+
+#[test]
+fn a_cycle_steps_in_bounded_pieces_and_completes_only_after_its_last_flush() {
+    let disk = fresh();
+    let mut fs = Fs::mount(disk.clone(), true).unwrap();
+    many_directories(&mut fs);
+    fs.set_deferred_commits(true);
+    fs.mkdir(b"/late").unwrap();
+    fs.set_deferred_commits(false);
+    let (seq, commits, begun) = (fs.sequence(), fs.write_stats().commits, fs.cycles_begun());
+    assert!(fs.pending());
+    assert_eq!(fs.begin_cycle(), Ok(CycleKind::Image));
+    assert_eq!(fs.begin_cycle(), Err(Error::Invalid), "one cycle in flight");
+    assert_eq!(fs.cycle_in_flight(), Some(begun + 1));
+    let mut steps = Vec::new();
+    loop {
+        let before = disk.writes();
+        let step = fs.step_cycle().unwrap();
+        let wrote = disk.writes() - before;
+        assert!(wrote <= RUNS_PER_STEP * MAX_RUN_SECTORS as usize, "{step:?} wrote {wrote} sectors");
+        steps.push(step);
+        if let crate::Step::Completed { cycle, seq: done } = step {
+            assert_eq!((cycle, done), (begun + 1, seq + 1));
+            break;
+        }
+        // Nothing is durable, or counted, before the cycle completes.
+        assert_eq!((fs.sequence(), fs.write_stats().commits, fs.cycles_completed()), (seq, commits, begun));
+    }
+    let writes = steps.iter().filter(|s| **s == crate::Step::Wrote).count();
+    assert!(writes > 1, "the image took more than one step: {steps:?}");
+    assert_eq!(&steps[writes..], &[crate::Step::Flushed, crate::Step::Superblock, crate::Step::Completed { cycle: begun + 1, seq: seq + 1 }]);
+    assert_eq!((fs.sequence(), fs.write_stats().commits, fs.cycle_in_flight()), (seq + 1, commits + 1, None));
+    // Nothing dirty: the next cycle is a flush alone.
+    assert_eq!(fs.begin_cycle(), Ok(CycleKind::Flush));
+    assert_eq!(fs.step_cycle(), Ok(crate::Step::Completed { cycle: begun + 2, seq: seq + 1 }));
+    let again = Fs::mount(disk.settle(), true).unwrap();
+    assert!(again.stat(b"/late").is_ok());
+}
+
+#[test]
+fn namespace_changes_commit_inline_unless_deferred() {
+    let disk = fresh();
+    let mut fs = Fs::mount(disk.clone(), true).unwrap();
+    fs.mkdir(b"/inline").unwrap();
+    assert_eq!(fs.write_stats().commits, 1);
+    assert!(!fs.pending(), "an ordinary mkdir commits before it returns");
+    fs.set_deferred_commits(true);
+    fs.mkdir(b"/deferred").unwrap();
+    let handle = fs.open(b"/deferred/f", create_new()).unwrap();
+    fs.close(handle).unwrap();
+    fs.rename(b"/deferred/f", b"/deferred/g", false).unwrap();
+    fs.set_deferred_commits(false);
+    assert_eq!(fs.write_stats().commits, 1, "deferred changes wait for a cycle");
+    assert!(fs.pending());
+    assert!(Fs::mount(disk.settle(), true).unwrap().stat(b"/deferred").is_err());
+    // An inline change while deferred ones are pending commits them too.
+    fs.mkdir(b"/second").unwrap();
+    assert_eq!(fs.write_stats().commits, 2);
+    let again = Fs::mount(disk.settle(), true).unwrap();
+    assert!(again.stat(b"/deferred/g").is_ok() && again.stat(b"/second").is_ok());
+}
+
+/// Invariants 3 and 4: a block the in-flight image references is never
+/// allocated, and installing makes exactly that image's blocks durable.
+/// `/old` is created after the last durable image, so only the in-flight
+/// snapshot references its blocks; it is unlinked during the cycle and
+/// `/new` wants exactly that many blocks with nothing else free.
+#[test]
+fn in_flight_image_blocks_stay_out_of_the_allocator_until_a_later_image() {
+    let disk = fresh();
+    let base_writes;
+    let k = 3;
+    {
+        let mut fs = Fs::mount(disk.clone(), true).unwrap();
+        let free = fs.free_blocks() as usize;
+        put(&mut fs, b"/filler", &pattern(9, (free - k) * BLOCK));
+        assert_eq!(fs.free_blocks() as usize, k);
+        base_writes = disk.writes();
+        fs.set_deferred_commits(true);
+        let old = fs.open(b"/old", create_new()).unwrap();
+        fs.write_at(old, 0, &pattern(1, k * BLOCK)).unwrap();
+        fs.close(old).unwrap();
+        assert_eq!(fs.begin_cycle(), Ok(CycleKind::Image));
+        fs.step_cycle().unwrap();
+        fs.unlink(b"/old").unwrap();
+        // D excludes /old, L excludes it now, only the snapshot holds it.
+        assert_eq!(fs.free_blocks(), 0);
+        assert_eq!(fs.space(k), Space::AfterNext, "the in-flight install alone frees none of it");
+        let new = fs.open(b"/new", create_new()).unwrap();
+        assert_eq!(fs.write_at(new, 0, &pattern(2, k * BLOCK)), Err(Error::NoSpace));
+        assert_eq!(fs.take_shortfall(), Some(k));
+        assert_eq!(fs.take_shortfall(), None);
+        fs.finish_cycle().unwrap();
+        // Installed: the snapshot's blocks are durable now, still not free.
+        assert_eq!(fs.free_blocks(), 0, "install made the snapshot durable, not memory");
+        assert_eq!(fs.write_at(new, 0, &pattern(2, k * BLOCK)), Err(Error::NoSpace));
+        assert_eq!(fs.space(k), Space::AfterNext);
+        assert_eq!(fs.begin_cycle(), Ok(CycleKind::Image));
+        fs.finish_cycle().unwrap();
+        assert_eq!(fs.space(k), Space::Now);
+        fs.write_at(new, 0, &pattern(2, k * BLOCK)).unwrap();
+        fs.close(new).unwrap();
+        fs.set_deferred_commits(false);
+        fs.sync().unwrap();
+    }
+    // Every crash point: /old, when present, is whole and its own bytes;
+    // /new appears only after /old is gone (serial prefix).
+    for point in base_writes..=disk.writes() {
+        let mut fs = Fs::mount(disk.crash(point), true).expect("every crash point mounts");
+        fs.check().unwrap();
+        let old = read_all(&mut fs, b"/old");
+        let new = read_all(&mut fs, b"/new");
+        if let Some(bytes) = &old {
+            assert_eq!(bytes, &pattern(1, k * BLOCK), "crash point {point}: /old's blocks were reused");
+        }
+        assert!(!(old.is_some() && new.is_some()), "crash point {point}: not a serial prefix");
+        if let Some(bytes) = new {
+            assert!(bytes.is_empty() || bytes == pattern(2, k * BLOCK), "crash point {point}");
+        }
+    }
+}
+
+#[test]
+fn space_reports_which_install_frees_enough() {
+    let disk = fresh();
+    let mut fs = Fs::mount(disk.clone(), true).unwrap();
+    let free = fs.free_blocks() as usize;
+    put(&mut fs, b"/durable", &pattern(1, 4 * BLOCK));
+    put(&mut fs, b"/filler", &pattern(2, (free - 4 - 2) * BLOCK));
+    assert_eq!(fs.space(2), Space::Now);
+    assert_eq!(fs.space(3), Space::Never);
+    fs.set_deferred_commits(true);
+    // Freed in memory, still in D: one install (any image) frees it.
+    fs.unlink(b"/durable").unwrap();
+    fs.mkdir(b"/flight").unwrap();
+    assert_eq!(fs.begin_cycle(), Ok(CycleKind::Image));
+    assert_eq!(fs.space(2), Space::Now);
+    assert_eq!(fs.space(6), Space::AfterInflight, "D \\ (I | L) covers it");
+    assert_eq!(fs.space(7), Space::Never);
+    fs.finish_cycle().unwrap();
+    assert_eq!(fs.space(6), Space::Now);
+}
+
+/// Invariant 11: a torn newer superblock fails closed (today's behaviour).
+#[test]
+fn a_torn_superblock_is_refused_never_selected() {
+    let result = corrupt_mount(|disk, _| {
+        let mut device = disk.clone();
+        let (superblock, _) = select(&mut device).unwrap();
+        disk.poke(superblock.seq % 2, |sector| {
+            for byte in &mut sector[SECTOR / 2..] {
+                *byte ^= 0x5a;
+            }
+        });
+    });
+    assert_eq!(result, Err(Error::Corrupt("superblock checksum")));
+}
+
+/// Invariant 6 at the library: a device error at any step poisons the
+/// mount, the cycle never completes, and the durable image is the old one.
+#[test]
+fn a_device_error_at_any_step_poisons_and_never_completes() {
+    let disk = fresh();
+    {
+        let mut fs = Fs::mount(disk.clone(), true).unwrap();
+        many_directories(&mut fs);
+    }
+    let base = disk.settle();
+    let (seq, steps) = {
+        let mut fs = Fs::mount(base.clone(), true).unwrap();
+        fs.set_deferred_commits(true);
+        fs.mkdir(b"/x").unwrap();
+        let seq = fs.sequence();
+        fs.begin_cycle().unwrap();
+        let mut writes = Vec::new();
+        loop {
+            let before = base.writes();
+            let step = fs.step_cycle().unwrap();
+            writes.push(base.writes() - before);
+            if matches!(step, crate::Step::Completed { .. }) {
+                break;
+            }
+        }
+        (seq, writes)
+    };
+    // Fail the first write of every step that writes.
+    let mut offset = 0;
+    for wrote in steps.iter().copied() {
+        if wrote == 0 {
+            continue;
+        }
+        let mut disk = Fs::mount(base.crash(0), true).map(|fs| fs.into_device()).unwrap();
+        let start = disk.writes();
+        disk.fail_after = Some(start + offset);
+        let mut fs = Fs::mount(disk.clone(), true).unwrap();
+        fs.set_deferred_commits(true);
+        fs.mkdir(b"/x").unwrap();
+        fs.begin_cycle().unwrap();
+        let error = loop {
+            match fs.step_cycle() {
+                Ok(crate::Step::Completed { .. }) => panic!("completed despite a failed write"),
+                Ok(_) => {}
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error, Error::Device(-5));
+        assert!(fs.poisoned());
+        assert_eq!(fs.step_cycle(), Err(Error::Poisoned));
+        assert_eq!(fs.cycles_completed(), 0);
+        let recovered = Fs::mount(disk.settle(), true).unwrap();
+        assert_eq!(recovered.sequence(), seq, "the old image stays durable");
+        offset += wrote;
+    }
+}
+
+/// Invariant 6, flushes (Kimi tests review): a failure at Flush1, at Flush2
+/// (after the superblock write) or in a flush-only cycle poisons the mount
+/// and never completes the cycle. After a Flush2 failure recovery may find
+/// either image; both are whole.
+#[test]
+fn a_flush_failure_at_any_flush_step_poisons_and_never_completes() {
+    let disk = fresh();
+    {
+        let mut fs = Fs::mount(disk.clone(), true).unwrap();
+        fs.mkdir(b"/base").unwrap();
+    }
+    let base = disk.settle();
+    // A writable mount flushes once; then Flush1, then Flush2.
+    for failing in [0usize, 1] {
+        let mut device = base.crash(base.writes());
+        device.fail_flush_after = Some(1 + failing);
+        let mut fs = Fs::mount(device.clone(), true).unwrap();
+        let seq = fs.sequence();
+        fs.set_deferred_commits(true);
+        fs.mkdir(b"/x").unwrap();
+        fs.set_deferred_commits(false);
+        assert_eq!(fs.begin_cycle(), Ok(CycleKind::Image));
+        let mut superblock_written = false;
+        let error = loop {
+            match fs.step_cycle() {
+                Ok(crate::Step::Completed { .. }) => panic!("completed despite a failed flush"),
+                Ok(crate::Step::Superblock) => superblock_written = true,
+                Ok(_) => {}
+                Err(error) => break error,
+            }
+        };
+        assert_eq!((error, superblock_written), (Error::Device(-5), failing == 1));
+        assert!(fs.poisoned());
+        assert_eq!((fs.cycles_completed(), fs.sequence()), (0, seq), "nothing completed or installed");
+        let recovered = Fs::mount(device.settle(), true).unwrap();
+        recovered.check().unwrap();
+        if failing == 0 {
+            assert_eq!(recovered.sequence(), seq, "before the superblock: the old image");
+        } else {
+            let found = recovered.sequence();
+            assert!(found == seq || found == seq + 1, "after the superblock: either whole image");
+            assert_eq!(recovered.stat(b"/x").is_ok(), found == seq + 1);
+        }
+    }
+    let mut device = base.crash(base.writes());
+    device.fail_flush_after = Some(1);
+    let mut fs = Fs::mount(device.clone(), true).unwrap();
+    assert_eq!(fs.begin_cycle(), Ok(CycleKind::Flush));
+    assert_eq!(fs.step_cycle(), Err(Error::Device(-5)));
+    assert!(fs.poisoned());
+    assert_eq!(fs.cycles_completed(), 0);
+}
+
+/// Invariant 12 (Kimi tests review): every inline namespace method commits
+/// before it returns, one by one.
+#[test]
+fn every_inline_namespace_method_commits_before_it_returns() {
+    let disk = fresh();
+    let mut fs = Fs::mount(disk.clone(), true).unwrap();
+    let step = |fs: &mut Fs<Disk>, what: &str, op: &dyn Fn(&mut Fs<Disk>)| {
+        let before = fs.write_stats().commits;
+        op(fs);
+        assert_eq!(fs.write_stats().commits, before + 1, "{what} committed once");
+        assert!(!fs.pending(), "{what}: nothing left pending");
+    };
+    step(&mut fs, "mkdir", &|fs| fs.mkdir(b"/d").unwrap());
+    step(&mut fs, "open create", &|fs| { let h = fs.open(b"/d/f", create_new()).unwrap(); fs.close(h).unwrap(); });
+    step(&mut fs, "set_readonly_path", &|fs| fs.set_readonly_path(b"/d/f", true).unwrap());
+    step(&mut fs, "set_readonly", &|fs| { let h = fs.open(b"/d/f", OpenFlags { read: true, ..OpenFlags::default() }).unwrap(); fs.set_readonly(h, false).unwrap(); fs.close(h).unwrap(); });
+    step(&mut fs, "rename", &|fs| fs.rename(b"/d/f", b"/d/g", false).unwrap());
+    step(&mut fs, "unlink", &|fs| fs.unlink(b"/d/g").unwrap());
+    step(&mut fs, "rmdir", &|fs| fs.rmdir(b"/d").unwrap());
+    fs.mkdir(b"/t").unwrap();
+    fs.mkdir(b"/t/u").unwrap();
+    step(&mut fs, "remove_tree", &|fs| { fs.remove_tree(b"/t", true).unwrap(); });
+}
+
+/// Invariants 3 and 4 under the stronger device law (cached units, only a
+/// completed flush makes them stable; Kimi tests review): every cut, each
+/// with unflushed writes dropped or kept per unit, recovers exactly the
+/// whole namespace after some serial prefix, never another file's bytes.
+#[test]
+fn split_cycles_recover_a_serial_prefix_under_unflushed_loss() {
+    for unit in [1u64, 8] {
+        let mut disk = CacheDisk::new(REGION);
+        format(&mut disk, 0x5c).unwrap();
+        let mut fs = Fs::mount(disk.clone(), true).unwrap();
+        put(&mut fs, b"/keep", &pattern(1, 3000));
+        let from = disk.log().len();
+        let mut states = vec![tree(&mut fs)];
+        fs.set_deferred_commits(true);
+        let old = fs.open(b"/old", create_new()).unwrap();
+        fs.write_at(old, 0, &pattern(2, 2 * BLOCK)).unwrap();
+        fs.close(old).unwrap();
+        states.push(tree(&mut fs));
+        fs.begin_cycle().unwrap();
+        fs.step_cycle().unwrap();
+        fs.unlink(b"/old").unwrap();
+        states.push(tree(&mut fs));
+        let new = fs.open(b"/new", create_new()).unwrap();
+        fs.write_at(new, 0, &pattern(3, 2 * BLOCK)).unwrap();
+        fs.close(new).unwrap();
+        states.push(tree(&mut fs));
+        fs.finish_cycle().unwrap();
+        fs.begin_cycle().unwrap();
+        fs.finish_cycle().unwrap();
+        fs.set_deferred_commits(false);
+        let log = disk.log();
+        let mut replay = Replay::new(unit);
+        let mut outcomes = 0;
+        for point in 0..=log.len() {
+            if point > 0 {
+                replay.apply(&log[point - 1]);
+            }
+            if point < from {
+                continue;
+            }
+            for choice in replay.outcomes(point as u64) {
+                let mut recovered = Fs::mount(replay.cut(&choice), true).unwrap();
+                recovered.check().unwrap();
+                let found = tree(&mut recovered);
+                // File data written in place is "indeterminate until the
+                // next commit" (Device docs); compare names and kinds, and
+                // the bytes of every file whose blocks no cut can tear.
+                let shape = |t: &BTreeMap<Vec<u8>, Option<Vec<u8>>>| t.iter().map(|(k, v)| (k.clone(), v.as_ref().map(|b| b.len()))).collect::<Vec<_>>();
+                assert!(states.iter().any(|s| shape(s) == shape(&found)), "unit={unit} cut={point}: not a serial prefix: {:?}", shape(&found));
+                assert_eq!(found.get(b"/keep".as_slice()), Some(&Some(pattern(1, 3000))), "unit={unit} cut={point}");
+                // An image naming a file was written after the flush that
+                // made its data stable: present means whole, never another
+                // file's bytes (custody).
+                if let Some(Some(bytes)) = found.get(b"/old".as_slice()) {
+                    assert_eq!(bytes, &pattern(2, 2 * BLOCK), "unit={unit} cut={point}: /old");
+                }
+                if let Some(Some(bytes)) = found.get(b"/new".as_slice()) {
+                    assert_eq!(bytes, &pattern(3, 2 * BLOCK), "unit={unit} cut={point}: /new");
+                }
+                outcomes += 1;
+            }
+        }
+        assert!(outcomes > 100, "unit={unit}: {outcomes} outcomes");
+    }
 }

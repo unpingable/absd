@@ -35,13 +35,13 @@ fn new(controlled: bool, exec: bool) -> T {
 }
 impl T {
     fn mode(&mut self, m: u8) -> u8 {
-        self.c.session.child.as_mut().unwrap().request = Some(ControlRequest::InputMode(m));
+        self.c.session.child.as_mut().unwrap().request = Some(ControlRequest::InputMode(m, Vec::new()));
         assert!(self.c.control(&mut NoSpawn, Instant::now()));
         self.c.session.child.as_ref().unwrap().replies.last().unwrap().0
     }
-    fn input(&mut self, b: &[u8]) -> tty::Events { let p = self.c.log_prefix.clone(); self.c.session.terminal_input(Some(b), &p) }
+    fn input(&mut self, b: &[u8]) -> tty::Events { let p = self.c.log_prefix.clone(); self.c.session.terminal_input(Some(b), &p, crate::foreground::boot_ticks(Instant::now())) }
     /// Producer step: what sshd would write to the child pipe now.
-    fn flush(&mut self) { if !self.c.session.input_paused { self.delivered.extend(self.c.session.stdin.drain(..)); } }
+    fn flush(&mut self) { if !self.c.session.input_paused { self.delivered.append(&mut self.c.session.stdin); } }
     fn latched(&mut self) -> bool { let n = self.irq.get(); let l = n > self.seen; self.seen = n; l }
     /// Shell at its prompt loop: prompt_input(1); on a latched interrupt,
     /// discard_pending_input (mode 0 + drain iff INPUT_PAUSED) and loop.
@@ -130,7 +130,7 @@ const E: &[u8] = b"\x1b[201~";
     let mut t = new(false, true);
     t.input(b"\xff");
     let p = t.c.log_prefix.clone();
-    let ev = t.c.session.terminal_input(None, &p);
+    let ev = t.c.session.terminal_input(None, &p, crate::foreground::boot_ticks(Instant::now()));
     println!("[e3 exec refusal + EOF] ev={ev:?} refused={} paused={} exit={:?}", t.tty().input_refused(), t.c.session.input_paused, t.c.session.exit);
 }
 
@@ -232,7 +232,7 @@ const E: &[u8] = b"\x1b[201~";
         assert!(!t.tty().input_refused() && !t.tty().input_cancelled());
         t.delivered.clear(); t.input(b"echo fresh\r"); t.flush();
         assert_eq!(t.delivered, b"echo fresh\n");
-        assert!(!t.echo().contains("terminal: type") || brackets || true);
+        assert!(!t.echo().contains("terminal: type"), "recovery asked for a code (brackets={brackets})");
     }
 }
 

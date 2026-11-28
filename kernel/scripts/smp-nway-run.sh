@@ -1,4 +1,5 @@
 #!/bin/sh
+boot_iso_tool=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/boot_iso.py
 # One fresh bounded development-host KVM receipt; no external execution target.
 set -eu
 kernel=${1:?qualified ELF}; out=${2:?new directory}; cpus=${3:?2/4/6}; mutant=${4:-}
@@ -29,15 +30,15 @@ sha256sum "$kernel" > "$out/kernel.sha256"
 options="smp-user-test smp-user-preempt smp-scheduler-test smp-nway-test $option"
 if [ "$cpus" != 2 ]; then options="$options smp-cpus=$cpus"; fi
 printf '%s\n' 'set timeout=0' 'menuentry "ABSD N-way qualification" {' " multiboot2 /boot/absd-kernel $options" ' boot' '}' > "$out/iso/boot/grub/grub.cfg"
-grub-mkrescue -o "$out/boot.iso" "$out/iso" > "$out/iso.log" 2>&1
+python3 -I "$boot_iso_tool" -o "$out/boot.iso" "$out/iso" > "$out/iso.log" 2>&1
 qstatus=0
-SMP_BENCH_VCPUS=$cpus python3 scripts/smp-user-qemu.py "$out" > "$out/runner.log" 2>&1 || qstatus=$?
+SMP_BENCH_VCPUS=$cpus python3 -I scripts/smp-user-qemu.py "$out" > "$out/runner.log" 2>&1 || qstatus=$?
 if [ -z "$mutant" ]; then
     test "$qstatus" -eq 3
-    python3 scripts/check-smp-nway.py "$out/serial.log" "$out/vcpu-placement.json" > "$out/oracle.log" 2>&1
+    python3 -I scripts/check-smp-nway.py "$out/serial.log" "$out/vcpu-placement.json" > "$out/oracle.log" 2>&1
 else
     test "$qstatus" -eq 7
-    if python3 scripts/check-smp-nway.py "$out/serial.log" "$out/vcpu-placement.json" > "$out/oracle.log" 2>&1; then exit 1; fi
+    if python3 -I scripts/check-smp-nway.py "$out/serial.log" "$out/vcpu-placement.json" > "$out/oracle.log" 2>&1; then exit 1; fi
     grep -Fq "$marker" "$out/serial.log"
     if [ "$mutant" = restore-sentinel ]; then
         grep -Fq 'error=N-way timer register state' "$out/serial.log"

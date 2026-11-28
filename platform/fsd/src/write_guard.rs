@@ -18,14 +18,18 @@
 //! other entry (`Resume::Never`: the finalizer, enrollment, bounded
 //! updates) never consults the slot and refuses as before.
 
-use absd_fs::{Device, Error, Fs, OpenFlags, SECTOR};
 use crate::recovery::{self, Boot, Previous, Refusal};
 use crate::resume;
+use absd_fs::{Device, Error, Fs, OpenFlags, SECTOR};
 
 pub const PATH: &[u8] = b"/var/recovery.guard";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum State { Fresh, Dirty, Clean }
+pub enum State {
+    Fresh,
+    Dirty,
+    Clean,
+}
 
 impl State {
     pub const fn bytes(self) -> [u8; SECTOR] {
@@ -36,12 +40,16 @@ impl State {
         };
         let mut out = [0; SECTOR];
         let mut at = 0;
-        while at < line.len() { out[at] = line[at]; at += 1; }
+        while at < line.len() {
+            out[at] = line[at];
+            at += 1;
+        }
         out
     }
 
     pub fn parse(bytes: &[u8]) -> Option<Self> {
-        [Self::Fresh, Self::Dirty, Self::Clean].into_iter()
+        [Self::Fresh, Self::Dirty, Self::Clean]
+            .into_iter()
             .find(|state| bytes == state.bytes())
     }
 }
@@ -80,13 +88,27 @@ fn read<D: Device>(fs: &mut Fs<D>) -> Result<State, Refusal> {
     if attr.kind != absd_fs::Kind::File || attr.size != SECTOR as u64 || attr.readonly {
         return Err(Refusal::GuardCorrupt);
     }
-    let handle = fs.open(PATH, OpenFlags { read: true, ..OpenFlags::default() })
+    let handle = fs
+        .open(
+            PATH,
+            OpenFlags {
+                read: true,
+                ..OpenFlags::default()
+            },
+        )
         .map_err(Refusal::Storage)?;
     let mut bytes = [0u8; SECTOR];
     let result = fs.read_at(handle, 0, &mut bytes);
     fs.close(handle).map_err(Refusal::Storage)?;
-    if result.map_err(Refusal::Storage)? != SECTOR { return Err(Refusal::GuardCorrupt); }
+    if result.map_err(Refusal::Storage)? != SECTOR {
+        return Err(Refusal::GuardCorrupt);
+    }
     State::parse(&bytes).ok_or(Refusal::GuardCorrupt)
+}
+
+/// Reads the durable marker without admitting writable entry or mutating it.
+pub fn state<D: Device>(fs: &mut Fs<D>) -> Result<State, Refusal> {
+    read(fs)
 }
 
 /// Read-only assessment shared by served and bounded file-server boots.
@@ -99,15 +121,19 @@ pub fn assess<D: Device>(fs: &mut Fs<D>, resume: Resume) -> Result<Admission, Re
     let history = recovery::history(fs)?;
     let previous = history.previous;
     match (marker, previous) {
-        (State::Fresh, Previous::None) | (State::Clean, Previous::Ended) => {
-            Ok(Admission { previous, marker, resume: None })
-        }
+        (State::Fresh, Previous::None) | (State::Clean, Previous::Ended) => Ok(Admission {
+            previous,
+            marker,
+            resume: None,
+        }),
         (State::Dirty, Previous::Failed | Previous::NotReady) if resume == Resume::Allowed => {
             let record = match resume::read(fs)? {
                 Some(resume::Slot::Record(record)) => record,
                 Some(resume::Slot::None) | None => return Err(Refusal::Unfenced(previous)),
             };
-            let Some(ledger) = history.ledger else { return Err(Refusal::Unfenced(previous)); };
+            let Some(ledger) = history.ledger else {
+                return Err(Refusal::Unfenced(previous));
+            };
             let state = resume::State {
                 fs: fs.fs_id(),
                 seq: fs.sequence(),
@@ -117,7 +143,11 @@ pub fn assess<D: Device>(fs: &mut Fs<D>, resume: Resume) -> Result<Admission, Re
                 previous,
             };
             if resume::checks(&record, &state) {
-                Ok(Admission { previous, marker, resume: Some(record) })
+                Ok(Admission {
+                    previous,
+                    marker,
+                    resume: Some(record),
+                })
             } else {
                 Err(Refusal::ResumeMismatch)
             }
@@ -134,8 +164,14 @@ pub fn assess<D: Device>(fs: &mut Fs<D>, resume: Resume) -> Result<Admission, Re
 /// Failure of either poisons the mount and nothing else is written; a
 /// delayed effect can only write `none`.
 pub fn begin<D: Device>(fs: &mut Fs<D>, expected: Admission) -> Result<(), Refusal> {
-    let mode = if expected.resume.is_some() { Resume::Allowed } else { Resume::Never };
-    if assess(fs, mode)? != expected { return Err(Refusal::GuardCorrupt); }
+    let mode = if expected.resume.is_some() {
+        Resume::Allowed
+    } else {
+        Resume::Never
+    };
+    if assess(fs, mode)? != expected {
+        return Err(Refusal::GuardCorrupt);
+    }
     match expected.resume {
         Some(record) => fs
             .transition_sector_marker(resume::PATH, &resume::encode(&record), &resume::none())
@@ -152,7 +188,10 @@ pub fn begin<D: Device>(fs: &mut Fs<D>, expected: Admission) -> Result<(), Refus
 /// history check; failures retain dirty just as normal service failures do.
 /// An entry admitted by a resume record is never a bounded update.
 pub fn finish_update<D: Device>(fs: &mut Fs<D>, entry: Admission) -> Result<(), Refusal> {
-    if entry.resume.is_some() || read(fs)? != State::Dirty || recovery::assess(fs)? != entry.previous {
+    if entry.resume.is_some()
+        || read(fs)? != State::Dirty
+        || recovery::assess(fs)? != entry.previous
+    {
         return Err(Refusal::GuardCorrupt);
     }
     fs.sync().map_err(Refusal::Storage)?;
@@ -163,7 +202,9 @@ pub fn finish_update<D: Device>(fs: &mut Fs<D>, entry: Admission) -> Result<(), 
 /// Finalization is same-boot continuation under init's retained authority,
 /// not recovery of an earlier unclean generation.
 pub fn assess_finalization<D: Device>(
-    fs: &mut Fs<D>, boot: &Boot, bounded: bool,
+    fs: &mut Fs<D>,
+    boot: &Boot,
+    bounded: bool,
 ) -> Result<(), Refusal> {
     if read(fs)? != State::Dirty || !recovery::finalization_matches(fs, boot, bounded)? {
         return Err(Refusal::GuardCorrupt);
@@ -199,9 +240,17 @@ mod tests {
     #[derive(Clone, Default)]
     struct Disk(Rc<RefCell<Image>>);
     impl Device for Disk {
-        fn sectors(&self) -> u64 { 2048 }
+        fn sectors(&self) -> u64 {
+            2048
+        }
         fn read(&mut self, lba: u64, out: &mut [u8; SECTOR]) -> Result<(), Error> {
-            *out = self.0.borrow().sectors.get(&lba).copied().unwrap_or([0; SECTOR]);
+            *out = self
+                .0
+                .borrow()
+                .sectors
+                .get(&lba)
+                .copied()
+                .unwrap_or([0; SECTOR]);
             Ok(())
         }
         fn write(&mut self, lba: u64, bytes: &[u8; SECTOR]) -> Result<(), Error> {
@@ -226,8 +275,16 @@ mod tests {
         }
     }
     fn put(fs: &mut Fs<Disk>, path: &[u8], bytes: &[u8]) {
-        let handle = fs.open(path, OpenFlags { write: true, create: true,
-            ..OpenFlags::default() }).unwrap();
+        let handle = fs
+            .open(
+                path,
+                OpenFlags {
+                    write: true,
+                    create: true,
+                    ..OpenFlags::default()
+                },
+            )
+            .unwrap();
         assert_eq!(fs.write_at(handle, 0, bytes).unwrap(), bytes.len());
         fs.close(handle).unwrap();
         fs.sync().unwrap();
@@ -237,24 +294,35 @@ mod tests {
         absd_fs::format(&mut disk.clone(), 7).unwrap();
         let mut fs = Fs::mount(disk.clone(), true).unwrap();
         fs.mkdir(b"/var").unwrap();
-        if let Some(bytes) = seed { put(&mut fs, PATH, bytes); }
+        if let Some(bytes) = seed {
+            put(&mut fs, PATH, bytes);
+        }
         fs.sync().unwrap();
         disk
     }
-    fn boot() -> Boot { [b'1'; 32] }
+    fn boot() -> Boot {
+        [b'1'; 32]
+    }
     fn counters(disk: &Disk) -> (usize, usize) {
-        let d = disk.0.borrow(); (d.writes, d.flushes)
+        let d = disk.0.borrow();
+        (d.writes, d.flushes)
     }
     fn assessment(disk: &Disk) -> Result<Admission, Refusal> {
         let before = counters(disk);
         let mut fs = Fs::mount(disk.clone(), false).unwrap();
         let result = assess(&mut fs, Resume::Allowed);
-        assert_eq!(counters(disk), before, "read-only admission issued write/flush");
+        assert_eq!(
+            counters(disk),
+            before,
+            "read-only admission issued write/flush"
+        );
         result
     }
     fn release_held(disk: &Disk) {
         let held = core::mem::take(&mut disk.0.borrow_mut().held);
-        for (lba, bytes) in held { disk.0.borrow_mut().sectors.insert(lba, bytes); }
+        for (lba, bytes) in held {
+            disk.0.borrow_mut().sectors.insert(lba, bytes);
+        }
     }
     fn stopped_boot(bounded: bool) -> Disk {
         let disk = image(Some(&State::Fresh.bytes()));
@@ -263,8 +331,16 @@ mod tests {
         begin(&mut fs, entry).unwrap();
         recovery::charge(&mut fs, &boot()).unwrap();
         if !bounded {
-            put(&mut fs, recovery::SERVED_READY, &recovery::format_fact(&boot(), None));
-            put(&mut fs, recovery::SERVED_END, &recovery::format_fact(&boot(), Some("halt")));
+            put(
+                &mut fs,
+                recovery::SERVED_READY,
+                &recovery::format_fact(&boot(), None),
+            );
+            put(
+                &mut fs,
+                recovery::SERVED_END,
+                &recovery::format_fact(&boot(), Some("halt")),
+            );
         }
         recovery::stopped(&mut fs, &boot()).unwrap();
         fs.sync().unwrap();
@@ -274,9 +350,18 @@ mod tests {
     #[test]
     fn schema_matches_shared_golden_sectors_and_refuses_partial_seeds() {
         for (state, golden) in [
-            (State::Fresh, include_bytes!("../../fixtures/storage-fence/guard-v1-fresh.bin")),
-            (State::Dirty, include_bytes!("../../fixtures/storage-fence/guard-v1-dirty.bin")),
-            (State::Clean, include_bytes!("../../fixtures/storage-fence/guard-v1-clean.bin")),
+            (
+                State::Fresh,
+                include_bytes!("../../fixtures/storage-fence/guard-v1-fresh.bin"),
+            ),
+            (
+                State::Dirty,
+                include_bytes!("../../fixtures/storage-fence/guard-v1-dirty.bin"),
+            ),
+            (
+                State::Clean,
+                include_bytes!("../../fixtures/storage-fence/guard-v1-clean.bin"),
+            ),
         ] {
             assert_eq!(&state.bytes(), golden);
             assert_eq!(State::parse(golden), Some(state));
@@ -305,7 +390,10 @@ mod tests {
         assert_eq!(counters(&disk), (before.0 + 1, before.1 + 1));
         assert_eq!(fs.sequence(), sequence);
         let now = &disk.0.borrow().sectors;
-        let changed = now.iter().filter(|(lba, bytes)| old.get(lba) != Some(bytes)).collect::<Vec<_>>();
+        let changed = now
+            .iter()
+            .filter(|(lba, bytes)| old.get(lba) != Some(bytes))
+            .collect::<Vec<_>>();
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].1, &State::Dirty.bytes());
     }
@@ -330,8 +418,11 @@ mod tests {
             let mut fs = Fs::mount(disk.clone(), true).unwrap();
             let entry = assess(&mut fs, Resume::Never).unwrap();
             let before = counters(&disk);
-            if flush { disk.0.borrow_mut().fail_flush = Some(before.1 + 1); }
-            else { disk.0.borrow_mut().fail_write = Some(before.0 + 1); }
+            if flush {
+                disk.0.borrow_mut().fail_flush = Some(before.1 + 1);
+            } else {
+                disk.0.borrow_mut().fail_write = Some(before.0 + 1);
+            }
             assert!(begin(&mut fs, entry).is_err());
             let stopped = counters(&disk);
             assert!(recovery::charge(&mut fs, &boot()).is_err());
@@ -349,7 +440,10 @@ mod tests {
             assert!(assess_finalization(&mut fs, &[b'2'; 32], bounded).is_err());
             finish(&mut fs, &boot(), bounded).unwrap();
             assert_eq!(assessment(&disk).unwrap().previous, Previous::Ended);
-            assert!(finish(&mut fs, &boot(), bounded).is_err(), "duplicate finalizer admitted");
+            assert!(
+                finish(&mut fs, &boot(), bounded).is_err(),
+                "duplicate finalizer admitted"
+            );
         }
     }
 
@@ -373,28 +467,45 @@ mod tests {
     fn every_finalizer_write_and_flush_interruption_is_conservative() {
         let original = stopped_boot(false);
         let before = counters(&original);
-        finish(&mut Fs::mount(original.clone(), true).unwrap(), &boot(), false).unwrap();
+        finish(
+            &mut Fs::mount(original.clone(), true).unwrap(),
+            &boot(),
+            false,
+        )
+        .unwrap();
         let after = counters(&original);
         for flush in [false, true] {
-            let count = if flush { after.1 - before.1 } else { after.0 - before.0 };
+            let count = if flush {
+                after.1 - before.1
+            } else {
+                after.0 - before.0
+            };
             assert!(count > 0);
             for offset in 1..=count {
                 let disk = stopped_boot(false);
                 let before = counters(&disk);
-                if flush { disk.0.borrow_mut().fail_flush = Some(before.1 + offset); }
-                else { disk.0.borrow_mut().fail_write = Some(before.0 + offset); }
+                if flush {
+                    disk.0.borrow_mut().fail_flush = Some(before.1 + offset);
+                } else {
+                    disk.0.borrow_mut().fail_write = Some(before.0 + offset);
+                }
                 match Fs::mount(disk.clone(), true) {
                     Ok(mut fs) => assert!(finish(&mut fs, &boot(), false).is_err()),
-                    Err(Error::Device(-5)) if flush => {},
+                    Err(Error::Device(-5)) if flush => {}
                     other => panic!("unexpected mount outcome: {}", other.is_ok()),
                 }
                 // Clean is possible only after all ordinary filesystem
                 // writes and their successful flush preceded its command.
                 for delayed in [false, true] {
-                    if delayed { release_held(&disk); }
+                    if delayed {
+                        release_held(&disk);
+                    }
                     match assessment(&disk) {
-                        Ok(entry) => assert_eq!((entry.marker, entry.previous), (State::Clean, Previous::Ended)),
-                        Err(Refusal::Unfenced(_)) => {},
+                        Ok(entry) => assert_eq!(
+                            (entry.marker, entry.previous),
+                            (State::Clean, Previous::Ended)
+                        ),
+                        Err(Refusal::Unfenced(_)) => {}
                         other => panic!("unexpected recovery after interruption: {other:?}"),
                     }
                 }
@@ -402,10 +513,12 @@ mod tests {
         }
     }
 
-    // -- operator-authorized resume (coordination record #63, ACCEPTANCE-v5 B1, R4e) --
+    // -- operator-authorized resume (absd-coord #63, ACCEPTANCE-v5 B1, R4e) --
 
     /// The recovered boot's identity; `boot()` is the original history's.
-    fn recovered() -> Boot { [b'2'; 32] }
+    fn recovered() -> Boot {
+        [b'2'; 32]
+    }
 
     /// A served image after an unclean stop with history `p`: guard
     /// `dirty`, the slot `none`, the old boot's ledger, and (for `Failed`)
@@ -420,7 +533,11 @@ mod tests {
         begin(&mut fs, entry).unwrap();
         recovery::charge(&mut fs, &boot()).unwrap();
         if p == Previous::Failed {
-            put(&mut fs, recovery::SERVED_READY, &recovery::format_fact(&boot(), None));
+            put(
+                &mut fs,
+                recovery::SERVED_READY,
+                &recovery::format_fact(&boot(), None),
+            );
         }
         fs.sync().unwrap();
         drop(fs);
@@ -428,28 +545,49 @@ mod tests {
         let mut read_only = Fs::mount(disk.clone(), false).unwrap();
         let ledger = recovery::history(&mut read_only).unwrap().ledger.unwrap();
         let record = resume::Record {
-            id: [b'a'; 32], fs: read_only.fs_id(), seq: read_only.sequence(), image: read_only.image_digest(),
-            ledger_seq: ledger.seq, ledger_boot: ledger.boot, previous: p, time: 1,
+            id: [b'a'; 32],
+            fs: read_only.fs_id(),
+            seq: read_only.sequence(),
+            image: read_only.image_digest(),
+            ledger_seq: ledger.seq,
+            ledger_boot: ledger.boot,
+            previous: p,
+            time: 1,
         };
         drop(read_only);
         let mut fs = Fs::mount(disk.clone(), true).unwrap();
-        fs.transition_sector_marker(resume::PATH, &resume::none(), &resume::encode(&record)).unwrap();
+        fs.transition_sector_marker(resume::PATH, &resume::none(), &resume::encode(&record))
+            .unwrap();
         drop(fs);
         (disk, record)
     }
 
     fn slot_sector(disk: &Disk, bytes: &[u8; SECTOR]) -> u64 {
-        *disk.0.borrow().sectors.iter().find(|(_, held)| *held == bytes).map(|(lba, _)| lba)
+        *disk
+            .0
+            .borrow()
+            .sectors
+            .iter()
+            .find(|(_, held)| *held == bytes)
+            .map(|(lba, _)| lba)
             .expect("slot sector")
     }
 
     fn slot_bytes(disk: &Disk, lba: u64) -> [u8; SECTOR] {
-        disk.0.borrow().sectors.get(&lba).copied().unwrap_or([0; SECTOR])
+        disk.0
+            .borrow()
+            .sectors
+            .get(&lba)
+            .copied()
+            .unwrap_or([0; SECTOR])
     }
 
     fn admitted_by(disk: &Disk, record: &resume::Record) {
         let entry = assessment(disk).expect("re-admission");
-        assert_eq!((entry.previous, entry.marker, entry.resumed()), (record.previous, State::Dirty, Some(record)));
+        assert_eq!(
+            (entry.previous, entry.marker, entry.resumed()),
+            (record.previous, State::Dirty, Some(record))
+        );
     }
 
     #[test]
@@ -465,13 +603,52 @@ mod tests {
             // Transplanted or forged records: refused by name, before any write.
             let lba = slot_sector(&disk, &resume::encode(&record));
             for (name, bytes) in [
-                ("seq", resume::encode(&resume::Record { seq: record.seq + 1, ..record })),
-                ("fs", resume::encode(&resume::Record { fs: record.fs + 1, ..record })),
-                ("image", resume::encode(&resume::Record { image: [0xab; 32], ..record })),
-                ("ledger_seq", resume::encode(&resume::Record { ledger_seq: record.ledger_seq + 1, ..record })),
-                ("ledger_boot", resume::encode(&resume::Record { ledger_boot: [b'9'; 32], ..record })),
-                ("previous", resume::encode(&resume::Record {
-                    previous: if p == Previous::Failed { Previous::NotReady } else { Previous::Failed }, ..record })),
+                (
+                    "seq",
+                    resume::encode(&resume::Record {
+                        seq: record.seq + 1,
+                        ..record
+                    }),
+                ),
+                (
+                    "fs",
+                    resume::encode(&resume::Record {
+                        fs: record.fs + 1,
+                        ..record
+                    }),
+                ),
+                (
+                    "image",
+                    resume::encode(&resume::Record {
+                        image: [0xab; 32],
+                        ..record
+                    }),
+                ),
+                (
+                    "ledger_seq",
+                    resume::encode(&resume::Record {
+                        ledger_seq: record.ledger_seq + 1,
+                        ..record
+                    }),
+                ),
+                (
+                    "ledger_boot",
+                    resume::encode(&resume::Record {
+                        ledger_boot: [b'9'; 32],
+                        ..record
+                    }),
+                ),
+                (
+                    "previous",
+                    resume::encode(&resume::Record {
+                        previous: if p == Previous::Failed {
+                            Previous::NotReady
+                        } else {
+                            Previous::Failed
+                        },
+                        ..record
+                    }),
+                ),
             ] {
                 disk.0.borrow_mut().sectors.insert(lba, bytes);
                 assert_eq!(assessment(&disk), Err(Refusal::ResumeMismatch), "{name}");
@@ -486,7 +663,10 @@ mod tests {
             }
             disk.0.borrow_mut().sectors.insert(lba, resume::none());
             assert_eq!(assessment(&disk), Err(Refusal::Unfenced(p)));
-            disk.0.borrow_mut().sectors.insert(lba, resume::encode(&record));
+            disk.0
+                .borrow_mut()
+                .sectors
+                .insert(lba, resume::encode(&record));
             admitted_by(&disk, &record);
         }
     }
@@ -504,7 +684,10 @@ mod tests {
             assert_eq!(counters(&disk), (before.0 + 1, before.1 + 1));
             assert_eq!(fs.sequence(), sequence);
             let now = &disk.0.borrow().sectors;
-            let changed = now.iter().filter(|(lba, bytes)| old.get(lba) != Some(bytes)).collect::<Vec<_>>();
+            let changed = now
+                .iter()
+                .filter(|(lba, bytes)| old.get(lba) != Some(bytes))
+                .collect::<Vec<_>>();
             assert_eq!(changed.len(), 1);
             assert_eq!(changed[0].1, &resume::none());
             assert!(old.values().any(|bytes| bytes == &State::Dirty.bytes()));
@@ -535,7 +718,11 @@ mod tests {
             assert!(begin(&mut fs, entry).is_err());
             assert!(fs.poisoned());
             assert!(recovery::charge(&mut fs, &recovered()).is_err());
-            assert_eq!(counters(&disk).0, before.0 + 1, "(a) nothing else was written");
+            assert_eq!(
+                counters(&disk).0,
+                before.0 + 1,
+                "(a) nothing else was written"
+            );
             drop(fs);
             assert_eq!(slot_bytes(&disk, lba), resume::encode(&record));
             admitted_by(&disk, &record);
@@ -554,7 +741,11 @@ mod tests {
             assert!(begin(&mut fs, entry).is_err());
             assert!(fs.poisoned());
             assert!(recovery::charge(&mut fs, &recovered()).is_err());
-            assert_eq!(counters(&disk).0, before.0 + 1, "(c) nothing else was written");
+            assert_eq!(
+                counters(&disk).0,
+                before.0 + 1,
+                "(c) nothing else was written"
+            );
             drop(fs);
             assert_eq!(slot_bytes(&disk, lba), resume::none());
             assert_eq!(assessment(&disk), Err(Refusal::Unfenced(p)), "(c)");
@@ -570,7 +761,11 @@ mod tests {
             drop(fs);
             assert_eq!(assessment(&disk), Err(Refusal::Unfenced(p)), "(d)");
             release_held(&disk);
-            assert_eq!(assessment(&disk), Err(Refusal::Unfenced(Previous::NotReady)), "(d) landed late");
+            assert_eq!(
+                assessment(&disk),
+                Err(Refusal::Unfenced(Previous::NotReady)),
+                "(d) landed late"
+            );
             let _ = record;
 
             // (e) the ledger landed, the first fact write fails: not_ready for both p.
@@ -581,9 +776,17 @@ mod tests {
             disk.0.borrow_mut().fail_write = Some(counters(&disk).0 + 2);
             assert!(recovery::charge(&mut fs, &recovered()).is_err());
             drop(fs);
-            assert_eq!(assessment(&disk), Err(Refusal::Unfenced(Previous::NotReady)), "(e)");
+            assert_eq!(
+                assessment(&disk),
+                Err(Refusal::Unfenced(Previous::NotReady)),
+                "(e)"
+            );
             release_held(&disk);
-            assert_eq!(assessment(&disk), Err(Refusal::Unfenced(Previous::NotReady)), "(e) landed late");
+            assert_eq!(
+                assessment(&disk),
+                Err(Refusal::Unfenced(Previous::NotReady)),
+                "(e) landed late"
+            );
 
             // (f) every fact landed, charge's sync fails: not_ready.
             let (disk, _) = authorized(p);
@@ -594,7 +797,11 @@ mod tests {
             assert!(recovery::charge(&mut fs, &recovered()).is_err());
             assert!(fs.poisoned());
             drop(fs);
-            assert_eq!(assessment(&disk), Err(Refusal::Unfenced(Previous::NotReady)), "(f)");
+            assert_eq!(
+                assessment(&disk),
+                Err(Refusal::Unfenced(Previous::NotReady)),
+                "(f)"
+            );
 
             // (g) success, then an orderly end: clean+ended, admitted by the unchanged arm.
             let (disk, _) = authorized(p);
@@ -603,14 +810,26 @@ mod tests {
             begin(&mut fs, entry).unwrap();
             let (ledger, how) = recovery::charge(&mut fs, &recovered()).unwrap();
             assert_eq!((ledger.boot, how), (recovered(), p));
-            put(&mut fs, recovery::SERVED_READY, &recovery::format_fact(&recovered(), None));
-            put(&mut fs, recovery::SERVED_END, &recovery::format_fact(&recovered(), Some("halt")));
+            put(
+                &mut fs,
+                recovery::SERVED_READY,
+                &recovery::format_fact(&recovered(), None),
+            );
+            put(
+                &mut fs,
+                recovery::SERVED_END,
+                &recovery::format_fact(&recovered(), Some("halt")),
+            );
             recovery::stopped(&mut fs, &recovered()).unwrap();
             fs.sync().unwrap();
             finish(&mut fs, &recovered(), false).unwrap();
             drop(fs);
             let entry = assessment(&disk).unwrap();
-            assert_eq!((entry.marker, entry.previous, entry.resumed()), (State::Clean, Previous::Ended, None), "(g)");
+            assert_eq!(
+                (entry.marker, entry.previous, entry.resumed()),
+                (State::Clean, Previous::Ended, None),
+                "(g)"
+            );
 
             // (h) success, then an abrupt end: charge alone establishes
             // not_ready; the recovered boot's own ready fact makes it failed.
@@ -620,11 +839,23 @@ mod tests {
             begin(&mut fs, entry).unwrap();
             recovery::charge(&mut fs, &recovered()).unwrap();
             drop(fs);
-            assert_eq!(assessment(&disk), Err(Refusal::Unfenced(Previous::NotReady)), "(h) charged only");
+            assert_eq!(
+                assessment(&disk),
+                Err(Refusal::Unfenced(Previous::NotReady)),
+                "(h) charged only"
+            );
             let mut fs = Fs::mount(disk.clone(), true).unwrap();
-            put(&mut fs, recovery::SERVED_READY, &recovery::format_fact(&recovered(), None));
+            put(
+                &mut fs,
+                recovery::SERVED_READY,
+                &recovery::format_fact(&recovered(), None),
+            );
             drop(fs);
-            assert_eq!(assessment(&disk), Err(Refusal::Unfenced(Previous::Failed)), "(h) ready then gone");
+            assert_eq!(
+                assessment(&disk),
+                Err(Refusal::Unfenced(Previous::Failed)),
+                "(h) ready then gone"
+            );
         }
     }
 
@@ -645,14 +876,21 @@ mod tests {
             drop(fs);
             let after = counters(&original);
             for flush in [false, true] {
-                let count = if flush { after.1 - before.1 } else { after.0 - before.0 };
+                let count = if flush {
+                    after.1 - before.1
+                } else {
+                    after.0 - before.0
+                };
                 assert!(count >= 2);
                 for offset in 1..=count {
                     let (disk, record) = authorized(p);
                     let lba = slot_sector(&disk, &resume::encode(&record));
                     let before = counters(&disk);
-                    if flush { disk.0.borrow_mut().fail_flush = Some(before.1 + offset); }
-                    else { disk.0.borrow_mut().fail_write = Some(before.0 + offset); }
+                    if flush {
+                        disk.0.borrow_mut().fail_flush = Some(before.1 + offset);
+                    } else {
+                        disk.0.borrow_mut().fail_write = Some(before.0 + offset);
+                    }
                     match Fs::mount(disk.clone(), true) {
                         Ok(mut fs) => {
                             let outcome = assess(&mut fs, Resume::Allowed)
@@ -664,14 +902,22 @@ mod tests {
                         other => panic!("unexpected mount outcome: {}", other.is_ok()),
                     }
                     for delayed in [false, true] {
-                        if delayed { release_held(&disk); }
+                        if delayed {
+                            release_held(&disk);
+                        }
                         match assessment(&disk) {
                             Ok(entry) => {
-                                assert_eq!(entry.resumed(), Some(&record), "p={p:?} flush={flush} offset={offset}");
+                                assert_eq!(
+                                    entry.resumed(),
+                                    Some(&record),
+                                    "p={p:?} flush={flush} offset={offset}"
+                                );
                                 assert_eq!(slot_bytes(&disk, lba), resume::encode(&record));
                             }
-                            Err(Refusal::Unfenced(how)) => assert!(how == p || how == Previous::NotReady,
-                                "p={p:?} flush={flush} offset={offset} delayed={delayed}: {how:?}"),
+                            Err(Refusal::Unfenced(how)) => assert!(
+                                how == p || how == Previous::NotReady,
+                                "p={p:?} flush={flush} offset={offset} delayed={delayed}: {how:?}"
+                            ),
                             other => panic!("unexpected assessment after interruption: {other:?}"),
                         }
                     }

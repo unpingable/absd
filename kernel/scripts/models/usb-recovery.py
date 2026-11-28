@@ -8,6 +8,21 @@ event carries no generation tag: after pointer reuse an old identical event
 cannot be recognized by identity matching alone. Clearing and fencing are
 therefore essential assumptions, not a claim of tag checking in hardware.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 from collections import deque
 from dataclasses import dataclass, replace
 
@@ -79,11 +94,11 @@ def explore(mutation=None):
 
 def main():
     count, failure = explore()
-    assert failure is None, failure
+    _require((failure is None), (failure))
     print(f'usb-recovery model: {count} states; generation, reuse and completion properties hold')
     for mutation in ['terminal', 'reuse', 'reset']:
         _, failure = explore(mutation)
-        assert failure is not None, mutation
+        _require((failure is not None), (mutation))
         print(f'usb-recovery model: omitted-{mutation}: ' + ' -> '.join(failure))
 
 

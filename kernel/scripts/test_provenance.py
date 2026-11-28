@@ -961,6 +961,25 @@ class Case(unittest.TestCase):
         notes = pv.inventory(rec, rec.config["artifact"][0])[1]
         self.assertTrue(any("not a row of userland/PIN" in why for _, _, why in notes))
 
+    def test_c_port_licence_decision_is_exact(self):
+        """A C port under a term the preference order cannot settle needs a
+        policy.decisions entry naming the exact component and version, and
+        that entry must name the declared licence itself."""
+        self.repo.write("userland/PIN", "make\tsnap.1\thttps://example.invalid/m.tar.gz\tabc\tLicenseRef-dedication\n")
+        self.repo.write("userland/PORTS.tsv", "make\tmake-snap.1\tsrc\tabsd/make\taa\tbb\t10\n")
+        self.repo.write("userland/m.LICENSE", "dedication\n")
+        def elected(decisions):
+            rec = self.repo.rec()
+            rec.policy["decisions"] = decisions
+            rec.config["artifact"][0]["unit"].append(dict(name="c-ports", c_ports="userland/PORTS.tsv",
+                                                       pin="userland/PIN", notice_files=["userland/m.LICENSE"]))
+            rows = pv.compute_inventory(rec, rec.config["artifact"][0])[0]
+            return next(r["elected"] for r in rows if (r["component"], r["version"]) == ("make-make", "snap.1"))
+        self.assertEqual(elected({}), "DECISION_REQUIRED")
+        self.assertEqual(elected({"make-make snap.2": "LicenseRef-dedication"}), "DECISION_REQUIRED")
+        self.assertEqual(elected({"make-make snap.1": "MIT"}), "DECISION_REQUIRED")
+        self.assertEqual(elected({"make-make snap.1": "LicenseRef-dedication"}), "LicenseRef-dedication")
+
     def c_notice_record(self, notice_files):
         self.repo.write("userland/PIN", "sbase\t0.1\thttps://example.invalid/sbase.tar.gz\taa\tMIT\n"
                         "toybox\t0.8.15\thttps://example.invalid/toybox.tar.gz\tbb\t0BSD\n")
@@ -1264,6 +1283,72 @@ class LicenceGateCase(unittest.TestCase):
             self.assertFalse(self.gate().ok(), old)
         self.repo.write("provenance/config.toml", config.replace('artifacts = ["image"]\nsha256', 'artifacts = ["other"]\nsha256'))
         self.assertIn("not this version, artifact and source identity", self.fails(self.gate()))
+
+    def c_port_exception(self, ports, exception_component="tools-grep", exception_version="1.0",
+                         identity="source = \"https://example.invalid/tools.tar.gz sha256:abc123 grep.c\"\n",
+                         closure="closure = true\n"):
+        """A C port shipped under a LicenseRef that is on no allowed list,
+        with one exception scoped to a component, version, artifact and source."""
+        self.repo.write("userland/PIN", "tools\t1.0\thttps://example.invalid/tools.tar.gz\tabc123\tLicenseRef-dedication\n")
+        self.repo.write("userland/PORTS.tsv", "".join(f"{name}\ttools-1.0\t{name}.c\tabsd/{name}\taa\tbb\t10\n" for name in ports))
+        self.repo.write("userland/tools.LICENSE", "Released to the public domain.\n")
+        self.repo.write("scripts/image.py", "PORTS = []\n")
+        self.repo.write("ports.tsv", "# crate version kind bin result\n")
+        config = (self.repo.root / "provenance/config.toml").read_text()
+        config = config.replace("  [[artifact.component]]\n  name = \"GRUB\"", "\n".join([
+            '  [[artifact.unit]]', '  name = "c-ports"', '  c_ports = "userland/PORTS.tsv"', '  pin = "userland/PIN"',
+            '  notice_files = ["userland/tools.LICENSE"]', '  [[artifact.component]]', '  name = "GRUB"']), 1)
+        config += ("\n[[licence_policy.exception]]\nid = \"dedication\"\n" + closure +
+                   f"component = \"{exception_component}\"\nversion = \"{exception_version}\"\nartifacts = [\"image\"]\n"
+                   + identity + "licence = \"LicenseRef-dedication\"\nscope = \"one port\"\ndecision = \"owner, test\"\n")
+        self.repo.write("provenance/config.toml", config)
+
+    def test_a_licence_ref_ships_only_through_its_exact_component_exception(self):
+        self.c_port_exception(["grep"])
+        gate = self.gate()
+        self.assertTrue(gate.ok(), self.fails(gate))
+        allowed = " ".join(" ".join(map(str, i)) for i in self.entries(gate, "distribution", "allowed"))
+        self.assertIn("exception dedication", allowed)
+        for ports, component, version in ((["grep", "sed"], "tools-grep", "1.0"),   # another component, same term
+                                          (["grep"], "tools-grep", "1.1"),           # another version
+                                          (["grep"], "tools-sed", "1.0")):           # exception names another component
+            with self.subTest(ports=ports, component=component, version=version):
+                self.tearDown()
+                self.setUp()
+                self.c_port_exception(ports, component, version)
+                self.assertIn("not on the allowed list: LicenseRef-dedication", self.fails(self.gate()))
+
+    def test_exception_artifacts_must_be_a_list_of_names(self):
+        # A string "operator-image" would match artifact "image" by substring.
+        for artifacts in ('"operator-image"', '"image"', '[]', '[""]', '[1]'):
+            with self.subTest(artifacts=artifacts):
+                self.tearDown()
+                self.setUp()
+                self.c_port_exception(["grep"])
+                config = (self.repo.root / "provenance/config.toml").read_text()
+                self.repo.write("provenance/config.toml", config.replace(
+                    'artifacts = ["image"]\nsource = "https://example.invalid', f'artifacts = {artifacts}\nsource = "https://example.invalid', 1))
+                reasons = self.fails(self.gate())
+                self.assertIn("artifacts must be a list of non-empty artifact names", reasons)
+                self.assertIn("not on the allowed list: LicenseRef-dedication", reasons)
+
+    def test_an_exception_that_does_not_opt_in_never_covers_a_closure_row(self):
+        # Same exact identity, but without closure = true: as before this
+        # change, exceptions cover declared components only.
+        self.c_port_exception(["grep"], closure="")
+        self.assertIn("not on the allowed list: LicenseRef-dedication", self.fails(self.gate()))
+        # Opted in, but identified by a sha256 found in the source string
+        # rather than the exact source: refused, never the substring fallback.
+        self.tearDown()
+        self.setUp()
+        self.c_port_exception(["grep"], identity="sha256 = \"" + "a" * 64 + "\"\n")
+        self.assertIn("closure = true is the only closure setting, and it needs a component and an exact source",
+                      self.fails(self.gate()))
+        # Any closure value other than true is refused as malformed.
+        self.tearDown()
+        self.setUp()
+        self.c_port_exception(["grep"], closure="closure = \"yes\"\n")
+        self.assertIn("closure = true is the only closure setting", self.fails(self.gate()))
 
     def test_a_path_exception_covers_each_named_path_only(self):
         self.repo.write("src/font.rs", "pub fn f() {}\n")
@@ -1786,6 +1871,19 @@ class LicenceGateCase(unittest.TestCase):
                 self.notice_table(notice, **{"inputs": ["src/a.c"], "input_sha256": {"src/a.c": sha},
                                              "interpretation": "MIT", **kwargs})
                 self.assertIn(expect, self.fails(self.gate()))
+
+    def test_an_input_scoped_acceptance_does_not_cover_another_file_with_the_label(self):
+        sha = {name: hashlib.sha256(text.encode()).hexdigest() for name, text in self.SOURCES.items()}
+        self.notice_table(self.NOTICE, inputs=["src/a.c"], input_sha256={"src/a.c": sha["src/a.c"]})
+        gate = self.gate()
+        self.assertTrue(gate.ok(), self.fails(gate))
+        # Scoped to src/b.c instead: src/a.c still carries the label and is refused.
+        self.tearDown()
+        self.setUp()
+        self.notice_table(self.NOTICE, inputs=["src/b.c"], input_sha256={"src/b.c": sha["src/b.c"]})
+        reasons = self.fails(self.gate())
+        self.assertIn("not on the allowed list", reasons)
+        self.assertIn("a.o<-src/a.c", reasons)
 
     def test_the_notice_bundle_carries_the_member_notice_and_acknowledgements(self):
         self.notice_table(self.NOTICE)

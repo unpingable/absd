@@ -27,4 +27,9 @@ shell	stack	-	beyond
 shell	stack	-	frame1m
 shell	stack	-	touchdepth
 shell	stack	-	overflow
+shell	fault	-	page
+shell	fault	-	null-write
+shell	fault	-	null-read
+shell	fault	-	opcode
+shell	fault	-	divide
 shell	short	-	writer

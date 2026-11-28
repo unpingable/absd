@@ -23,6 +23,21 @@ reserved fixed sector before/after these boots; it never edits filesystem
 metadata or ordinary file content.
 """
 
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("release: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
+
 import argparse
 import contextlib
 import datetime
@@ -43,6 +58,7 @@ import tomllib
 
 here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
+import config_generation
 import absd_fs  # noqa: E402
 import absd_inputs  # noqa: E402
 import operator_geometry as geometry  # noqa: E402
@@ -271,7 +287,7 @@ class Release:
     def _layout(self, logical, record):
         files = rr.release_layout(logical, self.id, select=False)
         record_path = f"{rr.tree_root(self.id)}/release"
-        assert files[-1][0] == record_path
+        _oracle_require((files[-1][0] == record_path))
         files[-1] = (record_path, record)
         return files
 
@@ -373,7 +389,7 @@ class Target:
     def region(self):
         if not self.image.is_file():
             raise Failed(f"{self.image}: no disk image")
-        # The disk's own geometry (coordination record #28), never the creation size.
+        # The disk's own geometry (absd-coord #28), never the creation size.
         return absd_fs.fs_region(self.image, disk_sectors(self.image))
 
     def fs_format(self):
@@ -400,10 +416,13 @@ class Target:
         data = tree.get("/absd/selected")
         if data is None:
             return None
-        text = data.decode(errors="replace")
-        if not text.endswith("\n") or not rr.valid_id(text[:-1]):
-            raise Failed("malformed_selected")
-        return text[:-1]
+        try:
+            config_generation.requires_reader(tree)
+            identity,required=rr.parse_selection(data)
+            if not required and not data.endswith(b"\n"):raise Failed("malformed_selected")
+            return identity
+        except (rr.Malformed,config_generation.Refused) as error:
+            raise Failed(str(error)) from None
 
     def trees(self, tree=None):
         tree = self.tree() if tree is None else tree
@@ -454,8 +473,8 @@ class Target:
         range lock once before any boot of its own (`image_locked`), and
         refuses `recovery_pending` while a record is on the disk or an
         unsuperseded active authorization exists. A replacing command
-        (install --replace, restore --replace, migrate) tolerates an image
-        the host reader cannot read."""
+        (install --replace, restore --replace, migrate) additionally validates
+        the source configuration before and under this lock."""
         try:
             with storage_fence_resume.mutation(self.out, self.image, replacing=replacing):
                 yield
@@ -579,39 +598,61 @@ SELECT_BOOT = "durable-boot.sh"
 SELECT_RECORD = "select.toml"
 
 
-def selection_entries(release_id):
-    plan = em.import_plan([(rr.SELECTED, rr.selected_bytes(release_id))])
-    assert len(plan) == 1
+def configuration_reader_required(tree):
+    try:return config_generation.requires_reader(tree)
+    except config_generation.Refused as error:raise Failed(str(error)) from None
+
+def configuration_selection(target,release_id,tree=None):
+    tree=target.tree() if tree is None else tree
+    required=configuration_reader_required(tree)
+    if required and target.record_of(release_id,tree)["fsd_protocol"]!=3:
+        raise Failed("configuration reader required: target release must support fsd_protocol=3; old keys must not revive")
+    return rr.selected_bytes(release_id,required)
+
+def selection_entries(release_id,requires_config=False):
+    plan = em.import_plan([(rr.SELECTED, rr.selected_bytes(release_id,requires_config))])
+    _oracle_require((len(plan) == 1))
     return plan[0][1]
 
 
-def build_select_cache(kernel, release, work):
+def build_select_cache(kernel, release, work, *, requires_config=False):
     """The step-4 image that selects `release`, built by `kernel` (checked),
     and the kernel's boot script, copied into `work`: nothing in OUT yet."""
-    entries = selection_entries(release.id)
+    if requires_config and release.fields["fsd_protocol"]!=3:
+        raise Failed("configuration reader required: cannot cache an incompatible release")
+    entries = selection_entries(release.id,requires_config)
     if not (kernel / "scripts" / "durable-boot.sh").is_file():
         raise Failed(f"{kernel}: no scripts/durable-boot.sh to keep with the selection image")
     importer = release.verified_copy("fixture-import.elf", pathlib.Path(work) / "select-importer.elf")
     iso = oi.kernel_iso(kernel, 4, importer, input_bytes=em.stream(entries), work=work)
     staged = pathlib.Path(work) / SELECT_ISO
     shutil.copyfile(iso, staged)
+    import kernel_artifacts
+    kernel_artifacts.copy_sidecars(iso, staged)
     script = pathlib.Path(work) / SELECT_BOOT
     shutil.copyfile(kernel / "scripts" / "durable-boot.sh", script)
     script.chmod(0o755)
-    return {"release": release, "iso": staged, "script": script}
+    return {"release": release, "iso": staged, "script": script,"requires_config":requires_config}
 
 
 def install_select_cache(target, built):
     """Moves a built cache into OUT/releases/<id>/; its record last."""
     release = built["release"]
+    if target.image.exists() and configuration_reader_required(target.tree())!=built.get("requires_config",False):
+        raise Failed("configuration reader required: selection cache cannot change the target reader requirement")
     directory = target.out / "releases" / release.id
     directory.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(built["iso"], directory / SELECT_ISO)
+    import kernel_artifacts
+    kernel_artifacts.copy_sidecars(built["iso"], directory / SELECT_ISO)
+    debug, correspondence = kernel_artifacts.sidecars(directory / SELECT_ISO)
     shutil.copyfile(built["script"], directory / SELECT_BOOT)
     (directory / SELECT_BOOT).chmod(0o755)
-    fields = {"release": release.id, "step": 4, "iso": SELECT_ISO, "iso_sha256": sha256_file(directory / SELECT_ISO),
+    fields = {"release": release.id, "step": 4, "kernel_artifact_schema": kernel_artifacts.SCHEMA,
+              "kernel_debug_sha256": sha256_file(debug),
+              "kernel_correspondence_sha256": sha256_file(correspondence), "iso": SELECT_ISO, "iso_sha256": sha256_file(directory / SELECT_ISO),
               "boot_script": SELECT_BOOT, "boot_script_sha256": sha256_file(directory / SELECT_BOOT),
-              "selection_sha256": hashlib.sha256(rr.selected_bytes(release.id)).hexdigest(),
+              "selection_sha256": hashlib.sha256(rr.selected_bytes(release.id,built.get("requires_config",False))).hexdigest(),
               "importer_sha256": sha256_file(release.path / "fixture-import.elf"),
               "kernel_commit": release.kernel_commit(), "time_host": now()}
     temp = directory / (SELECT_RECORD + ".new")
@@ -640,9 +681,16 @@ def select_cache(target, release_id):
     except (OSError, ValueError, KeyError, TypeError):
         raise Failed(f"select_cache_mismatch: {record}: not a selection cache record; {rebuild}") from None
     if (fields.get("release") != release_id or fields.get("step") != 4
-            or fields.get("selection_sha256") != hashlib.sha256(rr.selected_bytes(release_id)).hexdigest()):
+            or fields.get("selection_sha256") != hashlib.sha256(configuration_selection(target,release_id)).hexdigest()):
         raise Failed(f"select_cache_mismatch: {record} does not record the selection of {release_id}; {rebuild}")
-    for name, key in ((SELECT_ISO, "iso_sha256"), (SELECT_BOOT, "boot_script_sha256")):
+    artifacts = [(SELECT_ISO, "iso_sha256"), (SELECT_BOOT, "boot_script_sha256")]
+    if "kernel_artifact_schema" in fields:
+        import kernel_artifacts
+        if fields["kernel_artifact_schema"] != kernel_artifacts.SCHEMA:
+            raise Failed(f"select_cache_mismatch: unsupported kernel artifact schema; {rebuild}")
+        artifacts += [(SELECT_ISO + ".kernel.debug", "kernel_debug_sha256"),
+                      (SELECT_ISO + ".kernel.json", "kernel_correspondence_sha256")]
+    for name, key in artifacts:
         path = directory / name
         if not path.is_file():
             raise Failed(f"select_cache_missing: {path}: the cached selection of {release_id} is incomplete; {rebuild}")
@@ -659,7 +707,7 @@ def import_cached_selection(target, release_id, log):
     directory = target.out / "releases" / release_id
     with tempfile.TemporaryDirectory(prefix="release-", dir=target.out) as work:
         importer_boot(directory / SELECT_BOOT, directory / SELECT_ISO, target.image, work, 1, 1, 4,
-                      selection_entries(release_id), log)
+                      [(rr.SELECTED,configuration_selection(target,release_id))], log)
 
 
 def verify_files(target, files):
@@ -801,7 +849,7 @@ def cmd_build(args, log=print):
     shutil.rmtree(out, ignore_errors=True)
     (out / "tree").mkdir(parents=True)
     for path, data in oi.system_files(root):
-        assert path.startswith("/bin/") or path.startswith("/share/")
+        _oracle_require((path.startswith("/bin/") or path.startswith("/share/")))
         dest = out / "tree" / path[1:]
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
@@ -818,6 +866,8 @@ def cmd_build(args, log=print):
         iso = oi.kernel_iso(kernel, 0, root / "sshd.elf", options="net fsd served", server=root / "absd-fsd.elf",
                             work=work, logger=out / "absd-logd.elf")
         shutil.copyfile(iso, out / ISO)
+        import kernel_artifacts
+        kernel_artifacts.copy_sidecars(iso, out / ISO)
     manifest_tool = here / "release_manifest.py"
     if manifest_tool.is_file():
         subprocess.run([sys.executable, str(manifest_tool), "build", "--kernel", str(kernel), "--platform", str(root),
@@ -843,14 +893,17 @@ def cmd_install(args, log=print):
     release = Release(args.release)
     kernel = check_kernel(args.kernel, release)
     target = Target(args.target)
-    if target.image.exists() and not args.replace:
+    replacing = target.image.exists() or target.image.is_symlink()
+    if replacing and not args.replace:
         raise Failed(f"{target.image} exists; --replace to install over it (the disk is destroyed)")
     if target.identity() not in (None, args.target_identity):
         raise Failed(f"target identity is {target.identity()!r}, not {args.target_identity!r}")
+    refuse_managed_replacement(target, require_existing=replacing, operation="install")
     target.out.mkdir(parents=True, exist_ok=True)
     # Replacing an existing disk is a mutation of the operator directory:
     # it waits for the recovery lock and refuses a pending authorization.
-    with (target.mutation(replacing=True) if target.image.exists() else contextlib.nullcontext()):
+    with (target.mutation(replacing=True) if replacing else contextlib.nullcontext()):
+        refuse_managed_replacement(target, require_existing=replacing, operation="install")
         install(args, release, kernel, target, log)
 
 
@@ -878,7 +931,7 @@ def install(args, release, kernel, target, log):
         if fmt != release.fields["fs_format"]:
             raise Failed(f"the installed disk reads as format {fmt}, the release expects {release.fields['fs_format']}")
         # The installed disk must stage a successor of this release's size
-        # (coordination record #28) before it replaces anything.
+        # (absd-coord #28) before it replaces anything.
         try:
             oi.check_successor_headroom(new_image, release._tree_bytes()[0], release.id)
         except oi.Failed as error:
@@ -930,7 +983,8 @@ def refuse_other_geometry(target, release):
         detail = (f"it cannot stage {release.id}: needs {found[1]} blocks, has {found[2]} free" if found
                   else f"it cannot stage {release.id}: {error}")
     raise Failed(f"image_size: {target.image} is a {size} byte ({size / (1 << 20):g} MiB) disk; stage writes only to "
-                 f"the supported {geometry.DEFAULT_IMAGE_BYTES} byte (128 MiB) or "
+                 f"the supported {geometry.DEFAULT_IMAGE_BYTES} byte (128 MiB), "
+                 f"{geometry.MEDIUM_IMAGE_BYTES} byte (512 MiB) or "
                  f"{geometry.LARGE_IMAGE_BYTES} byte (2 GiB) operator image, and {detail}. "
                  f"Nothing was written; the disk stays usable with the tools that made it")
 
@@ -1028,7 +1082,7 @@ def stage(args, target, release, kernel, log, set_phase):
     em.check_import_capacity(target.image, em.import_plan(files))
     with tempfile.TemporaryDirectory(prefix="release-cache-", dir=target.out) as work:
         phase("build-selection-cache")
-        built = build_select_cache(kernel, release, work)
+        built = build_select_cache(kernel, release, work, requires_config=configuration_reader_required(tree))
         phase("import")
         # From this call onward a failed boot may have committed disk changes.
         set_phase("import", effects=True)
@@ -1049,11 +1103,16 @@ def stage(args, target, release, kernel, log, set_phase):
 
 
 def select_release(target, kernel, release, log, action):
-    """The selection of `release` by its importer under `kernel`."""
+    """Select a compatible reader, preserving any durable reader fence."""
+    selected=configuration_selection(target,release.id)
     def write():
-        import_files(kernel, release, target.image, [(rr.SELECTED, rr.selected_bytes(release.id))], log,
-                     step_override=4)
-    write_selection(target, release.id, write, release.path / ISO, log, action, {"source": "kernel"})
+        import_files(kernel,release,target.image,[(rr.SELECTED,selected)],log,step_override=4)
+    if rr.parse_selection(selected)[1]:
+        with tempfile.TemporaryDirectory(prefix="release-cache-",dir=target.out) as work:
+            built=build_select_cache(kernel,release,work,requires_config=True)
+            install_select_cache(target,built)
+            write_selection(target,release.id,write,release.path / ISO,log,action,{"source":"kernel"})
+    else:write_selection(target,release.id,write,release.path / ISO,log,action,{"source":"kernel"})
 
 
 def write_selection(target, release_id, write, boot_image, log, action, detail):
@@ -1061,11 +1120,12 @@ def write_selection(target, release_id, write, boot_image, log, action, detail):
     if release_id not in target.trees(tree):
         raise Failed(f"release {release_id} has no tree on the disk")
     target.record_of(release_id, tree)
+    expected_selection=configuration_selection(target,release_id,tree)
     before = target.selected(tree)
     write()
     after = target.tree()
-    if target.selected(after) != release_id:
-        raise Failed("the selection did not take")
+    if target.selected(after) != release_id or after.get(rr.SELECTED)!=expected_selection:
+        raise Failed("the selection did not take or dropped the configuration reader fence")
     if not target.release_iso(release_id).is_file():
         shutil.copyfile(boot_image, target.release_iso(release_id))
     shutil.copyfile(target.release_iso(release_id), target.iso)
@@ -1182,6 +1242,8 @@ def cmd_reconfigure(args, log=print):
             files.append(("/ssh/authorized_keys", oi.authorized(args.authorized_keys)))
         if not files:
             raise Failed(f"nothing to replace in {args.etc}")
+        try: files=config_generation.offline_plan(tree,files)
+        except config_generation.Refused as error: raise Failed(str(error)) from None
         if len(em.import_plan(files)) != 1:
             raise Failed(f"the files exceed one importer boot ({em.IMPORT_BUDGET} bytes); reconfigure replaces "
                          "them in one boot")
@@ -1190,13 +1252,14 @@ def cmd_reconfigure(args, log=print):
         em.check_import_capacity(target.image, [(4, files)])
         # Everything but the replacements and the guard, by content and by
         # name (directories included), to compare after the boot.
-        kept = set(dict(files)) | {storage_fence_state.PATH}
+        kept = config_generation.affected_names(files) | {storage_fence_state.PATH}
         rest = {p: d for p, d in tree.items() if p not in kept}
         names = set(oi.namespace(target.image)) - kept
         phase = "import"
+        config_generation.unchanged_selector(target.tree(),tree.get(config_generation.SELECTOR))
         boots = import_files(kernel, release, target.image, files, log, step_override=4)
         phase = "verify-target"
-        verify_files(target, files)
+        verify_files(target, config_generation.terminal_files(files))
         phase = "revalidate"
         # Exclusive use is the operator's (docs/RELEASE.md section 5): a
         # change by another operation is caught here, not prevented.
@@ -1322,6 +1385,7 @@ def rollback(args, target, log):
         raise Failed(f"rollback target {previous} has no tree on the disk (removed, or the disk was migrated: "
                      f"restore the pre-migration image instead)")
     record = target.record_of(previous, tree)
+    configuration_selection(target,previous,tree)
     fmt = target.fs_format()
     if record["fs_format"] != fmt:
         raise Failed(f"rollback target {previous} reads format {record['fs_format']}, the disk is format {fmt}: "
@@ -1601,12 +1665,13 @@ def recovery_snapshot(args):
     # Validated at the point's own geometry; recovery_point still requires
     # exactly that size of the bytes it reads.
     sectors = disk_sectors(pathlib.Path(args.backup) / IMAGE)
-    # Preserve the legacy read bound and separately admit the exact large
-    # profile. Do not expand this into an arbitrary <=2 GiB whole-image read.
+    # Preserve the legacy read bound and separately admit the exact larger
+    # profiles. Do not expand this into an arbitrary <=2 GiB whole-image read.
     if (sectors * absd_fs.SECTOR > oi.IMAGE_BYTES
-            and sectors * absd_fs.SECTOR != geometry.LARGE_IMAGE_BYTES):
+            and not geometry.is_writable_size(sectors * absd_fs.SECTOR)):
         raise Failed(f"recovery_point_member_size: the image is {sectors * absd_fs.SECTOR} bytes; "
-                     f"recovery reads at most {oi.IMAGE_BYTES} bytes or exactly {geometry.LARGE_IMAGE_BYTES} bytes")
+                     f"recovery reads at most {oi.IMAGE_BYTES} bytes or exactly "
+                     f"{geometry.MEDIUM_IMAGE_BYTES} or {geometry.LARGE_IMAGE_BYTES} bytes")
     try:
         point = recovery_point.validate(args.backup, getattr(args, "recovery_point_sha256", None),
                                         getattr(args, "expected_release", None), image_name=IMAGE,
@@ -1671,21 +1736,33 @@ def restore_recovery_point(args, log):
     log(f"RESTORE COPIED release={point.selected} recovery_point={point.metadata_sha256} fresh_target=true")
 
 
+def refuse_managed_replacement(target, *, require_existing=False, operation="restore"):
+    if not target.image.exists() and not target.image.is_symlink():
+        if require_existing:raise Failed("configuration replacement state unknown: existing disk disappeared; retain the target")
+        return
+    try:
+        config_generation.refuse_destructive_replacement(target.tree(), namespace=oi.namespace(target.image))
+    except (Failed, config_generation.Refused, absd_fs.Refused, oi.Failed, ValueError, OSError) as error:
+        raise Failed(f"{operation}_target_not_clean: {error}; retain this image and use a fresh target") from None
+
 def cmd_restore(args, log=print):
     if (getattr(args, "recovery_point_sha256", None) is not None
             or getattr(args, "expected_release", None) is not None):
         return restore_recovery_point(args, log)
     target = Target(args.target)
+    existing = target.image.exists() or target.image.is_symlink()
+    refuse_managed_replacement(target, require_existing=existing)
     if args.clone and not (args.release and args.kernel and args.key):
         raise Failed("--clone needs --release <directory of the selected release>, --kernel and --key")
     meta, tree, selected = validate_backup(args.backup)
     # A clone boots the copied image writably (a new host key): a write, so
     # only at an exact supported size. A plain restore copies any valid geometry
-    # unchanged (coordination record #28).
+    # unchanged (absd-coord #28).
     size = (pathlib.Path(args.backup) / IMAGE).stat().st_size
     if args.clone and not geometry.is_writable_size(size):
         raise Failed(f"image_size: the backup image is {size} bytes; --clone boots it writably and writes only to the "
-                     f"supported {geometry.DEFAULT_IMAGE_BYTES} byte (128 MiB) or {geometry.LARGE_IMAGE_BYTES} byte "
+                     f"supported {geometry.DEFAULT_IMAGE_BYTES} byte (128 MiB), {geometry.MEDIUM_IMAGE_BYTES} byte "
+                     f"(512 MiB) or {geometry.LARGE_IMAGE_BYTES} byte "
                      f"(2 GiB) operator image. A plain restore keeps its geometry unchanged")
     if "recovery" in meta and set(meta["recovery"]) != {"pending_id"}:
         raise Failed("recovery_point_strict_required: use --recovery-point-sha256 and --expected-release "
@@ -1736,11 +1813,12 @@ def cmd_restore(args, log=print):
         except (Failed, recovery_point.Refused, absd_fs.Refused, oi.Failed, ValueError) as error:
             raise Failed(f"restore_target_not_clean: {error}; retain this image and use a fresh target") from None
     target.out.mkdir(parents=True, exist_ok=True)
-    replacing = target.mutation(replacing=True) if target.image.exists() else contextlib.nullcontext()
+    replacing = target.mutation(replacing=True) if existing else contextlib.nullcontext()
     with replacing:
         # The launcher recovery lock is the first existing-target boundary.
         # Keep open-image and clean-history refusals before any restore or
         # clone-cache effects, while retaining the mutation lock throughout.
+        refuse_managed_replacement(target, require_existing=existing)
         if target.image.exists():
             refuse_in_use(target.image, before="a legacy replacement restore")
             try:
@@ -1752,7 +1830,7 @@ def cmd_restore(args, log=print):
         with cache_work as work:
             # A clone keeps its selected release's selection image, as install
             # does; built before the disk is touched (a backup carries none).
-            built = build_select_cache(clone[1], clone[0], work) if clone else None
+            built = build_select_cache(clone[1], clone[0], work,requires_config=configuration_reader_required(tree)) if clone else None
             temp = target.image.with_suffix(".img.restoring")
             shutil.copyfile(backup / IMAGE, temp)
             temp.chmod(0o600)
@@ -1842,15 +1920,18 @@ def cmd_migrate(args, log=print):
     kernel = check_kernel(args.kernel, release)
     target = Target(args.target)
     refuse_unreconciled(target)
+    refuse_managed_replacement(target, require_existing=True, operation="migrate")
     with target.mutation(replacing=True):
         migrate(args, release, kernel, target, log)
 
 
 def migrate(args, release, kernel, target, log):
+    old_tree = target.tree()
+    try:config_generation.refuse_destructive_replacement(old_tree, namespace=oi.namespace(target.image))
+    except config_generation.Refused as error:raise Failed(str(error)) from None
     old_format = target.fs_format()
     if old_format == release.fields["fs_format"]:
         raise Failed(f"the disk is already format {old_format}; use stage/select")
-    old_tree = target.tree()
     # A new backing file excludes old device effects, but does not grant
     # permission to discard logical recovery history or reset its budget.
     # Legacy inputs with that state need an explicit conversion rule.
@@ -2153,26 +2234,6 @@ def cmd_verify_backup(args, log=print):
     log(f"BACKUP VALID selected={selected} format={meta['disk']['fs_format']} files={len(tree)}")
 
 
-def cmd_preview(args, log=print):
-    import media
-    import preview_bundle
-    try:
-        out = preview_bundle.compose(args)
-    except (OSError, ValueError, subprocess.SubprocessError, media.Refused,
-            preview_bundle.c_kit_source.Refused, preview_bundle.absd_try.Refused) as error:
-        raise Failed(str(error)) from error
-    log(f"PREVIEW BUILT assets={out} work={args.work}; not accepted or published")
-
-
-def cmd_preview_finalize(args, log=print):
-    import preview_bundle
-    try:
-        out = preview_bundle.finalize(args.out, args.quickstart)
-    except (OSError, ValueError, preview_bundle.absd_try.Refused) as error:
-        raise Failed(str(error)) from error
-    log(f"PREVIEW FINALIZED assets={out}; media unchanged, not accepted or published")
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
@@ -2185,16 +2246,6 @@ def main():
         if target:
             p.add_argument("--target", required=True)
 
-    p = sub.add_parser("preview", help="build and seal developer-preview assets through the current media tools")
-    for name in ("platform", "kernel", "platform-commit", "kernel-commit", "id", "tag",
-                 "repository", "authorized-keys", "notices", "boot-sources", "work", "out"):
-        p.add_argument("--" + name, required=True)
-    p.add_argument("--profile", default="vm-operator")
-    p.add_argument("--limitation", action="append", default=[])
-    p.add_argument("--quickstart", help="include an already generated quickstart from the site's generator")
-    p = sub.add_parser("preview-finalize", help="attach the generated guide without rebuilding preview media")
-    p.add_argument("--out", required=True)
-    p.add_argument("--quickstart", required=True)
     p = sub.add_parser("build")
     p.add_argument("--kernel", required=True)
     p.add_argument("--platform")

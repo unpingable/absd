@@ -44,8 +44,28 @@ pub const ROLE_TERMINAL: u8 = 21;
 pub const ROLE_DIAGNOSTICS: u8 = 20;
 /// Exact served NIC/time owner only; never copied to ordinary commands.
 pub const ROLE_CLOCK_OWNER: u8 = 22;
+/// Fresh restricted foreground pair: child reads events, writes requests.
+/// Roles 16/17 remain shell-only; this pair confers no general control rights.
+pub const ROLE_FOREGROUND_EVENTS: u8 = 23;
+pub const ROLE_FOREGROUND_REQUESTS: u8 = 24;
 /// Write-only worker-to-init display stream; no physical-input authority.
 pub const ROLE_LOCAL_TERMINAL: u8 = 19;
+/// Init's one read-only maintenance target (absd-coord #63), given to its
+/// private inspector alone. Distinct from role 4 on purpose: the target is
+/// never a process's block device, so the runtime keeps serving `std::fs`
+/// through the inspector's file server channel.
+pub const ROLE_MAINTENANCE_TARGET: u8 = 25;
+// Roles 26 and 27 are the platform's application network channels.
+/// Operator service control (absd-coord #134): the served sshd's write end
+/// of init's request pipe and read end of its reply pipe. Init creates them
+/// for sshd alone; holding the write end is the authority to ask init to
+/// stop or start a service it supervises. Never passed on.
+pub const ROLE_SERVICE_REQUESTS: u8 = 28;
+pub const ROLE_SERVICE_REPLIES: u8 = 29;
+/// The standby control pair (platform `broker::role::FS_STANDBY_*`): init
+/// gives sshd a second control-class channel beside its own, never a spare.
+pub const ROLE_FS_STANDBY_REQUEST: u8 = 30;
+pub const ROLE_FS_STANDBY_REPLY: u8 = 31;
 
 pub const REQUEST_SPAWN: u8 = 1;
 pub const REPLY_STARTED: u8 = 1;
@@ -238,6 +258,9 @@ pub fn startup_record(out: &mut [u8], roles: &[(u8, u8)], args: &[u8]) -> Option
 
 /// Exact startup shape of init's private logger child.
 pub fn logd_startup_record(out: &mut [u8]) -> Option<usize> {
+    logd_startup_record_args(out, &[0, 0])
+}
+pub fn logd_startup_record_args(out: &mut [u8], args: &[u8]) -> Option<usize> {
     let used = startup_record(
         out,
         &[
@@ -247,7 +270,7 @@ pub fn logd_startup_record(out: &mut [u8]) -> Option<usize> {
             (ROLE_DIAGNOSTICS, 4),
             (ROLE_LIVENESS, 5),
         ],
-        &[0, 0],
+        args,
     )?;
     let mut tail = Writer::new(out.get_mut(used..)?);
     tail.u16(0)?; // empty environment
@@ -273,12 +296,29 @@ impl<'a> Startup<'a> {
         let roles = u16_at(record, 8)?;
         let args = 10 + 2 * roles;
         let mut seen = [false; 64];
+        let mut foreground = [false; 2];
         for index in 0..roles {
+            let role = *record.get(10 + 2 * index)?;
+            // Known user startup roles only. In particular an old consumer
+            // must not silently treat a future foreground role as usable.
+            if !(1..=ROLE_FOREGROUND_REQUESTS).contains(&role) {
+                return None;
+            }
+            if (ROLE_FOREGROUND_EVENTS..=ROLE_FOREGROUND_REQUESTS).contains(&role) {
+                let end = (role - ROLE_FOREGROUND_EVENTS) as usize;
+                if foreground[end] {
+                    return None;
+                }
+                foreground[end] = true;
+            }
             let slot = *record.get(10 + 2 * index + 1)? as usize;
             if slot >= vector_length || slot >= seen.len() || seen[slot] {
                 return None;
             }
             seen[slot] = true;
+        }
+        if foreground[0] != foreground[1] {
+            return None;
         }
         let list = record.get(args..)?;
         let argc = u16_at(list, 0)?;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Operator-authorized writable recovery: the guest matrix (coordination record #63,
+"""Operator-authorized writable recovery: the guest matrix (absd-coord #63,
 ACCEPTANCE-v5), driven by scripts/run-storage-fence-resume.sh.
 
 Every guest case starts on its own freshly installed operator image
@@ -20,6 +20,21 @@ pinned), R-state, R-served-not-ready, A, Z, D(row), W.
                 synthetic serials; no QEMU. Prints
                 `RESUME HOST-ONLY SELFTEST OK checks=<n>`.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("storage-fence-resume-matrix: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 
 import argparse
 import contextlib
@@ -144,7 +159,7 @@ def require_served_refusal(raw, status, previous="failed"):
     serial, worker = raw.decode(errors="replace"), fence_guest.captured_complete(raw)
     if not re.search(rf"(?m)^{re.escape(fence_guest.INIT_REFUSED)}$", serial):
         raise CaseFailed("init did not refuse the not-ready generation by name")
-    if not re.search(rf"(?m)^{re.escape(fence_guest.NO_SERVER)}$", worker):
+    if not fence_guest.NO_SERVER_LINE.search(worker):
         raise CaseFailed("sshd did not refuse for want of a server")
     for absent in ("SSH HOST KEY", "SSH RECOVERY ", "SSH NET ", "RECOVERY WRITABLE RESUMED"):
         if absent in worker + serial:
@@ -807,7 +822,7 @@ def serve_and_stop_unclean(lane, name, out, previous="failed", boundary_mode=Non
         raise CaseFailed(f"the unclean history is guard={disk['guard']} previous={state['previous']}, expected dirty/{previous}")
 
 
-# P0's commit boundary (coordination record #63, owner direction 2026-10-23).
+# P0's commit boundary (absd-coord #63, owner direction 2026-10-23).
 # The overwrite GROWS F2 (F_SIZE -> F_SIZE + P0_GROW bytes, one acknowledged
 # WRITE_AT from offset 0): Fs::write_at sets the new size and marks the
 # file system dirty unconditionally when a write extends a file
@@ -2183,8 +2198,8 @@ def move_record_to_root(image, path, new_leaf):
 # (move_record_to_root keeps the name length): 15 and 14 bytes.
 SLOT_AWAY = b"recovery.moved1"
 GUARD_AWAY = b"recovery.gmovd"
-assert len(SLOT_AWAY) == len(guard.RESUME_PATH.rsplit("/", 1)[1]) == 15
-assert len(GUARD_AWAY) == len(guard.PATH.rsplit("/", 1)[1]) == 14
+_oracle_require((len(SLOT_AWAY) == len(guard.RESUME_PATH.rsplit("/", 1)[1]) == 15))
+_oracle_require((len(GUARD_AWAY) == len(guard.PATH.rsplit("/", 1)[1]) == 14))
 
 
 def require_shape(image, *, slot, guard):

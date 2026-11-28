@@ -1,11 +1,11 @@
 {
  "bound_files": {
-  "c/picolibc/LICENCE-LABELS.tsv": "3c273319b0cc2301535e2d66665a25f833f480260f5a76ddd87d132e67ec53e8",
+  "c/picolibc/LICENCE-LABELS.tsv": "72d5d8d4b5170a0184048cd760b597a3b228fd329f8f8eece011da534d0805f6",
   "c/picolibc/PIN": "776bda81cc9d8bb7c41610144771d9f9675010225960012e0c20ec97a9e7a08a",
-  "scripts/picolibc-provenance.py": "2b4264307529399641c62afc5254ae5cabd8a806a44a41774bad5d0e7f0f4985",
-  "userland/PORTS.tsv": "4127d495ec1f3d2f68654a2248a9da33ffda6975ebacd5b9e08378ca8a7e0177"
+  "scripts/picolibc-provenance.py": "7bb9fdd34e2bb32ac687839e3b135c45d9c24d4dea629a4ff90a0fcaedee93aa",
+  "userland/PORTS.tsv": "7fbdcf0e94791afdeb5593a3fd53ce2aafb55a4e7acdea81cd127388573eaa40"
  },
- "consumed_rows": 3946,
+ "consumed_rows": 4171,
  "coverage": {
   "libc_ctype_ctype_.c.o": 42,
   "libc_ctype_isalnum.c.o": 8,
@@ -26,6 +26,7 @@
   "libc_misc_fini.c.o": 23,
   "libc_misc_init.c.o": 23,
   "libc_posix_basename.c.o": 13,
+  "libc_posix_creat.c.o": 21,
   "libc_posix_dirname.c.o": 13,
   "libc_posix_fgetgrent_r.c.o": 41,
   "libc_posix_fgetpwent_r.c.o": 39,
@@ -95,7 +96,13 @@
   "libc_stdlib_abort.c.o": 23,
   "libc_stdlib_exit.c.o": 21,
   "libc_stdlib_getenv.c.o": 42,
+  "libc_stdlib_getopt.c.o": 24,
+  "libc_stdlib_labs.c.o": 14,
+  "libc_stdlib_putenv.c.o": 21,
   "libc_stdlib_random.c.o": 17,
+  "libc_stdlib_setenv.c.o": 42,
+  "libc_stdlib_unsetenv.c.o": 42,
+  "libc_string_stpcpy.c.o": 40,
   "libc_string_strcasecmp.c.o": 14,
   "libc_string_strcat.c.o": 39,
   "libc_string_strchrnul.c.o": 17,
@@ -109,7 +116,9 @@
   "libc_string_strndup.c.o": 21,
   "libc_string_strnlen.c.o": 17,
   "libc_string_strpbrk.c.o": 12,
+  "libc_string_strrchr.c.o": 12,
   "libc_string_strsep.c.o": 18,
+  "libc_string_strspn.c.o": 12,
   "libc_string_strstr.c.o": 21,
   "libc_string_strtok_r.c.o": 18,
   "libm_common_s_fpclassify.c.o": 28,
@@ -123,6 +132,14 @@
  "inputs": {
   "libc_a_sha256": "7924073af8c975a4d623917070cbe098276632f0e332accfd82e11cdb7975f20",
   "loaded_but_not_retained": {
+   "expand": [
+    "libc_string_strndup.c.o"
+   ],
+   "expr": [
+    "libc_string_strndup.c.o",
+    "libc_string_strrchr.c.o",
+    "libc_string_strstr.c.o"
+   ],
    "find": [
     "libc_string_strndup.c.o"
    ],
@@ -150,6 +167,9 @@
     "libc_string_strdup.c.o",
     "libc_string_strndup.c.o"
    ],
+   "strings": [
+    "libc_string_strndup.c.o"
+   ],
    "tee": [
     "libc_string_strdup.c.o",
     "libc_string_strndup.c.o"
@@ -158,51 +178,83 @@
     "libc_string_strrchr.c.o",
     "libc_string_strstr.c.o",
     "strchr.c.o"
+   ],
+   "unexpand": [
+    "libc_string_strndup.c.o"
+   ],
+   "xargs": [
+    "libc_string_strndup.c.o"
    ]
   },
   "picolibc_tarball_sha256": "64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa",
   "port_elf_sha256": {
-   "cmp": "24bf29d76a5d544f7982531e44990adaf910769b982f88fc5b6472b6e6e72f06",
-   "diff": "37e309b0c6bb139df2d48ceb034bc801e52005879aedb638747b9988488f984c",
-   "dirname": "faa17a80eb4226daf043f4c38db7a95828ba3436710e74a75b2ba610ba5960e8",
-   "ed": "8a0687907e891f0c8a85287f122ce684e7a93296bfa4a46df6e2cde32559a7c3",
-   "find": "e3159ba953e5bcd1ae9582bdfe646776d7cb86c791e72f2d86a05a9653217347",
-   "grep": "d1a6cd9999d565fd83a51f0743db8905289f92b220a02c7ea8d831c6b96dfd1e",
-   "hexdump": "67a3d66876a5c87c859ef0778c87025e64df567661274da471e1dbfa09cce2b1",
-   "od": "1135a9fcfb9e9ff9363a051948fd60ff0ab4fda61b0751830d5f01033363c5f7",
-   "paste": "6def714c889857dfbf8eeda68411d24cbf84aa0ba05bb3a03f908e3265186ad8",
-   "printf": "d491b188ce07af39a7daed3d65e9f52691f64917201f3798a6f644263560db25",
-   "rmdir": "0b57548f54bdb465b7107866e3f1fcc55fbb9f59fee233a2c9c4f75cf20f6b78",
-   "sed": "378f34bcfd1ef3cfb41396ed03fc2bdd8c225a8d2b64ef48977262f7574b1b7c",
-   "sleep": "1b770e3b69a13c80435bc3af27a0e1ed2857414083c9233fd78003f06f079f4d",
-   "sort": "f2462d7b2eb91dc520a89073616069476bc3a897b67599b23980fe7221e9f321",
-   "tar": "76364d240550bc86fb336e413a1cefba16631dc5ad368dab184d69c45dd8b61a",
-   "tee": "457b1361adaeadaee113e304ecd55d16276ca859a80ffac814f9aa6f6f15d59e",
-   "test": "076d3033782c54eef4eb4e0f4c35f322fb2fcbe1a018f53804f4bfafb70d8238",
-   "tr": "5ed8b7d742a84a0f485c5778dba5a233430aa32e0990895564918e234d716487"
+   "cksum": "5d422572f7bc831f8737e8ccb1ec1323f2e5314682bfce53224a702439543ecc",
+   "cmp": "e55c743cbeeb32088ce912f6c4e18817331e462d58fee0d741c502a8c413bf23",
+   "comm": "61617973c23930baee9bdfef363c8ac1a6f8d92669dfd96fa99b7a649fe0577f",
+   "diff": "c943e80826643fe50bc35667a37fb9be03769bd1e3c7c4a24b1846cf9861f00e",
+   "dirname": "65eb69b6f2b226c00f167eb386be24555eec4600f0ff398df23ddc2eb56f76b4",
+   "ed": "9f1dbe17a43b861f8074c628d991c17f43385468234a63781722f6565a492f5e",
+   "env": "9606854af310e26d7b6260b65d140f7170cef5c5c6495726f84607567b9df9e0",
+   "expand": "20279126db6f1f22e08be845f7a11c23ccf04ccf46879da420fc6214703d92a3",
+   "expr": "6fa6ee81015ff13935ed486246f73097f3d7338e57277c0a81c772ea57ea7ac5",
+   "find": "d8fea6aa6254dc2c459c354e0bcb6ca131a4cc302cc5593e6ee00d7be3ecb11f",
+   "grep": "2e847b30539e8a49874d909df822f7f848df907c86d8f6b5627814fc9def009d",
+   "hexdump": "39d0e8d29b1c882c5be0a0729073805b07f56bfccf740d1a3dc60b7f3029fab3",
+   "join": "57bef090fa13d27a863354d4d7567ec53ae8042fb064922ff426c7f3e2ca65b3",
+   "make": "142192935bd700b7a55b29073bd20572bdae8f8c293755b219a4b53d726b6da6",
+   "od": "a23fba9a744cad9e20df0d95e8dad928525ea0fa78673dfa144effce31bd9ab8",
+   "paste": "f6f6cd252ca34af00cdef305547d2564f07450478e1d21dae586abb4e4f89364",
+   "patch": "a6c596de0592f2abee30639712451ec8d582b985ba91644f78248bdaa9224fd0",
+   "printf": "10b6a32c4694def6cbca079015091622a742967597015c29935ec5e8ece93773",
+   "rmdir": "c12cfdf8f625d413c1cc51dad35aac5fe41c7dbd159076eafc54cdbcd14bcad6",
+   "sed": "fca62fa277cafa5d0b34e978bb11e40e0fd51e941a9f7e2d2a1bd7234eaa06d1",
+   "sleep": "a368a94b27a178382152a03de271bd4f7936f20435c8b40ee398c9985fbab363",
+   "sort": "cb96ed19f5fa0e23c2a17a62aaed37eb9cdb8aadd90605b882c2227df420cc6b",
+   "split": "103df068a6552a00256259693e41b1e5b96ae69ed2fefa6a704d9959b23a2bd3",
+   "sponge": "76ef7d425d4a0afff778002cc43e9245478e80a2fe62c02b2deae6043ad575ef",
+   "strings": "89e46c0fcd5f077bb76b515027c1b75e111b745a04a436fbfee0ad416935e12e",
+   "tar": "a2a0464161bbf9a9d5178ab1fc6641c631b3cf27b27b6aa9e07d49181f269666",
+   "tee": "4fecc65835c6429d7fb5afd40b36e9b8e4a805ef582c46869d66edb306660c7d",
+   "test": "4ac002665e5f88fb9e8b11c21fbfc6620bcc8259b185c68dc017abb3dbf4760e",
+   "tr": "706c7b6f1dda88e2e0c797cb220f771a19d48c62d56789af627e6f9795bc9abf",
+   "unexpand": "1a7108527314cc6a9b4b849ea8714cbd3965647e5c89f84b7a3701ec66df5b05",
+   "xargs": "6bfa7aa3690d64aa3d75a44299f298e18d381a8377317f96b6941a0fa5d71f08"
   },
   "relinked_map_sha256": {
-   "cmp": "1aa65be72a8f332425913f1286904572f1809cb24898fdb92637edd49931bd55",
-   "diff": "db3c9b06d77e47b4c4acff71dd4a727da09c3c4250f21141a57cc4b68f8ae536",
-   "dirname": "5a53978331d67fc79c7602b246311d5cb4cc7880a0540f1cb27d13573560ab88",
-   "ed": "878edd4781d95e05f32356a2e12645119a9532714380c16336be253ba1e67a38",
-   "find": "c292cc1e09f660821d3ae327357b2e5c77229b0dda1ee7342922c49262a915cc",
-   "grep": "874da8552d37aa9a3e62d8e3aecb69f2934ed9a434f3d9b063b0fdc859e36007",
-   "hexdump": "263c4fb4e11a7bd0884e5b00662cc8dee0e08fed425a27f29d4816b4fc9b3004",
-   "od": "03a1bafe94d43dccc3b3498a2df52b97b28bb1504f438c59d4aeac303e371647",
-   "paste": "6b083f860e366c746d91deb2a1b9844643dba4e2bd389843903c886127fc3aea",
-   "printf": "987fe0c27084cf88546e00a1d78e3ce7f7ec99a00f3a3c54609a94048a59e8bc",
-   "rmdir": "44be13c4e46229dddba9a53da7d6c30a543499a038fe116eebfead29df5fa417",
-   "sed": "a26a09c60a39ee6e9a3cb960a23b8ac548c74b5d9af82aeb64cfb6ed4b604bb6",
-   "sleep": "a9605f5c878191b4245b7f9063d5923f30a5a691e7aa580237cb7c7890dd9211",
-   "sort": "8fa3578ee56bccefbe8f01de2e2e7bdcba65fe7383498cf4bb10cabf2deb3b10",
-   "tar": "6975c348a694d0d9c0012d73441b2e5933c96e75aa767372593d89d5daa39622",
-   "tee": "c3a8872bb866c33f953a04ff5eb1a3211f66c82c62a7f85baf946d5e7a3a39d5",
-   "test": "184e3a1dd0a24f10ef95996335563f7d40a5400d0aca333a15f772cdb6436318",
-   "tr": "3ceee133950fa6a6155ebad319d15d044558e736d515177e40a84f66e5afb939"
+   "cksum": "a5e0e12072b6845645b391f46f6eb7cb188c06052f7365de57a697b7cf7c1b54",
+   "cmp": "90ec0febe38236aa292e927bd5a0452285f697b74b37d5c694f7571817725b93",
+   "comm": "f46e6c31acf77fb427175e6991dfa4fce7bbf9982de54181894c5be25d6e0b19",
+   "diff": "0210f557a51d79692d331bc3ec1df423e3bb86ee79292d7361c928be8d3f711d",
+   "dirname": "9d477525a7386c839043e09dee6cce8d22bd4d2569cdbf5ef12f0f9fb99602c3",
+   "ed": "50ab51d85e24e57faac4094ab9957d841406cf623510aa840151af3041e7547a",
+   "env": "64b3409e0c0c2c4666f1507c42439c9fa0105a4418679ba95750ad4832b5f5d0",
+   "expand": "49592bb881d241eb9dce93aa7b93ba8c7f1ed81d59699bc280f7c6f39d231ea8",
+   "expr": "582e4ce5ea7bf9899f3861b341a4caa18421fe828b5112821b69a1525bad2717",
+   "find": "d315b7ac21d5d9c5fd47b092a5699e3411a6ab0334ef4e095ceebb53f271f6d0",
+   "grep": "9b66338368d413ba77425ca88105cfc9259b1713ccd8ee2170d2219b6c0cb2b5",
+   "hexdump": "69eb3c95a8fe935441cfb727ddcb6327065bc31ef386edd73df365c4482e1e5b",
+   "join": "9fe24d915eb573b85b0b91f188fe5f75f5ba784e4a4ced023dddf88ad03539fd",
+   "make": "4cc9f18523b8fdadd1666e3b4b227ce48a33fd4292b6ac8997a4264554128ce1",
+   "od": "b7d5f55cb3331e87d6a1d109d632e9ba32076f0e6cc6238c93dafbd259ccb310",
+   "paste": "795b9de6a0b4414b66c78c0ce2782a74ca16eb6edda7c237d898666dce0a8b7f",
+   "patch": "7335ea05a37fd45319c2d99ebe807024f90c592e1d690101a2be71b5d93df699",
+   "printf": "13d99d30ade21c5da1939ca06abbaf248ee3b5dbc5a8fa496348469805ba9fee",
+   "rmdir": "3f0de07d279dae6a33c537d5946580e9f84e1031b99b184fe47c61205eff8ceb",
+   "sed": "ad6a8ff8f3f262583c7e55e99ddeddee1c60f34afa04f3bc15293ca5e0fc5a80",
+   "sleep": "3f15d019d98a079fb96e3f30afd71a4feb89342f387da8e23484cf9648630dee",
+   "sort": "073316ffe47aadaff668e3928543fd28450ddf5d8aa6a1a09acfafc2f1b18127",
+   "split": "c32ac7c8c070e6611ed29d1eb3d738d23ec757876e8138598c6278da2bdc4bf9",
+   "sponge": "4f8732d9590bc66b640a4b7a48b1e2dad27f2b82e3e493fbdca2eb954219f7d2",
+   "strings": "d8fe26b648c6825d877de1c50d892b19e87d2802d0b984b847cf8ca21c9151f4",
+   "tar": "1bd32600e41053d74f6fc2273f2783dc6a1e2ebc02808a0a12bcbccaa112f35b",
+   "tee": "f774f0472aa3dc437d0c671f543bcb6c869c38ec198a89e6d4bd3e930b5f1d19",
+   "test": "884609564d2ac53b1ba81e879fb5521e89393134b18428046fbeb42647cc27d0",
+   "tr": "dc9850a27a12cd3d6945069a49ed6b4f073b47d68f02533903fce78b4de6c8bf",
+   "unexpand": "1a11d9123c435f876b4f2f6f27c2167cb3a9f015a1770f4d82474f0b9c184a2f",
+   "xargs": "3d4a766a3f7139608260a8a87eb61ac1085cbb196049e7cc07f27519cc6afb94"
   }
  },
- "member_count": 112,
+ "member_count": 121,
  "members": [
   "libc_ctype_ctype_.c.o",
   "libc_ctype_isalnum.c.o",
@@ -223,6 +275,7 @@
   "libc_misc_fini.c.o",
   "libc_misc_init.c.o",
   "libc_posix_basename.c.o",
+  "libc_posix_creat.c.o",
   "libc_posix_dirname.c.o",
   "libc_posix_fgetgrent_r.c.o",
   "libc_posix_fgetpwent_r.c.o",
@@ -292,7 +345,13 @@
   "libc_stdlib_abort.c.o",
   "libc_stdlib_exit.c.o",
   "libc_stdlib_getenv.c.o",
+  "libc_stdlib_getopt.c.o",
+  "libc_stdlib_labs.c.o",
+  "libc_stdlib_putenv.c.o",
   "libc_stdlib_random.c.o",
+  "libc_stdlib_setenv.c.o",
+  "libc_stdlib_unsetenv.c.o",
+  "libc_string_stpcpy.c.o",
   "libc_string_strcasecmp.c.o",
   "libc_string_strcat.c.o",
   "libc_string_strchrnul.c.o",
@@ -306,7 +365,9 @@
   "libc_string_strndup.c.o",
   "libc_string_strnlen.c.o",
   "libc_string_strpbrk.c.o",
+  "libc_string_strrchr.c.o",
   "libc_string_strsep.c.o",
+  "libc_string_strspn.c.o",
   "libc_string_strstr.c.o",
   "libc_string_strtok_r.c.o",
   "libm_common_s_fpclassify.c.o",
@@ -334,6 +395,7 @@
    "libc/include/stdio-posix.h",
    "libc/include/sys/_initfini.h",
    "libc/locale/locale_private.h",
+   "libc/posix/creat.c",
    "libc/posix/fgetgrent_r.c",
    "libc/posix/fgetpwent_r.c",
    "libc/posix/getgrgid.c",
@@ -493,9 +555,11 @@
    "libc/machine/x86/strlen.c",
    "libc/stdlib/_findenv.c",
    "libc/stdlib/abort.c",
+   "libc/stdlib/labs.c",
    "libc/stdlib/local.h",
    "libc/stdlib/random.c",
    "libc/string/local.h",
+   "libc/string/stpcpy.c",
    "libc/string/strchrnul.c",
    "libc/string/strdup.c",
    "libc/string/strndup.c",
@@ -532,7 +596,9 @@
    "libc/string/strncasecmp.c",
    "libc/string/strncmp.c",
    "libc/string/strncpy.c",
-   "libc/string/strpbrk.c"
+   "libc/string/strpbrk.c",
+   "libc/string/strrchr.c",
+   "libc/string/strspn.c"
   ],
   "Other-17": [
    "libc/stdio/atod_ryu.c",
@@ -545,9 +611,15 @@
    "libc/stdio/ryu_pow5bits.c",
    "libc/stdio/ryu_table.c"
   ],
+  "Other-22": [
+   "libc/stdlib/getopt.c"
+  ],
   "Other-24": [
    "libm/common/fdlibm.h",
    "libm/common/s_isnan.c"
+  ],
+  "Other-3": [
+   "libc/include/getopt.h"
   ],
   "Other-4": [
    "libc/include/machine/ieeefp.h",
@@ -561,14 +633,17 @@
   ],
   "UCB-2": [
    "libc/stdio/mktemp.c",
-   "libc/stdlib/getenv.c"
+   "libc/stdlib/getenv.c",
+   "libc/stdlib/putenv.c",
+   "libc/stdlib/setenv.c",
+   "libc/stdlib/unsetenv.c"
   ]
  },
- "notice_sha256": "7a2cadd08009a17141361610665016cdf747809375fa1718003f6eae3fe11c23",
- "probe_rows": 58,
- "rows": 4004,
- "schema": "absd-member-table-receipt/1",
+ "notice_sha256": "8534bbff61c96ac05a38a3c0183e2cea49052b711ba1847491fe063d62f47415",
+ "probe_rows": 61,
+ "rows": 4232,
+ "schema": "absd-member-table-receipt/2",
  "source_sha256": "64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa",
  "table": "c/picolibc/PROVENANCE.tsv",
- "table_sha256": "0f38dadfc45ba6668952cdd7c5a040bb91a0b2eef174c2c56d6c8e04a3ac3d6b"
+ "table_sha256": "2fe7f37ed52b94b8f831723a5bc56b03ee7b531c9425867fbb255c97f4af3b35"
 }

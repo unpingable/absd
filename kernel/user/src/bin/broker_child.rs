@@ -87,6 +87,7 @@ fn main(start: MultiStart<'_>) -> i32 {
                 }
             }
         }
+        b"pipe-hold" => pipe_hold(stdin, stdout),
         b"fault" => unsafe { core::arch::asm!("ud2", options(noreturn)) },
         b"exit" => args
             .next()
@@ -143,4 +144,27 @@ fn main(start: MultiStart<'_>) -> i32 {
         }
         _ => 94,
     }
+}
+
+fn pipe_hold(stdin: Pipe, stdout: absd_user::Console) -> i32 {
+    let mut held = [0u64; 96];
+    for handle in &mut held {
+        let Ok(pipe) = Pipe::create() else {
+            return 95;
+        };
+        *handle = pipe.raw();
+    }
+    if stdout.write_all(&[96]).is_err() {
+        return 96;
+    }
+    let mut release = [0u8; 1];
+    if stdin.read_once(&mut release) != Ok(1) || release != [1] {
+        return 97;
+    }
+    for handle in held {
+        if absd_user::close(handle).is_err() {
+            return 98;
+        }
+    }
+    0
 }

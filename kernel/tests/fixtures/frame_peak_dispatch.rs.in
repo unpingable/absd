@@ -1,0 +1,88 @@
+#![allow(dead_code)]
+use absd_kernel::handle::{HandleError, Object, RIGHT_READ, RIGHT_WRITE};
+use absd_kernel::process::{Process, ProcessTable};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicUsize, Ordering};
+struct Shared<T>(UnsafeCell<T>);
+unsafe impl<T> Sync for Shared<T> {}
+static TABLE: Shared<Option<ProcessTable>> = Shared(UnsafeCell::new(None));
+struct Stats { pointer_refusals: usize }
+static STATS: Shared<Stats> = Shared(UnsafeCell::new(Stats { pointer_refusals: 0 }));
+static PEAK_READS: AtomicUsize = AtomicUsize::new(0);
+static COPIES: AtomicUsize = AtomicUsize::new(0);
+unsafe fn table() -> &'static mut ProcessTable { unsafe { (&mut *TABLE.0.get()).as_mut().unwrap() } }
+unsafe fn stats() -> &'static mut Stats { unsafe { &mut *STATS.0.get() } }
+unsafe fn handle_error(error: HandleError) -> i64 {
+    match error { HandleError::Rights => -1, HandleError::Invalid => -9, HandleError::Full => -24 }
+}
+mod host_memory {
+    pub unsafe fn check_user_range<T>(_: &T, _: u64, _: usize, _: bool) -> Result<(), ()> { Ok(()) }
+    pub unsafe fn copy_to_user<T>(_: &T, address: u64, bytes: &[u8]) -> Result<(), ()> {
+        super::COPIES.fetch_add(1, super::Ordering::Relaxed);
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len()); }
+        Ok(())
+    }
+}
+mod cpu { pub fn id() -> usize { 0 } }
+mod kernel_lock { pub const BSP: usize = 0; }
+mod sched { pub fn now() -> u64 { 900 } }
+fn boot_identity() -> Option<[u8; 16]> { Some([0; 16]) }
+mod nic_device {
+    pub fn observation() -> [u8; 256] { panic!("unexpected NIC query") }
+    pub fn candidate_observation(_: usize) -> Option<[u8; 256]> { panic!("unexpected PCI query") }
+}
+mod vm {
+    pub struct Frames;
+    impl Frames {
+        pub fn peak_allocated(&self) -> usize {
+            super::PEAK_READS.fetch_add(1, super::Ordering::Relaxed); 1234
+        }
+    }
+    static FRAME: super::Shared<Frames> = super::Shared(super::UnsafeCell::new(Frames));
+    pub unsafe fn frames() -> &'static mut Frames { unsafe { &mut *FRAME.0.get() } }
+}
+mod dispatch {
+// ACTUAL_DISPATCH
+    pub unsafe fn invoke(handle: u64, output: &mut [u8; 256], query: u64) -> i64 {
+        unsafe { read(0, handle, output.as_mut_ptr() as u64, query) }
+    }
+}
+fn reset(root: bool) {
+    unsafe {
+        *TABLE.0.get() = Some(ProcessTable::default());
+        table().entries[0] = Process::EMPTY;
+        table().entries[0].pid = if root { 1 } else { 7 };
+        table().entries[0].parent = if root { 0 } else { 1 };
+        table().entries[0].program = if root { 0 } else { 17 };
+    }
+    PEAK_READS.store(0, Ordering::Relaxed);
+    COPIES.store(0, Ordering::Relaxed);
+}
+#[test]
+fn actual_dispatch_refuses_without_diagnostics_before_observation_or_copy() {
+    for root in [false, true] {
+        reset(root);
+        let console = unsafe { table().entries[0].handles.insert(Object::Console, RIGHT_WRITE).unwrap() };
+        for handle in [0, console] {
+            let mut output = [0xa5; 256];
+            assert_eq!(unsafe { dispatch::invoke(handle, &mut output, 258) }, -1);
+            assert_eq!(output, [0xa5; 256]);
+            assert_eq!(PEAK_READS.load(Ordering::Relaxed), 0);
+            assert_eq!(COPIES.load(Ordering::Relaxed), 0);
+        }
+    }
+    reset(true);
+    unsafe { table().entries[0].handles.insert(Object::Console, RIGHT_WRITE).unwrap(); }
+    let mut capacity = [0; 256];
+    assert_eq!(unsafe { dispatch::invoke(0, &mut capacity, 257) }, 0);
+    assert_eq!(capacity, absd_kernel::observation::capacity_record(900));
+    reset(false);
+    let diagnostic = unsafe { table().entries[0].handles.insert(Object::Diagnostics, RIGHT_READ).unwrap() };
+    for handle in [0, diagnostic] {
+        let mut output = [0xa5; 256];
+        assert_eq!(unsafe { dispatch::invoke(handle, &mut output, 258) }, 0);
+        assert_eq!(output, absd_kernel::observation::frame_peak_record(900, 1234));
+    }
+    assert_eq!(PEAK_READS.load(Ordering::Relaxed), 2);
+    assert_eq!(COPIES.load(Ordering::Relaxed), 2);
+}

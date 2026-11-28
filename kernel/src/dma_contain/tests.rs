@@ -202,6 +202,78 @@ fn no_word_is_both_compatible_and_refused() {
     }
 }
 
+/// The RAM profile: a NIC target with the module, no AHCI anywhere.
+#[test]
+fn a_block_module_runs_beside_a_nic_target_and_never_a_disk() {
+    let nic = parse(b"rtl8125@01:00.0").unwrap();
+    assert_eq!(
+        check(&nic, &[b"net-rtl8125", b"net", b"block-module"]),
+        Ok(())
+    );
+    assert_eq!(check(&parse(b"none").unwrap(), &[b"block-module"]), Ok(()));
+    let both = parse(b"ahci@05:00.1,rtl8125@01:00.0").unwrap();
+    assert_eq!(
+        check(
+            &both,
+            &[b"net-rtl8125", b"net", b"ahci-write=", b"block-module"]
+        ),
+        Err(WordRefusal::ModuleWithDisk)
+    );
+    let ahci = parse(b"ahci@05:00.1").unwrap();
+    assert_eq!(
+        check(&ahci, &[b"ahci-disk=", b"block-module"]),
+        Err(WordRefusal::ModuleWithDisk)
+    );
+    // The disk option alone, even with no AHCI target, is still a disk.
+    assert_eq!(
+        check(
+            &nic,
+            &[b"net-rtl8125", b"net", b"ahci-write=", b"block-module"]
+        ),
+        Err(WordRefusal::ModuleWithDisk)
+    );
+    assert_eq!(WordRefusal::ModuleWithDisk.word(), "block-module-with-ahci");
+}
+
+/// The RAM profile with one read-only maintenance target (absd-coord #63):
+/// `ahci@` is admitted beside the module for the target alone, never as a
+/// disk selection.
+#[test]
+fn a_block_module_admits_an_ahci_target_only_for_maintenance() {
+    let both = parse(b"ahci@05:00.1,rtl8125@01:00.0").unwrap();
+    assert_eq!(
+        check(
+            &both,
+            &[
+                b"net-rtl8125",
+                b"net",
+                b"block-module",
+                b"maintenance-target=",
+                b"maintenance-partition="
+            ]
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check(&both, &[b"net-rtl8125", b"net", b"block-module"]),
+        Err(WordRefusal::NeedsDisk)
+    );
+    assert_eq!(
+        check(
+            &both,
+            &[
+                b"net-rtl8125",
+                b"net",
+                b"block-module",
+                b"ahci-disk=",
+                b"maintenance-target=",
+                b"maintenance-partition="
+            ]
+        ),
+        Err(WordRefusal::ModuleWithDisk)
+    );
+}
+
 #[test]
 fn the_check_needs_an_ahci_target() {
     let nic = parse(b"rtl8125@01:00.0").unwrap();

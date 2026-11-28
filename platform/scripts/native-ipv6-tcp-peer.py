@@ -1,5 +1,20 @@
 #!/usr/bin/env python3
 """Independent Linux IPv6 UDP/TCP/ND with a bounded DNS application fixture."""
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-ipv6-tcp-peer: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 import ipaddress
 import json
@@ -13,8 +28,6 @@ import subprocess
 import threading
 import time
 
-if not __debug__ or os.environ.get("PYTHONOPTIMIZE"):
-    raise SystemExit("native-ipv6-tcp-peer: optimized Python refused")
 
 
 def write_json(path, value):
@@ -60,7 +73,7 @@ def answer(query, truncated=False, other_family=False, large=False):
     if large:
         text = (bytes([200]) + b"x" * 200) * 8
         q.extend(b"\xc0\x0c" + struct.pack("!HHIH", 16, 1, 60, len(text)) + text)
-        assert 1232 < len(q) <= 4096
+        _oracle_require((1232 < len(q) <= 4096))
     return bytes(q)
 
 

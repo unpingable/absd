@@ -3,15 +3,73 @@
 from pathlib import Path
 import os
 import subprocess
+import sys
 import tempfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def recoverable_faults_never_take_the_fatal_path():
+    """Ring-3 exceptions are the process's failure (user_exception); only ring-0
+    faults, double faults and panics enter the fatal serial ending."""
+    boot = (ROOT / "src/boot.S").read_text()
+    common = boot[boot.index("exception_common:"):boot.index("spurious_interrupt_stub")]
+    assert common.index("call user_exception") < common.index("call kernel_exception_report")
+    assert "testb $3, 24(%rsp)" in common
+    sched = (ROOT / "src/sched.rs").read_text()
+    start = sched.index('pub extern "C" fn user_exception(')
+    end = sched.index("\n}\n", start)
+    for word in ("enter_fatal", "fatal_raw", "exit_qemu", "kernel_exception_report"):
+        assert word not in sched[start:end], word
+    import re
+    # Calls only: not the definition, not the wrappers' `ENDING.enter_fatal()`.
+    call = r"(?<![\w.])enter_fatal\(\);"
+    sites = []
+    for path in sorted((ROOT / "src").rglob("*.rs")):
+        if "arch" in path.relative_to(ROOT / "src").parts:
+            continue
+        for m in re.finditer(call, path.read_text()):
+            sites.append(path.name)
+    assert sorted(sites) == ["main.rs", "main.rs", "serial.rs"], sites
+    # aarch64: kernel faults are panics (EL0 faults go to user_exception);
+    # only the panic writer and raw fatal output enter the fatal ending.
+    arm = ROOT / "src/arch/aarch64"
+    arm_sites = [p.name for p in sorted(arm.glob("*.rs")) for m in re.finditer(call, p.read_text())]
+    assert arm_sites == ["serial.rs", "serial.rs"], arm_sites
+    arm_serial = (arm / "serial.rs").read_text()
+    for fn in ("pub(crate) fn panic_writer(", "pub(crate) fn fatal_raw("):
+        body = arm_serial[arm_serial.index(fn):]
+        assert "    enter_fatal();" in body[:body.index("\n}\n")], fn
+    kernel = (arm / "kernel.rs").read_text()
+    users = [p.name for p in sorted(arm.glob("*.rs")) if "panic_writer(" in p.read_text() or "fatal_raw(" in p.read_text()]
+    assert users == ["kernel.rs", "serial.rs"], users
+    handler = kernel[kernel.index("#[panic_handler]"):]
+    assert "serial::panic_writer();" in handler[:handler.index("\n}\n")]
+    main_rs = (ROOT / "src/main.rs").read_text()
+    for fn in ("fn panic(", 'fn kernel_exception_report('):
+        body = main_rs[main_rs.index(fn):]
+        body = body[:body.index("\n}\n")]
+        assert "serial::enter_fatal();" in body, fn
+
+
 def main():
+    recoverable_faults_never_take_the_fatal_path()
     source = (ROOT / "src/serial.rs").read_text()
     control = os.environ.get("ABSD_SERIAL_ROUTE_CONTROL", "")
+    if control == "purge-stale-level":
+        start = source.index("pub fn purge_keyboard_input()")
+        end = source.index("pub fn input_counts(", start)
+        body = source[start:end]
+        publish = "        INPUT_READABLE.store(ring.available() != 0, core::sync::atomic::Ordering::Release);\n"
+        assert body.count(publish) == 1
+        source = source[:start] + body.replace(publish, "") + source[end:]
+    # #145 follow-up controls for case record-log-only: each must turn it RED.
+    log_only = "pub fn log_only(s: &str) {\n    for byte in s.bytes() {\n"
+    if control in ("log-only-reaches-console", "log-only-drops"):
+        assert source.count(log_only) == 1
+        source = source.replace(log_only, log_only + ("        display_byte_out(byte);\n" if control == "log-only-reaches-console"
+                                                      else "        if true { continue; }\n"))
     if control == "legacy":
         gate="if !MANAGED_PRESENTATION.load(Ordering::Acquire) {"
         assert source.count(gate)==1
@@ -48,9 +106,15 @@ def main():
 extern crate self as absd_kernel;
 pub use absd_abi::{program, syscall};
 #[path = "CONSOLE_INPUT"] pub mod console_input;
+#[path = "KEYBOARD_STATE"] pub mod keyboard;
+#[path = "KEYBOARD_CONTROL"] pub mod keyboard_control;
+#[path = "USB_KEYBOARD"] pub mod usb_keyboard;
+#[path = "XHCI_RING"] pub mod xhci_ring;
 #[path = "HANDLE"] pub mod handle;
 #[path = "OBJECT"] pub mod object;
+#[path = "FSD_ESCROW"] pub mod fsd_escrow;
 #[path = "KERNEL_LOG"] pub mod kernel_log;
+#[path = "SERIAL_TX"] pub mod serial_tx;
 #[path = "DEFER_LOG"] pub mod defer_log;
 #[path = "PRESENTATION"] pub mod console_presentation;
 mod process { pub const KERNEL_PARENT: u64 = 0; }
@@ -76,10 +140,17 @@ mod ports {
     pub static READY: AtomicBool = AtomicBool::new(false);
     pub static READY_STATUS: AtomicU8 = AtomicU8::new(0x60);
     pub static READS: AtomicU64 = AtomicU64::new(0);
+    /// Nonzero: a slow but working line, ready on every Nth status read.
+    pub static READY_EVERY: AtomicU64 = AtomicU64::new(0);
     pub static BYTES: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    pub static RX: Mutex<std::collections::VecDeque<u8>> = Mutex::new(std::collections::VecDeque::new());
     pub fn read(port: u16) -> u8 {
+        if port == 0x3f8 { return RX.lock().unwrap().pop_front().expect("UART RX byte"); }
         assert_eq!(port, 0x3fd);
-        READS.fetch_add(1, Ordering::Relaxed);
+        let n = READS.fetch_add(1, Ordering::Relaxed) + 1;
+        if !RX.lock().unwrap().is_empty() { return 0x61; }
+        let every = READY_EVERY.load(Ordering::Relaxed);
+        if every != 0 { return if n % every == 0 { 0x60 } else { 0 }; }
         if READY.load(Ordering::Relaxed) { READY_STATUS.load(Ordering::Relaxed) } else { 0 }
     }
     pub fn write(port: u16, byte: u8) {
@@ -106,14 +177,46 @@ FATAL_HANDLERS
 fn main() {
     use std::sync::atomic::Ordering;
     match std::env::args().nth(1).as_deref().unwrap() {
+        "keyboard-purge" => {
+            assert!(!serial::input_readable());
+            assert_eq!(serial::keyboard_input(b"keys"), 4);
+            assert!(serial::input_readable());
+            assert_eq!(serial::purge_keyboard_input(), 4);
+            assert!(!serial::input_readable(), "purging the last keyboard byte must clear readiness");
+            assert_eq!(serial::purge_keyboard_input(), 0);
+            ports::RX.lock().unwrap().extend(b"uart".iter().copied());
+            unsafe { serial::drain_input(); }
+            assert!(serial::input_readable());
+            assert_eq!(serial::keyboard_input(b"keys"), 4);
+            assert_eq!(serial::purge_keyboard_input(), 4);
+            assert!(serial::input_readable(), "purge must preserve UART readiness");
+            let mut out = [0; 16];
+            assert_eq!(serial::take_input(&mut out), 4);
+            assert_eq!(&out[..4], b"uart");
+            assert!(!serial::input_readable());
+            assert_eq!(serial::input_counts(console_input::Source::Keyboard), (8, 0));
+            assert_eq!(serial::input_counts(console_input::Source::Serial), (4, 0));
+            assert_eq!(serial::input_dropped(), 0);
+            assert!(ports::BYTES.lock().unwrap().is_empty());
+            assert!(framebuffer::BYTES.lock().unwrap().is_empty());
+        }
         "transient" => {
+            // An unready UART costs at most two status reads per byte: no spin.
             serial::write("boot");
-            assert_eq!(ports::READS.load(Ordering::Relaxed), 400_000);
+            assert_eq!(ports::READS.load(Ordering::Relaxed), 7);
             assert!(ports::BYTES.lock().unwrap().is_empty());
             assert_eq!(serial::tx_dropped(), 0, "transient unready bytes must remain pending");
             ports::READY.store(true, Ordering::Relaxed);
             serial::write("!");
             assert_eq!(*ports::BYTES.lock().unwrap(), b"boot!");
+            assert_eq!(serial::tx_dropped(), 0);
+        }
+        "scheduler-pump" => {
+            // Queued bytes leave from the scheduler's pump without further output.
+            serial::write("boot");
+            ports::READY.store(true, Ordering::Relaxed);
+            serial::pump();
+            assert_eq!(*ports::BYTES.lock().unwrap(), b"boot");
             assert_eq!(serial::tx_dropped(), 0);
         }
         "terminal-ready" => {
@@ -123,28 +226,85 @@ fn main() {
             assert_eq!(*ports::BYTES.lock().unwrap(), b"boot");
             assert_eq!(serial::tx_dropped(), 0);
         }
-        "terminal-stalled" => {
+        "nonterminal-keeps-pending" => {
             serial::write("boot");
             serial::finish_output();
-            assert_eq!(serial::tx_dropped(), 4);
-            assert_eq!(ports::READS.load(Ordering::Relaxed), 500_000);
+            assert_eq!(serial::tx_dropped(), 0, "an ordinary flush discards nothing");
+            assert_eq!(ports::READS.load(Ordering::Relaxed), 8);
+            ports::READY.store(true, Ordering::Relaxed);
             serial::finish_output();
-            assert_eq!(serial::tx_dropped(), 4, "terminal accounting is idempotent");
-            assert_eq!(ports::READS.load(Ordering::Relaxed), 500_000);
+            assert_eq!(*ports::BYTES.lock().unwrap(), b"boot");
+        }
+        "terminal-stalled" => {
+            serial::write("boot");
+            serial::enter_fatal();
+            serial::finish_output();
+            assert_eq!(serial::tx_dropped(), 4);
+            // Seven ordinary reads, one 100k-read stalled wait, one last check.
+            assert_eq!(ports::READS.load(Ordering::Relaxed), 7 + 100_000 + 1);
+            serial::write("late");
+            serial::finish_output();
+            assert_eq!(serial::tx_dropped(), 8, "terminal accounting counts each byte once");
+            assert!(ports::READS.load(Ordering::Relaxed) <= 100_008 + 8, "a stalled terminal does not wait again");
             assert!(ports::BYTES.lock().unwrap().is_empty());
         }
+        "orderly-stalled" => {
+            // An orderly end (exit, power-off, reset) with a stalled consumer
+            // spends only the short orderly budget, never the fatal one.
+            serial::write("boot");
+            serial::enter_orderly();
+            serial::finish_output();
+            serial::settle_line();
+            let reads = ports::READS.load(Ordering::Relaxed);
+            assert!(reads <= 7 + 20_000 + 3, "orderly end waited {reads} reads");
+            assert!(reads >= 20_000, "orderly drain was not attempted: {reads}");
+            assert_eq!(serial::tx_dropped(), 4, "undelivered bytes are counted");
+        }
+        "fatal-not-lowered" => {
+            // A fatal end that reaches exit_qemu's orderly marking keeps the
+            // fatal budget; an orderly end later turned fatal gets it too.
+            serial::enter_fatal();
+            serial::enter_orderly();
+            serial::write("boot");
+            serial::finish_output();
+            assert_eq!(ports::READS.load(Ordering::Relaxed), 7 + 100_000 + 1);
+        }
+        "running-no-wait" => {
+            // Before any ending, the line settle and flushes never wait.
+            serial::write("boot");
+            serial::finish_output();
+            serial::settle_line();
+            assert!(ports::READS.load(Ordering::Relaxed) <= 9);
+            assert_eq!(serial::tx_dropped(), 0);
+        }
+        "fatal-budget-shared" => {
+            // A slow line (ready every 1000th read) never trips the stall
+            // limit; two CPUs' fatal output together still stops at the one
+            // cumulative budget, and undelivered bytes are counted.
+            ports::READY_EVERY.store(1000, Ordering::Relaxed);
+            let line = [b'x'; 1000];
+            let threads: Vec<_> = (0..2).map(|_| std::thread::spawn(move || {
+                for _ in 0..12 { serial::fatal_raw(&line); }
+            })).collect();
+            for t in threads { t.join().unwrap(); }
+            let reads = ports::READS.load(Ordering::Relaxed);
+            let sent = ports::BYTES.lock().unwrap().len() as u64;
+            assert!(reads <= 10_000_000 + 2 * 12 * 1000 + 100, "budget not shared: {reads} reads");
+            assert!(sent < 24_000 && sent > 5_000, "{sent} sent");
+            assert_eq!(serial::tx_dropped(), 24_000 - sent, "every undelivered fatal byte is counted");
+        }
         "overflow" => {
-            for n in 0..300 { serial::byte_out((n % 251) as u8); }
+            let cap = serial_tx::CAPACITY;
+            for n in 0..cap + 44 { serial::byte_out((n % 251) as u8); }
             assert_eq!(serial::tx_dropped(), 44);
-            assert_eq!(ports::READS.load(Ordering::Relaxed), 30_000_000);
+            assert!(ports::READS.load(Ordering::Relaxed) <= 2 * (cap as u64 + 44));
             ports::READY.store(true, Ordering::Relaxed);
             serial::byte_out(b'!');
-            let mut expected: Vec<u8> = (0..256).map(|n| (n % 251) as u8).collect();
+            let mut expected: Vec<u8> = (0..cap).map(|n| (n % 251) as u8).collect();
             expected.push(b'!');
             assert_eq!(*ports::BYTES.lock().unwrap(), expected);
             serial::finish_output();
             assert_eq!(serial::tx_dropped(), 44);
-            assert!(ports::READS.load(Ordering::Relaxed) <= 30_100_000);
         }
         "absent-status" => {
             ports::READY_STATUS.store(0xff, Ordering::Relaxed);
@@ -159,7 +319,10 @@ fn main() {
             serial::write("boot");
             let (count, _) = serial::evidence();
             assert_eq!(count, 4);
-            assert_eq!(serial::tx_dropped(), 4);
+            assert_eq!(serial::tx_dropped(), 0, "pending prefix bytes are not loss");
+            ports::READY.store(true, Ordering::Relaxed);
+            serial::write("EVIDENCE\n");
+            assert_eq!(*ports::BYTES.lock().unwrap(), b"bootEVIDENCE\n", "the prefix precedes the line");
         }
         "wrap" => {
             let mut expected = Vec::new();
@@ -259,18 +422,49 @@ fn main() {
             let mut handles=HandleTable::new(1);
             let console=handles.insert(Object::Console,RIGHT_WRITE).unwrap();
             serial::presentation_request(1,0,0,&handles,console,1,0).unwrap();
-            assert_eq!(serial::tx_dropped(),18);
+            assert_eq!(serial::tx_dropped(),0,"queued notices are kept, not discarded");
             ports::READY.store(true,Ordering::Relaxed);
             for &b in b"new UI" { serial::display_byte_out(b); }
-            assert_eq!(*ports::BYTES.lock().unwrap(),b"new UI");
+            assert_eq!(*ports::BYTES.lock().unwrap(),b"old pending noticenew UI","old notices precede the UI");
+        }
+        "record-log-only" => {
+            // #145 follow-up: SPAWN BINDING's evidence channel is the kernel
+            // log. Written as activate_spawn writes it (SPAWN OK through the
+            // serial writer, then its binding through log_only), it is an
+            // inferred SPAWN entry in order, and COM1, the screen and the
+            // console digest never see it.
+            ports::READY.store(true, Ordering::Relaxed);
+            serial::write("SPAWN OK pid=7 parent=1 program=sh\n");
+            BINDING_WRITER("SPAWN BINDING pid=7 incarnation=9 root=none\n");
+            serial::write("USER EXIT pid=7 status=0\n");
+            serial::finish_output();
+            let console = b"SPAWN OK pid=7 parent=1 program=sh\nUSER EXIT pid=7 status=0\n";
+            assert_eq!(*ports::BYTES.lock().unwrap(), console, "COM1 carries SPAWN BINDING");
+            assert_eq!(*framebuffer::BYTES.lock().unwrap(), console, "the screen carries SPAWN BINDING");
+            assert_eq!(serial::evidence().0, console.len() as u64, "the console digest counts SPAWN BINDING");
+            let mut entries = Vec::new();
+            let mut cursor = 0;
+            while let Some(record) = kernel_log::LOG.read(cursor).unwrap().record {
+                assert_eq!(record.flags, kernel_log::INFERRED, "a whole kernel-written entry: {record:?}");
+                entries.push((String::from_utf8(record.source().to_vec()).unwrap(),
+                              String::from_utf8(record.text().to_vec()).unwrap(), record.severity));
+                cursor = record.sequence + 1;
+            }
+            let want = [("SPAWN", "SPAWN OK pid=7 parent=1 program=sh"),
+                        ("SPAWN", "SPAWN BINDING pid=7 incarnation=9 root=none"),
+                        ("USER", "USER EXIT pid=7 status=0")];
+            let want: Vec<_> = want.iter().map(|(s, t)| (s.to_string(), t.to_string(), 6)).collect();
+            assert_eq!(entries, want, "the kernel log does not hold SPAWN BINDING in order");
         }
         other => panic!("unknown case: {other}"),
     }
 }
 '''.replace("CONSOLE_INPUT", str(ROOT / "src/console_input.rs"))
         fixture = fixture.replace("FATAL_HANDLERS", panic_source + fault_source)
-        for marker, path in [("HANDLE", "src/handle.rs"), ("OBJECT", "src/object.rs"),
-                             ("KERNEL_LOG", "src/kernel_log.rs"), ("DEFER_LOG", "src/defer_log.rs"), ("PRESENTATION", "src/console_presentation.rs")]:
+        # Control binding-on-console: the boot writer's old console print.
+        fixture = fixture.replace("BINDING_WRITER", "serial::write" if control == "binding-on-console" else "serial::log_only")
+        for marker, path in [("KEYBOARD_STATE", "src/keyboard.rs"), ("KEYBOARD_CONTROL", "src/keyboard_control_types.rs"), ("USB_KEYBOARD", "src/usb_keyboard.rs"), ("XHCI_RING", "src/xhci_ring.rs"), ("HANDLE", "src/handle.rs"), ("OBJECT", "src/object.rs"), ("FSD_ESCROW", "src/fsd_escrow.rs"),
+                             ("KERNEL_LOG", "src/kernel_log.rs"), ("SERIAL_TX", "src/serial_tx.rs"), ("DEFER_LOG", "src/defer_log.rs"), ("PRESENTATION", "src/console_presentation.rs")]:
             fixture = fixture.replace(marker, str(ROOT / path))
         (work / "fixture.rs").write_text(fixture)
         subprocess.run(["rustc", "--edition=2024", "--crate-name", "absd_abi", "--crate-type=rlib",
@@ -279,9 +473,10 @@ fn main() {
         subprocess.run(["rustc", "--edition=2024", "-O", str(work / "fixture.rs"),
                         "--extern", f"absd_abi={work}/libabsd_abi.rlib",
                         "-o", str(binary)], cwd=ROOT, check=True)
-        cases = ["transient", "terminal-ready", "terminal-stalled", "overflow",
+        cases = ["transient", "scheduler-pump", "terminal-ready", "nonterminal-keeps-pending", "terminal-stalled", "orderly-stalled", "fatal-not-lowered", "running-no-wait", "fatal-budget-shared", "overflow",
                  "absent-status", "digest-boundary", "wrap", "managed-output", "managed-authority",
-                 "managed-emergency", "presenter-ended", "managed-pending-prefix", "panic-detail", "kernel-fault-detail"]
+                 "managed-emergency", "presenter-ended", "managed-pending-prefix", "panic-detail", "kernel-fault-detail", "keyboard-purge",
+                 "record-log-only"]
         if chosen:=os.environ.get("ABSD_SERIAL_CASE"):
             assert chosen in cases
             cases=[chosen]
@@ -290,5 +485,22 @@ fn main() {
     print(f"SERIAL TX HOST TEST OK cases={len(cases)}")
 
 
+def binding_controls_red():
+    """#145 follow-up: each control on case record-log-only must fail it: the
+    boot writer's old console print, a log_only that also reaches the
+    console, and a log_only that leaves the kernel log without the entry."""
+    for control in ("binding-on-console", "log-only-reaches-console", "log-only-drops"):
+        env = dict(os.environ, ABSD_SERIAL_ROUTE_CONTROL=control, ABSD_SERIAL_CASE="record-log-only")
+        result = subprocess.run([sys.executable, "-I", __file__], env=env, capture_output=True, text=True, timeout=900)
+        assert result.returncode != 0, f"control {control} survived case record-log-only"
+        lines = result.stderr.splitlines()
+        at = next((n for n, line in enumerate(lines) if " panicked at " in line), None)
+        assert at is not None and at + 1 < len(lines), f"control {control} failed without the case's assertion:\n{result.stderr}"
+        print(f"RED {control}: {lines[at + 1].strip()}")
+    print("SERIAL TX BINDING CONTROLS RED count=3")
+
+
 if __name__ == "__main__":
     main()
+    if not os.environ.get("ABSD_SERIAL_ROUTE_CONTROL") and not os.environ.get("ABSD_SERIAL_CASE"):
+        binding_controls_red()

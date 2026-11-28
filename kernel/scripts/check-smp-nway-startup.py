@@ -13,6 +13,9 @@ import json
 import re
 import sys
 from pathlib import Path
+
+# Isolated callers omit the script directory; trust only this local directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from kernel_capacities import MAX_PROCESS_SLOTS
 
 

@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd October 8, 2026
+.Dd November 23, 2026
 .Dt SYSINFO 1
 .Os ABSD
 .Sh NAME
@@ -7,18 +7,35 @@
 .Nd what this machine is serving, and what it has left
 .Sh SYNOPSIS
 .Nm
+.Op Fl -frame-peak
 .Sh DESCRIPTION
 .Nm
-prints five lines, each a live answer from the kernel or the file server
-at the moment it was asked; nothing comes from a log and nothing is
-estimated:
+without arguments prints six lines, each a live answer from the kernel or the file server
+at the moment it was asked. The lines are separate queries, not an atomic
+snapshot. No line uses log history:
 .Bd -literal -offset indent
-release: dev (kernel_abi 1, fsd_protocol 2, fs_format 2, app_abi 1)
+release: dev (kernel_abi 2, fsd_protocol 3, fs_format 2, app_abi 1)
 boot: 7c0e2b6a9d4f41e3a2b5c8d9e0f1a2b3, up 0 days 00:12:34 (754434 ticks)
 memory: 118540 KiB free, 12532 KiB allocated (29635 + 3133 frames of 4096 bytes)
 kernel: 6 process slots, 41 handles, 14 pipes, 2 cells
+limits: 64 processes, 128 handles/process, 64 spawn transfers, 256 pipes, 32 cells
 filesystem: absd:0123456789abcdef, 16216 KiB, 9960 KiB used (62%), 6256 KiB free, commit 212
 .Ed
+With
+.Fl -frame-peak ,
+prints only a separate versioned observation:
+.Bd -literal -offset indent
+FRAME PEAK v=1 peak_frames=1234 frame_bytes=4096 boot=<boot-id> ticks=900 scope=allocator_since_reset
+.Ed
+The observation requires read-only Diagnostics authority. Read fields by name
+and ignore unfamiliar fields. The peak is the existing frame allocator's
+high-water since its last reset; boot self-tests may reset it. Boot-reserved
+frames are excluded, so this is neither total RAM nor a complete kernel-memory
+census. The mode does not reset counters or change the default output.
+Refusal or an unavailable boot identity produces no observation, reports the
+error and exits nonzero. It adds no filesystem operation; normal startup
+protocol admission still applies.
+.Pp
 .Bl -tag -width "filesystem"
 .It release
 the release the file server serves, with the protocol and format it
@@ -31,12 +48,12 @@ the kernel's boot identity and the boot tick counter, as
 prints them.
 .It memory
 the kernel's frame allocator: frames free and frames allocated, each
-4096 bytes, among the frames the allocator tracks (usable memory below
-256 MiB, less what the boot reserved), for every process and the kernel
-itself.
-Their sum is not the machine's memory.
-There is no other memory accounting; a process's own heap window is not
-shown.
+4096 bytes, among the frames the kernel allocator tracks.
+The boot determines which usable physical memory is tracked and may
+install a table larger than the built-in one.
+The counts include frame allocations for the kernel and for processes.
+They do not measure installed RAM, a Unix page cache, swap usage,
+or per-process resident memory.
 When the kernel's exhaustion test has set an allocation limit, it is
 printed too.
 .It kernel
@@ -46,20 +63,28 @@ waited for counts), handles, pipes, and cells, across the whole system.
 The counts include
 .Nm
 itself.
+.It limits
+the kernel's process, per-process handle, spawn-transfer, pipe and cell
+capacities, queried through Diagnostics READ. If that query is refused,
+the line says unknown and the command exits with status 1.
+The kernel line reports current occupancy.
 .It filesystem
-the filesystem behind every session, as
-.Nm df
+the filesystem reached through this process's file server channel, as
+.Xr df 1
 reports it: identity, data blocks in all, in use, and free, and the
 commit sequence durable on the disk.
 .El
 .Pp
-Every number is for the whole machine.
-Nothing names another session or another process; the census is counts
-only.
+The memory and kernel lines are allocator and system-wide object counts.
+They do not name another session or process.
 .Sh EXIT STATUS
-0 when every line was answered; 1 when a source refused, in which case
-that line says so in place and the rest are still printed; 2 when given
-any argument.
+Without arguments, 0 when every line was answered; 1 when a source refused,
+in which case that line says so in place and the rest are still printed.
+With
+.Fl -frame-peak ,
+0 when the observation was printed; 1 when the observation or boot identity
+was unavailable, with an error on standard error and no observation printed.
+An unrecognized argument exits with status 2 in either mode.
 .Sh EXAMPLES
 A process without a file server channel
 .Pq Ql nofs sysinfo
@@ -76,8 +101,3 @@ runtime's refusal, status 104, before anything is printed.
 .Xr release 1 ,
 .Xr uptime 1 ,
 .Xr afterboot 8
-.Pp
-The limits line reports kernel process, per-process handle, spawn-transfer,
-pipe and cell capacities. If the capacity query is unavailable, this line says
-unknown and the command exits with status 1. The existing kernel line reports
-current occupancy.

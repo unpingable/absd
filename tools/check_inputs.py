@@ -16,6 +16,7 @@ import json
 import posixpath
 import re
 import subprocess
+import tomllib
 from pathlib import Path, PurePosixPath
 
 
@@ -130,9 +131,47 @@ def check_file_hashes(files):
     return checked
 
 
+def archive_names(root):
+    """Use the published component tree IDs when a download has no Git files."""
+    # The same snapshot function wrote these IDs during assembly.
+    from assemble import Problem as AssemblyProblem, tree_id
+
+    records = tomllib.loads((root / "SOURCE-MANIFEST.toml").read_text()).get("component", [])
+    if not isinstance(records, list) or any(not isinstance(entry, dict) for entry in records):
+        raise Problem("archive manifest needs a component list")
+    names = set()
+    components = {"kernel": "kernel", "platform": "platform"}
+    if (root / "absd-utils").exists() or any(entry.get("name") == "utils" for entry in records):
+        components["absd-utils"] = "utils"
+    for component, name in components.items():
+        matches = [entry.get("tree") for entry in records
+                   if entry.get("name") == name and entry.get("path") == component]
+        if (len(matches) != 1 or not isinstance(matches[0], str)
+                or not re.fullmatch(r"[0-9a-f]{40}", matches[0])):
+            raise Problem(f"{component}: archive manifest needs one component tree ID")
+        directory = root / component
+        if not directory.is_dir() or directory.is_symlink():
+            raise Problem(f"{component}: archive component must be a regular directory")
+        try:
+            actual = tree_id(directory)
+        except AssemblyProblem as error:
+            raise Problem(str(error)) from error
+        if actual != matches[0]:
+            raise Problem(f"{component}: archive component tree differs from SOURCE-MANIFEST.toml")
+        names.update(str(path.relative_to(root)) for path in directory.rglob("*")
+                     if path.is_file())
+    return names
+
+
 def check(root):
     root = Path(root).resolve()
-    names = subprocess.check_output(['git', '-C', str(root), 'ls-tree', '-r', '--name-only', '-z', 'HEAD'], text=True).split('\0')
+    if (root / ".git").exists():
+        names = subprocess.check_output(
+            ["git", "-C", str(root), "ls-tree", "-r", "--name-only", "-z", "HEAD"],
+            text=True,
+        ).split("\0")
+    else:
+        names = archive_names(root)
     results = []
     for component in ('kernel', 'platform'):
         prefix = component + '/'
@@ -155,7 +194,7 @@ def main():
     try:
         print(json.dumps({'result': 'PASS', 'scope': 'literal check inputs and retained literal shell file-hash pins',
                           'inputs': check(args.root)}, indent=2))
-    except (Problem, OSError, subprocess.CalledProcessError, SyntaxError) as error:
+    except (Problem, OSError, subprocess.CalledProcessError, SyntaxError, tomllib.TOMLDecodeError) as error:
         parser.exit(1, f'CHECK INPUTS REFUSED: {error}\n')
 
 

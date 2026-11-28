@@ -2,6 +2,21 @@
 """Small explicit-state scheduler/lifetime abstraction; not a kernel proof."""
 from __future__ import annotations
 
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
+
 from collections import deque
 from dataclasses import dataclass, replace
 import argparse
@@ -36,64 +51,64 @@ class S:
 
 def check(s: S, ncpu: int) -> None:
     allmask = (1 << ncpu) - 1
-    assert 0 <= s.home < ncpu
-    assert s.qmask & ~allmask == 0
-    assert s.qmask.bit_count() <= 1, "duplicate queue membership"
-    assert s.active_mask.bit_count() <= 1, "duplicate execution"
-    assert s.loaded_mask.bit_count() <= 1, "duplicate address-space activity"
-    assert s.active_mask == s.loaded_mask
-    assert s.active_mask == (0 if s.owner < 0 else 1 << s.owner)
-    if s.active_mask: assert not (s.fenced_gens | s.reclaimed_gens) & (1 << s.gen), "execution after fence"
+    _require((0 <= s.home < ncpu), ('scripts/models/smp-lifetime.py: 0 <= s.home < ncpu'))
+    _require((s.qmask & ~allmask == 0), ('scripts/models/smp-lifetime.py: s.qmask & ~allmask == 0'))
+    _require((s.qmask.bit_count() <= 1), ("duplicate queue membership"))
+    _require((s.active_mask.bit_count() <= 1), ("duplicate execution"))
+    _require((s.loaded_mask.bit_count() <= 1), ("duplicate address-space activity"))
+    _require((s.active_mask == s.loaded_mask), ('scripts/models/smp-lifetime.py: s.active_mask == s.loaded_mask'))
+    _require((s.active_mask == (0 if s.owner < 0 else 1 << s.owner)), ('scripts/models/smp-lifetime.py: s.active_mask == (0 if s.owner < 0 else 1 << s.owner)'))
+    if s.active_mask: _require((not (s.fenced_gens | s.reclaimed_gens) & (1 << s.gen)), ("execution after fence"))
     if s.delivered:
-        assert s.reclaimed_gens & (1 << s.gen), "wait returned before total fence"
-        assert s.owner == -1 and not s.active_mask and not s.loaded_mask and not s.resources
+        _require((s.reclaimed_gens & (1 << s.gen)), ("wait returned before total fence"))
+        _require((s.owner == -1 and not s.active_mask and not s.loaded_mask and not s.resources), ('scripts/models/smp-lifetime.py: s.owner == -1 and (not s.active_mask) and (not s.loaded_mask) and (not s.resources)'))
 
     if s.life == "Empty":
-        assert s.owner == -1 and s.qmask == 0
-        assert not s.ctx and not s.cr3 and not s.resources
-        assert s.pending == -1 and not s.wait_record
+        _require((s.owner == -1 and s.qmask == 0), ('scripts/models/smp-lifetime.py: s.owner == -1 and s.qmask == 0'))
+        _require((not s.ctx and not s.cr3 and not s.resources), ('scripts/models/smp-lifetime.py: not s.ctx and (not s.cr3) and (not s.resources)'))
+        _require((s.pending == -1 and not s.wait_record), ('scripts/models/smp-lifetime.py: s.pending == -1 and (not s.wait_record)'))
     elif s.life == "Reclaimed":
-        assert not s.resources and not s.cr3 and not s.ctx
-        assert s.owner == -1 and s.qmask == 0 and s.pending == -1 and not s.wait_record
-        assert s.reclaimed_gens & (1 << s.gen)
+        _require((not s.resources and not s.cr3 and not s.ctx), ('scripts/models/smp-lifetime.py: not s.resources and (not s.cr3) and (not s.ctx)'))
+        _require((s.owner == -1 and s.qmask == 0 and s.pending == -1 and not s.wait_record), ('scripts/models/smp-lifetime.py: s.owner == -1 and s.qmask == 0 and (s.pending == -1) and (not s.wait_record)'))
+        _require((s.reclaimed_gens & (1 << s.gen)), ('scripts/models/smp-lifetime.py: s.reclaimed_gens & 1 << s.gen'))
     else:
-        assert s.gen in (1, 2) and s.ctx and s.cr3 and s.resources
+        _require((s.gen in (1, 2) and s.ctx and s.cr3 and s.resources), ('scripts/models/smp-lifetime.py: s.gen in (1, 2) and s.ctx and s.cr3 and s.resources'))
     if s.owner >= 0:
-        assert s.owner < ncpu
-        assert s.life in ("Running", "Waiting")
-        assert s.stop != "Departed"
-        assert s.qmask == 0
-        assert s.home == s.owner
-    assert bool(s.qmask) == (s.life == "Runnable")
+        _require((s.owner < ncpu), ('scripts/models/smp-lifetime.py: s.owner < ncpu'))
+        _require((s.life in ("Running", "Waiting")), ("scripts/models/smp-lifetime.py: s.life in ('Running', 'Waiting')"))
+        _require((s.stop != "Departed"), ("scripts/models/smp-lifetime.py: s.stop != 'Departed'"))
+        _require((s.qmask == 0), ('scripts/models/smp-lifetime.py: s.qmask == 0'))
+        _require((s.home == s.owner), ('scripts/models/smp-lifetime.py: s.home == s.owner'))
+    _require((bool(s.qmask) == (s.life == "Runnable")), ("scripts/models/smp-lifetime.py: bool(s.qmask) == (s.life == 'Runnable')"))
     if s.life == "Running" and s.owner == -1:
-        assert s.stop == "Departed" and s.intent == "stop", "orphan running state"
+        _require((s.stop == "Departed" and s.intent == "stop"), ("orphan running state"))
     if s.life == "Runnable":
-        assert s.owner == -1 and s.stop == "Active"
-        assert s.qmask == 1 << s.home and s.saved
+        _require((s.owner == -1 and s.stop == "Active"), ("scripts/models/smp-lifetime.py: s.owner == -1 and s.stop == 'Active'"))
+        _require((s.qmask == 1 << s.home and s.saved), ('scripts/models/smp-lifetime.py: s.qmask == 1 << s.home and s.saved'))
     if s.life == "Waiting":
-        assert s.qmask == 0 and s.wait_record
+        _require((s.qmask == 0 and s.wait_record), ('scripts/models/smp-lifetime.py: s.qmask == 0 and s.wait_record'))
         if s.owner == -1:
-            assert s.stop == "Active"
+            _require((s.stop == "Active"), ("scripts/models/smp-lifetime.py: s.stop == 'Active'"))
     if s.pending >= 0:
         # A block can set Waiting before the common switch departs the CPU;
         # the pending destination remains fenced until that departure cancels it.
-        assert s.pending < ncpu and s.owner >= 0 and s.life in ("Running", "Waiting")
+        _require((s.pending < ncpu and s.owner >= 0 and s.life in ("Running", "Waiting")), ("scripts/models/smp-lifetime.py: s.pending < ncpu and s.owner >= 0 and (s.life in ('Running', 'Waiting'))"))
     if s.stop == "Departed":
-        assert s.owner == -1 and s.qmask == 0 and s.intent == "stop"
+        _require((s.owner == -1 and s.qmask == 0 and s.intent == "stop"), ("scripts/models/smp-lifetime.py: s.owner == -1 and s.qmask == 0 and (s.intent == 'stop')"))
     if s.acked:
-        assert s.stop == "Departed" and s.life in ("Terminal", "Reclaimed")
+        _require((s.stop == "Departed" and s.life in ("Terminal", "Reclaimed")), ("scripts/models/smp-lifetime.py: s.stop == 'Departed' and s.life in ('Terminal', 'Reclaimed')"))
     if s.intent == "stop" and s.life in ("Terminal", "Reclaimed"):
-        assert s.acked and s.fenced_gens & (1 << s.gen), "stop reclaimed without ack fence"
+        _require((s.acked and s.fenced_gens & (1 << s.gen)), ("stop reclaimed without ack fence"))
     if s.life == "Terminal":
-        assert s.owner == -1 and s.qmask == 0 and s.pending == -1
-        assert s.intent in ("exit", "fault", "stop", "kill")
+        _require((s.owner == -1 and s.qmask == 0 and s.pending == -1), ('scripts/models/smp-lifetime.py: s.owner == -1 and s.qmask == 0 and (s.pending == -1)'))
+        _require((s.intent in ("exit", "fault", "stop", "kill")), ("scripts/models/smp-lifetime.py: s.intent in ('exit', 'fault', 'stop', 'kill')"))
     if s.parent_ready:
-        assert s.life in ("Reclaimed", "Empty")
+        _require((s.life in ("Reclaimed", "Empty")), ("scripts/models/smp-lifetime.py: s.life in ('Reclaimed', 'Empty')"))
 
 
 def acknowledge(s:S, token:tuple[int,int,int])->S:
-    assert token==(s.gen,s.epoch,s.home), "stale stop token"
-    assert s.stop=="Departed" and s.owner==-1 and not s.active_mask and not s.loaded_mask, "ack before departure"
+    _require((token==(s.gen,s.epoch,s.home)), ("stale stop token"))
+    _require((s.stop=="Departed" and s.owner==-1 and not s.active_mask and not s.loaded_mask), ("ack before departure"))
     return replace(s,life="Terminal",acked=True,fenced_gens=s.fenced_gens|(1<<s.gen))
 
 def step(s: S, ncpu: int):
@@ -176,7 +191,7 @@ def step(s: S, ncpu: int):
         # disposition and parent completion occur after that boundary.
         yield "ack+terminalize", acknowledge(s, (s.gen, s.epoch, s.home))
     if s.life == "Terminal" and s.resources:
-        if s.intent == "stop": assert s.acked
+        if s.intent == "stop": _require((s.acked), ('scripts/models/smp-lifetime.py: s.acked'))
         yield "release-resources", replace(s, life="Reclaimed", ctx=False,cr3=False,resources=False,
                                              reclaimed_gens=s.reclaimed_gens|(1<<s.gen))
     if s.life == "Reclaimed" and not s.delivered:

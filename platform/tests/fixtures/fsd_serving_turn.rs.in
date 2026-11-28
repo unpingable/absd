@@ -1,0 +1,800 @@
+#![allow(dead_code,unused_imports,unused_assignments)]
+extern crate self as absd_runtime;
+use std::{cell::RefCell,collections::{BTreeMap,BTreeSet,VecDeque},rc::Rc};
+use absd_fs::{Fs,OpenFlags,CycleKind,Step};
+use absd_fsd::{readiness,slow,CommitWork,CONTROL,Inbox,PipeState,Server,Taken,Event,proto};
+use absd_fsd::lease_service::{Kernel,Registry,Reserve,reserve_reply};
+use absd_fsd::lease_status::{LeaseStatus,Reservation};
+#[path="@COMMON@"]mod common;
+fn sim_enter(){}fn sim_exit(){}
+// `room`: a reply pipe modelled byte for byte (free space; `delivered` is what its client can read).
+// `drains`: per timed write on that pipe, the space its client frees during the wait (none: it times out).
+#[derive(Default)]struct Wire{ticks:u64,requests:BTreeMap<u64,VecDeque<u8>>,replies:BTreeMap<u64,VecDeque<u8>>,blocked:BTreeSet<u64>,broken:BTreeSet<u64>,events:Vec<String>,out:BTreeMap<u64,Vec<u8>>,pipes:BTreeMap<u64,[u64;4]>,
+ room:BTreeMap<u64,usize>,delivered:BTreeMap<u64,Vec<u8>>,drains:BTreeMap<u64,VecDeque<usize>>}
+impl Wire{fn accept(&mut self,handle:u64,bytes:&[u8])->Option<usize>{
+ let room=self.room.get_mut(&handle)?;let count=bytes.len().min(*room);*room-=count;
+ self.delivered.entry(handle).or_default().extend_from_slice(&bytes[..count]);Some(count)}}
+thread_local!{static WIRE:RefCell<Wire>=RefCell::new(Wire::default());}
+pub fn ticks()->u64{WIRE.with(|w|{let mut w=w.borrow_mut();w.ticks+=1;w.ticks+common::device_writes()})}
+pub fn liveness_beat(){}
+pub fn sleep_ticks(ticks:u64){WIRE.with(|w|{let mut w=w.borrow_mut();w.ticks+=ticks+1;w.events.push("sleep".into());})}
+const ERROR_TIMEOUT:i64=-110;
+pub const WAIT_READABLE_POLL:u64=0;
+// A wait with a timeout (the idle wait) is also recorded as `idle<handle>`; a poll is only `wait<handle>`.
+pub fn wait_readable(handles:&[u64],timeout:u64)->Result<u64,i64>{Ok(WIRE.with(|w|{let mut w=w.borrow_mut();for h in handles{w.events.push(format!("wait{h}"));if timeout!=0{w.events.push(format!("idle{h}"));}}handles.iter().any(|h|w.requests.get(h).is_some_and(|q|!q.is_empty()))as u64}))}
+fn pipe_info(handle:u64)->Result<[u64;4],i64>{Ok(WIRE.with(|w|w.borrow().pipes.get(&handle).copied().unwrap_or([0,4096,1,1])))}
+pub mod fsd{
+ /// The kernel's timed write: whatever fits once the client has read, else a timeout two ticks later.
+ pub fn write_fsd_within(handle:u64,bytes:&[u8],ticks:u64)->Result<usize,i64>{assert!(!bytes.is_empty()&&bytes.len()<=1024&&ticks==1);super::WIRE.with(|w|{let mut w=w.borrow_mut();w.events.push(format!("timed{handle}"));
+  if w.broken.contains(&handle){return Err(-32);}
+  let freed=w.drains.get_mut(&handle).and_then(|d|d.pop_front()).unwrap_or(0);*w.room.get_mut(&handle).expect("a timed write only on a modelled pipe")+=freed;
+  match w.accept(handle,bytes){Some(0)|None=>{w.ticks+=2;Err(-110)},Some(count)=>Ok(count)}})}
+}
+pub mod pipe_ready{
+ pub fn write(handle:u64,bytes:&[u8])->Result<usize,i64>{assert!(bytes.len()<=256);super::WIRE.with(|w|{let mut w=w.borrow_mut();w.events.push(format!("write{handle}"));if w.broken.contains(&handle){Err(-32)}else if w.blocked.contains(&handle){Err(-11)}else{let count=match w.accept(handle,bytes){Some(0)=>return Err(-11),Some(count)=>count,None=>bytes.len()};let bytes=&bytes[..count];if let Some(pipe)=w.replies.get_mut(&handle){pipe.extend(bytes);}w.out.entry(handle).or_default().extend_from_slice(bytes);Ok(count)}})}
+ pub fn read(handle:u64,bytes:&mut[u8])->Result<usize,i64>{super::WIRE.with(|w|{let mut w=w.borrow_mut();w.events.push(format!("read{handle}"));let Some(queue)=w.requests.get_mut(&handle)else{return Err(-11);};let count=bytes.len().min(queue.len());for byte in &mut bytes[..count]{*byte=queue.pop_front().unwrap();}Ok(count)})}
+}
+@IO@
+const HOT_TICKS:u64=10;const MAX_TRANSFER:usize=256;
+fn fatal(text:&str)->!{panic!("{text}")}
+fn refresh_civil_clock(_: &mut Server<common::Disk>,_:u64){}
+fn report_capacity(_: &Server<common::Disk>,_:&str){}
+fn report(_: &mut Server<common::Disk>,_:&mut (),events:Vec<Event>,_:()){WIRE.with(|w|{let mut w=w.borrow_mut();for e in events{w.events.push(format!("event {e:?}"));}});}
+fn slow_record(line:&str){WIRE.with(|w|w.borrow_mut().events.push(format!("slow {line} dev={}",common::device_writes())));}
+fn channel_dropped(channel:usize,text:&str){WIRE.with(|w|w.borrow_mut().events.push(format!("dropped channel={channel} {text}")));}
+fn reset(io:&mut Io){io.inbox.discard();io.output.clear();io.sent=0;}
+#[derive(Default)]struct Facts{rows:BTreeMap<u64,LeaseStatus>,handles:BTreeSet<u64>,prepares:usize,pipes:u64}
+#[derive(Clone)]struct HostKernel(Rc<RefCell<Facts>>);
+impl Kernel for HostKernel{
+ fn prepare(&mut self,constructor:u64,token:u64,_:Option<Reservation>,_:u64,_:&[u8;32])->Result<(Reservation,bool),i64>{
+  let mut f=self.0.borrow_mut();let row=if f.prepares==0{0}else{47};assert!(!f.rows.contains_key(&row));f.prepares+=1;
+  let pid=token-100;let mut w=[0;32];w[..10].copy_from_slice(&[row,100+row,constructor,pid,token,if row==0{0}else{1},17+row,pid,20,21]);w[10..14].copy_from_slice(&[0,constructor,22,0]);w[14]=17;w[15]=5000;w[22]=1;w[24..28].fill(4);
+  let status=LeaseStatus::from_words(w).unwrap();f.rows.insert(row,status);Ok((status.reference(),true))
+ }
+ fn status(&mut self,row:u64)->Result<Option<LeaseStatus>,i64>{WIRE.with(|w|w.borrow_mut().events.push(format!("status{row}")));Ok(self.0.borrow().rows.get(&row).copied())}
+ fn pipe(&mut self,_:Reservation)->Result<[u64;2],i64>{let mut f=self.0.borrow_mut();f.pipes+=1;let ends=[1000+f.pipes*2,1001+f.pipes*2];f.handles.extend(ends);Ok(ends)}
+ fn finish(&mut self,r:Reservation,_:u64,_:u64,ends:[u64;4])->Result<(),i64>{let mut f=self.0.borrow_mut();assert!(f.handles.remove(&ends[1]));assert!(f.handles.remove(&ends[2]));let mut w=f.rows[&r.words()[0]].words();w[16]=1;w[20]=2;w[23]=3;w[28..].copy_from_slice(&ends);f.rows.insert(r.words()[0],LeaseStatus::from_words(w).unwrap());Ok(())}
+ fn cancel(&mut self,r:Reservation)->Result<(),i64>{let mut f=self.0.borrow_mut();let mut w=f.rows[&r.words()[0]].words();w[16]=3;w[17]=1;w[19]=1;f.rows.insert(r.words()[0],LeaseStatus::from_words(w).unwrap());Ok(())}
+ fn fence(&mut self,r:Reservation)->Result<(),i64>{let mut f=self.0.borrow_mut();let mut w=f.rows[&r.words()[0]].words();w[19]=1;f.rows.insert(r.words()[0],LeaseStatus::from_words(w).unwrap());Ok(())}
+ fn retire(&mut self,r:Reservation,settled:bool)->Result<(),i64>{assert!(settled);let mut f=self.0.borrow_mut();let mut w=f.rows[&r.words()[0]].words();w[16]=4;w[17]=0;w[20]=0;f.rows.insert(r.words()[0],LeaseStatus::from_words(w).unwrap());Ok(())}
+ fn close(&mut self,handle:u64)->Result<(),i64>{assert!(self.0.borrow_mut().handles.remove(&handle));Ok(())}
+}
+struct IdleCommits{count:u64,ticks:u64,max:u64}
+type State=(Server<common::Disk>,Vec<Io>,Option<Registry<HostKernel>>,usize,Option<absd_fsd::control::Control>);
+fn actual_turn(owned:State)->State{
+ let(mut server,mut io,mut leases,mut next,mut transport)=owned;let mut hot=None;let mut served=0;let mut stopping=None;let mut lease_error=None;let lease_mode=true;let boot="host";let mut log=();let qualification=();
+ let mut slow=slow::Slow::with_threshold(1);let mut cycle_ticks=0u64;let mut idle_commits=IdleCommits{count:0,ticks:0,max:0};
+ @TURN@
+ (server,io,leases,next,transport)
+}
+/// One whole pass of the loop: the serving turn, then the wait it ends on.
+fn actual_pass(owned:State)->State{
+ let(mut server,mut io,mut leases,mut next,mut transport)=owned;let mut hot=None;let mut served=0;let mut stopping=None;let mut lease_error=None;let lease_mode=true;let boot="host";let mut log=();let qualification=();
+ let mut slow=slow::Slow::with_threshold(1);let mut cycle_ticks=0u64;let mut idle_commits=IdleCommits{count:0,ticks:0,max:0};let mut passes=0;
+ loop{
+  passes+=1;if passes>1{break;}
+ @TURN@
+ @WAIT@
+ }
+ (server,io,leases,next,transport)
+}
+fn root_request(token:u64,path:&[u8])->Vec<u8>{let mut frame=absd_fsd::lease_request::ReserveRequest{constructor:11,token,serial:token,policy:absd_fsd::lease_request::Policy::Root(vec![proto::Mount::new(path,true)]),cwd:None}.frame().unwrap();proto::stamp_seq(&mut frame,(11<<32)|token);frame}
+fn body(frame:&[u8])->&[u8]{&frame[proto::HEADER..frame.len()-proto::TRAILER]}
+fn commit(facts:&Rc<RefCell<Facts>>,row:u64){let mut f=facts.borrow_mut();let mut w=f.rows[&row].words();w[16]=2;w[18]=1;w[22]=2;f.rows.insert(row,LeaseStatus::from_words(w).unwrap());}
+#[test]fn full_a_reply_cannot_block_b_reserve_or_management_of_the_last_row(){
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());let disk=common::image();let mut server=common::server(&disk,48);server.enable_lease_mode().unwrap();
+ let facts=Rc::new(RefCell::new(Facts::default()));let mut registry=Registry::new(HostKernel(facts.clone()));
+ registry.reserve(&mut server,CONTROL,body(&root_request(112,b"/tmp/a"))).unwrap();commit(&facts,0);
+ let ends=registry.endpoints(0).unwrap();let mut io:Vec<Io>=(0..49).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[1]=Io::new(ends[0],ends[1]);io[1].output=vec![0x41;4096];
+ let request=root_request(113,b"/tmp/b");WIRE.with(|w|{let mut w=w.borrow_mut();w.blocked.insert(ends[1]);w.requests.insert(10,request.into());});
+ let mut state=actual_turn((server,io,Some(registry),1,Some(absd_fsd::control::Control::new(None))));assert_eq!(facts.borrow().prepares,2,"CONTROL reserve B must pass full A reply");assert_eq!(state.1[1].sent,0);assert!(state.1[1].pending());
+ WIRE.with(|w|{let w=w.borrow();let observed=w.events.iter().position(|e|e=="status0").unwrap();let output=w.events.iter().position(|e|e==&format!("write{}",ends[1])).unwrap();assert!(observed<output,"management before A data visit");});
+ // B's reserve is answered (its kernel `finish` runs) once its scratch
+ // preparation has committed, a few passes later (phase 2).
+ for _ in 0..12{if facts.borrow().rows[&47].words()[16]==1{break;}state=actual_turn(state);}
+ commit(&facts,47);state.3=1;for _ in 0..4{state=actual_turn(state);}
+ assert!(state.0.active(48),"rotation must reach last lease row despite full A output");assert!(state.1[1].pending());
+ state.2.as_mut().unwrap().mark_dead(&mut state.0,0);assert!(!state.0.active(1),"a dead row is withdrawn before management");
+ // Retirement waits for the commit of A's settlement (phase 2): bounded passes.
+ for _ in 0..24{state=actual_turn(state);if facts.borrow().rows[&0].phase()==4{break;}}
+ assert_eq!(facts.borrow().rows[&0].phase(),4);assert!(state.0.active(48),"A cleanup cannot wait for independent B");
+}
+#[test]fn reply_write_failure_withdraws_the_row_in_the_same_visit(){
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());let disk=common::image();let mut server=common::server(&disk,48);server.enable_lease_mode().unwrap();
+ let facts=Rc::new(RefCell::new(Facts::default()));let mut registry=Registry::new(HostKernel(facts.clone()));
+ registry.reserve(&mut server,CONTROL,body(&root_request(112,b"/tmp/a"))).unwrap();commit(&facts,0);
+ let ends=registry.endpoints(0).unwrap();let mut io:Vec<Io>=(0..49).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[1]=Io::new(ends[0],ends[1]);
+ let mut state=actual_turn((server,io,Some(registry),1,Some(absd_fsd::control::Control::new(None))));assert!(state.0.active(1),"management activated the lease");
+ // The client is gone: its reply write fails. A request it left is still
+ // readable on the old, nonzero handle in this visit's view.
+ state.1[1].output=vec![0x41;64];
+ WIRE.with(|w|{let mut w=w.borrow_mut();w.broken.insert(ends[1]);w.requests.insert(ends[0],root_request(113,b"/tmp/b").into());w.events.clear();});
+ state.3=1;state=actual_turn(state);
+ assert!(!state.0.active(1),"the write failure withdrew the row");
+ WIRE.with(|w|{let w=w.borrow();
+  assert!(w.events.contains(&format!("write{}",ends[1])),"the reply write was attempted");
+  // Never waited on. Read only by management's close of the withdrawn row
+  // (fsd-effects: queued requests are refused before the ends close), so
+  // never in the death visit, before management next observes row 0.
+  let failed=w.events.iter().position(|e|e==&format!("write{}",ends[1])).unwrap();
+  assert!(!w.events.contains(&format!("wait{}",ends[0])),"the withdrawn row's stale request handle is not waited on: {:?}",w.events);
+  if let Some(read)=w.events.iter().position(|e|e==&format!("read{}",ends[0])){
+   assert!(w.events[failed..read].iter().any(|e|e=="status0"),"a stale read only after management observes the row: {:?}",w.events);
+  }
+ });
+}
+#[test]fn a_withdrawn_rows_queued_request_is_read_and_refused_before_its_ends_close(){
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());let disk=common::image();let mut server=common::server(&disk,48);server.enable_lease_mode().unwrap();server.enable_effect_records(b"host",1);
+ let facts=Rc::new(RefCell::new(Facts::default()));let mut registry=Registry::new(HostKernel(facts.clone()));
+ registry.reserve(&mut server,CONTROL,body(&root_request(112,b"/tmp/a"))).unwrap();commit(&facts,0);
+ let ends=registry.endpoints(0).unwrap();let mut io:Vec<Io>=(0..49).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[1]=Io::new(ends[0],ends[1]);
+ let mut state=actual_turn((server,io,Some(registry),1,Some(absd_fsd::control::Control::new(None))));assert!(state.0.active(1));state.0.events.clear();
+ // The requester is gone (its reply write fails); a writer that kept its
+ // request end has queued a MKDIR under the retired authority.
+ state.1[1].output=vec![0x41;64];
+ let late=proto::Frame::request(proto::op::MKDIR).bytes(b"/tmp/a/late").finish();
+ WIRE.with(|w|{let mut w=w.borrow_mut();w.broken.insert(ends[1]);w.requests.insert(ends[0],late.into());w.events.clear();});
+ // Retirement waits for the fence's commit cycle, one step a pass.
+ state.3=1;for _ in 0..32{state=actual_turn(state);if facts.borrow().rows[&0].phase()==4{break;}}
+ assert_eq!(facts.borrow().rows[&0].phase(),4,"the row was closed and retired");
+ assert!(WIRE.with(|w|w.borrow().requests[&ends[0]].is_empty()),"the queued request was read");
+ let refused:Vec<String>=state.0.events.iter().filter_map(|e|match e{Event::Effect(r)=>Some(r.short()),_=>None}).collect();
+ assert_eq!(refused,["effect op=1 authority=12 event=refused"],"the owner's refusal is recorded");
+ assert!(state.0.fs.stat(b"/tmp/a/late").is_err(),"nothing was applied");
+}
+fn dead_row_with_queue(queue:Vec<u8>)->(State,Rc<RefCell<Facts>>,[u64;2]){
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());let disk=common::image();let mut server=common::server(&disk,48);server.enable_lease_mode().unwrap();server.enable_effect_records(b"host",1);
+ let facts=Rc::new(RefCell::new(Facts::default()));let mut registry=Registry::new(HostKernel(facts.clone()));
+ registry.reserve(&mut server,CONTROL,body(&root_request(112,b"/tmp/a"))).unwrap();commit(&facts,0);
+ let ends=registry.endpoints(0).unwrap();let mut io:Vec<Io>=(0..49).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[1]=Io::new(ends[0],ends[1]);
+ let mut state=actual_turn((server,io,Some(registry),1,Some(absd_fsd::control::Control::new(None))));state.0.events.clear();state.1[1].output=vec![0x41;64];
+ WIRE.with(|w|{let mut w=w.borrow_mut();w.broken.insert(ends[1]);w.requests.insert(ends[0],queue.into());});
+ state.3=1;for _ in 0..32{state=actual_turn(state);if facts.borrow().rows[&0].phase()==4{break;}}
+ assert_eq!(facts.borrow().rows[&0].phase(),4,"the row was closed and retired");
+ (state,facts,ends)
+}
+fn effect_records(state:&State)->Vec<String>{state.0.events.iter().filter_map(|e|match e{Event::Effect(r)=>Some(r.short()),_=>None}).collect()}
+fn late(n:usize)->Vec<u8>{proto::Frame::request(proto::op::MKDIR).bytes(format!("/tmp/a/late{n:04}").as_bytes()).finish()}
+#[test]fn a_queue_past_the_refusal_bound_is_summarized_not_silent(){
+ let queue:Vec<u8>=(0..600).flat_map(late).collect();assert!(queue.len()>64*MAX_TRANSFER);
+ let (state,_,_)=dead_row_with_queue(queue);let records=effect_records(&state);
+ let refused=records.iter().filter(|r|r.ends_with("event=refused")).count();
+ assert!(refused>0 && refused<600,"best-effort up to the bound: {refused}");
+ assert_eq!(records.last().unwrap(),&format!("effect op={} authority=12 event=refused-unrecorded count>=1",refused+1));
+ assert_eq!(records.len(),refused+1);
+ assert!(state.0.fs.stat(b"/tmp/a/late0000").is_err(),"nothing was applied");
+}
+#[test]fn a_trailing_partial_frame_is_summarized(){
+ let mut queue=late(1);let half=late(2);queue.extend_from_slice(&half[..half.len()/2]);
+ let (state,_,_)=dead_row_with_queue(queue);
+ assert_eq!(effect_records(&state),["effect op=1 authority=12 event=refused","effect op=2 authority=12 event=refused-unrecorded count>=1"]);
+}
+#[test]fn a_drained_queue_needs_no_summary(){
+ let (state,_,_)=dead_row_with_queue(late(1));
+ assert_eq!(effect_records(&state),["effect op=1 authority=12 event=refused"]);
+}
+#[test]fn a_served_request_is_timed_with_its_client_opcode_and_whether_it_committed(){
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());let disk=common::image();let mut server=common::server(&disk,48);server.enable_lease_mode().unwrap();
+ let facts=Rc::new(RefCell::new(Facts::default()));let mut registry=Registry::new(HostKernel(facts.clone()));
+ registry.reserve(&mut server,CONTROL,body(&root_request(112,b"/tmp/a"))).unwrap();commit(&facts,0);
+ let ends=registry.endpoints(0).unwrap();let mut io:Vec<Io>=(0..49).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[1]=Io::new(ends[0],ends[1]);
+ let mut wire=proto::Frame::request(proto::op::MKDIR).bytes(b"/tmp/a/x").finish_seq(1);
+ wire.extend(proto::Frame::request(proto::op::COMMIT).finish_seq(2));wire.extend(proto::Frame::request(proto::op::SPACE).finish_seq(3));
+ WIRE.with(|w|{w.borrow_mut().requests.insert(ends[0],wire.into());});
+ let mut state=(server,io,Some(registry),1,Some(absd_fsd::control::Control::new(None)));for _ in 0..12{state=actual_turn(state);}
+ WIRE.with(|w|{w.borrow_mut().requests.insert(10,root_request(113,b"/tmp/b").into());});
+ for _ in 0..12{state=actual_turn(state);}
+ let slow:Vec<String>=WIRE.with(|w|w.borrow().events.iter().filter(|e|e.starts_with("slow ")).cloned().collect());
+ let line=|op:u8|slow.iter().find(|l|l.contains(&format!(" op={op} "))).unwrap_or_else(||panic!("no record for op {op}: {slow:?}")).clone();
+ assert!(line(proto::op::MKDIR).starts_with("slow FSD SLOW REQUEST client=1 op=11 ticks="),"{slow:?}");
+ // Served, the mkdir only changed memory; its commit is the loop's cycle,
+ // stepped per pass, and its reply was held until that cycle completed.
+ assert!(line(proto::op::MKDIR).contains(" commit=no ")&&!line(proto::op::MKDIR).contains("held"),"{slow:?}");
+ let held=|op:u8|slow.iter().any(|l|l.contains(&format!("client=1 op={op} "))&&l.contains(" commit=yes held=yes "));
+ assert!(held(proto::op::MKDIR)&&held(proto::op::COMMIT),"held replies are recorded with their wait: {slow:?}");
+ // The held wait spans dispatch to release: at least the cycle's steps.
+ let wait=slow.iter().find(|l|l.contains("client=1 op=11 ")&&l.contains("held=yes")).unwrap();
+ let ticks:u64=wait.split(" ticks=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+ let steps=slow.iter().filter(|l|l.contains("client=fsd op=commit-")).count() as u64;
+ assert!(ticks>=steps.min(5),"held=yes ticks is the requester's wait: {wait}");
+ assert!(line(proto::op::SPACE).contains(" commit=no "),"{slow:?}");
+ // The lease reserve (phase 2) is deferred like any durability request:
+ // its dispatch commits nothing and its answer is held for the commit.
+ assert!(line(proto::op::LEASE_ROOT).starts_with("slow FSD SLOW REQUEST client=0 ")&&line(proto::op::LEASE_ROOT).contains(" commit=no "),"{slow:?}");
+ assert!(slow.iter().any(|l|l.contains("client=0 op=36 ")&&l.contains(" held=yes ")),"{slow:?}");
+ assert!(slow.iter().any(|l|l.contains("client=fsd op=commit-done ")&&l.contains(" commit=yes ")),"{slow:?}");
+ assert!(slow.iter().all(|l|!l.contains("ticks=0 ")),"{slow:?}");
+ assert_eq!(state.0.fs.write_stats().commits>0,true);
+}
+fn slow_lines()->Vec<String>{WIRE.with(|w|w.borrow().events.iter().filter(|e|e.starts_with("slow ")).cloned().collect())}
+#[test]fn the_idle_timer_begins_a_cycle_that_is_stepped_per_pass(){
+ // Committing: file data written and not yet committed, due after COMMIT_TICKS.
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());let disk=common::image();let mut server=common::server(&disk,48);
+ server.fs.mkdir(b"/idle").unwrap();
+ let handle=server.fs.open(b"/idle/f",OpenFlags{read:true,write:true,create:true,create_new:false,truncate:false}).unwrap();
+ server.fs.write_at(handle,0,b"grown").unwrap();server.note_write(1);
+ let before=server.fs.write_stats().commits;let io:Vec<Io>=(0..49).map(|_|Io::new(0,0)).collect();
+ let mut state=(server,io,None,0,Some(absd_fsd::control::Control::new(None)));WIRE.with(|w|w.borrow_mut().ticks=10);state=actual_turn(state);
+ assert!(slow_lines().is_empty(),"not due yet");
+ WIRE.with(|w|w.borrow_mut().ticks=1000);for _ in 0..8{state=actual_turn(state);}
+ assert_eq!(state.0.fs.write_stats().commits,before+1);
+ let lines=slow_lines();let ops:Vec<&str>=lines.iter().map(|l|l.split(" op=").nth(1).unwrap().split(' ').next().unwrap()).collect();
+ assert_eq!(ops,["commit-begin","commit-write","commit-flush","commit-super","commit-done"],"{lines:?}");
+ assert!(lines[4].contains(" commit=yes "),"{lines:?}");
+ // Not committing: the server's dirty mark with nothing new in metadata
+ // (its own log's note, or an in-place rewrite): a flush cycle.
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());state.0.note_write(1);
+ WIRE.with(|w|w.borrow_mut().ticks=1000);for _ in 0..4{state=actual_turn(state);}
+ assert_eq!(state.0.fs.write_stats().commits,before+1,"a flush, not an image");
+ let lines=slow_lines();assert_eq!(lines.len(),2,"{lines:?}");
+ assert!(lines[0].contains("client=fsd op=flush ")&&lines[1].contains("op=commit-done ")&&lines[1].contains(" commit=no "),"{lines:?}");
+}
+/// Invariant 2 (docs/fsd-split-commit-20261120/CONTRACT.md): one client's commit does not hold
+/// another. A writes a namespace change on the guest-sized image; B's STAT
+/// is served while A's commit is still in flight, and between any two served
+/// requests the server does at most one commit step of device work.
+const STEP_SECTORS:u64=16;
+#[test]fn a_commit_does_not_hold_an_independent_client(){
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());let disk=common::guest_image();let mut server=common::server(&disk,48);server.enable_lease_mode().unwrap();
+ let facts=Rc::new(RefCell::new(Facts::default()));let mut registry=Registry::new(HostKernel(facts.clone()));
+ registry.reserve(&mut server,CONTROL,body(&root_request(112,b"/tmp/a"))).unwrap();commit(&facts,0);
+ registry.reserve(&mut server,CONTROL,body(&root_request(113,b"/tmp/b"))).unwrap();commit(&facts,47);
+ let a=registry.endpoints(0).unwrap();let b=registry.endpoints(47).unwrap();
+ let mut io:Vec<Io>=(0..49).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[1]=Io::new(a[0],a[1]);io[48]=Io::new(b[0],b[1]);
+ let mut state=(server,io,Some(registry),1,Some(absd_fsd::control::Control::new(None)));for _ in 0..4{state=actual_turn(state);}
+ assert!(state.0.active(1)&&state.0.active(48),"both leases active");
+ let commits=state.0.fs.write_stats().commits;
+ WIRE.with(|w|{let mut w=w.borrow_mut();w.events.clear();
+  w.requests.insert(a[0],proto::Frame::request(proto::op::MKDIR).bytes(b"/tmp/a/x").finish_seq(1).into());
+  w.requests.insert(b[0],proto::Frame::request(proto::op::STAT).bytes(b"/tmp/b").finish_seq(1).into());});
+ for _ in 0..16{state=actual_turn(state);}
+ let events=WIRE.with(|w|w.borrow().events.clone());
+ // Records of served requests (dispatch), not of commit steps or held waits.
+ let served:Vec<(String,u64)>=events.iter().filter(|e|e.starts_with("slow ")&&!e.contains("client=fsd ")&&!e.contains("held=yes")).map(|e|(e.clone(),e.rsplit("dev=").next().unwrap().parse().unwrap())).collect();
+ // A commit step itself is bounded (its record adds the tick of its own clock read).
+ for line in events.iter().filter(|e|e.contains("client=fsd ")){let ticks:u64=line.split(" ticks=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+  assert!(ticks<=STEP_SECTORS+1,"a commit step did more than one step's work: {line}");}
+ let at=|op:u8|served.iter().position(|(l,_)|l.contains(&format!(" op={op} "))).unwrap_or_else(||panic!("op {op} not served: {served:?}"));
+ let (mkdir,stat)=(at(proto::op::MKDIR),at(proto::op::STAT));
+ // Each dispatch itself does no more than one step of device work.
+ for (line,_) in &served{let ticks:u64=line.split(" ticks=").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+  assert!(ticks<=STEP_SECTORS,"a dispatch held the server for a whole commit: {line}");}
+ // Nor does the loop between two served requests.
+ for pair in served.windows(2){assert!(pair[1].1-pair[0].1<=STEP_SECTORS,"more than one commit step between requests: {pair:?}");}
+ // A's reply is out only after its commit; B's STAT went out before that.
+ let replies:Vec<usize>=[a[1],b[1]].iter().map(|h|events.iter().position(|e|e==&format!("write{h}")).unwrap_or_else(||panic!("no reply on {h}: {events:?}"))).collect();
+ assert!(replies[1]<replies[0],"B answered while A's commit was in flight: {events:?}");
+ assert!(mkdir<stat||mkdir>stat);assert_eq!(state.0.fs.write_stats().commits,commits+1,"one image commit for A");
+}
+/// Invariant 8: a channel with a held reply is parked; a request it sent
+/// behind the held one is served only after the held reply is out.
+#[test]fn a_parked_channel_is_not_served_again(){
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());let disk=common::guest_image();let mut server=common::server(&disk,48);server.enable_lease_mode().unwrap();
+ let facts=Rc::new(RefCell::new(Facts::default()));let mut registry=Registry::new(HostKernel(facts.clone()));
+ registry.reserve(&mut server,CONTROL,body(&root_request(112,b"/tmp/a"))).unwrap();commit(&facts,0);
+ let a=registry.endpoints(0).unwrap();let mut io:Vec<Io>=(0..49).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[1]=Io::new(a[0],a[1]);
+ let mut state=(server,io,Some(registry),1,Some(absd_fsd::control::Control::new(None)));for _ in 0..4{state=actual_turn(state);}
+ let mut wire=proto::Frame::request(proto::op::MKDIR).bytes(b"/tmp/a/x").finish_seq(1);
+ wire.extend(proto::Frame::request(proto::op::STAT).bytes(b"/tmp/a/x").finish_seq(2));
+ WIRE.with(|w|{let mut w=w.borrow_mut();w.events.clear();w.requests.insert(a[0],wire.into());});
+ for _ in 0..16{state=actual_turn(state);}
+ let lines=slow_lines();
+ let held=lines.iter().position(|l|l.contains("client=1 op=11 ")&&l.contains("held=yes")).unwrap_or_else(||panic!("{lines:?}"));
+ let stat=lines.iter().position(|l|l.contains("client=1 op=8 ")).unwrap_or_else(||panic!("{lines:?}"));
+ assert!(held<stat,"the STAT behind a held MKDIR waited for its reply: {lines:?}");
+ assert_eq!(state.0.held(),0);
+}
+/// Phase 2 (contract 7a): a session's lease start (reserve) and end (death,
+/// fence, retire) go through the actual turn with no pass doing more than
+/// one commit step of device work.
+#[test]fn lease_start_and_end_never_take_a_whole_commit_in_one_pass(){
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());let disk=common::guest_image();let mut server=common::server(&disk,48);server.enable_lease_mode().unwrap();
+ let facts=Rc::new(RefCell::new(Facts::default()));let registry=Registry::new(HostKernel(facts.clone()));
+ let mut io:Vec<Io>=(0..49).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);
+ WIRE.with(|w|{w.borrow_mut().requests.insert(10,root_request(112,b"/tmp/a").into());});
+ let mut state=(server,io,Some(registry),0,Some(absd_fsd::control::Control::new(None)));
+ let mut pass=|state:State|{let before=common::device_writes();let state=actual_turn(state);
+  assert!(common::device_writes()-before<=STEP_SECTORS+1,"a pass did more than one commit step of device work");state};
+ for _ in 0..12{state=pass(state);}
+ assert!(WIRE.with(|w|w.borrow().events.contains(&"write11".to_string())),"the reserve was answered");
+ assert!(state.0.fs.stat(b"/tmp/a").is_ok());
+ commit(&facts,0);let ends=state.2.as_ref().unwrap().endpoints(0).unwrap();state.1[1]=Io::new(ends[0],ends[1]);
+ for _ in 0..4{state=pass(state);}
+ assert!(state.0.active(1),"management activated the lease");
+ state.2.as_mut().unwrap().mark_dead(&mut state.0,0);
+ for _ in 0..400{state=pass(state);if facts.borrow().rows[&0].phase()==4{break;}}
+ assert_eq!(facts.borrow().rows[&0].phase(),4,"retired");
+ assert!(state.0.fs.stat(b"/tmp/a").is_err());
+}
+/// Invariant 6 in the actual turn (Kimi tests review): a device error in a
+/// commit step ends the server through `fatal`, and the held reply is never
+/// written.
+#[test]#[should_panic(expected="commit: Device(-5)")]
+fn a_device_error_in_a_commit_step_is_fatal_and_releases_nothing(){
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());common::fail_device_writes(false);
+ let disk=common::guest_image();let mut server=common::server(&disk,48);server.enable_lease_mode().unwrap();
+ let facts=Rc::new(RefCell::new(Facts::default()));let mut registry=Registry::new(HostKernel(facts.clone()));
+ registry.reserve(&mut server,CONTROL,body(&root_request(112,b"/tmp/a"))).unwrap();commit(&facts,0);
+ let a=registry.endpoints(0).unwrap();let mut io:Vec<Io>=(0..49).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[1]=Io::new(a[0],a[1]);
+ let mut state=(server,io,Some(registry),1,Some(absd_fsd::control::Control::new(None)));for _ in 0..4{state=actual_turn(state);}
+ WIRE.with(|w|{let mut w=w.borrow_mut();w.events.clear();w.requests.insert(a[0],proto::Frame::request(proto::op::MKDIR).bytes(b"/tmp/a/x").finish_seq(1).into());});
+ struct Reset;impl Drop for Reset{fn drop(&mut self){common::fail_device_writes(false);
+  // Whatever happened, the held MKDIR reply was never written.
+  assert!(!WIRE.with(|w|w.borrow().events.iter().any(|e|e.starts_with("slow ")&&e.contains("held=yes"))),"no held reply after a failed cycle");}}
+ let _reset=Reset;
+ state=actual_turn(state);assert!(state.0.parked(1));
+ common::fail_device_writes(true);
+ for _ in 0..8{state=actual_turn(state);}
+}
+/// Held-entry custody when the holder's reply reader disappears (Kimi tests
+/// review): the held reply is released once its cycle completes, its write
+/// fails, and the row is withdrawn with nothing left in custody; the commit
+/// itself completed.
+#[test]fn a_held_reply_whose_reader_vanished_is_dropped_and_its_row_withdrawn(){
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());common::fail_device_writes(false);
+ let disk=common::guest_image();let mut server=common::server(&disk,48);server.enable_lease_mode().unwrap();
+ let facts=Rc::new(RefCell::new(Facts::default()));let mut registry=Registry::new(HostKernel(facts.clone()));
+ registry.reserve(&mut server,CONTROL,body(&root_request(112,b"/tmp/a"))).unwrap();commit(&facts,0);
+ let a=registry.endpoints(0).unwrap();let mut io:Vec<Io>=(0..49).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[1]=Io::new(a[0],a[1]);
+ let mut state=(server,io,Some(registry),1,Some(absd_fsd::control::Control::new(None)));for _ in 0..4{state=actual_turn(state);}
+ WIRE.with(|w|{w.borrow_mut().requests.insert(a[0],proto::Frame::request(proto::op::MKDIR).bytes(b"/tmp/a/x").finish_seq(1).into());});
+ state=actual_turn(state);assert!(state.0.parked(1),"held");
+ // The holder is gone before its reply can be written.
+ WIRE.with(|w|{w.borrow_mut().broken.insert(a[1]);});
+ for _ in 0..16{state=actual_turn(state);}
+ assert!(!state.0.parked(1),"no held entry left");assert!(!state.0.active(1),"the row is withdrawn");
+ assert!(state.1[1].output.is_empty()||!state.1[1].pending(),"nothing left to send");
+ // The reply was released (its cycle completed) and its write attempted.
+ assert!(WIRE.with(|w|w.borrow().events.contains(&format!("write{}",a[1]))),"the held reply was released after its cycle");
+}
+// lane fsd-release-20261120: CONTROL transport custody (RELEASE-CONTRACT.md).
+const SSHD:u64=11<<32;const STANDBY:usize=49;
+fn control_frame(op:u8,seq:u64)->Vec<u8>{let mut frame=proto::Frame::request(op).finish();proto::stamp_seq(&mut frame,seq);frame}
+fn sent(io:&Io)->(u64,i64,Vec<u8>){let mut inbox=Inbox::new();inbox.push(&io.output);match inbox.take_exact().unwrap(){Taken::Frame{seq,body}=>(seq,i64::from_le_bytes(body[..8].try_into().unwrap()),body[8..].to_vec()),_=>panic!("no whole reply")}}
+fn rebind_world()->State{
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());let disk=common::image();let mut server=common::server(&disk,49);server.enable_lease_mode().unwrap();
+ let facts=Rc::new(RefCell::new(Facts::default()));let registry=Registry::new(HostKernel(facts));
+ let mut io:Vec<Io>=(0..50).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[STANDBY]=Io::new(20,21);
+ (server,io,Some(registry),0,Some(absd_fsd::control::Control::new(Some(STANDBY))))
+}
+fn send(handle:u64,bytes:impl AsRef<[u8]>){WIRE.with(|w|w.borrow_mut().requests.entry(handle).or_default().extend(bytes.as_ref().iter().copied()));}
+fn clear_output(state:&mut State,index:usize){state.1[index].output=Vec::new();state.1[index].sent=0;}
+#[test]fn control_rebind_reports_the_dispatch_record_and_swaps_only_the_transport(){
+ let mut state=rebind_world();
+ send(10,&control_frame(proto::op::SPACE,SSHD|1));state=actual_turn(state);
+ let first=state.1[0].output.clone();assert_eq!(sent(&state.1[0]).0,SSHD|1);
+ assert_eq!(state.4.as_ref().unwrap().executed_through(),SSHD|1,"Invariant D: recorded in the dispatch step");
+ // A whole frame left on the old transport, and a partial one behind it.
+ let pending=control_frame(proto::op::SPACE,SSHD|2);clear_output(&mut state,0);state.1[0].inbox.push(&pending);state.1[0].inbox.push(&pending[..5]);
+ send(20,&control_frame_u64(proto::op::REBIND,1,SSHD|3));state.3=STANDBY;state=actual_turn(state);
+ assert_eq!((state.1[0].request,state.1[0].reply),(20,21),"the standby pair is CONTROL's transport now");
+ assert_eq!((state.1[STANDBY].request,state.1[STANDBY].reply),(10,11),"the old pair is retiring");
+ let (seq,status,payload)=sent(&state.1[0]);assert_eq!((seq,status),(SSHD|3,0));
+ let report=absd_fsd::control::RebindReply::decode(&payload).unwrap();
+ assert_eq!((report.old_gen,report.new_gen,report.executed_through),(1,2,SSHD|1));
+ assert_eq!(report.last_reply,first,"the last executed frame's whole reply");
+ assert_eq!(report.not_executed,vec![SSHD|2]);assert_eq!(report.partial_dropped,5);
+ assert_eq!(absd_fsd::control::resolve(Some(SSHD|2),&report),absd_fsd::control::Resolution::NotExecuted);
+ assert!(state.1[STANDBY].inbox.is_empty(),"nothing of the old transport survives");
+ // Frames arriving on the retiring pair are never dispatched.
+ clear_output(&mut state,0);send(10,&control_frame(proto::op::SPACE,SSHD|9));state.3=STANDBY;state=actual_turn(state);
+ assert!(state.1[STANDBY].output.is_empty()&&state.1[STANDBY].inbox.is_empty());assert_eq!(state.4.as_ref().unwrap().executed_through(),SSHD|3);
+}
+fn control_frame_u64(op:u8,value:u64,seq:u64)->Vec<u8>{let mut frame=proto::Frame::request(op).u64(value).finish();proto::stamp_seq(&mut frame,seq);frame}
+#[test]fn control_admission_refuses_a_wrong_pid_or_stale_seq_without_executing_it(){
+ let mut state=rebind_world();
+ send(10,&control_frame(proto::op::SPACE,SSHD|5));state=actual_turn(state);clear_output(&mut state,0);
+ for seq in [(12<<32)|6,SSHD|5,SSHD|4]{
+  send(10,&control_frame(proto::op::SPACE,seq));state.3=0;state=actual_turn(state);
+  assert_eq!(sent(&state.1[0]).1,-116,"seq {seq:#x} refused");assert_eq!(state.4.as_ref().unwrap().executed_through(),SSHD|5,"never recorded");clear_output(&mut state,0);
+ }
+ send(10,&control_frame(proto::op::SPACE,SSHD|6));state.3=0;state=actual_turn(state);assert_eq!(sent(&state.1[0]).1,0);
+}
+#[test]fn malformed_control_fences_without_stopping_fsd_and_rebind_recovers(){
+ let mut state=rebind_world();
+ send(10,&control_frame(proto::op::SPACE,SSHD|1));state=actual_turn(state);clear_output(&mut state,0);
+ let mut bad=control_frame(proto::op::SPACE,SSHD|2);*bad.last_mut().unwrap()^=1;send(10,&bad);state.3=0;state=actual_turn(state);
+ assert_eq!(state.4.as_ref().unwrap().fenced(),Some(absd_fsd::control::Fence::Malformed));
+ send(10,&control_frame(proto::op::SPACE,SSHD|3));state.3=0;state=actual_turn(state);
+ assert!(state.1[0].output.is_empty(),"a fenced primary dispatches nothing");
+ send(20,&control_frame_u64(proto::op::REBIND,1,SSHD|4));state.3=STANDBY;state=actual_turn(state);
+ let report=absd_fsd::control::RebindReply::decode(&sent(&state.1[0]).2).unwrap();assert_eq!(report.executed_through,SSHD|1);
+ assert_eq!(state.4.as_ref().unwrap().fenced(),None);clear_output(&mut state,0);
+ // Even a whole valid request arriving late on the retired physical pipe
+ // cannot execute or change the dispatch record of the new incarnation.
+ send(10,&control_body(proto::Frame::request(proto::op::MKDIR).bytes(b"/late-old").finish(),SSHD|99));
+ state.3=STANDBY;state=actual_turn(state);
+ assert!(state.0.fs.stat(b"/late-old").is_err(),"retired input has no filesystem effect");
+ assert_eq!(state.4.as_ref().unwrap().executed_through(),SSHD|4,"no old-incarnation dispatch");
+ send(20,&control_frame(proto::op::SPACE,SSHD|5));state.3=0;state=actual_turn(state);assert_eq!(sent(&state.1[0]).1,0,"served on the new transport");
+}
+#[test]fn invalid_standby_retires_and_recycle_restores_it(){
+ let mut state=rebind_world();
+ send(20,&control_frame_u64(proto::op::REBIND,7,SSHD|1));state.3=STANDBY;state=actual_turn(state);
+ assert_eq!(state.4.as_ref().unwrap().other(),absd_fsd::control::Other::Retiring(2));assert_eq!(state.1[0].request,10,"no swap");
+ send(10,&control_frame_u64(proto::op::RECYCLE,2,SSHD|2));state.3=0;state=actual_turn(state);
+ let (_,status,payload)=sent(&state.1[0]);assert_eq!((status,payload),(0,3u64.to_le_bytes().to_vec()));
+ assert_eq!(state.4.as_ref().unwrap().other(),absd_fsd::control::Other::Standby(3));clear_output(&mut state,0);
+ send(10,&control_frame(proto::op::LEASE_CUSTODY,SSHD|3));state.3=0;state=actual_turn(state);
+ let (_,status,payload)=sent(&state.1[0]);assert_eq!((status,payload),(0,vec![0,0]),"no root rows in custody");
+}
+#[test]fn control_reply_write_failure_fences_and_keeps_the_reply_for_rebind(){
+ let mut state=rebind_world();
+ send(10,&control_frame(proto::op::SPACE,SSHD|1));state=actual_turn(state);let reply=state.1[0].output.clone();
+ WIRE.with(|w|{w.borrow_mut().broken.insert(11);});state.3=0;state=actual_turn(state);
+ assert_eq!(state.4.as_ref().unwrap().fenced(),Some(absd_fsd::control::Fence::ReplyWrite));
+ assert_eq!(state.4.as_ref().unwrap().last_reply(),Some(reply.as_slice()),"the dropped reply survives in the record");
+}
+#[test]fn malformed_first_standby_frame_is_refused_once_then_the_pair_retires(){
+ let mut state=rebind_world();
+ send(20,b"this is no frame at all, only bytes");state.3=STANDBY;state=actual_turn(state);
+ assert_eq!(state.4.as_ref().unwrap().other(),absd_fsd::control::Other::Retiring(2));
+ let out=WIRE.with(|w|w.borrow().out.get(&21).cloned().unwrap_or_default());
+ let mut inbox=Inbox::new();inbox.push(&out);
+ match inbox.take_exact().unwrap(){Taken::Frame{seq,body}=>{assert_eq!(seq,0);assert_eq!(i64::from_le_bytes(body[..8].try_into().unwrap()),-116);}_=>panic!("no refusal on the standby")}
+ assert!(inbox.is_empty(),"exactly one refusal");
+ send(20,b"more garbage");state.3=STANDBY;state=actual_turn(state);
+ assert_eq!(WIRE.with(|w|w.borrow().out.get(&21).map_or(0,|o|o.len())),out.len(),"never refused again");
+}
+#[test]fn rebind_beyond_the_listing_bound_is_refused_busy_without_effect_then_succeeds_exactly(){
+ let mut state=rebind_world();
+ send(10,&control_frame(proto::op::SPACE,SSHD|1));state=actual_turn(state);clear_output(&mut state,0);
+ for n in 0..70u64{state.1[0].inbox.push(&control_frame(proto::op::SPACE,SSHD|(10+n)));}
+ send(20,&control_frame_u64(proto::op::REBIND,1,SSHD|3));state.3=STANDBY;state=actual_turn(state);
+ let out=WIRE.with(|w|w.borrow().out.get(&21).cloned().unwrap_or_default());let mut inbox=Inbox::new();inbox.push(&out);
+ match inbox.take_exact().unwrap(){Taken::Frame{seq,body}=>{assert_eq!(seq,SSHD|3);assert_eq!(i64::from_le_bytes(body[..8].try_into().unwrap()),proto::status::BUSY);}_=>panic!("no BUSY")}
+ assert_eq!(state.4.as_ref().unwrap().other(),absd_fsd::control::Other::Standby(2),"the standby stays usable");
+ assert_eq!(state.1[0].request,10,"no swap");
+ // The host wire reads an emptied queue as end of file; an idle standby is quiet instead.
+ WIRE.with(|w|{w.borrow_mut().requests.remove(&20);});
+ // The live primary went on dispatching in turn: the first of the 70 ran.
+ assert_eq!(state.4.as_ref().unwrap().executed_through(),SSHD|10);clear_output(&mut state,0);
+ // Fence the primary: its 69 undispatched frames are drained and counted exactly.
+ state.4.as_mut().unwrap().fence(absd_fsd::control::Fence::Malformed);state.3=0;state=actual_turn(state);
+ assert!(state.1[0].inbox.is_empty());assert_eq!(state.4.as_ref().unwrap().fenced_counts(),(69,0));
+ send(20,&control_frame_u64(proto::op::REBIND,1,SSHD|90));state.3=STANDBY;state=actual_turn(state);
+ let report=absd_fsd::control::RebindReply::decode(&sent(&state.1[0]).2).unwrap();
+ assert_eq!((report.executed_through,report.fenced_frames,report.not_executed.len()),(SSHD|10,69,0));
+}
+// Test review (TEST-REVIEW.md): loop-level obligations driven to their failing side.
+fn set_pipe(handle:u64,info:[u64;4]){WIRE.with(|w|{w.borrow_mut().pipes.insert(handle,info);});}
+fn saw(text:&str)->bool{WIRE.with(|w|w.borrow().events.iter().any(|e|e.contains(text)))}
+fn control_body(frame:Vec<u8>,seq:u64)->Vec<u8>{let mut frame=frame;proto::stamp_seq(&mut frame,seq);frame}
+#[test]fn refused_and_failed_control_frames_are_recorded_exactly_like_successes(){
+ // A validation refusal (a path no client may name) and a handler error (no such file).
+ for (frame,status) in [(proto::Frame::request(proto::op::STAT).bytes(b"relative/path").finish(),proto::status::INVALID),(proto::Frame::request(proto::op::STAT).bytes(b"/bin/none").finish(),-2)]{
+  let mut state=rebind_world();
+  send(10,&control_body(frame,SSHD|1));state=actual_turn(state);
+  let refused=state.1[0].output.clone();assert_eq!(sent(&state.1[0]).1,status);
+  assert_eq!(state.4.as_ref().unwrap().executed_through(),SSHD|1,"status {status}: an error reply is a record too");
+  clear_output(&mut state,0);send(20,&control_frame_u64(proto::op::REBIND,1,SSHD|2));state.3=STANDBY;state=actual_turn(state);
+  let report=absd_fsd::control::RebindReply::decode(&sent(&state.1[0]).2).unwrap();
+  assert_eq!((report.executed_through,report.last_reply.clone()),(SSHD|1,refused));
+  assert_eq!(absd_fsd::control::resolve(Some(SSHD|1),&report),absd_fsd::control::Resolution::Reconciled(status,vec![]));
+ }
+}
+#[test]fn a_reply_lost_to_a_failed_write_is_reconciled_by_rebind(){
+ let mut state=rebind_world();
+ send(10,&control_frame(proto::op::SPACE,SSHD|1));state=actual_turn(state);let (_,_,payload)=sent(&state.1[0]);
+ WIRE.with(|w|{w.borrow_mut().broken.insert(11);});state.3=0;state=actual_turn(state);
+ assert!(saw("ControlFenced"),"the fence is reported");
+ send(20,&control_frame_u64(proto::op::REBIND,1,SSHD|2));state.3=STANDBY;state=actual_turn(state);
+ let report=absd_fsd::control::RebindReply::decode(&sent(&state.1[0]).2).unwrap();
+ assert_eq!(absd_fsd::control::resolve(Some(SSHD|1),&report),absd_fsd::control::Resolution::Reconciled(0,payload));
+}
+#[test]fn rebind_is_refused_while_another_process_holds_the_standby(){
+ for info in [[0,4096,1,2],[0,4096,2,1]]{
+  let mut state=rebind_world();
+  // Request end: writers are word 3; reply end: readers are word 2.
+  set_pipe(20,[0,4096,1,info[3]]);set_pipe(21,[0,4096,info[2],1]);
+  send(20,&control_frame_u64(proto::op::REBIND,1,SSHD|1));state.3=STANDBY;state=actual_turn(state);
+  assert_eq!(state.1[0].request,10,"no swap with an extra holder {info:?}");
+  assert_eq!(state.4.as_ref().unwrap().other(),absd_fsd::control::Other::Retiring(2));
+ }
+}
+#[test]fn recycle_is_refused_until_the_retiring_pair_is_quiet_and_exclusive(){
+ for (request,reply) in [([3,4093,1,1],[0,4096,1,1]),([0,4096,1,1],[5,4091,1,1]),([0,4096,1,2],[0,4096,1,1]),([0,4096,1,1],[0,4096,2,1])]{
+  let mut state=rebind_world();
+  send(20,&control_frame_u64(proto::op::REBIND,1,SSHD|1));state.3=STANDBY;state=actual_turn(state);clear_output(&mut state,0);
+  // The retiring pair (handles 10/11) now sits at the standby index.
+  set_pipe(10,request);set_pipe(11,reply);WIRE.with(|w|{w.borrow_mut().requests.remove(&10);});
+  send(20,&control_frame_u64(proto::op::RECYCLE,1,SSHD|2));state.3=0;state=actual_turn(state);
+  assert_eq!(sent(&state.1[0]).1,proto::status::BUSY,"{request:?} {reply:?}");
+  assert_eq!(state.4.as_ref().unwrap().other(),absd_fsd::control::Other::Retiring(1));
+ }
+}
+#[test]fn a_lease_channel_can_neither_rebind_recycle_nor_read_custody(){
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());let disk=common::image();let mut server=common::server(&disk,49);server.enable_lease_mode().unwrap();
+ let facts=Rc::new(RefCell::new(Facts::default()));let mut registry=Registry::new(HostKernel(facts.clone()));
+ registry.reserve(&mut server,CONTROL,body(&root_request(112,b"/tmp/a"))).unwrap();commit(&facts,0);
+ let ends=registry.endpoints(0).unwrap();let mut io:Vec<Io>=(0..50).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[STANDBY]=Io::new(20,21);io[1]=Io::new(ends[0],ends[1]);
+ let mut state=actual_turn((server,io,Some(registry),1,Some(absd_fsd::control::Control::new(Some(STANDBY)))));assert!(state.0.active(1));
+ // Make the retiring/recycle path reachable: one real rebind first.
+ send(20,&control_frame_u64(proto::op::REBIND,1,SSHD|1));state.3=STANDBY;state=actual_turn(state);clear_output(&mut state,0);
+ let through=state.4.as_ref().unwrap().executed_through();
+ for (n,frame) in [proto::Frame::request(proto::op::REBIND).u64(2).finish(),proto::Frame::request(proto::op::RECYCLE).u64(1).finish(),proto::Frame::request(proto::op::LEASE_CUSTODY).finish()].into_iter().enumerate(){
+  send(ends[0],&control_body(frame,(13<<32)|(n as u64+1)));state.3=1;state=actual_turn(state);
+  let (_,status,payload)=sent(&state.1[1]);assert!(status<0,"lease op {n} refused, got {status}");assert!(payload.is_empty(),"nothing leaks");
+  state.1[1].output=Vec::new();state.1[1].sent=0;
+ }
+ assert_eq!(state.4.as_ref().unwrap().other(),absd_fsd::control::Other::Retiring(1),"CONTROL's transport is untouched");
+ assert_eq!(state.4.as_ref().unwrap().executed_through(),through);
+}
+#[test]fn lease_channels_are_served_while_control_is_fenced(){
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());let disk=common::image();let mut server=common::server(&disk,49);server.enable_lease_mode().unwrap();
+ let facts=Rc::new(RefCell::new(Facts::default()));let mut registry=Registry::new(HostKernel(facts.clone()));
+ registry.reserve(&mut server,CONTROL,body(&root_request(112,b"/tmp/a"))).unwrap();commit(&facts,0);
+ let ends=registry.endpoints(0).unwrap();let mut io:Vec<Io>=(0..50).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[STANDBY]=Io::new(20,21);io[1]=Io::new(ends[0],ends[1]);
+ let mut state=actual_turn((server,io,Some(registry),1,Some(absd_fsd::control::Control::new(Some(STANDBY)))));
+ let mut bad=control_frame(proto::op::SPACE,SSHD|1);*bad.last_mut().unwrap()^=1;send(10,&bad);state.3=0;state=actual_turn(state);
+ assert_eq!(state.4.as_ref().unwrap().fenced(),Some(absd_fsd::control::Fence::Malformed));assert!(saw("ControlFenced"));
+ send(ends[0],&control_body(proto::Frame::request(proto::op::SPACE).finish(),(13<<32)|1));state.3=1;state=actual_turn(state);
+ assert_eq!(sent(&state.1[1]).1,0,"a lease channel is served with CONTROL fenced");
+}
+#[test]fn an_invalid_rebind_is_refused_and_retires_even_when_the_old_inbox_is_over_the_bound(){
+ let mut state=rebind_world();
+ send(10,&control_frame(proto::op::SPACE,SSHD|1));state=actual_turn(state);clear_output(&mut state,0);
+ for n in 0..70u64{state.1[0].inbox.push(&control_frame(proto::op::SPACE,SSHD|(10+n)));}
+ send(20,&control_frame_u64(proto::op::REBIND,9,SSHD|3));state.3=STANDBY;state=actual_turn(state);
+ let out=WIRE.with(|w|w.borrow().out.get(&21).cloned().unwrap_or_default());let mut inbox=Inbox::new();inbox.push(&out);
+ match inbox.take_exact().unwrap(){Taken::Frame{body,..}=>assert_eq!(i64::from_le_bytes(body[..8].try_into().unwrap()),-116),_=>panic!("no refusal")}
+ assert_eq!(state.4.as_ref().unwrap().other(),absd_fsd::control::Other::Retiring(2),"an invalid frame retires, never BUSY");
+}
+/// Seam with split commit (fsd-release contract section 8; split-commit
+/// contract: an ack never precedes its commit). CONTROL's COMMIT is held for
+/// its cycle. While CONTROL is parked a standby REBIND is not taken (no swap,
+/// the frame stays in the standby inbox) and nothing is recorded. Once the
+/// cycle completes the COMMIT's success is recorded, and the REBIND, taken
+/// only then, reports it as executed_through and last_reply over durable
+/// state. On the new transport a RECYCLE queued behind another held COMMIT
+/// is not dispatched until that reply is out, and the replies keep order.
+#[test]fn a_release_waits_for_controls_held_reply_and_carries_it_after_its_commit(){
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());let disk=common::image();let mut server=common::server(&disk,49);server.enable_lease_mode().unwrap();
+ server.fs.mkdir(b"/seam").unwrap();
+ let file=server.fs.open(b"/seam/f",OpenFlags{read:true,write:true,create:true,create_new:false,truncate:false}).unwrap();
+ server.fs.write_at(file,0,b"durable").unwrap();server.note_write(1);
+ let durable=||{let mut fs=Fs::mount(disk.copy(),false).unwrap();let Ok(h)=fs.open(b"/seam/f",OpenFlags{read:true,..Default::default()}) else{return false};
+  let mut buffer=[0u8;16];fs.read_at(h,0,&mut buffer).ok()==Some(7)&&&buffer[..7]==b"durable"};
+ assert!(!durable(),"the write is not durable before a cycle");
+ let facts=Rc::new(RefCell::new(Facts::default()));let registry=Registry::new(HostKernel(facts));
+ let mut io:Vec<Io>=(0..50).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[STANDBY]=Io::new(20,21);
+ let mut state=(server,io,Some(registry),0,Some(absd_fsd::control::Control::new(Some(STANDBY))));
+ send(10,&control_frame(proto::op::COMMIT,SSHD|1));state=actual_turn(state);
+ assert!(state.0.parked(CONTROL),"COMMIT's reply is held for its cycle");assert!(state.1[0].output.is_empty(),"no ack before the commit");
+ send(20,&control_frame_u64(proto::op::REBIND,1,SSHD|2));state.3=STANDBY;state=actual_turn(state);
+ assert!(state.0.parked(CONTROL),"the cycle outlasts one pass");
+ assert_eq!((state.1[0].request,state.1[0].reply),(10,11),"no swap while CONTROL is parked");
+ assert!(!state.1[STANDBY].inbox.is_empty(),"the REBIND waits in the standby inbox");
+ // Its bytes are all read: an empty host queue would read as end of file.
+ assert!(WIRE.with(|w|w.borrow_mut().requests.remove(&20)).is_some_and(|q|q.is_empty()));
+ assert_eq!(state.4.as_ref().unwrap().executed_through(),0,"a held reply is not recorded before its cycle");
+ let mut swapped=false;
+ for _ in 0..64{
+  state=actual_turn(state);
+  if state.1[0].request==20{swapped=true;assert!(durable(),"the REBIND carries the COMMIT's success only over durable state");break;}
+ }
+ assert!(swapped,"the REBIND is taken once CONTROL's reply is out");assert!(!state.0.parked(CONTROL));
+ let (seq,status,payload)=sent(&state.1[0]);assert_eq!((seq,status),(SSHD|2,0));
+ let report=absd_fsd::control::RebindReply::decode(&payload).unwrap();
+ assert_eq!(report.executed_through,SSHD|1,"the held COMMIT entered a handler and is recorded");
+ let mut last=Inbox::new();last.push(&report.last_reply);
+ match last.take_exact().unwrap(){Taken::Frame{seq,body}=>{assert_eq!(seq,SSHD|1);assert_eq!(i64::from_le_bytes(body[..8].try_into().unwrap()),0,"its success reply");},_=>panic!("last_reply is not a whole frame")}
+ assert!(report.not_executed.is_empty(),"nothing of CONTROL's was dropped");
+ // RECYCLE behind a held reply on the new transport.
+ clear_output(&mut state,0);WIRE.with(|w|{let mut w=w.borrow_mut();w.requests.remove(&10);w.out.remove(&21);});
+ state.0.note_write(1);
+ let mut both=control_frame(proto::op::COMMIT,SSHD|3);both.extend(control_frame_u64(proto::op::RECYCLE,1,SSHD|4));send(20,&both);
+ state.3=0;state=actual_turn(state);
+ assert!(state.0.parked(CONTROL),"the second COMMIT is held");
+ assert_eq!(state.4.as_ref().unwrap().other(),absd_fsd::control::Other::Retiring(1),"RECYCLE not dispatched behind a held reply");
+ assert_eq!(state.4.as_ref().unwrap().executed_through(),SSHD|2);
+ for _ in 0..64{state=actual_turn(state);if state.4.as_ref().unwrap().other()==absd_fsd::control::Other::Standby(3)&&state.1[0].output.len()==state.1[0].sent{break;}}
+ assert_eq!(state.4.as_ref().unwrap().other(),absd_fsd::control::Other::Standby(3));assert_eq!(state.4.as_ref().unwrap().executed_through(),SSHD|4);
+ let out=WIRE.with(|w|w.borrow().out.get(&21).cloned().unwrap_or_default());let mut inbox=Inbox::new();inbox.push(&out);let mut seqs=Vec::new();
+ while let Ok(Taken::Frame{seq,..})=inbox.take_exact(){seqs.push(seq);}
+ assert_eq!(seqs,vec![SSHD|3,SSHD|4],"COMMIT's reply, then RECYCLE's");
+}
+/// A CONTROL lease reserve parked for its scratch commit is confirmed when
+/// its answer is released, not at dispatch: the kernel's root constructor
+/// must be the PID CONTROL's frames carry, or the primary is fenced
+/// (contract 3.4). The answer enters the dispatch record at the same time.
+#[test]fn a_held_control_reserve_confirms_its_constructor_when_released(){
+ for (pid,fenced) in [(11u64,None),(12,Some(absd_fsd::control::Fence::Identity))]{
+  WIRE.with(|w|*w.borrow_mut()=Wire::default());let disk=common::image();let mut server=common::server(&disk,49);server.enable_lease_mode().unwrap();
+  let facts=Rc::new(RefCell::new(Facts::default()));let registry=Registry::new(HostKernel(facts));
+  let mut io:Vec<Io>=(0..50).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[STANDBY]=Io::new(20,21);
+  let mut state=(server,io,Some(registry),0,Some(absd_fsd::control::Control::new(Some(STANDBY))));
+  let mut request=root_request(112,b"/tmp/a");proto::stamp_seq(&mut request,(pid<<32)|112);send(10,&request);
+  state=actual_turn(state);
+  assert!(state.0.parked(CONTROL),"pid {pid}: the reserve waits for its scratch commit");
+  assert_eq!(state.4.as_ref().unwrap().fenced(),None,"pid {pid}: nothing is confirmed before the answer");
+  assert_eq!(state.4.as_ref().unwrap().executed_through(),0);
+  for _ in 0..64{state=actual_turn(state);if !state.0.parked(CONTROL){break;}}
+  assert!(!state.0.parked(CONTROL),"pid {pid}: answered");
+  let (seq,status,_)=sent(&state.1[0]);assert_eq!((seq,status),((pid<<32)|112,0));
+  assert_eq!(state.4.as_ref().unwrap().executed_through(),(pid<<32)|112,"pid {pid}: recorded when released");
+  assert_eq!(state.4.as_ref().unwrap().fenced(),fenced,"pid {pid}");
+ }
+}
+// The logger's channel (49, pipes 20/21) outlives its holders: init hands
+// the same pair to every logd generation. The server delimits its replies,
+// so a successor's actual exact client starts cleanly on what a predecessor
+// left of a reply it had begun to read.
+struct LoggerEnd{state:Option<State>,tick:u64}
+impl absd_fsd::exact_exchange::Transport for LoggerEnd{
+ fn ticks(&mut self)->u64{self.tick}
+ fn write(&mut self,bytes:&[u8],_:u64)->Result<usize,i64>{WIRE.with(|w|w.borrow_mut().requests.entry(20).or_default().extend(bytes));Ok(bytes.len())}
+ fn read(&mut self,bytes:&mut[u8],ticks:u64)->Result<usize,i64>{
+  for _ in 0..4{if WIRE.with(|w|!w.borrow().replies[&21].is_empty()){break;}self.state=Some(actual_turn(self.state.take().unwrap()));}
+  let count=WIRE.with(|w|{let mut w=w.borrow_mut();let pipe=w.replies.get_mut(&21).unwrap();let count=bytes.len().min(pipe.len());for byte in &mut bytes[..count]{*byte=pipe.pop_front().unwrap();}count});
+  if count==0{self.tick+=ticks;Err(-110)}else{Ok(count)}
+ }
+}
+#[test]fn a_logger_successor_starts_cleanly_after_its_predecessor_died_mid_reply(){
+ use absd_fsd::exact_exchange::Client;
+ WIRE.with(|w|{let mut w=w.borrow_mut();*w=Wire::default();w.replies.insert(21,VecDeque::new());});
+ let disk=common::image();let mut server=common::server(&disk,49);server.enable_lease_mode().unwrap();assert!(server.attach_logger(49));
+ let registry=Registry::new(HostKernel(Rc::new(RefCell::new(Facts::default()))));
+ let mut io:Vec<Io>=(0..50).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[49]=Io::new(20,21);io[49].delimited=Some(absd_fsd::delimit::Requests::new());
+ let mut end=LoggerEnd{state:Some((server,io,Some(registry),0,None)),tick:100};
+ // Generation 1 (PID 4) asks for its mounts, reads 20 bytes of the reply and dies.
+ const PREDECESSOR:u64=(4<<32)|1;const OWN:u64=(5<<32)|1;
+ WIRE.with(|w|w.borrow_mut().requests.insert(20,absd_fsd::delimit::encode(&proto::Frame::request(proto::op::MOUNTS).finish_seq(PREDECESSOR)).into()));
+ for _ in 0..4{end.state=Some(actual_turn(end.state.take().unwrap()));}
+ let reply=WIRE.with(|w|w.borrow().replies[&21].len());assert!(reply>40,"a whole delimited reply waits: {reply}");
+ WIRE.with(|w|{w.borrow_mut().replies.get_mut(&21).unwrap().drain(..20);});
+ // Generation 2 (PID 5): its first request is answered, the leftover counted.
+ let mut successor=Client::delimited();
+ assert_eq!(successor.request(&mut end,proto::Frame::request(proto::op::LOGGER_BEGIN).finish(),OWN,1000),Ok((0,vec![])));
+ assert_eq!(successor.predecessor_tail(),Some(reply as u64-21),"all but the trailing boundary of what was left");
+ assert_eq!(successor.stale_replies(),(0,0));
+ assert_eq!(successor.request(&mut end,proto::Frame::request(proto::op::LOGGER_BEGIN).finish(),OWN+1,1000),Ok((0,vec![])));
+}
+// The request direction. Before, what a dead logd generation left of a
+// request made the server exit ("malformed fixed private channel frame").
+fn fixed_channels()->State{
+ WIRE.with(|w|{let mut w=w.borrow_mut();*w=Wire::default();for reply in [11,21,31]{w.replies.insert(reply,VecDeque::new());}});
+ let disk=common::image();let mut server=common::server(&disk,50);server.enable_lease_mode().unwrap();assert!(server.attach_maintenance(49));assert!(server.attach_logger(50));
+ let registry=Registry::new(HostKernel(Rc::new(RefCell::new(Facts::default()))));
+ let mut io:Vec<Io>=(0..51).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[49]=Io::new(30,31);io[50]=Io::new(20,21);io[50].delimited=Some(absd_fsd::delimit::Requests::new());
+ (server,io,Some(registry),0,None)
+}
+fn turns(mut state:State)->State{for _ in 0..12{state=actual_turn(state);}state}
+/// The whole plain replies written to `handle` so far: (sequence, status).
+fn replies(handle:u64,delimited:bool)->Vec<(u64,i64)>{
+ let bytes:Vec<u8>=WIRE.with(|w|w.borrow_mut().replies.get_mut(&handle).unwrap().drain(..).collect());let mut inbox=Inbox::new();
+ if delimited{let mut reader=absd_fsd::delimit::Deframer::new();reader.push(&bytes,&mut inbox).unwrap();assert_eq!(reader.tail(),None);}else{inbox.push(&bytes);}
+ let mut found=vec![];while let Ok(Taken::Frame{seq,body})=inbox.take_exact(){found.push((seq,i64::from_le_bytes(body[..8].try_into().unwrap())));}
+ assert!(inbox.is_empty());found
+}
+fn drops()->Vec<String>{WIRE.with(|w|w.borrow().events.iter().filter(|e|e.starts_with("dropped ")).cloned().collect())}
+fn logger(pid:u64,count:u64)->Vec<u8>{absd_fsd::delimit::encode(&proto::Frame::request(proto::op::LOGGER_BEGIN).finish_seq((pid<<32)|count))}
+#[test]fn a_logger_generation_that_died_mid_request_costs_its_successor_nothing(){
+ let mut state=fixed_channels();
+ // Generation 1 (PID 4) is served, then dies having written part of a
+ // request whose payload holds a whole plain request.
+ send(20,logger(4,1));state=turns(state);assert_eq!(replies(21,true),[((4<<32)|1,0)]);
+ let forged=proto::Frame::request(proto::op::UNLINK).bytes(b"/var/log/journal/current").finish_seq((5<<32)|1);
+ let cut=absd_fsd::delimit::encode(&proto::Frame::request(proto::op::WRITE_AT).bytes(&forged).bytes(&[7;90]).finish_seq((4<<32)|2));
+ send(20,cut[..cut.len()-30].to_vec());state=turns(state);assert_eq!(replies(21,true),[]);assert!(drops().is_empty(),"a slow holder is not given up on");
+ // Generation 2 (PID 5): served from its own boundary; the leftover is reported.
+ send(20,logger(5,1));send(20,logger(5,2));state=turns(state);
+ assert_eq!(replies(21,true),[((5<<32)|1,0),((5<<32)|2,0)]);
+ assert_eq!(drops(),[format!("dropped channel=50 reason=damaged-request runs=1 bytes={} last_claimed_pid=4 (unauthenticated)",cut.len()-31)]);
+ // Exactly two replies: the request inside the leftover never ran.
+ let _=state;
+}
+// Kimi's sequence: PID 4 writes a whole request claiming PID 5, then a
+// damaged run, and dies. The real PID 5 is served; a claimed PID refuses nobody.
+#[test]fn a_logger_generation_that_claimed_its_successors_pid_then_damaged_the_channel_costs_it_nothing(){
+ let mut state=fixed_channels();
+ send(20,logger(5,9));state=turns(state);assert_eq!(replies(21,true),[((5<<32)|9,0)]);
+ let mut bad=proto::Frame::request(proto::op::LOGGER_BEGIN).finish_seq((5<<32)|10);*bad.last_mut().unwrap()^=1;let bad=absd_fsd::delimit::encode(&bad);
+ send(20,bad.clone());send(20,logger(5,1));send(20,logger(5,2));state=turns(state);
+ assert_eq!(replies(21,true),[((5<<32)|1,0),((5<<32)|2,0)]);
+ assert_eq!(drops(),[format!("dropped channel=50 reason=damaged-request runs=1 bytes={} last_claimed_pid=5 (unauthenticated)",bad.len()-2)]);
+ // The other fixed channels were served throughout.
+ send(10,proto::Frame::request(proto::op::VERSION).finish_seq((2<<32)|1));send(30,proto::Frame::request(proto::op::VERSION).finish_seq((3<<32)|1));let _=turns(state);
+ assert_eq!((replies(11,false).len(),replies(31,false).len()),(1,1));
+}
+// Unchanged here: control and maintenance carry plain frames with no
+// boundary to resume at, and a malformed frame still ends the server so
+// that init's recovery runs.
+fn a_malformed_frame_on(request:u64){
+ let mut bad=proto::Frame::request(proto::op::VERSION).finish_seq((7<<32)|2);*bad.last_mut().unwrap()^=1;
+ let state=fixed_channels();send(request,bad);let _=turns(state);
+}
+#[test]#[should_panic(expected="malformed fixed private channel frame")]fn a_malformed_frame_on_control_still_ends_the_server(){a_malformed_frame_on(10);}
+#[test]#[should_panic(expected="malformed fixed private channel frame")]fn a_malformed_frame_on_maintenance_still_ends_the_server(){a_malformed_frame_on(30);}
+
+// A split-commit reply must use the same logger framing as an immediate reply.
+#[test]fn a_held_logger_reply_is_delimited_only_after_its_commit(){
+ let mut state=fixed_channels();
+ state.0.fs.mkdir(b"/logger-held").unwrap();state.0.note_write(1);
+ let seq=(4<<32)|1;
+ send(20,absd_fsd::delimit::encode(&proto::Frame::request(proto::op::COMMIT).finish_seq(seq)));
+ state.3=50;state=actual_turn(state);
+ assert!(state.0.parked(50),"logger commit reply is held");
+ assert!(WIRE.with(|w|w.borrow().replies[&21].is_empty()),"no ack before commit");
+ for _ in 0..64{state=actual_turn(state);if !state.0.parked(50)&&!WIRE.with(|w|w.borrow().replies[&21].is_empty()){break;}}
+ assert!(!state.0.parked(50));
+ assert_eq!(replies(21,true),[(seq,0)],"released reply is one delimited frame");
+}
+
+#[test]fn a_retried_logger_request_keeps_its_delimited_reply(){
+ let mut state=fixed_channels();
+ let open=proto::Frame::request(proto::op::OPEN).u32(3|8).bytes(b"/var/log/sshd").finish();
+ let reply=state.0.dispatch(50,body(&open),&|_|None,1);
+ let handle=i64::from_le_bytes(reply[proto::HEADER..proto::HEADER+8].try_into().unwrap());assert!(handle>0);
+ let flags=OpenFlags{read:true,write:true,create:true,..Default::default()};
+ let victim=state.0.fs.open(b"/home/operator/victim",flags).unwrap();
+ state.0.fs.set_len(victim,3*absd_fs::BLOCK as u64).unwrap();state.0.fs.close(victim).unwrap();
+ let filler=state.0.fs.open(b"/home/operator/filler",flags).unwrap();
+ let free=state.0.fs.free_blocks();state.0.fs.set_len(filler,u64::from(free)*absd_fs::BLOCK as u64).unwrap();state.0.fs.close(filler).unwrap();
+ state.0.fs.sync().unwrap();assert_eq!(state.0.fs.free_blocks(),0);
+ state.0.fs.set_deferred_commits(true);state.0.fs.unlink(b"/home/operator/victim").unwrap();state.0.fs.set_deferred_commits(false);
+ state.0.want_cycle(state.0.fs.cycles_begun()+1);assert!(matches!(state.0.commit_step(1).unwrap(),CommitWork::Began{..}));
+ let seq=(4<<32)|1;
+ let request=proto::Frame::request(proto::op::SET_LEN).u64(handle as u64).u64(3*absd_fs::BLOCK as u64).finish_seq(seq);
+ send(20,absd_fsd::delimit::encode(&request));state.3=50;state=actual_turn(state);
+ assert!(state.0.parked(50),"allocation waits for the cycle that releases custody");
+ assert!(WIRE.with(|w|w.borrow().replies[&21].is_empty()));
+ for _ in 0..64{state=actual_turn(state);if !state.0.parked(50)&&!WIRE.with(|w|w.borrow().replies[&21].is_empty()){break;}}
+ assert!(!state.0.parked(50));
+ assert_eq!(replies(21,true),[(seq,0)],"the actual retry branch emits one delimited reply");
+ assert_eq!(state.0.fs.stat(b"/var/log/sshd").unwrap().size,3*absd_fs::BLOCK as u64);
+}
+fn pass_events(state:State)->(State,Vec<String>){
+ WIRE.with(|w|w.borrow_mut().events.clear());let mut state=state;state.3=1;let state=actual_pass(state);
+ (state,WIRE.with(|w|w.borrow().events.clone()))
+}
+#[test]fn a_draining_reply_takes_the_idle_wait_byte_exact_through_a_stall_and_recovery(){
+ WIRE.with(|w|*w.borrow_mut()=Wire::default());let disk=common::image();let mut server=common::server(&disk,48);server.enable_lease_mode().unwrap();
+ let facts=Rc::new(RefCell::new(Facts::default()));let mut registry=Registry::new(HostKernel(facts.clone()));
+ registry.reserve(&mut server,CONTROL,body(&root_request(112,b"/tmp/a"))).unwrap();commit(&facts,0);
+ let ends=registry.endpoints(0).unwrap();let mut io:Vec<Io>=(0..49).map(|_|Io::new(0,0)).collect();io[0]=Io::new(10,11);io[1]=Io::new(ends[0],ends[1]);
+ let mut state=actual_turn((server,io,Some(registry),1,Some(absd_fsd::control::Control::new(None))));assert!(state.0.active(1),"management activated the lease");
+ let reply:Vec<u8>=(0..3000u32).map(|i|(i*31%251) as u8).collect();state.1[1].output=reply.clone();
+ let pipe=ends[1];let timed=format!("timed{pipe}");WIRE.with(|w|{w.borrow_mut().room.insert(pipe,1024);});
+ let delivered=||WIRE.with(|w|w.borrow().delivered.get(&pipe).cloned().unwrap_or_default());
+ let drain=|bytes:usize|WIRE.with(|w|w.borrow_mut().drains.entry(pipe).or_default().push_back(bytes));
+ let waited=|events:&[String]|events.iter().any(|e|e.starts_with("idle")||e=="sleep");
+ let mut events;
+ // The ready-only turn fills the pipe. That is progress: no wait of either kind.
+ (state,events)=pass_events(state);
+ assert_eq!(state.1[1].sent,1024);assert!(!events.contains(&timed)&&!waited(&events),"{events:?}");
+ // Full pipe, nothing else to do: the idle wait is the timed write, and
+ // the client reading 700 bytes during it moves exactly those.
+ drain(700);(state,events)=pass_events(state);
+ assert_eq!(events.iter().filter(|e|**e==timed).count(),1,"one timed write per idle pass: {events:?}");assert!(!waited(&events),"{events:?}");
+ assert_eq!(state.1[1].sent,1724);assert_eq!(delivered(),reply[..1724]);
+ // A timed write may advance a single byte.
+ drain(1);(state,events)=pass_events(state);
+ assert!(events.contains(&timed));assert_eq!(state.1[1].sent,1725);assert_eq!(delivered(),reply[..1725]);
+ // The client stops reading: one wait is spent, nothing moves, the suffix stays owned.
+ let before=WIRE.with(|w|w.borrow().ticks);(state,events)=pass_events(state);
+ assert!(events.contains(&timed)&&!waited(&events),"{events:?}");assert!(WIRE.with(|w|w.borrow().ticks)>=before+2);
+ assert_eq!(state.1[1].sent,1725);assert!(state.1[1].reply_stalled);
+ // Stalled: the idle wait watches requests again (the control channel's
+ // among them, never the stalled channel's own), with no timed write.
+ (state,events)=pass_events(state);
+ assert!(!events.contains(&timed)&&events.contains(&"idle10".to_string())&&!events.contains(&format!("idle{}",ends[0])),"{events:?}");
+ // Another channel becomes ready: it is served in the next pass, past the stalled reply.
+ WIRE.with(|w|{w.borrow_mut().requests.insert(10,root_request(113,b"/tmp/b").into());});
+ for _ in 0..4{(state,events)=pass_events(state);assert!(!events.contains(&timed),"{events:?}");if facts.borrow().prepares==2{break;}}
+ assert_eq!(facts.borrow().prepares,2,"the control request was served while the reply stayed stalled");
+ assert_eq!(state.1[1].sent,1725);assert_eq!(delivered(),reply[..1725]);assert!(state.1[1].reply_stalled);
+ // Recovery: the client reads 600 bytes. Ready-only progress clears the
+ // stall, and the following idle passes are timed writes again.
+ WIRE.with(|w|{*w.borrow_mut().room.get_mut(&pipe).unwrap()+=600;});
+ let mut recovered=false;
+ for _ in 0..4{(state,events)=pass_events(state);assert!(!events.contains(&timed),"{events:?}");if state.1[1].sent==2325{recovered=true;break;}}
+ assert!(recovered&&!state.1[1].reply_stalled);assert_eq!(delivered(),reply[..2325]);
+ let mut timed_passes=0;
+ for _ in 0..8{if !state.1[1].pending(){break;}drain(400);(state,events)=pass_events(state);timed_passes+=usize::from(events.contains(&timed));}
+ assert_eq!(timed_passes,2,"675 bytes left, 400 a wait");
+ assert_eq!(delivered(),reply,"the reply arrived whole, in order, once");
+ // Sent whole: the idle wait is the request wait again.
+ (state,events)=pass_events(state);assert!(!events.contains(&timed)&&events.contains(&"idle10".to_string()),"{events:?}");
+ let _=state;
+}

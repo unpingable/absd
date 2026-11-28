@@ -1,0 +1,81 @@
+.Dd November 16, 2026
+.Dt PATCH 1
+.Os ABSD
+.Sh NAME
+.Nm patch
+.Nd apply a unified diff to files
+.Sh SYNOPSIS
+.Nm
+.Op Fl Rsu
+.Op Fl -dry-run
+.Op Fl p Ar strip
+.Op Fl F Ar fuzz
+.Op Fl d Ar directory
+.Op Fl i Ar patchfile
+.Op Ar file
+.Sh DESCRIPTION
+Apply a unified diff, such as
+.Xr diff 1
+writes, read from
+.Ar patchfile
+or standard input.
+Target names come from the
+.Ql ---
+and
+.Ql +++
+lines.
+Without
+.Fl p
+every directory is removed from them;
+.Fl p Ar strip
+removes exactly that many leading directories.
+A
+.Ar file
+operand replaces every target name.
+.Fl R
+applies the patch in reverse,
+.Fl s
+prints only errors,
+.Fl d
+changes to
+.Ar directory
+after reading the patch, and
+.Fl -dry-run
+reports what would happen without writing anything.
+.Fl u
+is accepted and ignored.
+.Pp
+A file is changed only when every hunk for it applies; it is then replaced
+through a temporary file in the same directory.
+Other files in the patch are still applied when one fails, so earlier
+files may already be changed.
+Before anything is written the whole patch is parsed and its names
+checked: absolute names, names containing
+.Ql .. ,
+symbolic links and other non-regular targets, the same file named twice,
+and malformed hunks are refused.
+A name of
+.Pa /dev/null
+creates or removes a file; removal happens only when the hunks remove
+the file's whole content.
+.Pp
+Hunks are applied in order and located by their content, nearest the
+line number in their header.
+By default every context line must match;
+.Fl F Ar fuzz
+allows up to that many leading and trailing context lines to differ.
+Offsets and fuzz used are reported.
+New files are created only in existing directories.
+.Sh EXIT STATUS
+0 when every hunk applied, 1 when a hunk or file failed, 2 for usage
+errors, malformed or refused patches, and input or output errors.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+diff -u hello.c hello.new > fix.diff
+patch -i fix.diff hello.c
+patch -p1 --dry-run -i change.diff
+.Ed
+.Sh SEE ALSO
+.Xr diff 1 ,
+.Xr ed 1 ,
+.Xr toybox 7

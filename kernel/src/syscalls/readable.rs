@@ -27,8 +27,12 @@ pub(super) unsafe fn call(current: usize, address: u64, count: u64, timeout: u64
     // The lock remains held across the level check and wait publication.
     // Console IRQ arrival publishes its atomic level; its wake scan must
     // acquire this same lock, so arrival cannot fall through that boundary.
+    // An AP leaves a pending BSP purge alone and cannot publish the old
+    // Console level. Its ordinary Pipe readiness is still evaluated normally.
+    let console_ready = keyboard::flush() && serial::input_readable();
+    let keyboard_ready = keyboard::ready();
     let process = &mut unsafe { table() }.entries[current];
-    match wait.register(process, unsafe { pipes() }, serial::input_readable()) {
+    match wait.register(process, unsafe { pipes() }, console_ready, &keyboard_ready) {
         Ok(Some(mask)) => WaitOutcome::Done(mask as i64),
         Ok(None) => WaitOutcome::Blocked,
         Err(error) => WaitOutcome::Done(error),
@@ -37,10 +41,12 @@ pub(super) unsafe fn call(current: usize, address: u64, count: u64, timeout: u64
 
 pub(crate) unsafe fn wake_readable_waiters() {
     crate::kernel_lock::assert_current_owner();
-    let console_ready = serial::input_readable();
+    let console_ready = keyboard::flush() && serial::input_readable();
+    let keyboard_ready = keyboard::ready();
     let table = unsafe { table() };
     for process in &mut table.entries {
-        let Some(result) = readable_wait::completion(process, unsafe { pipes() }, console_ready)
+        let Some(result) =
+            readable_wait::completion(process, unsafe { pipes() }, console_ready, &keyboard_ready)
         else {
             continue;
         };

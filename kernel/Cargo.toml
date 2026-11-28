@@ -12,6 +12,8 @@ absd-abi = { path = "abi" }
 absd-fbcon = { path = "fbcon" }
 
 [features]
+# Explicit extracted-family qualification artifact; ordinary init excludes FPU/RT tests.
+test-init = []
 # Bounded QEMU Q35 FADT reset; also requires the exact boot option.
 acpi-reset-qemu = []
 # Private MWM display-owner experiment; no supported ABI promotion.
@@ -30,6 +32,13 @@ vm-read-count = []
 # fault attribution. Never in a physical build.
 contain-qemu-fixture = []
 frame-admission-v0 = ["frame-admission-core"]
+# SYS_FRAME_ADMIT_SELF headroom mode (reserved1 = 1): reserve frames beyond
+# the caller's complete current ownership. Off unless named; see E24.
+e24-headroom = ["frame-admission-v0"]
+# NATIVE MEASUREMENT ONLY (E24 dev-default budget data): serial census of the
+# bootstrap-admitted process's reservation (admission, each new peak, retire).
+# Never in a release, served-policy or physical build.
+e24-init-census = ["frame-admission-v0"]
 # Private negative controls for construction/publication, never a supported ABI.
 frame-admission-qualification = ["frame-reservation-experiment"]
 arm64 = []
@@ -43,6 +52,9 @@ arm64-first-light = ["arm64"]
 # The early console (used before the device tree is read) is the RK3568's
 # UART2, a DesignWare APB 16550 at 0xfe660000, instead of QEMU virt's PL011.
 arm64-console-dwapb-rk3568 = ["arm64"]
+# Test machinery only, never in a release: the console reports a stalled
+# consumer for a build-time window (src/arch/aarch64/serial_stall.rs).
+arm64-serial-stall-fixture = ["arm64"]
 # The physical-boot profile: no block write or flush can be issued by this
 # kernel, whatever the boot command line says (docs/PHYSICAL-BOOT.md).
 block-read-only = []
@@ -50,6 +62,9 @@ block-read-only = []
 ap-startup = []
 # Deliberate negative control: CPU1 is kernel-only in this lane.
 ap-userspace = []
+# #188 slice 3: qualification-only NIC and USB-keyboard fault hooks on the
+# production init profile. Never in an ordinary, operator, served or physical image.
+fault-qualification = []
 # Isolated local-VM prototype; also requires exact `smp-user-test` boot mode.
 smp-user-test = []
 # Explicit ordinary two-CPU virtual operator profile; runtime opt-in required.

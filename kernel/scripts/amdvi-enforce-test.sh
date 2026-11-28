@@ -3,7 +3,7 @@
 # Producer self-check only: ABSD's serial lines are claims; the independent
 # oracle (separate lane) judges DMA outcomes. Needs QEMU whose generated
 # IVRS the backend admits (QEMU=/usr/bin/qemu-system-x86_64 10.2.1 on
-# execution_host), with dma-remap=on: without it QEMU 10.2.1 never translates
+# bobcephala), with dma-remap=on: without it QEMU 10.2.1 never translates
 # an emulated function's DMA, and with it a function is translated only
 # after its entry is invalidated while it has TV=0 or Mode != 0: a V=1 TV=1
 # Mode=0 entry is passed through even with IR=IW=0. ABSD's blocked entries
@@ -24,7 +24,7 @@ QEMU=${QEMU:-qemu-system-x86_64}
 out=build/amdvi-enforce${EXPECT:+-$EXPECT}
 rm -rf "$out"; mkdir -p "$out"
 die() { echo "amdvi-enforce-test: $*" >&2; exit 1; }
-# QEMU may be a wrapper whose own stdout does not reach us (execution_host's
+# QEMU may be a wrapper whose own stdout does not reach us (bobcephala's
 # vm-admit sends the guest's to the journal): QEMU_PROBE names the binary
 # to ask for its version. An empty answer fails the run.
 probe_out=$(${QEMU_PROBE:-$QEMU} --version) || die "QEMU version probe ${QEMU_PROBE:-$QEMU} failed"
@@ -37,7 +37,7 @@ status=0
 ahci_args=
 if [ "${EXPECT:-admit}" = ahci ]; then
 	fixture=$out/fixture.img
-	python3 -c 'import hashlib, sys
+	python3 -I -c 'import hashlib, sys
 with open(sys.argv[1], "wb") as image:
     for lba in range(2048):
         image.write((hashlib.sha256(b"absd116-lba-%d" % lba).digest() * 16)[:512])' "$fixture"
@@ -108,7 +108,7 @@ if [ "${EXPECT:-admit}" = ahci ]; then
 	grep -q '^AHCI DISK pci=00:07.0 port=0 serial="absd" model="QEMU HARDDISK" selected=yes$' "$log" || die "AHCI disk not selected"
 	# Its own DMA only: q35's built-in controller (00:1f.2) is never probed.
 	if grep -q '^AHCI \(DISK\|CONTROLLER\) pci=00:1f.2' "$log"; then die "built-in AHCI controller probed"; fi
-	want=$(python3 -c 'import hashlib
+	want=$(python3 -I -c 'import hashlib
 data = (hashlib.sha256(b"absd116-lba-0").digest() * 16)[:512]
 h = 0xcbf29ce484222325
 for b in data:
@@ -125,7 +125,7 @@ print("%#018x" % h)')
 	grep -q '^AMDVI AHCI LIFETIME restart=set2 read=match retained-set1=unchanged retained-status=done retained-faults=[1-9][0-9]* after=match second-restart=CONTAINED_BUT_UNUSABLE$' "$log" || die "AHCI lifetime"
 	grep -q '^AMDVI UNIT FAILED reason=illegal-command devid=00:07.0 bme=clear step=R2 claims=none$' "$log" || die "failed unit left the AHCI armed"
 	grep -q '^EVIDENCE DIGEST bytes=[0-9]* fnv1a=[0-9a-f]\{16\} tx-dropped=0$' "$log" || die "no evidence digest"
-	python3 scripts/evidence-digest.py "$log" || die "evidence digest does not match the log"
+	python3 -I scripts/evidence-digest.py "$log" || die "evidence digest does not match the log"
 	[ "$(sha256sum "$fixture" | cut -d" " -f1)" = "$fixture_sha" ] || die "fixture image changed"
 elif grep -q '^AMDVI ADMIT device=00:07.0 \|^EVIDENCE ' "$log"; then
 	die "AHCI target or evidence line without ahci-disk="

@@ -26,6 +26,7 @@ from the image with its own filesystem reader and its own ed25519.
 import base64
 import hashlib
 import importlib.util
+import json
 import os
 import pathlib
 import re
@@ -47,12 +48,15 @@ import storage_fence_state
 import absd_fs  # noqa: E402
 import absd_inputs  # noqa: E402
 import release_record  # noqa: E402
+import console_join  # noqa: E402
 
-IMAGE_BYTES = 16 * 1024 * 1024
+# The wrapper also installs the backpressure witness before its 3 MiB SFTP
+# round trip. Keep space for that payload and log growth after import.
+IMAGE_BYTES = 24 * 1024 * 1024
 DEVICE_SECTORS = IMAGE_BYTES // 512
 COMMANDS = ["echo", "pwd", "ls", "cat", "printenv", "uname"]
 # Additional filesystem tools and read-only diagnostics, installed when built.
-EXTRA_COMMANDS = ["mkdir", "rm", "mv", "net-status"]
+EXTRA_COMMANDS = ["mkdir", "rm", "mv", "net-status", "logs", "ifconfig", "dmesg"]
 # The manual's reader; its pages come from manual() below.
 MAN_COMMAND = "man"
 MAN_ROOT = "/share/man"
@@ -78,11 +82,151 @@ def captured(serial):
     return data.decode(errors="replace")
 
 
-def file_server_storage(text):
-    """Exact current control mounts, rights and session pool capacity."""
+# Records the no-RDRAND control reads, each as a whole serial line.
+# The kernel's (kernel src/kernel_record.rs):
+KERNEL_SPAWN = re.compile(r"SPAWN OK pid=([0-9]+) parent=([0-9]+) program=(\S+)")
+KERNEL_END = re.compile(r"USER (?:EXIT pid=([0-9]+) status=(-?[0-9]+)|KILLED pid=([0-9]+) by=([0-9]+)"
+                        r"|FAULT pid=([0-9]+) vector=.*)")
+# The kernel's end-of-boot summary (kernel src/suite.rs): `processes` is the
+# process table's count once init has ended.
+KERNEL_SUMMARY = re.compile(r"DURABLE status=(?:-?[0-9]+|none) frames=[0-9]+ processes=([0-9]+)(?: .*)?")
+# Init's frame of the worker's output (kernel user/src/bin/init.rs).
+CHUNK = re.compile(r"EXTERNAL OUTPUT CHUNK offset=([0-9a-f]{16}) data=((?:[0-9a-f]{2})*)")
+# In the worker's own output: its runtime's pre-main refusal for want of a
+# file server (fsd/src/version.rs), and sshd's own entropy refusal
+# (ssh/src/absd.rs `fatal`).
+RUNTIME_REFUSALS = re.compile(r"(?:FSD PROTOCOL REFUSED reason=(?:no_server status=-[0-9]+|no_answer)\n)*")
+SSHD_ENTROPY = re.compile(r"sshd: entropy: \S.*")
+
+
+def entropy_refusal(serial, status, unchanged):
+    """The no-RDRAND control's verdict on a boot's serial log: (ok, reason,
+    sshd's output as far as it was read).
+
+    Sources. Raw serial lines come from the kernel, from init, and from
+    init's console arbiter forwarding the file server's and logd's own
+    output; the worker's (sshd's) bytes reach the serial only inside init's
+    hex frames. The one relay of sshd's text onto raw serial is the file
+    server's NOTICE, printed only once it serves, after `FSD READY`. So a
+    raw line is trusted only in a boot with no FSD READY record, whole or
+    fragment, and only in its exact grammar. sshd's own lines are read only
+    from its frames, which must be contiguous: a gap hides output. Every
+    writer ends its lines, so a log that stops inside one is not judged: its
+    tail may hold a frame or an FSD READY. (Source citations: the lane's
+    PROVENANCE.md.)
+
+    Accepted when the boot ended with status 7, the files are unchanged,
+    and `SSH HOST KEY` and `SSH LISTENING` appear neither in sshd's output
+    nor on raw serial, and either
+    - the boot identity was refused: one file server, init's child, whose
+      kernel end is `USER EXIT status=3`, whose only `FSD FAILED` record
+      (console_join) is `FSD FAILED boot identity: -38`, and no FSD READY;
+      and sshd never got further: no worker and no output, or one worker,
+      init's child, whose one kernel end is `USER EXIT status=104` (its
+      runtime's refusal) or `USER KILLED by=1` (init ended it after the file
+      server), and whose output is nothing but runtime refusal lines; or
+    - sshd refused for want of entropy itself: one worker, init's child,
+      whose one kernel end is `USER EXIT status=1`, with a whole line
+      `sshd: entropy: ...` in its own output and no `SSH ENTROPY OK`; and
+      the kernel's one end-of-boot summary counts no process left. This
+      boot served, so sshd could have put a line in the kernel's grammar on
+      raw serial through the NOTICE relay; its genuine end makes a forged
+      one a second end, and only an sshd still alive at the end has none.
+    Which process refuses first, and whether sshd wrote anything before
+    it ended, does not decide the verdict.
+    """
+    end = serial.rfind(b"\n") + 1
+    if serial[end:]:
+        return False, "the serial log ends inside a line", ""
+    complete = serial[:end].decode(errors="replace")
+    text = serial.decode(errors="replace")
+    lines = complete.split("\n")[:-1]
+    data = bytearray()
+    for line in lines:
+        if line.startswith("EXTERNAL OUTPUT CHUNK "):
+            hit = CHUNK.fullmatch(line)
+            if hit is None:
+                return False, "a malformed output frame", data.decode(errors="replace")
+            if int(hit.group(1), 16) != len(data):
+                return False, "sshd's output frames are not contiguous", data.decode(errors="replace")
+            data.extend(bytes.fromhex(hit.group(2)))
+    captured = data.decode(errors="replace")
+    ok, reason = _entropy_verdict(lines, complete, text, captured, status, unchanged)
+    return ok, reason, captured
+
+
+def _entropy_verdict(lines, complete, text, captured, status, unchanged):
+    if status != "7":
+        return False, "the boot did not end with status 7"
+    if not unchanged:
+        return False, "files changed"
+    if "SSH HOST KEY" in captured or "SSH HOST KEY" in text:
+        return False, "sshd used its host key"
+    if "SSH LISTENING" in captured or "SSH LISTENING" in text:
+        return False, "sshd listened"
+    spawns = [hit.groups() for hit in map(KERNEL_SPAWN.fullmatch, lines) if hit]
+    ends = {}
+    for hit in map(KERNEL_END.fullmatch, lines):
+        if hit:
+            exited, status_, killed, by, faulted = hit.groups()
+            pid, end = ((exited, ("EXIT", status_)) if exited else
+                        (killed, ("KILLED", by)) if killed else (faulted, ("FAULT", "")))
+            ends.setdefault(pid, []).append(end)
+    workers = [(pid, parent) for pid, parent, program in spawns if program == "external-workload"]
+    if len(workers) > 1:
+        return False, "more than one worker"
+    if any(parent != "1" for _, parent in workers):
+        return False, "a worker init did not start"
+    worker = workers[0][0] if workers else None
+    worker_ends = ends.get(worker, [])
+
+    def identity_refused():
+        servers = [(pid, parent) for pid, parent, program in spawns if program == "file-server"]
+        if len(servers) != 1:
+            return "not exactly one file server"
+        if any(parent != "1" for _, parent in servers):
+            return "a file server init did not start"
+        server = servers[0][0]
+        if ends.get(server) != [("EXIT", "3")]:
+            return "the file server did not exit 3"
+        failures = console_join.records(complete, "FSD FAILED")
+        if failures != ["FSD FAILED boot identity: -38"]:
+            return "no boot identity refusal from the file server"
+        if console_join.records(complete, "FSD READY"):
+            return "the file server served"
+        if worker is None:
+            if captured:
+                return "output without a worker"
+            return None
+        if worker_ends not in ([("EXIT", "104")], [("KILLED", "1")]):
+            return "sshd did not end by its runtime's refusal or by init"
+        if not RUNTIME_REFUSALS.fullmatch(captured):
+            return "sshd wrote more than its runtime's refusal"
+        return None
+
+    def sshd_refused():
+        summaries = [hit.group(1) for hit in map(KERNEL_SUMMARY.fullmatch, lines) if hit]
+        if summaries != ["0"]:
+            return "not one kernel summary with no process left"
+        if worker_ends != [("EXIT", "1")]:
+            return "sshd did not exit 1"
+        if not any(SSHD_ENTROPY.fullmatch(line) for line in captured.split("\n")):
+            return "no entropy refusal from sshd"
+        if "SSH ENTROPY OK" in captured:
+            return "sshd reported entropy"
+        return None
+
+    identity, own = identity_refused(), sshd_refused()
+    if identity is None or own is None:
+        return True, "identity refused" if identity is None else "sshd refused"
+    return False, f"{identity}; {own}"
+
+
+def file_server_storage(text, slots=FILE_SERVER_SLOTS):
+    """Exact current control mounts, rights and profile session pool capacity."""
     expected = ("SSH STORAGE VIA FILE SERVER OK block=none control=/ssh:ro,/bin:ro,/etc:ro,/var/log:rw,"
                 "/var/log/journal:ro,/var/log/journal-health:ro,/var/state:ro,/var/state/facts:rw "
-                f"slots={FILE_SERVER_SLOTS}")
+                f"slots={slots}")
     records = [line for line in text.splitlines() if line.startswith("SSH STORAGE VIA FILE SERVER ")]
     return records == [expected]
 
@@ -106,23 +250,64 @@ class AbsdTarget:
     stdin_then_output_expect = b"first\nafter\n"
     stderr_command = "/bin/sshtest stderr"
     fault_command = "/bin/sshtest fault"
+    # sshtest's ud2: absd-sh's words, from sshd, then exit-status 128 (#231).
+    fault_report = re.compile(rb"sshd: /bin/sshtest: fault: invalid opcode at pc 0x[0-9a-f]+, vector 6\n")
     shell_script = b"cd /etc\npwd\necho in-shell\nexit 3\n"
     shell_status = 3
     shell_orphan_note = "killed and reaped by its shell on sshd's End"
     pty_prompt = b"\x1b[?2004habsd$ "
+    # The SSH matrix itself turns on its transfer checks; matrices built on
+    # this target keep their own scope.
+    sftp = False
     # (typed, then the screen up to the next prompt: echo, output, prompt).
     # On a PTY the shell's stderr reaches the same screen.
     pty_shell_steps = [
         (b"cd /etc\r", b"cd /etc\r\n\x1b[?2004l\x1b[?2004habsd$ "),
         (b"pwx\x7fd\r", b"pwx\x08 \x08d\r\n\x1b[?2004l/etc\r\n\x1b[?2004habsd$ "),
-        (b"ls\r", b"ls\r\n\x1b[?2004lmotd\r\n\x1b[?2004habsd$ "),
+        # Managed configuration (F1: 69addb46, 26940979) shows its /etc
+        # components beside the image's motd: hostname, network.conf, sshd.conf.
+        (b"ls\r", b"ls\r\n\x1b[?2004lhostname\r\nmotd\r\nnetwork.conf\r\nsshd.conf\r\n\x1b[?2004habsd$ "),
         (b"cat motd\r", b"cat motd\r\n\x1b[?2004l" + MOTD.replace(b"\n", b"\r\n") + b"\x1b[?2004habsd$ "),
         (b"sshtest exit 5\r", b"sshtest exit 5\r\n\x1b[?2004labsd-sh: sshtest: exit status 5\r\n\x1b[?2004habsd$ "),
         (b"status\r", b"status\r\n\x1b[?2004l5\r\n\x1b[?2004habsd$ "),
-        # ^C cancels the read and discards the line. The matrix consumes this
-        # echo and the regenerated primary prompt before typing the next line.
-        (b"ech\x03", b"ech^C\r\n"),
+        # ^C cancels the read and discards the line. The shell then pauses and
+        # drains its input in mode 0 (5a2794a7), so sshd turns bracketed paste
+        # off before the regenerated prompt turns it back on. The matrix
+        # consumes this echo and that prompt before typing the next line.
+        (b"ech\x03", b"ech^C\r\n\x1b[?2004l"),
         (b"cd /\r", b"cd /\r\n\x1b[?2004l\x1b[?2004habsd$ "),
+        # #133/#262 command-name completion: the completed draft stays editable
+        # until Enter. Real /bin supplies ifconfig and the ambiguous pair
+        # printenv and pwd: commands/ entries this image always installs. The C
+        # ports (diff, dirname) live in ports/, which this matrix does not load.
+        (b"ifc\t --help\r", b"ifconfig --help\r\n\x1b[?2004lusage: ifconfig [-a] | --help\r\nRead-only observations; supported changes belong to config(8).\r\n\x1b[?2004habsd$ "),
+        # Ctrl-U erases the whole line (absd-sh(1)): from mid-line the cursor
+        # first moves over the suffix, so that X is shown again before the erases.
+        (b"ifcX\x1b[D\t\x15", b"ifcX\x08onfigX\x08X" + b"\x08 \x08" * 9),
+        (b"pX\x1b[D\t", b"pX\x08\r\nprintenv\r\npwd\r\nabsd$ pX\x08"),
+        (b"w\x15", b"wX\x08X" + b"\x08 \x08" * 3),
+        # Outside command-name position Tab is literal input, echoed as ^I. Unquoted,
+        # it only separates words (absd-sh(1)), so echo has no argument to print.
+        (b"echo \t\r", b"echo ^I\r\n\x1b[?2004l\r\n\x1b[?2004habsd$ "),
+        # A continuation prompt is a prompt: sshd turns bracketed paste on for it too.
+        (b"echo 'ifc\t\r", b"echo 'ifc^I\r\n\x1b[?2004h> "),
+        (b"' \r", b"' \r\n\x1b[?2004lifc\t\r\n\r\n\x1b[?2004habsd$ "),
+        (b"\x1b[200~ifc\t\x1b[201~\r", b"ifc^I\r\n\x1b[?2004labsd-sh: ifc: not found\r\n\x1b[?2004habsd$ "),
+        (b"cat\r", b"cat\r\n\x1b[?2004l"),
+        (b"ifc\t\r", b"ifc^I\r\nifc\t\r\n"),
+        # Cancelling a foreground command crosses modes 1 and 0 before the
+        # primary prompt (interrupt() below), unlike ^C at the prompt above.
+        (b"\x03", b"^C\r\n\x1b[?2004h\x1b[?2004l"),
+        (b"\x1b[A\x15", b"cat" + b"\x08 \x08" * 3),
+        # History search echoes only the recalled draft. Control-G restores
+        # the prefix, and only a later Enter runs the selected command.
+        (b"echo memory-one\r", b"echo memory-one\r\n\x1b[?2004lmemory-one\r\n\x1b[?2004habsd$ "),
+        (b"echo memory-two\r", b"echo memory-two\r\n\x1b[?2004lmemory-two\r\n\x1b[?2004habsd$ "),
+        (b"echo memory-\x12", b"echo memory-two"),
+        (b"\x12", b"\x08" * 3 + b"one"),
+        (b"\x07", b"\x08" * 3 + b"   " + b"\x08" * 3),
+        (b"\x12", b"two"),
+        (b" edited\r", b" edited\r\n\x1b[?2004lmemory-two edited\r\n\x1b[?2004habsd$ "),
         (b"exit 3\r", b"exit 3\r\n\x1b[?2004l"),
     ]
 
@@ -140,10 +325,18 @@ class AbsdTarget:
         self.proc = None
         self.boots = 0
         self.port = None
+        self.backpressure_fixture = getattr(args, "backpressure_fixture", None)
 
     # -- deployment ---------------------------------------------------------
 
     _release_id = None
+
+    def pty_banner(self):
+        """The login banner before an interactive shell's first prompt
+        (e431270b, ssh/src/motd.rs): the static art, then this release."""
+        art = (self.root / "ssh" / "motd.txt").read_bytes()
+        text = art + f"Release: {self.release_id}\nAuthority is not ambient.\n\n".encode()
+        return text.replace(b"\n", b"\r\n")
 
     @property
     def release_id(self):
@@ -164,8 +357,15 @@ class AbsdTarget:
         files = [("/ssh/authorized_keys", authorized.encode()), ("/etc/motd", MOTD)]
         files += [(f"/bin/{name}", (self.root / "commands" / name).read_bytes()) for name in COMMANDS]
         files += [("/bin/absd-sh", self.shell.read_bytes()), ("/bin/sshtest", (self.root / "sshtest.elf").read_bytes())]
+        if self.sftp:
+            # The sftp subsystem's worker (fff019a1). Merge 422a9100 dropped this
+            # line from the image; only the SSH matrix's transfer checks need it.
+            files += [("/bin/absd-sftp", (self.root / "commands" / "absd-sftp").read_bytes())]
         files += [(f"/bin/{name}", (self.root / "commands" / name).read_bytes())
                   for name in EXTRA_COMMANDS if (self.root / "commands" / name).exists()]
+        fixture = getattr(self, "backpressure_fixture", None)
+        if fixture:
+            files += [("/bin/backpressure-witness", pathlib.Path(fixture).read_bytes())]
         files += [("/bin/fsd-probe", (self.root / "fsd-probe.elf").read_bytes())]
         files += [(f"/bin/{MAN_COMMAND}", (self.root / "commands" / MAN_COMMAND).read_bytes())]
         files += manual(self.root)
@@ -347,7 +547,7 @@ class AbsdTarget:
             raise Failed(f"no host key line:\n{text[-2000:]}")
         public = m.group(2)
         # sshd holds no block handle; the file server made or found the key.
-        if not file_server_storage(text):
+        if not file_server_storage(text, getattr(self, "fsd_slots", FILE_SERVER_SLOTS)):
             raise Failed(f"sshd storage is not the file server's:\n{text[-2000:]}")
         server = re.search(r"FSD HOST KEY (GENERATED|PRESENT) ", self.serial())
         if not server or "FSD READY" not in self.serial():
@@ -426,7 +626,8 @@ class AbsdTarget:
         """Without an accepted entropy source sshd must not start: QEMU's
         default CPU model (no RDRAND; an old-family AMD identity the
         backend rejects) ends the boot before any key is used, and the
-        device is untouched."""
+        device is untouched. entropy_refusal() is the rule: which process
+        refuses first does not decide it."""
         before = self.system_digest()
         iso = self.sshd_iso()
         self.boots += 1
@@ -438,21 +639,16 @@ class AbsdTarget:
                                  "300", *served_qemu([qemu[0]], memory=qemu[-1]),
                                  "-netdev", "user,id=n0", "-device", "e1000,netdev=n0"],
                                 check=True, capture_output=True, text=True).stdout.strip()
-        serial = log.read_bytes().decode(errors="replace")
-        text = captured(log.read_bytes())
+        serial = log.read_bytes()
         after = self.system_digest()
         # Without RDRAND the kernel refuses the boot identity, so the file
-        # server fails before it serves (`FSD FAILED boot identity: -38`)
-        # and sshd's runtime refuses the process for want of a server
-        # (`FSD PROTOCOL REFUSED reason=no_server`, status 104) before
-        # sshd's own entropy check could run; either refusal is sshd not
-        # starting for the same cause.
-        refused = "sshd: entropy:" in text or (
-            "FSD FAILED boot identity: -38" in serial and "FSD PROTOCOL REFUSED reason=no_server" in text)
+        # server fails before it serves (`FSD FAILED boot identity: -38`).
+        # sshd then never starts: its runtime refuses it for want of a
+        # server (status 104), or init ends it first; with an identity but
+        # no entropy, sshd refuses itself (`sshd: entropy: ...`).
+        ok, reason, text = entropy_refusal(serial, status, before == after)
         matrix.check("no RDRAND: sshd refuses to start, files untouched (the file server logs its start)",
-                     status == "7" and refused and "SSH HOST KEY" not in text
-                     and "SSH LISTENING" not in text and before == after,
-                     f"status={status} changed={before != after} {text[-400:]!r}")
+                     ok, f"status={status} changed={before != after} {reason}: {text[-400:]!r}")
         matrix.mark("ENTROPY NEGATIVE CONTROL OK")
 
     # -- expectations ----------------------------------------------------------
@@ -507,6 +703,8 @@ class AbsdTarget:
         """Live processes started from filesystem images, from the kernel's
         own spawn and exit lines: {pid: parent}."""
         text = self.serial()
+        # Only complete lines: a half-written "USER EXIT pid=1" must not end pid 12.
+        text = text[:text.rfind("\n") + 1]
         spawned = dict(re.findall(r"SPAWN OK pid=(\d+) parent=(\d+) program=image", text))
         ended = set(re.findall(r"USER (?:EXIT|KILLED|FAULT) pid=(\d+)", text))
         return {pid: parent for pid, parent in spawned.items() if pid not in ended}
@@ -526,6 +724,12 @@ class AbsdTarget:
 
     def census_detail(self):
         return f"sshd={self.sshd_pid()} live image processes (pid: parent)={self.live_images()}"
+
+    producer_witness = True
+
+    def backpressure_children(self):
+        parent = self.sshd_pid()
+        return {pid: ppid for pid, ppid in self.live_images().items() if ppid == parent}
 
     def reaped_orphans(self):
         # init writes this line to the serial console, not the worker stream.
@@ -587,12 +791,20 @@ class AbsdTarget:
 
     def interrupt(self, matrix, term, what):
         """Types ^C and waits for the prompt; returns the milliseconds from
-        the keystroke leaving the host to the prompt arriving."""
+        the keystroke leaving the host to the prompt arriving.
+
+        Controlled foreground cancellation crosses mode 1, 0, 1 before
+        the primary prompt, for sleeping and input-owning commands alike.
+        Prompt editing and recovery have separate contracts.
+        """
         start = time.monotonic()
         term.type(b"\x03")
-        ok = term.expect(b"^C\r\n" + self.pty_prompt, timeout=30) and term.between == b""
+        handshake = b"\x1b[?2004h\x1b[?2004l"
+        expected = b"^C\r\n" + handshake + self.pty_prompt
+        ok = (term.expect(expected, timeout=30)
+              and term.between == b"" and term.rest() == b"")
         took = (time.monotonic() - start) * 1000
-        matrix.check(what, ok, f"shown {term.shown[-400:]!r}")
+        matrix.check(what, ok, f"expected {expected!r} before {term.between[-400:]!r} remaining {term.rest()[-400:]!r}")
         return took
 
     def listing(self, matrix, term, check=True):
@@ -646,6 +858,11 @@ class AbsdTarget:
         term, shell = self.open_shell(matrix)
         latencies = []
         try:
+            for line, reply in ((b"sshtest tmpdir", b"TMPDIR OK"),
+                                (b"TMPDIR=/ssh sshtest tmpdir-refused", b"TMPDIR REFUSED OK")):
+                self.step(matrix, term, line + b"\r",
+                          line + b"\r\n\x1b[?2004l" + reply + b"\r\n" + self.pty_prompt,
+                          "session TMPDIR is inherited without broadening filesystem rights")
             # A command sleeping: ^C ends it; the shell prompts again.
             spawned = self.spawn_count()
             self.step(matrix, term, b"sshtest sleep 600000\r", b"sshtest sleep 600000\r\n\x1b[?2004l", "a sleeping command runs")
@@ -670,8 +887,8 @@ class AbsdTarget:
             self.await_live(matrix, baseline + 1, "both pipeline commands were killed and reaped")
             # ^C at the prompt discards the line and does not interrupt the
             # next command (it is tagged before that line).
-            self.step(matrix, term, b"ech\x03", b"ech^C\r\n", "^C at the prompt discards the line")
-            self.step(matrix, term, b"\x03", b"^C\r\n", "^C at an empty prompt")
+            self.step(matrix, term, b"ech\x03", b"ech^C\r\n\x1b[?2004l", "^C at the prompt discards the line")
+            self.step(matrix, term, b"\x03", b"^C\r\n\x1b[?2004l", "^C at an empty prompt")
             self.step(matrix, term, b"sshtest sleep 1500\r", b"sshtest sleep 1500\r\n\x1b[?2004lslept\r\n" + self.pty_prompt,
                       "a ^C typed at the prompt does not interrupt the next command", timeout=120)
             self.step(matrix, term, b"status\r", b"status\r\n\x1b[?2004l0\r\n" + self.pty_prompt,
@@ -751,14 +968,30 @@ class AbsdTarget:
                      and self.proc.poll() is None, text[-500:])
 
 
-def manual(root):
+def manual(root, *, native_c=False, private_https_fetch=False):
     """The rendered manual (scripts/render-man.sh's manpages/), as image
-    files under /share/man: every page and the whatis index."""
+    files under /share/man, with optional command pages selected explicitly."""
     base = pathlib.Path(root) / "manpages"
     if not (base / "whatis").is_file():
         raise Failed(f"no rendered manual in {base}: run scripts/render-man.sh")
-    return [(f"{MAN_ROOT}/{path.relative_to(base)}", path.read_bytes())
-            for path in sorted(base.rglob("*")) if path.is_file()]
+    omitted = set()
+    if not native_c:
+        omitted.add("cc")
+    if not private_https_fetch:
+        omitted.add("https-fetch")
+    files = []
+    for path in sorted(base.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(base).as_posix()
+        if relative in {f"cat1/{name}.0" for name in omitted}:
+            continue
+        data = path.read_bytes()
+        if relative == "whatis":
+            prefixes = tuple(f"{name}(1) - ".encode("ascii") for name in omitted)
+            data = b"".join(line for line in data.splitlines(keepends=True) if not line.startswith(prefixes))
+        files.append((f"{MAN_ROOT}/{relative}", data))
+    return files
 
 
 # Targets whose boot may still be running: what the handlers below end.
@@ -838,5 +1071,6 @@ def target(argv):
     ap.add_argument("--platform", default=str(here.parent))
     ap.add_argument("--shell", required=True)
     ap.add_argument("--qemu", default="qemu-system-x86_64 -cpu max,vendor=GenuineIntel,+rdrand")
+    ap.add_argument("--backpressure-fixture", help="separately built apparatus ELF")
     ap.add_argument("--boot-seconds", type=int, default=3000)
     return AbsdTarget(ap.parse_args(argv))

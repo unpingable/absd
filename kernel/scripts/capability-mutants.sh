@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 qemu=${1:-qemu-system-x86_64}
-work=${2:-build/capability-mutants/$(python3 -c 'import uuid; print(uuid.uuid4())')}
+work=${2:-build/capability-mutants/$(python3 -I -c 'import uuid; print(uuid.uuid4())')}
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
 sh scripts/capability-authority-test.sh --prepare "$work/fixture"
@@ -38,19 +38,33 @@ for mutant in absd_mutant_no_rights_check absd_mutant_cell_duplicate_widen absd_
     # The external harness refuses a nonzero workload before publishing END.
     # Validate its contiguous diagnostic chunks and exact failure outcome;
     # this does not substitute for the unchanged positive framed oracle.
-    python3 - "$work/$mutant/serial.log" "$work/$mutant/captured.txt" <<'PYCONTROL'
+    python3 -I - "$work/$mutant/serial.log" "$work/$mutant/captured.txt" <<'PYCONTROL'
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 import re, sys
 from pathlib import Path
 lines = Path(sys.argv[1]).read_bytes().splitlines()
-assert lines.count(b"EXTERNAL OUTPUT BEGIN encoding=hex") == 1
-assert lines.count(b"EXTERNAL WORKLOAD FAILED") == 1
-assert lines.count(b"USER EXIT pid=2 status=1") == 1
-assert lines.count(b"USER EXIT pid=1 status=99") == 1
+_require((lines.count(b"EXTERNAL OUTPUT BEGIN encoding=hex") == 1), ("scripts/capability-mutants.sh: lines.count(b'EXTERNAL OUTPUT BEGIN encoding=hex') == 1"))
+_require((lines.count(b"EXTERNAL WORKLOAD FAILED") == 1), ("scripts/capability-mutants.sh: lines.count(b'EXTERNAL WORKLOAD FAILED') == 1"))
+_require((lines.count(b"USER EXIT pid=2 status=1") == 1), ("scripts/capability-mutants.sh: lines.count(b'USER EXIT pid=2 status=1') == 1"))
+_require((lines.count(b"USER EXIT pid=1 status=99") == 1), ("scripts/capability-mutants.sh: lines.count(b'USER EXIT pid=1 status=99') == 1"))
 chunks = bytearray()
 for line in lines:
     m = re.fullmatch(rb"EXTERNAL OUTPUT CHUNK offset=([0-9a-f]{16}) data=([0-9a-f]*)", line)
     if m:
-        assert int(m[1], 16) == len(chunks)
+        _require((int(m[1], 16) == len(chunks)), ('scripts/capability-mutants.sh: int(m[1], 16) == len(chunks)'))
         chunks.extend(bytes.fromhex(m[2].decode()))
 Path(sys.argv[2]).write_bytes(chunks)
 PYCONTROL

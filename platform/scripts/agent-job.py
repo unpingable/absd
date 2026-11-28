@@ -58,6 +58,7 @@ _spec = importlib.util.spec_from_file_location("agent_exec", here / "agent-exec.
 ae = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ae)
 
+import fsd_capacity
 JOB_ROOT = "/home/operator/agent-jobs"
 # sshd's one session binding (ssh/src/absd.rs session_mounts); no job can
 # be granted any other.
@@ -91,7 +92,6 @@ LABEL_CAUSE = {"write:/bin": "read-only-binding:/bin", "write:/share": "read-onl
 SWEEP = re.compile(r"^FSD SWEEP scratch_removed=\d+", re.MULTILINE)
 # fsd's own census, printed at a settled dispatcher boundary
 # (ssh/src/fsd_server.rs report_capacity); reported only if it appears.
-FSD_CAPACITY = re.compile(r"^FSD CAPACITY [^\r\n]*", re.MULTILINE)
 QUIESCENCE = ("session", "job")
 # Under --quiescence=job, the receipt fields that describe the whole boot,
 # not one worker. Every other field of a worker's receipt is scope=worker.
@@ -546,7 +546,7 @@ class JobRunner:
         if self.q is not None:
             return self.exec_worker(job, phase, text, stdin)
         w0 = len(self.t.worker())
-        count0 = len(ae.CAPACITY.findall(self.t.worker()))
+        count0 = ae.served_capacity.count(self.t.worker())
         rc, out, err, timed_out = self.t.run(text, stdin, 120)
         settled = self.settle(count0, 1)
         window = self.t.worker()[w0:]
@@ -591,10 +591,10 @@ class JobRunner:
 
     def settle(self, count0, accepted):
         before = None
-        caps = list(ae.CAPACITY.finditer(self.t.worker()))
+        caps = [c for c in ae.served_capacity.records(self.t.worker()) if c is not None]
         if caps[:count0]:
-            before = int(caps[count0 - 1].group("accepted_reclaimed"))
-        return ae.wait_for(lambda: len(ae.CAPACITY.findall(self.t.worker())) > count0
+            before = caps[count0 - 1]["accepted_reclaimed"]
+        return ae.wait_for(lambda: ae.served_capacity.count(self.t.worker()) > count0
                            and (ae.capacity(self.t.worker()) or {}).get("accepted_reclaimed", -1)
                            >= (before or 0) + accepted, self.settle_timeout, self.step)
 
@@ -675,7 +675,7 @@ class JobRunner:
             entry = self.q.begin_run(self.worker, job.name, ws, line)
         before_snap = self.t.snapshot()
         w0, s0 = len(self.t.worker()), len(self.t.serial())
-        count0 = len(ae.CAPACITY.findall(self.t.worker()))
+        count0 = ae.served_capacity.count(self.t.worker())
         cancel_after = self.cancel_after if self.cancel_after is not None else res.get("cancel_after_s")
         if self.q is not None:
             self.q.opened()
@@ -929,7 +929,8 @@ class JobRunner:
                             if a == ch["fs_slot"]]
         if segment is None:
             r["failures"].append(f"worker {self.worker}: no FSD BIND #{sess['k']} of slot {ch['fs_slot']} on the serial")
-        t["fsd_capacity"] = FSD_CAPACITY.findall(segment or "")
+        t["fsd_capacity"] = fsd_capacity.raw_records(segment or "")
+        t["fsd_capacity_raw"] = fsd_capacity.raw_candidates(segment or "")
         t["session_end"] = end["session_end"]
         if any("forced=true" in x for x in t["session_end"]):
             r["failures"].append(f"forced session end, its commands may outlive it: {t['session_end']}")
@@ -1154,8 +1155,11 @@ def end_workers(lead, runners):
             problems.append(f"census not back to baseline (N5 rule, judged at the job-end quiescent line): "
                             f"{e['reusable_diff']}")
     e["capacity_equal"] = cap is not None and not e["reusable_diff"]
-    found = FSD_CAPACITY.findall(t.serial())
-    e["fsd_capacity"] = found[-1].rstrip("\r") if found else None
+    capacity_serial = t.serial()
+    found = fsd_capacity.raw_records(capacity_serial)
+    e["fsd_capacity"] = found[-1] if found else None
+    raw = fsd_capacity.raw_candidates(capacity_serial)
+    e["fsd_capacity_raw"] = raw[-1] if raw else None
     end_snap = t.snapshot()
     e["scratch_residue"] = [p for p in end_snap if p.startswith("/tmp/")]
     if e["scratch_residue"]:
@@ -1705,6 +1709,22 @@ def self_test(jobs_dir, scratch):
         rows = [json.loads(x) for x in (scratch / f"{tag}.jsonl").read_text().splitlines()]
         receipts = {x["job_receipt"]["job"]: x["job_receipt"] for x in rows if "job_receipt" in x}
         return good, lines, receipts
+
+    def settles(before, after, accepted):
+        guest = FakeGuest(tscale)
+        guest.w = []
+        guest.reclaimed = before
+        guest.census()
+        guest.reclaimed = after
+        guest.census()
+        runner = JobRunner(guest, scratch / "settle.jsonl", settle_timeout=0.02, step=0.001)
+        return runner.settle(1, accepted)
+
+    # A new quiescent line must include every session's accepted_reclaimed
+    # delta from the prior line, not merely repeat a nonzero census.
+    ok("settle requires the full accepted_reclaimed delta from the prior census",
+       settles(40, 41, 1) and not settles(40, 40, 1)
+       and settles(40, 42, 2) and not settles(40, 41, 2))
 
     # The job file's own rules.
     bad = [

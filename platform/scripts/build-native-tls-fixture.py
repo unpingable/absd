@@ -6,6 +6,7 @@ The public fixture root is a separately sealed build input, not tracked source.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -14,23 +15,39 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parent.parent
+# The one pinned staged-std identity and the worktree ring lock (python3 -I keeps scripts/ off sys.path).
+_staged_std_spec = importlib.util.spec_from_file_location("staged_std", ROOT / "scripts/staged_std.py")
+staged_std = importlib.util.module_from_spec(_staged_std_spec)
+_staged_std_spec.loader.exec_module(staged_std)
 
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+NO_GIT = ("the TLS build records its source as a Git commit and found none: build from a Git clone of the "
+          "release tag, or commit the extracted source archive at its top directory first "
+          "(git init && git add -A && git commit); see docs/NATIVE-HTTPS-FETCH.md")
+
+
 def git(*args):
-    return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+    try:
+        return subprocess.check_output(["git", *args], cwd=ROOT, text=True, stderr=subprocess.PIPE).strip()
+    except OSError as error:
+        raise SystemExit(f"git could not be run: {error}") from None
+    except subprocess.CalledProcessError as error:
+        if subprocess.run(["git", "rev-parse", "--verify", "-q", "HEAD"], cwd=ROOT, capture_output=True).returncode:
+            raise SystemExit(NO_GIT) from None
+        raise SystemExit(f"git {' '.join(args)} failed: {error.stderr.strip()}") from None
 
 
-def document_dep_info(directory):
+def document_dep_info(directory, binary="https_document"):
     """Bind compiler dependency outputs at the successful application build."""
     files = sorted(directory.glob("*.d"))
-    if not files or not any(p.name.startswith("https_document-") for p in files):
-        raise SystemExit("document build lacks target dependency outputs")
+    if not files or not any(p.name.startswith(binary + "-") for p in files):
+        raise SystemExit("application build lacks target dependency outputs")
     if any(p.is_symlink() or not p.is_file() for p in files):
-        raise SystemExit("document dependency output is not a regular file")
+        raise SystemExit("application dependency output is not a regular file")
     return {p.name: {"sha256": sha(p), "bytes": p.stat().st_size} for p in files}
 
 
@@ -39,7 +56,9 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--client-only", action="store_true")
     mode.add_argument("--service-only", action="store_true")
-    parser.add_argument("--document-app", action="store_true", help="build the configured document command, without fixture selectors or compiled trust")
+    applications = parser.add_mutually_exclusive_group()
+    applications.add_argument("--fetch-app", action="store_true", help="build the provisioned application-grant HTTPS fetch")
+    applications.add_argument("--document-app", action="store_true", help="build the configured document command, without fixture selectors or compiled trust")
     parser.add_argument("--ipv6", action="store_true", help="private static on-link IPv6 actor")
     parser.add_argument("--ipv6-routed", action="store_true", help="private explicit routed IPv6 actor")
     parser.add_argument("--client-receipt", type=Path, help="exact child build receipt for routed service-only mode")
@@ -47,9 +66,10 @@ def main():
     parser.add_argument("--cargo-home", required=True, type=Path)
     parser.add_argument("--receipt", required=True, type=Path)
     args = parser.parse_args()
-    if args.document_app:
+    application = args.document_app or args.fetch_app
+    if application:
         if args.client_only or args.service_only or args.ipv6 or args.ipv6_routed or args.client_receipt:
-            parser.error("--document-app cannot select a fixture actor")
+            parser.error("an application cannot select a fixture actor")
         args.client_only = True
     if args.ipv6_routed:
         args.ipv6 = True
@@ -67,13 +87,18 @@ def main():
             transport_profile.update(local="fd00:ab5d:1::15", router="fd00:ab5d:1::2",
                                      peer="fd00:ab5d:2::9", prefix_len=64,
                                      route="explicit exact-peer /128", profile="routed")
-    client_name = "https_document" if args.document_app else ("https_get_ipv6" if args.ipv6 else "https_get")
+    if args.fetch_app:
+        client_name = "https_fetch"
+    elif args.document_app:
+        client_name = "https_document"
+    else:
+        client_name = "https_get_ipv6" if args.ipv6 else "https_get"
     service_name = "tls_ipv6_service_probe" if args.ipv6 else "tls_service_probe"
     output_prefix = "https-ipv6" if args.ipv6 else "https"
     if args.receipt.exists():
         raise SystemExit("build receipt already exists; preserve it and choose a new receipt")
     root_der = expected_root = None
-    if not args.document_app:
+    if not application:
         root_der = Path(os.environ["ABSD_TLS_ROOT_DER"])
         if not root_der.is_absolute() or root_der.is_symlink():
             raise SystemExit("public root must be an absolute regular file")
@@ -88,7 +113,9 @@ def main():
     target = json.loads((ROOT / "targets/x86_64-unknown-absd.json").read_text())
     if target["cpu"] != "x86-64" or target["features"] != "+sse,+sse2":
         raise SystemExit("fixture requires the literal generic x86-64 compile target")
-    if git("status", "--porcelain", "--untracked-files=all"):
+    # In a source release the Platform is one directory of the repository;
+    # what lies beside it (other components, staging) is not this build's source.
+    if git("status", "--porcelain", "--untracked-files=all", "--", "."):
         raise SystemExit("source is dirty or contains untracked inputs; build inputs must be sealed first")
     cargo_home = args.cargo_home.resolve()
     stage = args.stage.resolve()
@@ -110,7 +137,7 @@ def main():
                RUSTC=str(ROOT / "scripts/rustc-staged.sh"), RUSTC_BOOTSTRAP="1",
                RUST_TARGET_PATH=str(ROOT / "targets"), CARGO_TARGET_DIR=str(ROOT / "tls/target"),
                ABSD_TLS_ROOT_DER=str(root_der), ABSD_TLS_ROOT_SHA256=expected_root)
-    if args.document_app:
+    if application:
         for key in ("ABSD_TLS_ROOT_DER", "ABSD_TLS_ROOT_SHA256", "ABSD_TLS_CLIENT_ELF",
                     "ABSD_TLS_CASE", "ABSD_TLS_UNIX_SECONDS"):
             env.pop(key, None)
@@ -139,6 +166,7 @@ def main():
                    "builtin_include": str(clang_include), "flags": cflags,
                    "platform_headers": {path.name: sha(path) for path in sorted((ROOT / "sqlite/include").iterdir()) if path.is_file()}}
     subprocess.run(["python3", str(ROOT / "scripts/check-native-tls-source.py")], cwd=ROOT, env=env, check=True)
+    ring_lock = staged_std.hold_ring_lock(ROOT)  # held until exit, as the target-check-tls-pcm gate row does
     subprocess.run(["python3", str(ROOT / "scripts/stage-native-tls-fixture.py"), "--stage", str(stage),
                     "--cargo-home", str(cargo_home)], cwd=ROOT, env=env, check=True)
     library = ROOT / ".staged-sysroot/lib/rustlib/src/rust/library"
@@ -146,14 +174,10 @@ def main():
         subprocess.run([str(ROOT / "scripts/stage-library.sh")], cwd=ROOT, env=env, check=True)
     # Reuse only the established pinned std source identity. Replacing it on every
     # service selector would cause needless std rebuilds and obscure correspondence.
-    library_files = sorted((path for path in library.rglob("*") if path.is_file()),
-                           key=lambda path: path.relative_to(library).as_posix().encode())
-    if any(path.is_symlink() for path in library.rglob("*")):
-        raise SystemExit("staged std source contains a symlink")
-    library_lines = "".join(f"{sha(path)}  library/{path.relative_to(library).as_posix()}\n" for path in library_files)
-    std_hash = hashlib.sha256(library_lines.encode()).hexdigest()
-    if std_hash != "c35493ccdf6cb87a81767902413ad4487caa1bff401d5ccecb1cce9e7a18760c" or len(library_files) != 2251 or sum(path.stat().st_size for path in library_files) != 45920288:
-        raise SystemExit("staged std source differs from the established patch identity")
+    try:
+        std_hash = staged_std.require_pinned(library)["sha256"]
+    except staged_std.Mismatch as error:
+        raise SystemExit(str(error))
     remaps = [f"--remap-path-prefix={ROOT}=/absd", f"--remap-path-prefix={cargo_home}/registry/src=/cargo/registry/src",
               f"--remap-path-prefix={stage}=/tls-fixture-stage"]
     remap_config = "target.x86_64-unknown-absd.rustflags=" + json.dumps(remaps)
@@ -202,10 +226,15 @@ def main():
                 raise SystemExit("reused child source/profile/root/executable differs")
         outputs[client_name] = {"path": str(client), "sha256": sha(client), "bytes": client.stat().st_size, "reused": True}
     else:
-        client = ROOT / "commands/https-document" if args.document_app else ROOT / (output_prefix + "-client.elf")
+        if args.fetch_app:
+            client = ROOT / "https-fetch.elf"
+        elif args.document_app:
+            client = ROOT / "commands/https-document"
+        else:
+            client = ROOT / (output_prefix + "-client.elf")
         client.parent.mkdir(parents=True, exist_ok=True)
         build(client_name, client)
-    if not args.document_app:
+    if not application:
         env["ABSD_TLS_CLIENT_ELF"] = str(client)
     if args.ipv6:
         env["ABSD_TLS_IPV6_CLIENT_ELF"] = str(client)
@@ -215,7 +244,7 @@ def main():
                "source_tree": git("rev-parse", "HEAD^{tree}"), "tracked_dirty": False, "untracked_source": False,
                "service_selectors": {key: env.get(key) for key in ["ABSD_TLS_CASE", "ABSD_TLS_UNIX_SECONDS"]} if not args.client_only else None,
                "reused_client_sha256": outputs[client_name]["sha256"] if args.service_only else None,
-               "root_der": None if args.document_app else {"path": str(root_der), "sha256": expected_root, "bytes": root_der.stat().st_size, "generated_ignored_input": True},
+               "root_der": None if application else {"path": str(root_der), "sha256": expected_root, "bytes": root_der.stat().st_size, "generated_ignored_input": True},
                "cargo_lock_sha256": sha(ROOT / "tls/Cargo.lock"), "staged_std_source_sha256": std_hash, "target_sha256": sha(ROOT / "targets/x86_64-unknown-absd.json"),
                "ring_stage": json.loads((stage / "STAGE.json").read_text()), "removed_environment_names": removed,
                "explicit_environment": {key: env[key] for key in ["CARGO_HOME", "CARGO_TARGET_DIR", "RUSTC", "ABSD_REAL_RUSTC", "ABSD_STAGED_SYSROOT", "RUSTC_BOOTSTRAP", "RUST_TARGET_PATH", "ABSD_PROFILE", "ABSD_TLS_ROOT_DER", "ABSD_TLS_ROOT_SHA256", "ABSD_TLS_CLIENT_ELF", "CC_x86_64_unknown_absd", "AR_x86_64_unknown_absd", "CRATE_CC_NO_DEFAULTS", "CFLAGS_x86_64_unknown_absd"] if key in env},
@@ -226,7 +255,14 @@ def main():
                                   "issuer": "/etc/https-issuer.der", "trust": "runtime direct issuer SPKI pin",
                                   "fixture_selectors": False,
                                   "target_dep_info": document_dep_info(
-                                      ROOT / "tls/target/x86_64-unknown-absd/release/deps")}
+                                      ROOT / "tls/target/x86_64-unknown-absd/release/deps", client_name)}
+    if args.fetch_app:
+        receipt["application"] = {"schema": "absd-https-fetch-build/1", "config": "/etc/https-fetch.conf",
+                                  "issuer": "/etc/https-issuer.der", "trust": "runtime direct issuer SPKI pin",
+                                  "network": "application grant from the shell net prefix",
+                                  "fixture_selectors": False,
+                                  "target_dep_info": document_dep_info(
+                                      ROOT / "tls/target/x86_64-unknown-absd/release/deps", client_name)}
     if args.ipv6:
         receipt["transport_profile"] = transport_profile
         receipt["explicit_environment"].update({

@@ -1,4 +1,4 @@
-.Dd November 4, 2026
+.Dd November 20, 2026
 .Dt DMESG 1
 .Os ABSD
 .Sh NAME
@@ -10,6 +10,10 @@
 .Op Fl -level Ar level
 .Op Fl -source Ar source
 .Op Fl -since Ar sequence
+.Nm
+.Fl -frames
+.Op Fl w
+.Op Fl -since Ar sequence Op Fl -boot Ar id Fl -dropped-total Ar count
 .Sh DESCRIPTION
 .Nm
 prints a nondestructive snapshot of the kernel diagnostic ring. With
@@ -47,7 +51,9 @@ may overwrite history while it is read. No read clears the ring.
 All terminal controls, newlines inside messages and non-ASCII bytes are
 printed as hexadecimal escapes; literal backslashes are doubled. Filters
 operate on original metadata. This is safe display text, not a reversible
-binary export format.
+binary export format, and its line layout is not a promised interface; use
+.Fl -frames
+for the promised export below.
 .Pp
 Reading uses the explicit inherited read-only Diagnostics capability through
 branch-local experimental syscall 0x7fc0. Init mints this grant using 0x7fc3
@@ -67,9 +73,181 @@ The command reads the kernel directly and does not contact the file server
 or network. Its ordinary shell and executable loading still require their
 normal services. The companion local console's kernel maintenance view supplies the independent
 emergency access route when composed into the image.
+.Sh FRAME EXPORT
+.Fl -frames
+writes the promised machine-readable export, format
+.Dq absd-klog-frames
+version 1: one JSON object per line, ASCII only, with no raw control bytes.
+Every committed record from the starting sequence is accounted for exactly
+once, by an
+.Li entry
+or inside a
+.Li gap ,
+and every producer contention drop by a
+.Li drop .
+Silence therefore always means nothing was lost.
+.Fl -level
+and
+.Fl -source
+are refused with
+.Fl -frames ,
+because a filter would turn records into silence. Objects, in order of
+appearance:
+.Bl -tag -width caught_up
+.It Li header
+First line:
+.Li format ,
+.Li version ,
+.Li boot
+.Pq hex boot identity, or null ,
+.Li mode
+.Pq snapshot or follow ,
+.Li since
+and
+.Li dropped_total
+.Po
+the
+.Fl -dropped-total
+resume value, or null
+.Pc .
+.It Li entry
+One committed record:
+.Li seq ,
+.Li ticks
+.Pq or null ,
+.Li severity
+.Pq 0-7 ,
+.Li level ,
+.Li flags
+.Pq the wire bit set: truncated 1, partial 2, emergency 4, inferred 8, damaged 16 ,
+.Li flag_names
+.Pq the known bits by name; the number is authoritative ,
+.Li source ,
+.Li text
+and
+.Li dropped ,
+the kernel's cumulative producer drop count read with this record.
+.It Li gap
+Records the reader could not deliver because the ring overwrote them:
+.Li reason
+.Pq overwritten ,
+.Li first ,
+.Li last
+and
+.Li count ,
+an exact inclusive sequence range. From sequence zero the prefix
+overwritten before the first read is a gap from 1.
+.It Li drop
+The producer drop counter advanced:
+.Li count
+new drops,
+.Li total ,
+and the ring end the reader saw before
+.Po
+.Li after_end ,
+null at the first read
+.Pc
+and when it saw them
+.Pq Li by_end .
+A drop is a byte or a complete emit that never took a sequence; a streamed
+line that lost bytes carries damaged.
+.It Li caught_up
+Follow mode only: the reader has delivered everything committed so far.
+.Li next
+is the sequence the next record will take, and
+.Li dropped
+the cumulative producer drop count from the read that produced this
+object. Written once each time the reader catches up.
+.It Li end
+Snapshot mode only, last line: the snapshot is complete through
+.Li next
+minus one.
+.Li dropped
+is the cumulative producer drop count from the final read, which may be
+later than the read that fixed the snapshot boundary. Output without
+.Li end
+is incomplete.
+.El
+.Pp
+.Li source
+and
+.Li text
+are JSON strings with one code point per byte, U+0000 to U+00FF:
+quote and backslash are escaped, printable ASCII is literal and every other
+byte is
+.Li \eu00XX .
+Encoding the decoded string as ISO-8859-1 recovers the exact bytes; nothing
+is skipped or replaced.
+.Pp
+To follow without loss across restarts, keep the
+.Li boot ,
+the resume sequence and the drop total: after an
+.Li entry ,
+its
+.Li seq
+plus one; after a
+.Li gap ,
+its
+.Li last
+plus one; after
+.Li caught_up
+or
+.Li end ,
+its
+.Li next ;
+and the
+.Li dropped
+or
+.Li total
+of the last object that carries one. In the same boot, restart with
+.Fl -frames
+.Fl w
+.Fl -since Ar sequence
+.Fl -boot Ar id
+.Fl -dropped-total Ar total ,
+where
+.Ar id
+is the saved
+.Li boot .
+.Fl -boot
+and
+.Fl -dropped-total
+are given together or not at all; an
+.Ar id
+that is not this boot, or an unknown boot, ends the command with status 1,
+because a stale total could hide drops.
+The next entry or gap starts at that sequence and a
+.Li drop
+reports only advances past that total, so nothing is repeated or omitted.
+In another boot sequences and totals restart: begin again without either
+option. A start sequence beyond the current end is refused, and a drop total
+above the kernel's counter is a contradiction.
+.Fl -boot
+and
+.Fl -dropped-total
+are refused without
+.Fl -frames .
+.Pp
+The export checks the kernel's reported overwritten count against the
+sequences it receives; any disagreement, repeated or backward sequence,
+falling drop counter or drop total below the resume value ends the command
+with status 1 and a
+.Dq contradiction
+diagnostic. The contradicting read produces no lines. Lines from earlier
+reads stand, and the output then has no
+.Li end .
+.Pp
+Version 1, first published when this export is integrated, fixes the object
+types and fields above. After that, any change to them, or to their meaning,
+takes a new version number; a consumer must refuse a version
+it does not know. The kernel sequence and loss semantics it reports are the
+kernel's (K1 in the kernel's KERNEL-LOG.md). See also
+.Pa docs/KLOG-FRAMES.md
+in the platform source.
 .Sh EXIT STATUS
-0 on snapshot completion or output closure; 1 on kernel refusal;
-2 on invalid options. Follow continues until interrupted or output closes.
+0 on snapshot completion or output closure; 1 on kernel refusal or, with
+.Fl -frames ,
+a contradiction; 2 on invalid options. Follow continues until interrupted or output closes.
 .Sh SEE ALSO
 .Xr afterboot 8 ,
 .Xr uptime 1

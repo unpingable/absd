@@ -97,33 +97,24 @@ pub fn transact<P: Pipe>(
     }
 }
 
-pub trait Handler {
+/// A request handler over engine `S` (`Stack` or the ABSD engine).
+pub trait Handler<S: ?Sized> {
     /// Only an already-issued UDP endpoint can select a pending FEEDBACK
     /// guard. Custom handlers default to refusing that new response form.
     fn feedback_endpoint(&self) -> Option<super::Endpoint> {
         None
     }
-    fn request<L: Link>(
-        &mut self,
-        stack: &mut Stack<L>,
-        request: &[u8],
-        reply: &mut [u8; MAX_MESSAGE],
-    ) -> usize;
-    fn revoke<L: Link>(&mut self, stack: &mut Stack<L>);
+    fn request(&mut self, stack: &mut S, request: &[u8], reply: &mut [u8; MAX_MESSAGE]) -> usize;
+    fn revoke(&mut self, stack: &mut S);
 }
-impl Handler for Session {
+impl<S: super::Service> Handler<S> for Session {
     fn feedback_endpoint(&self) -> Option<super::Endpoint> {
         Some(Session::feedback_endpoint(self))
     }
-    fn request<L: Link>(
-        &mut self,
-        stack: &mut Stack<L>,
-        request: &[u8],
-        reply: &mut [u8; MAX_MESSAGE],
-    ) -> usize {
+    fn request(&mut self, stack: &mut S, request: &[u8], reply: &mut [u8; MAX_MESSAGE]) -> usize {
         self.request(stack, request, reply)
     }
-    fn revoke<L: Link>(&mut self, stack: &mut Stack<L>) {
+    fn revoke(&mut self, stack: &mut S) {
         self.revoke(stack)
     }
 }
@@ -143,11 +134,11 @@ pub struct Channel<H = Session> {
 }
 
 impl Channel<Session> {
-    pub fn grant<L: Link>(stack: &mut Stack<L>, grant: Grant) -> Result<Self, Error> {
+    pub fn grant<S: super::Service>(stack: &mut S, grant: Grant) -> Result<Self, Error> {
         Ok(Self::new(Session::grant(stack, grant)?))
     }
 }
-impl<H: Handler> Channel<H> {
+impl<H> Channel<H> {
     pub fn new(session: H) -> Self {
         Self {
             session,
@@ -164,7 +155,10 @@ impl<H: Handler> Channel<H> {
         }
     }
 
-    pub fn revoke<L: Link>(&mut self, stack: &mut Stack<L>) {
+    pub fn revoke<S: super::Service + ?Sized>(&mut self, stack: &mut S)
+    where
+        H: Handler<S>,
+    {
         self.session.revoke(stack);
         self.live = false;
         self.pending = 0;
@@ -178,7 +172,10 @@ impl<H: Handler> Channel<H> {
 
     /// Returns whether the channel remains usable. At false the owner must
     /// drop both pipe ends, and reap/stop its consumer under existing policy.
-    pub fn poll<L: Link, P: Pipe>(&mut self, stack: &mut Stack<L>, pipe: &mut P) -> bool {
+    pub fn poll<S: super::Service + ?Sized, P: Pipe>(&mut self, stack: &mut S, pipe: &mut P) -> bool
+    where
+        H: Handler<S>,
+    {
         if !self.live {
             return false;
         }

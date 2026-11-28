@@ -16,10 +16,38 @@ fn kib(count: u64, bytes: u64) -> u64 {
     count * bytes / 1024
 }
 
+/// Opt-in record; default sysinfo lines remain unchanged for existing readers.
+fn frame_peak() -> i32 {
+    let peak = match absd_runtime::observation::frame_peak() {
+        Ok(peak) => peak,
+        Err(code) => {
+            eprintln!("sysinfo: frame peak unavailable code={code}");
+            return 1;
+        }
+    };
+    let boot = match absd_runtime::boot_id() {
+        Ok(boot) => boot,
+        Err(code) => {
+            eprintln!("sysinfo: frame peak boot identity unavailable code={code}");
+            return 1;
+        }
+    };
+    let boot: String = boot.iter().map(|byte| format!("{byte:02x}")).collect();
+    println!(
+        "FRAME PEAK v=1 peak_frames={} frame_bytes={} boot={} ticks={} scope=allocator_since_reset",
+        peak.peak_frames, peak.frame_bytes, boot, peak.ticks
+    );
+    0
+}
+
 fn main() {
     absd_runtime::link_anchor();
-    if std::env::args().len() > 1 {
-        eprintln!("sysinfo: usage: sysinfo");
+    let mut arguments = std::env::args().skip(1);
+    if let Some(argument) = arguments.next() {
+        if argument == "--frame-peak" && arguments.next().is_none() {
+            std::process::exit(frame_peak());
+        }
+        eprintln!("sysinfo: usage: sysinfo [--frame-peak]");
         std::process::exit(2);
     }
     let mut status = 0;
@@ -93,8 +121,18 @@ fn main() {
     }
 
     match absd_runtime::observation::capacity() {
-        Ok(capacity)=>println!("limits: {} processes, {} handles/process, {} spawn transfers, {} pipes, {} cells",capacity.processes,capacity.handles_per_process,capacity.spawn_handles,capacity.pipes,capacity.cells),
-        Err(code)=>{status=1;println!("limits: unknown (kernel capacity query refused: {code})");}
+        Ok(capacity) => println!(
+            "limits: {} processes, {} handles/process, {} spawn transfers, {} pipes, {} cells",
+            capacity.processes,
+            capacity.handles_per_process,
+            capacity.spawn_handles,
+            capacity.pipes,
+            capacity.cells
+        ),
+        Err(code) => {
+            status = 1;
+            println!("limits: unknown (kernel capacity query refused: {code})");
+        }
     }
 
     if fsd::active() {

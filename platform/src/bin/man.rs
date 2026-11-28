@@ -4,14 +4,18 @@
 //!
 //! Pages are plain text, rendered from mdoc(7) sources on the build host
 //! (scripts/render-man.sh) and installed as `/share/man/catS/NAME.0`; the
-//! index `man -k` reads is `/share/man/whatis`. There is no roff on ABSD
-//! and no pager: the page is copied to standard output as it is.
+//! index `man -k` reads is `/share/man/whatis`. There is no roff on ABSD.
+//! Interactive output uses the shared bounded pager; other output streams.
 //! Without SECTION the sections are searched in the order 1, 8, 6, 2, 3,
 //! 5, 7, 4, 9 and the first page found is printed. Exit 0 when a page (or
 //! a `-k` match) was printed, 1 when there was none or it could not be
 //! read, 2 for a usage error.
 
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+#[path = "../foreground_pager.rs"]
+mod foreground;
+#[path = "../pager.rs"]
+mod pager;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 
 const ROOT: &str = "/share/man";
 const ORDER: [char; 9] = ['1', '8', '6', '2', '3', '5', '7', '4', '9'];
@@ -26,7 +30,9 @@ fn usage() -> ! {
 fn page_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('.')
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn fail(message: String) -> ! {
@@ -38,7 +44,9 @@ fn fail(message: String) -> ! {
 /// (for example under `nofs`), rather than reporting every page missing.
 fn require_manual() {
     if let Err(error) = std::fs::metadata(ROOT) {
-        fail(format!("{ROOT}: {error}: no manual is visible to this process"));
+        fail(format!(
+            "{ROOT}: {error}: no manual is visible to this process"
+        ));
     }
 }
 
@@ -62,28 +70,33 @@ fn apropos(word: &str) {
     }
 }
 
-/// Copies the page to standard output. A reader that has gone (`man X |
+/// Prints or pages the selected file. A reader that has gone (`man X |
 /// head`) ends `man` quietly with status 1: there is no SIGPIPE to do it.
-fn print(mut file: std::fs::File, path: &str) {
+fn print(mut file: std::fs::File, _path: &str) {
     let mut out = std::io::stdout().lock();
-    let mut buffer = [0u8; 4096];
-    loop {
-        let count = match file.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => count,
-            Err(error) => fail(format!("{path}: {error}")),
-        };
-        if let Err(error) = out.write_all(&buffer[..count]) {
-            if error.kind() == ErrorKind::BrokenPipe {
-                std::process::exit(1);
+    match foreground::connect() {
+        Ok(Some(mut client)) => {
+            if let Err(error) = client.acquire(foreground::DataIntent::Unused) {
+                fail(format!("keyboard: {error:?}"));
             }
-            fail(format!("standard output: {error}"));
+            let mut keys = foreground::ForegroundKeys::new(&mut client);
+            if let Err(error) = pager::Pager::unknown(&mut keys).page(&mut file, &mut out) {
+                if matches!(&error, pager::PagerError::Output(e) if e.kind() == ErrorKind::BrokenPipe)
+                {
+                    std::process::exit(1);
+                }
+                fail(error.message());
+            }
         }
-    }
-    match out.flush() {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::BrokenPipe => std::process::exit(1),
-        Err(error) => fail(format!("standard output: {error}")),
+        Ok(None) => {
+            if let Err(error) = pager::stream(&mut file, &mut out) {
+                if error.kind() == ErrorKind::BrokenPipe {
+                    std::process::exit(1);
+                }
+                fail(format!("standard output: {error}"));
+            }
+        }
+        Err(error) => fail(format!("keyboard: {error:?}")),
     }
 }
 

@@ -28,12 +28,12 @@ mode=args.pop(0)
 if os.environ.get('MOCK_FAIL')==mode:sys.exit(9)
 flags=dict(zip(args[::2],args[1::2]));out=pathlib.Path(flags['--out'])
 if mode=='build':
- out.mkdir();(out/'BOOT-BINDING.json').write_text(json.dumps({'media':{'iso_sha256':'a'*64,'disk_sha256':'b'*64},'qemu_sha256':'c'*64}))
+ out.mkdir();(out/'BOOT-BINDING.json').write_text(json.dumps({'media':{'iso_sha256':'a'*64,'disk_sha256':'b'*64,'orderly_end':'halt'},'qemu_sha256':'c'*64}))
 elif mode=='boot':
  results=pathlib.Path(flags['--results']);results.mkdir()
  (results/'console.log').write_bytes(b'local console fixture')
  launch=results/'LAUNCH.json';launch.write_text(json.dumps({'admitted':True,'iso_sha256':'a'*64,'disk_before_sha256':'b'*64,'qemu_sha256':'c'*64}))
- (results/'RESULT.json').write_text(json.dumps({'passed':True,'binding_sha256':flags['--binding-sha256'],'qemu_status':3,'disk_retired':True,'launch_sha256':hashlib.sha256(launch.read_bytes()).hexdigest(),'console_sha256':hashlib.sha256(b'local console fixture').hexdigest()}))
+ (results/'RESULT.json').write_text(json.dumps({'passed':True,'binding_sha256':flags['--binding-sha256'],'qemu_status':3,'end':'halt','disk_retired':True,'launch_sha256':hashlib.sha256(launch.read_bytes()).hexdigest(),'console_sha256':hashlib.sha256(b'local console fixture').hexdigest()}))
 else:
  # The existing real terminal-status checker consumes the local fixture chain.
  path=pathlib.Path(os.environ['REAL_BINDING_TOOL']);sys.path.insert(0,str(path.parent))

@@ -4,7 +4,7 @@ The operator image built with kernel `ABSD_LOCAL_CONSOLE=1` serves local login
 through the same shell, line discipline, process control and filesystem bindings
 as SSH. It needs neither a NIC nor MWM. Init alone reads physical Console input;
 children receive private pipes and never a physical keyboard capability. The
-physical hardware_fixture display/keyboard path still requires an observed hardware run.
+physical Igner display/keyboard path still requires an observed hardware run.
 
 ## Enrollment and rights
 
@@ -23,13 +23,24 @@ a random-token login, not a human-password storage scheme. No built-in identity
 secret exists. Missing or malformed enrollment disables local shell access;
 SSH public-key enrollment is separate and retains its existing policy. Rotate
 local access by replacing the verifier in a halted image and retiring its old
-token; live configuration changes and account management are not implemented.
+token; live rotation of the local verifier and account management are not implemented.
+The separate authenticated `config` builtin supports timed network/SSH-port
+trials and immediate Apply of network, SSH service settings, public SSH
+authorized keys and hostname; see [config(8)](../man/config.8). Keys, hostname
+and non-port SSH policy are Apply-only, with no timed rollback. It does not
+rotate this local-console token.
 
 The local identity is `operator`, with the same explicit rights as an SSH
 operator session: `/home/operator` and its own `/tmp/session-N` writable;
 `/bin`, `/etc`, `/share` and `/var/log` readable. `/ssh`, including the verifier
 and SSH key material, is excluded. Its existing session-control channel admits
-`ps`, `shutdown` and `reboot`; no machine capability is handed to a shell.
+`ps`, `clock`, `config`, `shutdown` and `reboot`; no machine capability is handed
+to a shell. Configuration confirmation records an explicit enrolled-local basis.
+With no NIC or malformed startup inputs, explicit Apply records
+`explicit-local-next-boot`: no live networking or timed rollback is claimed,
+and no Confirm is needed. Reboot after observing the durable Apply; in
+`--local-only` QEMU, halt and relaunch normally to restore the emulated NIC.
+A local transport Try remains provisional and requires separate confirmation.
 
 ## Operating the console
 
@@ -58,9 +69,29 @@ Press and release Ctrl-], then the indicated ordinary key:
 | `k` | Select read-only kernel maintenance; repeat for a new snapshot |
 | `r` | Return to the selected login/session and replay its retained transcript |
 
+An incomplete selector expires after one second without a following byte.
+Expiry discards only the pending prefix, so the next byte is fresh input
+rather than a selector suffix; an expired prefix never reaches a shell or
+crosses a session or maintenance boundary. A suffix delivered within that
+second remains valid across input batches.
+
 Only the selected view receives input. A partial token is erased when switching.
 Each live session retains 16 KiB of display bytes; loss is marked. A busy or
 hidden session is drained fairly so its output cannot block keyboard selection.
+The selected session's output is never discarded for a slow console: sshd reads
+it only while its display queue has room (8 KiB), so the program's writes wait
+in its pipe instead. Input, selectors, the other session and SSH are not held
+back. Ungated echo and notices may exceed the queue by a further 8 KiB; beyond
+that the newest such bytes are dropped and counted
+(`[terminal output lost: N bytes]`), never queued program output. A hidden
+session, or the selected one during kernel maintenance, writes only to its
+transcript. When the selected session's shell exits, sshd keeps reading its
+pipes to end of file under the same backpressure and shows the rest before
+`Session ended`. Ctrl-C, logout, shutdown, or a console that accepts nothing
+for 5 seconds (30 seconds in all) abandons that drain; the bytes not shown are
+counted as `[session output discarded: N bytes]`. A writer that outlives the
+shell and holds the pipe open is covered by the same bounds. Kernel diagnostics stay on the kernel log path, with overwritten
+records counted, and fatal output is written directly.
 The local terminal uses `TERM=dumb`. Its initial dimensions are unknown
 (0 by 0); `terminal-size` reports that observation. COLUMNS and LINES are
 published only when actual dimensions are known. Local output uses newlines
@@ -118,7 +149,7 @@ kernel/platform pair; no live transfer or downgrade compatibility is claimed.
 Host tests cover routing, editing, EOF, interruption dispatch, authentication,
 exhaustion/backoff, logout, shell death and bounded history. Actual foreground
 interrupt/cleanup and no-NIC/dead-FSD observations must be checked on the
-composed operator image. Serial-QEMU success does not establish hardware_fixture usability.
+composed operator image. Serial-QEMU success does not establish Igner usability.
 
 The served profile reserves six FSD session channels for the two local shells
 (three channels each). Four SSH shells use twelve separate channels; remote
@@ -136,18 +167,3 @@ Four services, six shells and three foreground children per shell occupy
 the capacity query it reports an unavailable census. Older `ps` binaries that
 assume sixteen slots can miss processes in the upper half of this profile.
 `sysinfo` prints both current occupancy and the kernel's reported limits.
-
-## Distributable preview images
-
-A preview disk must not contain `/ssh/local-login`. Build it with
-`operator_image.py build --no-local-login` or pass `--no-local-login` to
-`media.py operator-image`; keep the other required build arguments. This
-option creates neither a token nor a verifier and cannot be combined with
-`--local-token-file` or `--local-login-verifier`. Ordinary private operator
-image builds retain their existing local enrollment default.
-
-The preview producer still clears its temporary SSH authorized keys before
-packaging. `absd-try` refuses a downloaded disk containing any local-login
-file, even an empty one. The recipient enrolls their own SSH public key
-through the existing enroll image; missing local enrollment disables local
-login without changing SSH enrollment or boot.

@@ -1,139 +1,5 @@
 # ABSD releases: identity, install, update, rollback, backup, restore
 
-## Build a developer-preview bundle
-
-On the build host, `scripts/release.py preview` builds operator and enrollment
-media through the current media tools and seals a downloadable preview bundle.
-It starts importer/enrollment guests, so run it only inside the existing admitted
-execution profile. It does not compile native platform products, publish assets,
-sign them or accept a candidate.
-
-Supply a clean platform checkout with matching native outputs, manuals and
-source-bound C-port seal, and a disposable full kernel clone at the final commit.
-Use the same final source pair throughout. The work and output directories must
-be new, separate, and outside both source trees. The public key file is a build
-input; never give this command a private key. Supply the reviewed notices rather
-than copying an older release's licensing claims.
-
-```sh
-python3 -B scripts/release.py preview \
-  --platform "$PLATFORM" --platform-commit "$PLATFORM_COMMIT" \
-  --kernel "$KERNEL_RUN" --kernel-commit "$KERNEL_COMMIT" \
-  --id "$RELEASE_ID" --tag "$RELEASE_TAG" --repository "$REPOSITORY_URL" \
-  --authorized-keys "$PUBLIC_KEYS" --notices "$NOTICES" --boot-sources "$BOOT_SOURCES" \
-  --work "$NEW_WORK" --out "$NEW_ASSETS"
-```
-
-The command passes `--no-local-login` to the preview producer, validates the
-operator media, binds the embedded sshd, fsd and logger to the supplied native
-bytes, builds the enrollment matrix, and blanks the shipped disk's SSH key file
-using the existing importer. The existing helper checks blankness before
-compression and again after decompression. A local-login verifier, missing C-port
-seal, mismatched source or changed input refuses the composition. Disk size and
-raw digest come from the actual output; the builder enforces current geometry
-and successor headroom.
-
-The output contains `operator.iso`, `enroll.iso`, `disk.img.xz`, the four helper
-modules, `boot-corresponding-source.tar`, `NOTICES.md`, `BUILD-INPUTS.json`, `QUICKSTART-INPUT.json`,
-`MANIFEST.toml` and `SHA256SUMS`. The manifest uses the existing
-`absd-preview-manifest/1` schema. `SHA256SUMS` includes the manifest; the manifest
-does not include itself. `absd_try.verify_assets` verifies the completed set.
-Use repeatable `--limitation TEXT` arguments for the candidate's actual limits.
-
-`--boot-sources` names an existing local directory containing the exact files
-listed in `media/boot-source-pins.json`, including its `unifont/` subdirectory.
-The command does not download sources. The pin set carries GRUB source packages
-`grub2` and `grub2-unsigned` version `2.12-1ubuntu7.3`, Unifont source version
-`1:15.1.01-1build1`, the upstream detached signature, and the retained copyright,
-GPL text and source-verification record. Missing or changed files refuse before
-media work begins; the completed archive is read back against the same pins.
-
-The build host must have the profile's GRUB packages and exact pinned module
-inventory. The checker extracts `/boot/grub` from the supplied operator ISO and
-calls the existing `media_operator.check_iso_grub`: copied modules must match the
-pinned package inventory, and `unicode.pf2` must match the source-attributed font
-SHA256. A version string alone is insufficient. The generated `eltorito.img`
-and EFI boot image remain covered by the existing media builder/validation
-contract, not an independent source-rebuild proof from this attachment step.
-This check does not independently establish enrollment ISO correspondence.
-
-The source/hash pins migrate the RC1 attachment's 14-member, 13-checksum archive
-validation. Their historical source is the authenticated Ubuntu archive and
-font reproduction recorded in the bundled `grub-source/VERIFICATION-RC1.md`;
-that historical narrative is not a verification of the new candidate. The
-pinned full module inventory and copied ISO inventory come from the same RC1
-media receipt. Source tar SHA256:
-`5ea66ab67e865f5fe78199ccb6844c45666e44926b97b4fa65cf06898dcac1dd`.
-This module is the supported validator; historical campaign scripts are evidence
-only. Updating these pins requires corresponding package/source evidence and
-media checks, not merely a new installed package label.
-
-For an existing operator ISO, the same host-only step can be exercised without
-building or booting media (the output parent must exist):
-
-```sh
-python3 -B scripts/boot_corresponding_source.py \
-  --sources "$BOOT_SOURCES" --operator-iso "$OPERATOR_ISO" --out "$NEW_SOURCE_TAR"
-```
-
-Preview composition calls this implementation before sealing, records the
-checked versions/counts in `BUILD-INPUTS.json`, and adds the archive as the
-`boot_source` manifest asset and a `SHA256SUMS` entry. The standalone command
-writes only the checked archive; it does not reseal an existing preview.
-The archive contains `grub-source/SHA256SUMS` for its members. It accompanies
-reviewed notices and does not replace first-party source delivery or release
-acceptance.
-
-The site still owns `release_docs.quickstart(record, manifest)`. Load `record`
-from `QUICKSTART-INPUT.json` and the emitted TOML manifest to generate its guide;
-the input contains the exact tag, source pair and proposed download URLs, with
-no self-referential digests. `--quickstart FILE` can include an already generated
-guide when composing a final set. Its proposed download list includes
-`QUICKSTART.md` before that file exists, so adding the generated guide does not
-change its generation inputs. An initial set without that guide is preparation
-for documentation, not a complete public release set. The site release checks must verify the guide
-against that final set before publication. A successful composition is `built`,
-not qualification or publication authority.
-
-Generate the guide using the site's pinned source, then attach it without
-rebuilding media. Run these on the build host, with `SITE_SOURCE` naming that
-site checkout and `NEW_GUIDE` a new path outside the asset directory:
-
-```sh
-python3 -B - "$SITE_SOURCE" "$NEW_ASSETS" "$NEW_GUIDE" <<'PY'
-import importlib.util, json, pathlib, sys, tomllib
-site, assets, guide = map(pathlib.Path, sys.argv[1:])
-spec = importlib.util.spec_from_file_location("preview_docs", site / "release_docs.py")
-docs = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(docs)
-record = json.loads((assets / "QUICKSTART-INPUT.json").read_text())["record"]
-manifest = tomllib.loads((assets / "MANIFEST.toml").read_text())
-with guide.open("x") as output:
-    output.write(docs.quickstart(record, manifest))
-PY
-python3 -B scripts/release.py preview-finalize --out "$NEW_ASSETS" --quickstart "$NEW_GUIDE"
-```
-
-Finalize first verifies the existing bundle and refuses an existing guide or
-unlisted assets. It adds the guide, uses the same manifest/checksum writer as
-composition and verifies the final bundle. The operator ISO, enrollment ISO
-and compressed disk hashes must remain unchanged. It starts no media tool or
-guest, and changes only the guide and sealing metadata. It does not advance
-the artifact's qualification or publication standing.
-
-Composition's provenance check receives `--peer` with the same kernel source
-path. The caller supplies the steward-verified source and archive locations
-through `ABSD_CARGO_REGISTRY` and `ABSD_CRATE_ARCHIVES`; both exact values are
-recorded in `BUILD-INPUTS.json`. Missing or unverified inputs remain a refusal,
-not a reason to bypass the paired audit.
-
-Work contains tool logs, the validated reference disk, blank/decompressed disks,
-matrix outputs and the exact final operator kernel/GRUB replay bytes. The caller
-owns these intermediates through review and replay, then retires them under the
-campaign's existing lifecycle checks. On failure, retain the named work directory
-for diagnosis; use new paths for another admitted attempt. Nothing is overwritten
-or automatically retried.
-
 The successor heap counterexample, attribution and bounded allocator repair
 are recorded in [SSH-HEAP.md](SSH-HEAP.md). That qualification does not by
 itself accept or seal a successor pair.
@@ -167,6 +33,16 @@ normal full run also includes it. Qualification must separately demonstrate
 256M workload feasibility and a served boot above 256M (for example repeat
 with `ABSD_GUEST_RAM=512M`). Host tests cannot establish either result.
 
+Before boot, `run-served-matrix.sh` checks that `ABSD_RELEASE_ID` (default
+`dev`) matches the built `commands/release`. Export the same release ID
+used for the platform build; a mismatch refuses before creating the fixture.
+
+The C kit is release neutral: its canonical builder removes `ABSD_RELEASE_ID`
+from the compiler environment. Reuse the same verified C ports when changing a
+release label. The running `release` command asks the file server's VERSION
+operation, while the release manifest records the C artifacts' exact hashes.
+See [C interface](C-INTERFACE.md) for the kit's protocol and ABI checks.
+
 ## 1. The release unit
 
 One ABSD release is the pair the operator boots and the tree it serves:
@@ -175,7 +51,7 @@ One ABSD release is the pair the operator boots and the tree it serves:
 |---|---|---|---|
 | boot image | one Multiboot kernel: the kernel, `init`, the catalog, and the embedded file server (`absd-fsd`) and SSH server (`sshd`), on a GRUB ISO | `<release>/absd-operator.iso` on the host; external media on a machine | never |
 | release tree | the commands (`bin/`), the manual (`share/`), the release record (`release`) | `/releases/<id>/` on the disk | never, once installed |
-| site state | `/etc` (configuration), `/ssh` (host key seed, authorized keys), `/home`, `/var`, `/tmp` | the disk, outside every release tree | by the operator and the services |
+| site state | `/etc` (configuration), `/ssh` (host key seed, authorized keys), `/absd/config` (managed configuration generations), `/home`, `/var`, `/tmp` | the disk, outside every release tree | by the operator and the services |
 | filesystem format | the on-disk format the boot image's file server reads and the host reader validates | the disk's filesystem region | by migration only |
 
 The boot image and the release tree are built together and carry the same
@@ -222,6 +98,47 @@ Incompatibility means any field differs, the record is missing or
 malformed, or the selected id has no tree. The consequence is refusal
 before ordinary operation, never a fallback (section 3).
 
+### Managed configuration reader requirement
+
+This implementation uses **FSD protocol 3**, frame magic `FSD3`; kernel ABI,
+filesystem format and application startup ABI remain 1, 2 and 1. Rebuild the
+file server and every filesystem client together. Mixed protocol 2/3 frames
+are rejected before dispatch; the bounded VERSION handshake refuses or times
+out rather than serving under mismatched assumptions.
+
+Before creating any managed configuration selector, FSD atomically changes
+`/absd/selected` to this exact required-reader marker:
+
+```
+absd-selected 2
+release=<id>
+requires-config=1
+```
+
+The shared Rust/Python conformance vectors are `release/selected.vectors`.
+An interrupted initialization can leave only this conservative fence; it never
+leaves managed state without the fence. A managed store whose fence is removed
+or malformed refuses before service. Old selection parsers reject the marker,
+so an old FSD cannot revive physical legacy authorized keys on an ordinary
+release rollback. The current host select/rollback paths require target
+`fsd_protocol=3` and preserve the marker. A pre-fence cached selection is refused;
+selection with the matching release and kernel constructs a fenced cache for
+later rollback without a build host. Staging and clone cache construction also
+preserve the requirement.
+
+Same-target destructive installation (`install --replace`), migration,
+replacement restore and preview-machine `create --replace` share the configuration
+replacement preflight. They refuse managed state, an orphan store, a missing or
+malformed selection/record, a missing required fence, and unreadable state before
+effects, then recheck under the existing mutation lock. Only positively validated legacy-unmanaged
+inputs may be replaced; these operations cannot prove managed authority
+preservation. Retain a refused image and choose a fresh target directory;
+there is no force override.
+Fresh-target pinned restore still copies the exact verified fenced image and
+its stored authority; it does not merge later revocations from another machine
+or select an older configuration. Legacy enrollment refuses managed state.
+See [config(8)](../man/config.8) for bounded native trials and confirmation.
+
 ## 3. Compatibility fails by refusal
 
 The checks run before the component they protect does ordinary work:
@@ -232,7 +149,7 @@ The checks run before the component they protect does ordinary work:
    pre-ready refusal fails the boot (`SERVED RECOVERY REFUSED
    generation_not_ready`, QEMU status 7, no reset).
 2. **Release record.** After the writable mount has armed the writable guard ([WRITABLE-ENTRY.md](WRITABLE-ENTRY.md)) and before `FSD READY`, the file
-   server reads `/absd/selected` (one line, the selected id) and
+   server reads `/absd/selected` (the legacy selected id, or the required-reader marker below) and
    `/releases/<id>/release`, parses the record strictly, verifies `check`,
    and compares every field to its own. It prints `RELEASE OK release=<id>`
    or `RELEASE REFUSED reason=<reason>` and exits 3, with these reasons:
@@ -257,11 +174,12 @@ The checks run before the component they protect does ordinary work:
    (`absd_fsd::version::ANSWER_TICKS`, about 60 s) covers the file server's
    own startup, since init starts its clients at the same time as the
    server and the server answers only once it serves. Ordinary clients check
-   before main. The logs startup name defers this check until an actual
-   filesystem request, so kernel-only --volatile inspection does not wait for
-   FSD. This name grants no protocol bypass: the common framed-request boundary
-   enforces admission even for raw client requests. Channel installation and
-   the explicit bounded logs probe invalidate cached admission. A failed generic
+   before main. The exact startup basenames logs, ifconfig and netstat defer
+   this check until an actual filesystem request, so kernel-only inspection
+   does not wait for FSD. These names grant no protocol bypass: the common
+   framed-request boundary enforces admission even for raw client requests.
+   Channel installation and explicit bounded diagnostic probes invalidate
+   cached admission. A failed generic
    diagnostic recheck preserves an installation that already passed VERSION,
    so the separate health command can finish its per-source error report.
    It cannot admit a process that never passed VERSION. logs --health uses a
@@ -269,9 +187,19 @@ The checks run before the component they protect does ordinary work:
    unavailable and leaves current health unknown while kernel observations
    remain available. This bound covers VERSION only; subsequent ordinary
    sample I/O may still wait if the server stalls after answering VERSION.
-   Actual sample I/O failures remain errors. The named logd
-   keeps its eager 1000-tick check and timeout status 75; other clients keep the
-   ordinary bound and refusal status 104. sshd makes the same check on its
+   Actual sample I/O failures remain errors. ifconfig prints its kernel device
+   facts before optional retained-address sampling; that reader instead uses
+   one 1000-tick total budget for VERSION and every OPEN, READ and CLOSE in
+   its recovery/sample/recovery acquisition. Refusal or timeout leaves the
+   retained address unavailable without discarding the printed device facts.
+   netstat -i requires no filesystem exchange. The named logd
+   uses the ordinary 60000-tick startup allowance for its eager VERSION check:
+   FSD does not answer until its mount, host-key preparation and sync finish.
+   While waiting on that single request, logd beats its liveness cell without
+   claiming readiness or extending the deadline. Silence at the bound still
+   exits 75 for exact-generation reattachment; other protocol refusals remain
+   status 104. The collector's later per-pass and settle bounds are unchanged.
+   sshd makes the same check on its
    control channel before it listens, so a mismatch there ends the boot
    pre-ready.
 
@@ -361,8 +289,9 @@ result with the host reader, and writes an install receipt. The target is
 identified explicitly (section 9). The write path is the existing one: the
 release's own fixture-importer boots, each file one commit, under the
 existing QEMU and `nvme-write` conventions.
-The default disk is 128 MiB; `--disk-profile 2g` explicitly selects a fresh
-2 GiB disk. This option does not resize an existing installation (section 6).
+The default disk is 128 MiB; `--disk-profile 512m` or `--disk-profile 2g`
+explicitly selects a fresh 512 MiB or 2 GiB disk. This option does not resize
+an existing installation (section 6).
 
 **Update** (`scripts/release.py stage`, `select`): with release A selected
 and accepted, B's tree is staged into `/releases/B/` by B's importer (B's
@@ -477,12 +406,13 @@ or the old guard is neither absent nor fresh. It does
 not provide the explicit new-device conversion rule needed for those inputs;
 preserve them rather than clearing history or resetting recovery state.
 
-**Operator image size.** Fresh operator disks have two explicit profiles
-(coordination record #28): `128m`, the unchanged 128 MiB default, and opt-in `2g`, a
-2 GiB disk. Select `--disk-profile 2g` with `build-operator-image.sh`,
+**Operator image size.** Fresh operator disks have three explicit profiles
+(absd-coord #28): `128m`, the unchanged 128 MiB default, and opt-in `512m`
+(512 MiB) and `2g` (2 GiB). Select `--disk-profile 512m` or `--disk-profile 2g`
+with `build-operator-image.sh`,
 `operator_image.py build`, or `release.py install`. Their filesystem regions
-are 64 MiB and 1 GiB respectively; metadata and installed files consume part
-of that space. The filesystem, the disk's second half, must hold the installed release
+are 64 MiB, 256 MiB and 1 GiB respectively; metadata and installed files
+consume part of that space. The filesystem, the disk's second half, must hold the installed release
 and stage a complete successor of the same composition beside it, with a
 quarter of the successor's peak allocation to spare. `operator_image.py`
 and `release.py install` refuse a composition that loses that headroom
@@ -490,14 +420,14 @@ and `release.py install` refuse a composition that loses that headroom
 every disk at the disk's own size, which the layout descriptor must match.
 A 64 MiB disk (RC1 and earlier) can therefore be identified, inspected
 (`status`), backed up, and restored unchanged as a 64 MiB disk. The tool
-writes only to validated 128 MiB or 2 GiB operator disks: `stage` refuses a 64 MiB disk before
-writing anything (`image_size`, with the blocks staging would need and the
+writes only to validated 128 MiB, 512 MiB or 2 GiB operator disks: `stage`
+refuses a 64 MiB disk before writing anything (`image_size`, with the blocks staging would need and the
 blocks free; the canonical composition, with `/bin/https-document`, does
 not fit), the other mutating commands refuse it at the recovery boundary
 (`image_size`), and `restore --clone`, which boots the copy writably,
-refuses a backup outside those two sizes. Pinned recovery retains the
-previous bound for images at most 128 MiB and separately admits an exact
-2 GiB image; intermediate larger sizes are not admitted.
+refuses a backup outside those three sizes. Pinned recovery retains the
+previous bound for images at most 128 MiB and separately admits exact
+512 MiB and 2 GiB images; other larger sizes are not admitted.
 No conversion or in-place resize
 exists; the layout and filesystem bind their geometry to the device size.
 A 128 MiB descriptor padded to 2 GiB is invalid. Migration keeps its existing
@@ -638,7 +568,7 @@ and compare every artifact's digest to the manifest. The boot-image recipe
 records `build.kernel_image.EXTERNAL_KERNEL_FEATURES`, including an explicitly
 empty selection. Reconstruction uses that recorded selection rather than the
 current served builder's policy and refuses a manifest without the field.
-The schema is `absd-release-manifest/2`; reconstruct a /1 manifest with
+The schema is `absd-release-manifest/3`; reconstruct an older manifest with
 reconstruct-release.sh at its own platform commit.
 Earlier /2 manifests without `LOGD_ELF` and `LOGD_FAULT` also require
 reconstruct-release.sh at their own recorded platform commit. The current
@@ -780,10 +710,53 @@ all importer kernels disable it, independent of inherited environment.
 
 ### Supported readable waits
 
-`wait_readable` (0x7fa8) is additive to kernel ABI 1. The ABI generation stays
+`wait_readable` (0x7fa8) was additive to kernel ABI 1. At that addition the generation stayed
 1, so existing binaries remain compatible. New FSD service startup probes the
 call with an empty set before channel validation or writable startup. A kernel
 without the call returns -38; FSD prints `FSD FAILED kernel lacks wait_readable`
 and exits 3. It never falls back to polling. Finalization modes remain independent
 of this serving-only dependency. Pair the new FSD with a kernel supporting the
 call; see `wait_readable(2)` and [readable waits](WAIT-READABLE.md).
+
+Staged executable construction (48–51) requires kernel ABI 2. Every runtime
+checks it before startup, prints `ABI REFUSED kernel=1 required=2` and exits
+103 on a generation-1 kernel. This prevents per-spawn `-38` failures.
+
+### Boot ELF and full debug custody
+
+Release and operator image builds package the kernel with GNU
+`objcopy --strip-debug`. The original linked ELF is retained unchanged beside
+`absd-operator.iso` as `absd-operator.iso.kernel.debug`, together with
+`absd-operator.iso.kernel.json`, the correspondence record. Keep both sidecars
+with the release. The full ELF provides DWARF and symbols for debugging without
+loading that DWARF through GRUB. This is one kernel build, followed by packaging.
+
+Manifest schema /3 records the original, debug and boot identities separately.
+The release verifier extracts the actual boot ELF and replays the exact GNU
+transformation against the retained full ELF; changing only a recorded hash does
+not make altered boot bytes valid. The correspondence record separately names
+the packager and tools. Source identities remain in the release manifest.
+Kernel `docs/BOOT-ARTIFACTS.md` describes the metadata checks and tests.
+
+Operator media receipts include both sidecars among their required artifacts.
+Their build binding compares the full original with the compiler output and
+verifies the staged boot ELF against that original. Live catalog checks inspect
+the actual boot ELF. Debug artifacts are outside the ISO filesystem and do not
+change the profile's declared ISO file inventory.
+
+Reconstruction replays the permitted transformation for the newly built ISO and
+its own full ELF. The receipt reports whether the rebuilt debug and
+correspondence files are byte identical to the released copies. Different build
+paths can change DWARF and correspondence hashes, so verified correspondence
+does not claim byte identical debug information. The existing normalized kernel
+comparison remains a separate reconstruction policy; it never selects the bytes
+installed in boot media. Missing or substituted rebuilt sidecars refuse the
+comparison even when the ISO itself matches.
+
+Selection caches retain their separately built step-4 kernel's full ELF and
+correspondence record beside the cached selection ISO. Their cache record binds
+both hashes, so a later step-4 build cannot replace the cached debug artifact.
+The cache reader verifies these additional files for records declaring
+`kernel_artifact_schema`. Older cache records remain usable under their existing
+ISO/script checks and carry no new full-debug retention claim; rebuilding through
+the normal release/kernel path creates a cache with the new artifacts.

@@ -80,9 +80,11 @@ fn no_short_long_extension_or_mac_form_is_accepted() {
     }
 }
 
+type SentFrames = Vec<(Vec<u8>, u64)>;
+
 struct Wire {
     now: Rc<Cell<u64>>,
-    sent: Rc<RefCell<Vec<(Vec<u8>, u64)>>>,
+    sent: Rc<RefCell<SentFrames>>,
     answer: bool,
     claim: u64,
     receive_at: Option<u64>,

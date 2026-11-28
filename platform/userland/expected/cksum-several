@@ -1,0 +1,5 @@
+status 0
+--- stdout
+3790895613 12 words.txt
+2781422913 40 bin.dat
+--- stderr

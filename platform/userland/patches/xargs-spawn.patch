@@ -1,0 +1,269 @@
+ABSD per-port patch for sbase 0.1 xargs (userland/README.md, "Patches").
+
+Failure: xargs links fork, execvp and wait; the kit refuses fork and exec at
+link time (C-INTERFACE.md 10; userland/DEMAND.tsv: xargs, unresolved execve
+fork waitpid). Its batch bound is sysconf(_SC_ARG_MAX) less 4096, which says
+nothing about the runtime's per-spawn bounds (32 arguments after argv[0],
+32 environment entries, an 8 KiB startup record), so a batch the runtime
+refuses would end the run. Upstream also loops forever on an argument that
+fits no command line without -x (it warns, keeps the argument and spawns the
+same batch again).
+
+Change, on both builds: the command runs through the shared spawn unit
+(cports/spawn, SPAWN-UNIT-DESIGN): absd_spawn_search finds cmd[0] once
+(a name with '/' as given; else PATH, unset meaning /bin; the first regular
+file), absd_spawn_run runs each batch with xargs' environ, child stdin from
+the null device so it cannot consume unparsed items, stdout and stderr
+inherited, and crash record INHERIT: each child gets crash
+capture iff xargs itself has it, as the kernel decides at publication
+(#231; a kernel without INHERIT refuses it, so nothing runs: 125, "crash-
+record inheritance not supported by this kernel"; the Linux REFERENCE,
+with no crash records, asks for none). The child's argv[0] is
+the path found, the only argv[0] the runtime delivers; the name as given stays in
+xargs' messages. A batch ends before an argument absd_spawn_fits refuses,
+as it does at -s and NARGS; an argument no command line can take is
+"insufficient argument space", status 1, with nothing run for it; a command
+that does not fit even alone (the environment past the runtime's bounds)
+stops with the unit's reason before anything runs. Status follows the unit's
+stop rule, on the unit's translated errno: after any spawn error nothing
+more runs; not found 127 ("not found"); any other search failure (a name
+too long for the search buffer) 125, named; found but not an image, not a
+regular file, not permitted or a cwd that is not a directory 126; any other
+spawn or runtime error 125 (the unit's reason, with "child cleanup pending"
+when the unit holds a child); no accounted spawn here 125 ("cannot run
+commands here: process accounting is not enabled ..."). A child that exited
+255 is 124, any other nonzero exit counts toward 123, including the child's
+own 126 or 127 (upstream read those as its failed exec); a faulted or killed
+child is 125 ("terminated (fault N)" or "(killed N)").
+
+Preserved: input parsing (blanks, quotes, backslash, -E), -I substitution,
+-n, -r, -s, -t, -x, the default /bin/echo, upstream's not running the
+command when input has no arguments, and the 123 rule.
+
+--- a/xargs.c
++++ b/xargs.c
+@@ -1,6 +1,4 @@
+ /* See LICENSE file for copyright and license details. */
+-#include <sys/wait.h>
+-
+ #include <errno.h>
+ #include <limits.h>
+ #include <stdint.h>
+@@ -9,6 +7,7 @@
+ #include <string.h>
+ #include <unistd.h>
+ 
++#include "absd_spawn.h"
+ #include "util.h"
+ 
+ #define NARGS 10000
+@@ -19,7 +18,9 @@
+ static int parsequote(int);
+ static int parseescape(void);
+ static char *poparg(void);
+-static void waitchld(void);
++static void resolve(void);
++static int fits(int, char *);
++static void stop(const struct absd_spawn_result *);
+ static void spawn(void);
+ 
+ static size_t argbsz;
+@@ -30,6 +31,10 @@
+ static char  *argb;
+ static char  *cmd[NARGS];
+ static char  *eofstr;
++/* The command's path (absd_spawn_search), found once: every batch runs the
++   same cmd[0]. */
++static char   cmdpath[4096];
++static int    searcherr = -1;
+ 
+ static int
+ inputc(void)
+@@ -143,28 +148,62 @@
+ }
+ 
+ static void
+-waitchld(void)
++resolve(void)
+ {
+-	int status;
++	if (searcherr < 0)
++		searcherr = absd_spawn_search(cmd[0], cmdpath, sizeof(cmdpath));
++}
+ 
+-	wait(&status);
+-	if (WIFEXITED(status)) {
+-		if (WEXITSTATUS(status) == 255)
+-			exit(124);
+-		if (WEXITSTATUS(status) == 127 ||
+-		    WEXITSTATUS(status) == 126)
+-			exit(WEXITSTATUS(status));
+-		if (status)
+-			nerrors++;
+-	}
+-	if (WIFSIGNALED(status))
++/* Whether cmd[0..i-1], plus arg when given, is one spawn the runtime takes:
++   at most ABSD_SPAWN_MAX_ARGC arguments after argv[0], and a startup record
++   within its bound (absd_spawn_fits). A command the search did not find
++   never starts: spawn() reports that, so nothing is bounded here. */
++static int
++fits(int i, char *arg)
++{
++	int ok;
++
++	if (searcherr)
++		return 1;
++	if (arg)
++		cmd[i++] = arg;
++	ok = absd_spawn_fits(cmdpath,
++	                     (const char *const *)cmd, i);
++	if (arg)
++		cmd[--i] = NULL;
++	return ok;
++}
++
++/* The spawn unit's stop rule (absd_spawn.h): after any error nothing more
++   is spawned. Not found is 127; found but not an image, not a regular file
++   or not permitted is 126; anything else, including no accounted spawn
++   here, is 125. The errno is the unit's translation, and the text its
++   reason. */
++static void
++stop(const struct absd_spawn_result *r)
++{
++	int e = r->error_number ? r->error_number : r->cleanup_error;
++
++	if (r->unaccounted) {
++		weprintf("%s: cannot run commands here: %s\n", cmd[0],
++		         absd_spawn_reason(r));
+ 		exit(125);
++	}
++	weprintf("%s: %s%s\n", cmd[0], absd_spawn_reason(r),
++	         r->cleanup_pending ? "; child cleanup pending" : "");
++	if (e == ENOENT)
++		exit(127);
++	if (e == ENOEXEC || e == EACCES || e == EISDIR || e == ENOTDIR)
++		exit(126);
++	exit(125);
+ }
+ 
+ static void
+ spawn(void)
+ {
+-	int savederrno;
++	struct absd_spawn_request q = { 0 };
++	struct absd_spawn_result r;
++	char *name;
+ 	int first = 1;
+ 	char **p;
+ 
+@@ -178,16 +217,44 @@
+ 		fputc('\n', stderr);
+ 	}
+ 
+-	switch (fork()) {
+-	case -1:
+-		eprintf("fork:");
+-	case 0:
+-		execvp(*cmd, cmd);
+-		savederrno = errno;
+-		weprintf("execvp %s:", *cmd);
+-		_exit(126 + (savederrno == ENOENT));
++	resolve();
++	/* Only a name found nowhere is 127; any other search error is 125. */
++	if (searcherr) {
++		weprintf("%s: %s\n", cmd[0],
++		         searcherr == ENOENT ? "not found" : strerror(searcherr));
++		exit(searcherr == ENOENT ? 127 : 125);
++	}
++	for (p = cmd; *p; p++)
++		q.argc++;
++	/* The child's argv[0] is the path it runs (absd_spawn.h); the name
++	   as given stays cmd[0] for messages. */
++	name = cmd[0];
++	cmd[0] = cmdpath;
++	q.path = cmdpath;
++	q.argv = (const char *const *)cmd;
++	q.crash_record = absd_spawn_crash_follow;
++	q.null_stdin = 1;
++	r = absd_spawn_run(&q);
++	cmd[0] = name;
++	if (r.error_number || r.cleanup_error || r.cleanup_pending ||
++	    r.state == ABSD_SPAWN_RUNTIME_ERROR)
++		stop(&r);
++	switch (r.state) {
++	case ABSD_SPAWN_EXITED:
++		/* The child's own status: its 126 or 127 is not a failed
++		   start (that is error_number, above), so it counts as any
++		   other nonzero status. */
++		if (r.detail == 255)
++			exit(124);
++		if (r.detail)
++			nerrors++;
++		break;
++	default:
++		weprintf("%s: terminated (%s %llu)\n", cmd[0],
++		         r.state == ABSD_SPAWN_FAULTED ? "fault" : "killed",
++		         (unsigned long long)r.detail);
++		exit(125);
+ 	}
+-	waitchld();
+ }
+ 
+ static void
+@@ -203,13 +270,13 @@
+ 	int ret = 0, leftover = 0, i, j;
+ 	size_t argsz, argmaxsz;
+ 	size_t arglen, a;
++	struct absd_spawn_result r = { 0 };
+ 	char *arg = "";
+ 	char *replstr;
+ 
+-	if ((argmaxsz = sysconf(_SC_ARG_MAX)) == (size_t)-1)
+-		argmaxsz = _POSIX_ARG_MAX;
+-	/* Leave some room for environment variables */
+-	argmaxsz -= 4096;
++	/* The runtime's bound is checked per argument (fits); -s can only
++	   lower it. */
++	argmaxsz = ABSD_SPAWN_MAX_RECORD;
+ 
+ 	ARGBEGIN {
+ 	case 'n':
+@@ -254,13 +321,23 @@
+ 			argsz += strlen("/bin/echo") + 1;
+ 			i++;
+ 		}
++		resolve();
++		/* The command alone, in this environment, is a spawn the
++		   runtime refuses: say why, as the unit would. */
++		if (!searcherr && !fits(i, NULL)) {
++			r.error_number = absd_spawn_check(cmdpath,
++			                                  (const char *const *)cmd, i);
++			stop(&r);
++		}
+ 		while (leftover || (arg = poparg())) {
+ 			arglen = strlen(arg);
+-			if (argsz + arglen >= argmaxsz || i >= NARGS - 1) {
+-				if (arglen >= argmaxsz) {
++			if (argsz + arglen >= argmaxsz || i >= NARGS - 1 ||
++			    (!Iflag && !fits(i, arg))) {
++				/* An argument no command line can take is an
++				   error, never a command run without it. */
++				if (!a || (xflag && nflag)) {
+ 					weprintf("insufficient argument space\n");
+-					if (xflag)
+-						exit(1);
++					exit(1);
+ 				}
+ 				leftover = 1;
+ 				break;
+@@ -277,6 +354,10 @@
+ 					argsz += strlen(cmd[j]);
+ 					free(p);
+ 				}
++				if (!fits(i, NULL)) {
++					weprintf("insufficient argument space\n");
++					exit(1);
++				}
+ 			}
+ 
+ 			i++;

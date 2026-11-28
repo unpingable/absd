@@ -7,6 +7,18 @@ name = "absd-broker"
 version = "0.1.0"
 
 [[package]]
+name = "absd-enroll"
+version = "0.1.0"
+dependencies = [
+ "absd-fs",
+ "absd-fsd",
+ "absd-runtime",
+ "absd-ssh-keys",
+ "base64",
+ "sha2 0.11.0",
+]
+
+[[package]]
 name = "absd-fs"
 version = "0.1.0"
 dependencies = [
@@ -19,12 +31,22 @@ version = "0.1.0"
 dependencies = [
  "absd-fs",
  "absd-release",
+ "sha2 0.10.9",
 ]
 
 [[package]]
 name = "absd-net"
 version = "0.1.0"
 dependencies = [
+ "absd-runtime",
+ "smoltcp",
+]
+
+[[package]]
+name = "absd-netstack"
+version = "0.1.0"
+dependencies = [
+ "absd-net",
  "absd-runtime",
  "smoltcp",
 ]
@@ -47,20 +69,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "absd-sh"
+version = "0.1.0"
+dependencies = [
+ "absd-utils",
+ "conch-parser",
+ "glob",
+]
+
+[[package]]
+name = "absd-ssh-keys"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "getrandom",
+ "sha2 0.11.0",
+ "sunset",
+]
+
+[[package]]
 name = "absd-sshd"
 version = "0.1.0"
 dependencies = [
  "absd-fs",
  "absd-fsd",
  "absd-net",
+ "absd-netstack",
  "absd-release",
  "absd-runtime",
+ "absd-sh",
+ "absd-ssh-keys",
+ "absd-terminal",
  "base64",
  "getrandom",
  "libc",
  "sha2 0.11.0",
  "sunset",
 ]
+
+[[package]]
+name = "absd-terminal"
+version = "0.1.0"
+
+[[package]]
+name = "absd-utils"
+version = "0.1.0"
 
 [[package]]
 name = "aead"
@@ -211,6 +264,10 @@ name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
+
+[[package]]
+name = "conch-parser"
+version = "0.1.1"
 
 [[package]]
 name = "const-oid"
@@ -433,6 +490,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "glob"
+version = "0.3.3"
+
+[[package]]
 name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -517,9 +578,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.190"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
 
 [[package]]
 name = "log"
@@ -689,8 +750,6 @@ dependencies = [
 [[package]]
 name = "smoltcp"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f"
 dependencies = [
  "bitflags",
  "byteorder",

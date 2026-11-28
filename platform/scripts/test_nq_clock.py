@@ -39,7 +39,13 @@ def main():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(subprocess.check_output(['git', '-C', str(args.source), 'show', PIN + ':' + name]))
     patch = ROOT / 'patches/nq-absd.patch'
-    subprocess.run(['git', 'apply', '--unsafe-paths', *['--include=' + f for f in FILES], str(patch)], cwd=work, check=True)
+    # The work directory may sit below the platform Git tree. Stop discovery
+    # there so apply cannot silently skip paths outside its repository prefix.
+    patch_env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(work.parent))
+    apply = ['git', 'apply', '--unsafe-paths', *['--include=' + f for f in FILES]]
+    subprocess.run([*apply, '--check', str(patch)], cwd=work, env=patch_env, check=True)
+    subprocess.run([*apply, str(patch)], cwd=work, env=patch_env, check=True)
+    subprocess.run([*apply, '--reverse', '--check', str(patch)], cwd=work, env=patch_env, check=True)
     engine = (work / FILES[1]).read_text()
     regions = []
     for marker in ['fn visibility_for(', 'let evaluated_at = parse_timestamp(&row.evaluated_at).ok();']:

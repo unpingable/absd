@@ -169,6 +169,9 @@ impl Link for LinkEnd {
         }
         Ok(())
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 fn stack() -> (Rc<RefCell<Wire>>, Stack<LinkEnd>) {
     let w = Rc::new(RefCell::new(Wire {

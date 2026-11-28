@@ -24,6 +24,9 @@ use core::sync::atomic::{Ordering, fence};
 
 use absd_kernel::dma_policy;
 use absd_kernel::nvme_ready;
+use absd_kernel::pci_interrupt::{
+    self, ConfigSpace, ConfigSpaceWrite, NvmePolledError, NvmePolledMask,
+};
 use absd_kernel::syscall::BLOCK_SECTOR_BYTES;
 
 use crate::{mmio, pci};
@@ -72,6 +75,8 @@ const COMMAND_TICKS: u64 = 5_000;
 pub enum Refusal {
     /// Another driver owns the function.
     Claim(pci::ClaimError),
+    InterruptCapabilities(pci_interrupt::Error),
+    InterruptMode(pci_interrupt::NvmePolledRefusal),
     Bar(pci::BarError),
     Map {
         error: mmio::MapError,
@@ -291,7 +296,9 @@ impl Controller {
                 );
                 reported = elapsed;
             }
-            crate::block::wait_for_interrupt(crate::kernel_lock::WaitSite::Nvme);
+            if !crate::block::poll_for_tick(crate::kernel_lock::WaitSite::Nvme) {
+                return Err(NvmeError::Timeout("clock stalled"));
+            }
         }
     }
 
@@ -396,7 +403,10 @@ impl Controller {
                 self.failed = true;
                 return Err(NvmeError::Timeout("command"));
             }
-            crate::block::wait_for_interrupt(crate::kernel_lock::WaitSite::Nvme);
+            if !crate::block::poll_for_tick(crate::kernel_lock::WaitSite::Nvme) {
+                self.failed = true;
+                return Err(NvmeError::Timeout("clock stalled"));
+            }
         };
         fence(Ordering::SeqCst);
         let result = unsafe { core::ptr::read_volatile(entry) };
@@ -492,6 +502,65 @@ fn dma_refused(refused: crate::dma::Refused) -> NvmeError {
     NvmeError::Refused(Refusal::Dma(refused))
 }
 
+/// Admit a polled transport before touching controller MMIO or arming DMA.
+/// BME is already off. This does not drain interrupts emitted before takeover
+/// or claim ownership of their inherited destination (#153).
+fn polled_interrupts(function: pci::Function) -> Result<NvmePolledMask, NvmeError> {
+    struct Config(pci::Function);
+    impl ConfigSpace for Config {
+        fn read32(&mut self, offset: u8) -> u32 {
+            pci::read32(self.0, offset)
+        }
+    }
+    impl ConfigSpaceWrite for Config {
+        fn write32(&mut self, offset: u8, value: u32) {
+            pci::write32(self.0, offset, value);
+        }
+    }
+    let observed = pci_interrupt::discover(&mut Config(function));
+    let decision = observed
+        .map_err(Refusal::InterruptCapabilities)
+        .and_then(|caps| {
+            caps.prepare_nvme_polled(&mut Config(function))
+                .map_err(|error| match error {
+                    NvmePolledError::Discovery(error) => Refusal::InterruptCapabilities(error),
+                    NvmePolledError::Mode(reason) => Refusal::InterruptMode(reason),
+                })
+        });
+    // serial::Serial retains this single newline-terminated record in KLOG.
+    // MSI observation is Enable; MSI-X is (Enable, Function Mask). On a
+    // discovery error neither observation is usable; decision carries why.
+    let _ = core::fmt::write(
+        &mut crate::serial::Serial,
+        format_args!(
+            "NVME INTERRUPT ADMISSION pci={:02x}:{:02x}.{:x} msi={:?} msix={:?} decision={decision:?} outcome={}\n",
+            function.bus,
+            function.device,
+            function.function,
+            observed
+                .ok()
+                .and_then(|caps| caps.msi)
+                .map(|msi| msi.enabled),
+            observed
+                .ok()
+                .and_then(|caps| caps.msix)
+                .map(|msix| (msix.enabled, msix.function_masked)),
+            if decision.is_ok() {
+                if observed.ok().is_some_and(|caps| {
+                    caps.nvme_polled_mask() == Err(pci_interrupt::NvmePolledRefusal::MsixUnmasked)
+                }) {
+                    "\"masked inherited MSI-X\""
+                } else {
+                    "admitted"
+                }
+            } else {
+                "refused"
+            },
+        ),
+    );
+    decision.map_err(NvmeError::Refused)
+}
+
 /// Driver ownership still begins with probe's PCI claim.
 pub fn probe(write_serial: Option<&[u8]>) -> Result<Identity, NvmeError> {
     probe_set(write_serial, 0)
@@ -512,6 +581,10 @@ pub fn probe_set(write_serial: Option<&[u8]>, set: usize) -> Result<Identity, Nv
         Err(pci::ClaimError::Owned("nvme")) if set > 0 => {}
         Err(error) => return Err(NvmeError::Refused(Refusal::Claim(error))),
     }
+    // Ownership/DMA containment does not establish inherited MSI-X masking.
+    // Mask inherited MSI-X or refuse with BME off, before controller accesses.
+    pci::disable_dma(function);
+    let interrupt_mask = polled_interrupts(function)?;
     let bar =
         pci::memory_bar0(function).map_err(|error| NvmeError::Refused(Refusal::Bar(error)))?;
     let map = |length| {
@@ -521,7 +594,6 @@ pub fn probe_set(write_serial: Option<&[u8]>, set: usize) -> Result<Identity, Nv
     let registers = map(DOORBELLS + 0x1000)?;
     // Firmware may have left commands and DMA descriptors active. Keep bus
     // mastering off until the old controller has completed its disable.
-    pci::disable_dma(function);
     pci::enable_memory(function);
     let mut found = Controller {
         registers,
@@ -585,7 +657,9 @@ pub fn probe_set(write_serial: Option<&[u8]>, set: usize) -> Result<Identity, Nv
     for index in [ADMIN_SQ, ADMIN_CQ, IO_SQ, IO_CQ] {
         zero(page(set, index));
     }
-    found.write32(REG_INTMS, u32::MAX);
+    if interrupt_mask == NvmePolledMask::Intms {
+        found.write32(REG_INTMS, u32::MAX);
+    }
     let size = u32::from(entries - 1);
     found.write32(REG_AQA, (size << 16) | size);
     found.write64(REG_ASQ, found.admin.submission);

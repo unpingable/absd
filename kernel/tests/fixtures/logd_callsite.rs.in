@@ -4,6 +4,10 @@ use std::sync::Mutex;
 extern crate self as absd_user;
 #[path = "@ROOT@/user/src/worker_console.rs"] mod worker_console;
 #[path = "@ROOT@/user/src/console_lines.rs"] mod console_lines;
+#[path = "@ROOT@/user/src/format_deadline.rs"] mod format_deadline;
+// This fixture exercises a served worker, not the opt-in format importer.
+const FORMAT_IMPORT: bool = false;
+const FSD_ACCOUNTED:bool=false;
 const MAX_WRITE: usize = 256;
 static TRACE:Mutex<Vec<&'static str>>=Mutex::new(Vec::new());
 static mut LOCAL:bool=false;
@@ -26,13 +30,14 @@ mod broker{pub fn enabled()->bool{false}}
 mod local_console{
  pub fn enabled()->bool{unsafe{super::LOCAL}}
  pub struct Terminal;
- impl Terminal{pub fn new()->Result<Self,&'static str>{Ok(Self)}pub fn writer(&self)->u64{17}pub fn spawned(&mut self){}}
+ impl Terminal{pub fn new()->Result<Self,&'static str>{Ok(Self)}pub fn new_with(_:impl FnOnce()->Result<super::Pipe,&'static str>)->Result<Self,&'static str>{Ok(Self)}pub fn writer(&self)->u64{17}pub fn spawned(&mut self){}}
 }
 struct Info{pid:u64}
 fn info(_:Option<Child>)->Result<Info,()>{Ok(Info{pid:3})}
 fn served()->bool{true}fn fsd_boot()->bool{true}fn worker_nic()->u64{1}
 fn duplicate(n:u64,_:u64)->Result<u64,()>{Ok(n)}fn close(_:u64)->Result<(),()>{Ok(())}
-fn split_pipe()->Result<(u64,u64),&'static str>{Ok((12,13))}
+fn split_pipe(_:Console)->Result<(u64,u64),&'static str>{Ok((12,13))}
+fn service_pipe(_:Console,_:u64)->Result<Pipe,()>{Pipe::create()}
 fn spawn_worker_brokered(_:Console,_:u64,_:u64,_:&[SpawnHandleCopy],_:u64,_:u64,_:u64)->Result<Child,&'static str>{TRACE.lock().unwrap().push("worker_spawn");Ok(Child(3))}
 fn spawn_many_copy(_:u64,_:&[SpawnHandleCopy])->Result<Child,()>{panic!("unexpected unrecorded worker")}
 fn service_record(_:Console,_:u64,_:u64,_:u64,_:&[u8]){}

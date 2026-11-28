@@ -5,6 +5,21 @@ This extends only the first-party canonical fixture's listener and source
 checks. Its TLS/HTTP implementation is the unchanged OpenSSL MemoryBIO path.
 No Linux control connection is substituted for a native guest connection.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-tls-ipv6-peer: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 import argparse
 import hashlib
 import importlib.util
@@ -21,9 +36,7 @@ import time
 ROOT = Path(__file__).resolve().parent
 CANONICAL_SHA = "9f82fc85874f61eb300ff635548cc80ad000803c8854e52b25acc2fb1635fbbd"
 MAX_WIRE = 65536
-if not __debug__ or os.environ.get("PYTHONOPTIMIZE"):
-    raise SystemExit("optimized Python is refused")
-assert hashlib.sha256((ROOT / "native-tls-matrix.py").read_bytes()).hexdigest() == CANONICAL_SHA
+_oracle_require((hashlib.sha256((ROOT / "native-tls-matrix.py").read_bytes()).hexdigest() == CANONICAL_SHA))
 spec = importlib.util.spec_from_file_location("ipv6_tls_canonical", ROOT / "native-tls-matrix.py")
 canonical = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(canonical)
@@ -31,7 +44,7 @@ spec.loader.exec_module(canonical)
 
 class Peer(canonical.Peer):
     def event(self, kind, **values):
-        assert len(self.events) < 1024, "peer event bound"
+        _oracle_require((len(self.events) < 1024), lambda: ("peer event bound"))
         return super().event(kind, **values)
 
     def __init__(self, case, pki, timeout):
@@ -76,8 +89,8 @@ class Peer(canonical.Peer):
                         conn.close()
                         continue
                     self.accepts += 1
-                    assert source == ("fd00:ab5d::15", 7401, 0, 0), "unexpected native source"
-                    assert self.accepts == 1, "repeated native connection"
+                    _oracle_require((source == ("fd00:ab5d::15", 7401, 0, 0)), lambda: ("unexpected native source"))
+                    _oracle_require((self.accepts == 1), lambda: ("repeated native connection"))
                     worker = threading.Thread(target=self.connection, args=(conn,), name="ipv6-tls-connection")
                     self.threads.append(worker)
                     worker.start()
@@ -86,7 +99,7 @@ class Peer(canonical.Peer):
 
     def receive(self, conn, deadline):
         data = super().receive(conn, min(deadline, self.deadline))
-        assert len(self.received) + len(data) <= MAX_WIRE, "received ciphertext bound"
+        _oracle_require((len(self.received) + len(data) <= MAX_WIRE), lambda: ("received ciphertext bound"))
         self.received.extend(data)
         return data
 
@@ -96,9 +109,9 @@ class Peer(canonical.Peer):
         at, index = 0, 0
         sizes = [1, 2, 5, 17, 1024]
         while at < len(data):
-            assert not self.stop.is_set() and time.monotonic() < self.deadline
+            _oracle_require((not self.stop.is_set() and time.monotonic() < self.deadline))
             part = data[at:at + sizes[index % len(sizes)]]
-            assert len(self.sent) + len(part) <= MAX_WIRE, "sent ciphertext bound"
+            _oracle_require((len(self.sent) + len(part) <= MAX_WIRE), lambda: ("sent ciphertext bound"))
             conn.sendall(part)
             self.sent.extend(part)
             self.event("tcp-write", bytes=len(part), cumulative_bytes=len(self.sent),
@@ -122,7 +135,7 @@ def main():
     parser.add_argument("--pki", type=Path, required=True)
     parser.add_argument("--timeout", type=int, required=True)
     args = parser.parse_args()
-    assert 30 <= args.timeout <= 120
+    _oracle_require((30 <= args.timeout <= 120))
     pki = json.loads(args.pki.read_bytes())
     cases = json.loads((ROOT / "native-tls-cases.json").read_bytes())["native_occurrences"]
     case = next(c for c in cases if c["id"] == args.case)
@@ -134,8 +147,8 @@ def main():
             "v6only": [s.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY) for s, _ in peer.listeners],
             "openssl": ssl.OPENSSL_VERSION, "canonical_sha256": CANONICAL_SHA})
         while not (args.work / "PEER-STOP").exists():
-            assert time.monotonic() < peer.deadline, "peer original deadline"
-            assert peer.thread.is_alive(), "listener worker ended"
+            _oracle_require((time.monotonic() < peer.deadline), lambda: ("peer original deadline"))
+            _oracle_require((peer.thread.is_alive()), lambda: ("listener worker ended"))
             time.sleep(0.02)
     finally:
         peer.close()

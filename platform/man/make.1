@@ -1,0 +1,68 @@
+.Dd November 16, 2026
+.Dt MAKE 1
+.Os ABSD
+.Sh NAME
+.Nm make
+.Nd maintain files from a makefile, one recipe at a time
+.Sh SYNOPSIS
+.Nm
+.Op Fl f Ar makefile
+.Op Fl eiknqrsS
+.Op Ar macro Ns = Ns Ar value ...
+.Op Ar target ...
+.Sh DESCRIPTION
+.Nm
+is a restricted adaptation of pdpmake, a POSIX make. It reads
+.Pa makefile
+or
+.Pa Makefile ,
+plans the targets named (the first target by default), and runs each
+recipe line as a child of the shell named by
+.Ev SHELL ,
+default
+.Pa /bin/absd-sh ,
+with separate
+.Fl e
+and
+.Fl c
+arguments. Recipes run one at a time; their stdout, stderr and stdin are
+the caller's.
+Macros given on the command line override the makefile's.
+.Fl r
+disables the built-in rules,
+.Fl n
+prints the commands without running them,
+and
+.Fl i
+or a leading
+.Ql -
+on a recipe line ignore ordinary nonzero exits.
+.Fl k
+instead continues with independent targets after an ordinary nonzero exit,
+while preserving a failing result for the failed target and for
+.Nm
+as a whole.
+A recipe shell that is killed or faults stops
+.Nm
+even under those options.
+.Pp
+A target is rebuilt when it is missing, when its time is unknown, or when
+a prerequisite is not strictly older than it.
+.Pp
+Refused rather than approximated:
+.Fl j
+(parallel jobs),
+.Fl t
+(touch), archive members, and unescaped wildcard patterns.
+.Sh EXIT STATUS
+Zero when every requested target is up to date or rebuilt; nonzero when a
+recipe fails without being ignored, when an option or makefile is refused,
+or when a target cannot be made.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+make -r CFLAGS= all
+.Ed
+.Sh SEE ALSO
+.Xr absd-sh 1 ,
+.Xr cc 1 ,
+.Xr pdpmake 7

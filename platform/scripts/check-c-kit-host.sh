@@ -20,7 +20,8 @@ for test in "$root"/c/tests/host/test_*.c; do
     esac
     gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -DABSD_HOST_TEST \
         -I"$root/c/include" -I"$root/c/tests/host" \
-        -o "$out/$name" "$test" "$root/c/tests/host/mock_runtime.c" $sources
-    "$out/$name" | tail -1 | grep -qx "$name OK" || { echo "check-c-kit-host: $name failed" >&2; exit 1; }
+        -o "$out/$name" "$test" "$root/c/tests/host/mock_runtime.c" "$root/c/tests/host/mock_runtime_v2.c" $sources
+    "$out/$name" > "$out/$name.log" || { cat "$out/$name.log" >&2; exit 1; }
+    tail -1 "$out/$name.log" | grep -qx "$name OK" || { echo "check-c-kit-host: $name failed" >&2; exit 1; }
 done
 printf '%s\n' "ABSD C KIT HOST TESTS OK tests=$(ls "$root"/c/tests/host/test_*.c | wc -l)"

@@ -12,7 +12,7 @@ generic upstream backends, or make the pinned offline build resolvable.
 | --- | --- | --- |
 | `std/src/sys/pal/mod.rs` | routing | Select the ABSD PAL instead of the generic unsupported PAL. |
 | `std/src/sys/pal/absd/mod.rs` | PAL | Initialize arguments, route abort to process exit 101. |
-| `std/src/sys/pal/absd/os.rs` | PAL | Upstream's unsupported OS operations, except three: `getcwd`/`chdir` read and set the runtime's working directory (process memory, from the startup record, else `/`; `chdir` requires an existing directory), and `getpid` is the kernel's PID. |
+| `std/src/sys/pal/absd/os.rs` | PAL | Unix colon-separated `split_paths` preserves empty entries and encoded bytes; `temp_dir` honors TMPDIR and otherwise returns `/tmp` without granting access. Other OS operations use upstream's unsupported behavior, except three: `getcwd`/`chdir` read and set the runtime's working directory (process memory, from the startup record, else `/`; `chdir` requires an existing directory), and `getpid` is the kernel's PID. |
 | `std/src/sys/stdio/mod.rs` | routing | Select handle-backed ABSD standard I/O. |
 | `std/src/sys/stdio/absd.rs` | PAL | Implement bounded stdin/stdout/stderr reads and writes and translate defined ABSD failures into `ErrorKind`; no file descriptors are introduced. Stderr goes to the startup record's stderr handle when it names one, else the console. |
 | `std/src/sys/process/mod.rs` | routing | Select the ABSD process backend. |
@@ -33,7 +33,7 @@ generic upstream backends, or make the pinned offline build resolvable.
 | `std/src/sys/fs/absd.rs` | PAL | The file cursor is an `AtomicU64` (not a `Cell`), so `File` is `Sync` as on every other target; NQ's CLI needs that to carry a `tempfile::PersistError` in `anyhow`. Forward `std::fs` to the runtime's storage hooks: open (read, write, append, create, create-new, truncate), positional read/write, length, `set_len`, sync, stat/fstat, read-only permission, mkdir, rmdir, unlink, rename, no-clobber rename, read_dir (a snapshot), canonicalize, and flock-shaped `lock`/`try_lock`/`unlock` without waiting. Exactly two object kinds convert (1 file, 2 directory); any other kind word is the runtime's -5 error from stat and fstat, never a file, and a read_dir entry of unknown kind (marked 0 by the runtime) stays listed with a `file_type()` that is that error and a `metadata()` that is `stat` of its path (SPEC A21). The internal V2 stat/fstat/readdir hooks carry mtime in a 48-byte record; V1 remains 40 bytes for the live C kit. `Metadata::modified` preserves whole UTC Unix seconds, returns Unsupported for unknown (0), and never reads the clock. Access/creation times, timestamp setters, owners, modes, hard links, and symlinks stay unsupported. New std with old runtime fails to link on the V2 symbols; old V1 std/C clients remain compatible with the new runtime. The runtime serves the ABSD filesystem when mounted, else the one-name `ledger` region. |
 | `std/src/sys/time/mod.rs` | routing | Select the ABSD monotonic clock. |
 | `std/src/sys/time/absd.rs` | PAL | `Instant` from the kernel's PIT tick counter (about 1 kHz since boot). `SystemTime::now` uses boot-local software civil Unix seconds through the runtime's fallible `__absd_std_wall_clock_seconds`. Corrections are software-only. If no usable civil value exists, only this infallible Rust PAL returns Unix epoch plus its monotonic uptime coordinate; that bootstrap coordinate is not civil time. C, date and filesystem timestamps retain their fallible unknown behavior. |
-| `std/src/sys/random/mod.rs` (two hunks) | target policy | Select upstream unsupported entropy; general random-byte requests panic instead of returning fake entropy. The address-salted `HashMap` fallback remains upstream behavior, not an entropy service. |
+| `std/src/sys/random/{mod,absd}.rs` | target policy | std calls the runtime source-pinned getrandom 0.4.3 bridge; an error is reported before the calling process exits. The existing fallible backend and address-salted HashMap fallback retain their policies. |
 
 The platform deliberately inherits upstream unsupported implementations for
 network, environment mutation, and every other unimplemented OS surface. The
@@ -83,6 +83,7 @@ measured. Supporting another version was intentionally not attempted.
 | `vendor/nix-absd` | nix 0.29.0 is `#![cfg(unix)]`, so it is empty on ABSD; the configured-away crate still receives a `std` prelude that the restricted target refuses. The substitute is that empty crate, `no_std`, with nix's feature names; it refuses to build on Unix. |
 | `patches/sunset-server-channel.patch` | sunset 0.6.0 (the registry archive, sha256 `3b52312b…d78f`, staged by `scripts/stage-ssh.sh`, which refuses a hunk outside `src/`), for the SSH server. Upstream 0.6.0 (and upstream git at `62b98f3`) has no server API to end a session: a server can only drop the connection, so the client loses the exit status; and it answers a client's EOF with its own at once, so output after the client's stdin ends is lost or rejected by OpenSSH. Four hunks, each upstream-shaped and generic (nothing ABSD-specific). (1) `Channel::handle_eof` echoes EOF only in the client role; for a server EOF is the half-close RFC 4254 5.3 defines. (2) `Channel::send_allowed` reports no room after this side's EOF or close, so `write_channel` cannot send data after them. (3) `Channels::{send_eof, send_exit_status, send_close}` build the packets sunset already defines (`ChannelEof`, `ChannelRequest` `exit-status` with `want_reply = false`, `ChannelClose`), each at most once; EOF and close use the existing deferred-packet path, and exit-status reports the existing recoverable `BusySend` while output is congested. (4) `Runner::{send_eof, send_exit_status, close_channel}` expose them on the server runner only. No protocol, cryptography, key exchange, or authentication code changes; sunset's own tests (31) pass on the patched tree. Not addressed: channel slots are released only with the connection (four per connection; the server uses one), and `exit-signal` has no sender (ABSD has no signals). |
 | `ssh/Cargo.toml`, `ssh/Cargo.lock` | The SSH server's own workspace, so sunset's closure (RustCrypto ed25519/x25519/ML-KEM/ChaCha20-Poly1305/AES-CTR/HMAC-SHA-256, `getrandom 0.4`) stays out of the root lock. `getrandom 0.4` selects its upstream RDRAND backend on ABSD through the target's existing `getrandom_backend="rdrand"` flag; no ABSD entropy code. `ssh/user-linker.ld` links the repository's linker script so the repository's `.cargo/config.toml` applies unchanged. |
+| `patches/smoltcp-0.14-absd-isn.patch` | smoltcp 0.14.0 (the registry archive, sha256 `b6f8b28a…980f`, staged by `scripts/stage-smoltcp.sh` into `.staged-smoltcp/`, which refuses a hunk outside `src/` and checks the patch's own sha256; reached by `[patch.crates-io]` from the root, `ssh/`, `tls/` and `quic/` workspaces), for `absd-net`'s TCP. Upstream takes every TCP initial sequence number from the interface's one PCG32 generator (`socket/tcp.rs` `random_seq_no`, shared with DNS ids and ports, the DHCP xid and the IPv4 id start), so two ISNs a peer observes on its own connections recover the generator and predict every later ISN: blind injection and hijack. One file, `src/socket/tcp.rs`: `Socket::set_isn_secret([u8; 16])` installs a 128-bit key, and each ISN is RFC 6528's `M + F(localip, localport, remoteip, remoteport, secretkey)`, M a 4-microsecond clock (`Instant::total_micros() / 4`) and F the low 32 bits of SipHash-2-4 (core's `SipHasher`) over the local address, local port, remote address and remote port (ports big-endian) under the key; a socket without a key refuses `listen` and `connect` with `InvalidState` and never falls back to the generator (a SYN reaching a keyless listener is dropped). smoltcp's own unit tests keep their fixed ISN 10000 and a zero key; they were not run (their dev-dependencies are not in the archived registry). `absd-net` draws the key per stack from `Link::fill_entropy` (RDRAND) and keys every socket it creates; host tests and mutants in `net/src/tests/entropy.rs`, `scripts/test-net-seed-mutants.py`. Not addressed: the clock is the stack's millisecond tick, so M advances in steps of 250. |
 
 ## Licensing and attribution
 
@@ -96,6 +97,7 @@ no licence identifier; they are also content-pinned by
 | --- | --- | --- |
 | `patches/rust-1.95.0-absd-std.patch` | rust-lang/rust 1.95.0, `library/` | MIT OR Apache-2.0. Upstream attributes `library/**` to "The Rust Project Developers (see https://thanks.rust-lang.org)". The new `absd` platform files reuse upstream's sibling implementations, so they are derived from the standard library, not only applied to it. |
 | `patches/sunset-server-channel.patch` | sunset 0.6.0 | 0BSD ("Sunset SSH is (c) 2022-2024 Matt Johnston and contributors"). No notice condition. |
+| `patches/smoltcp-0.14-absd-isn.patch` | smoltcp 0.14.0, `src/socket/tcp.rs` | 0BSD ("Copyright (C) smoltcp contributors"). No notice condition. |
 | `patches/ring-absd.patch` | ring 0.17.14, `build.rs` | ISC: `build.rs`'s own header (Copyright 2015-2016 Brian Smith); ring's LICENSE defers to per-file terms. ABSD's added lines are first-party (Apache-2.0). |
 | `patches/pulse-nq-load-support-absd.patch`, `patches/pulse-absd-frame-pressure.patch` | constellation-monitor at `81c2354` | Apache-2.0, with a `NOTICE`. The frame-pressure patch copies most of one Pulse crate. |
 | `patches/ag-store-absd.patch`, `patches/ag-loopctl-absd.patch` | AG at `21c8da0` | Apache-2.0. |
@@ -116,7 +118,22 @@ interpretation or authentication change. The terminal service consumes the
 metadata; invalid TERM is omitted and unknown dimensions remain unknown.
 The staged patch is apply/reverse checked and included in verify-inputs.
 
+### Public-key signature patch (#234 management credential class)
+
+`patches/sunset-pubkey-signature.patch` applies after the two patches above.
+It adds one read-only accessor, `ServPubkeyAuth::signature_verified`, which
+returns the field sunset already keeps: whether the signature was verified,
+or the request was only a query asking whether the key would be accepted.
+sshd binds the management credential class only to a verified signature,
+never to a query. There is no authentication logic change. It is
+apply/reverse checked and included in verify-inputs.
+
 AG clock delta: the carried `ag-loopctl` `now_unix_ms` uses one fallible civil
 status sample on ABSD and refuses unknown/stale values before dated operations.
 Unix retains SystemTime. No AG manifest, lock, schema or stored event changes.
 NQ and AG carry no new profile-digest input changes.
+
+`vendor/getrandom-rdrand` preserves the 0.4.3 RDRAND algorithm with module-path
+and cfg syntax adaptation only; archive correspondence is tested. Runtime
+error/FFI glue is fallible; the std adapter alone exits. Existing crypto
+getrandom dependencies and every Cargo.lock remain unchanged.

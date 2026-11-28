@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Execution-host controls for conditional Q31; authored, not run on build_host.
+"""Execution-host controls for conditional Q31; authored, not run on Crow.
 
 Synthetic serial/receipt fixtures exercise real selection and oracle code.
 Temporary ordinary-case records are explicitly local substitution controls,

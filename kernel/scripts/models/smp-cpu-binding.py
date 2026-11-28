@@ -2,6 +2,21 @@
 """Bounded CPU-cookie admission model; deliberately not an x86 emulator."""
 from __future__ import annotations
 
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
+
 from collections import deque
 from dataclasses import dataclass
 import argparse
@@ -40,28 +55,28 @@ def expected(ncpu: int):
 
 
 def check(s: State, ncpu: int) -> None:
-    assert len(s.stages) == len(s.aux) == len(s.ready_cookie) == ncpu
-    assert len(s.supports_rdtscp) == len(s.raw_identity_valid) == ncpu
-    assert all(stage in (0, 1, 2, 3) for stage in s.stages)
+    _require((len(s.stages) == len(s.aux) == len(s.ready_cookie) == ncpu), ('scripts/models/smp-cpu-binding.py: len(s.stages) == len(s.aux) == len(s.ready_cookie) == ncpu'))
+    _require((len(s.supports_rdtscp) == len(s.raw_identity_valid) == ncpu), ('scripts/models/smp-cpu-binding.py: len(s.supports_rdtscp) == len(s.raw_identity_valid) == ncpu'))
+    _require((all(stage in (0, 1, 2, 3) for stage in s.stages)), ('scripts/models/smp-cpu-binding.py: all((stage in (0, 1, 2, 3) for stage in s.stages))'))
     exp = expected(ncpu)
     for cpu, stage in enumerate(s.stages):
         if stage > 0:
-            assert s.supports_rdtscp[cpu], "RDTSCP unsupported on initialized CPU"
-            assert s.raw_identity_valid[cpu], "raw identity/registration gate failed"
+            _require((s.supports_rdtscp[cpu]), ("RDTSCP unsupported on initialized CPU"))
+            _require((s.raw_identity_valid[cpu]), ("raw identity/registration gate failed"))
         if stage < 2:
-            assert s.aux[cpu] == NONE
+            _require((s.aux[cpu] == NONE), ('scripts/models/smp-cpu-binding.py: s.aux[cpu] == NONE'))
         if stage >= 2:
-            assert s.aux[cpu] == exp[cpu], "local cookie/readback mismatch"
+            _require((s.aux[cpu] == exp[cpu]), ("local cookie/readback mismatch"))
         if stage < 3:
-            assert s.ready_cookie[cpu] == NONE
+            _require((s.ready_cookie[cpu] == NONE), ('scripts/models/smp-cpu-binding.py: s.ready_cookie[cpu] == NONE'))
         else:
-            assert s.ready_cookie[cpu] == exp[cpu]
+            _require((s.ready_cookie[cpu] == exp[cpu]), ('scripts/models/smp-cpu-binding.py: s.ready_cookie[cpu] == exp[cpu]'))
     published = [s.ready_cookie[i] for i in range(ncpu) if s.stages[i] == 3]
-    assert len(set(published)) == len(published), "duplicate ready cookie"
+    _require((len(set(published)) == len(published)), ("duplicate ready cookie"))
     if s.enabled:
-        assert all(stage == 3 for stage in s.stages), "enabled before all CPUs ready"
-        assert tuple(s.ready_cookie) == exp, "enabled with wrong CPU/cookie map"
-        assert len(set(s.ready_cookie)) == ncpu
+        _require((all(stage == 3 for stage in s.stages)), ("enabled before all CPUs ready"))
+        _require((tuple(s.ready_cookie) == exp), ("enabled with wrong CPU/cookie map"))
+        _require((len(set(s.ready_cookie)) == ncpu), ('scripts/models/smp-cpu-binding.py: len(set(s.ready_cookie)) == ncpu'))
 
 
 def successors(s: State):
@@ -111,9 +126,9 @@ def explore(ncpu: int):
                 seen.add(nxt)
                 todo.append(nxt)
     enabled_states = [s for s in seen if s.enabled]
-    assert len(enabled_states) == 1
+    _require((len(enabled_states) == 1), ('scripts/models/smp-cpu-binding.py: len(enabled_states) == 1'))
     final = enabled_states[0]
-    assert all(decode(final.aux[cpu], ncpu) == cpu for cpu in range(ncpu))
+    _require((all(decode(final.aux[cpu], ncpu) == cpu for cpu in range(ncpu))), ('scripts/models/smp-cpu-binding.py: all((decode(final.aux[cpu], ncpu) == cpu for cpu in range(ncpu)))'))
     return len(seen)
 
 
@@ -152,8 +167,8 @@ def mutant_checks():
             continue
         raise AssertionError(f"mutant escaped: {name}")
 
-    assert decode(cookie(n), n) is None, "out-of-configured-range cookie accepted"
-    assert decode(0, n) is None, "uninitialized cookie accepted"
+    _require((decode(cookie(n), n) is None), ("out-of-configured-range cookie accepted"))
+    _require((decode(0, n) is None), ("uninitialized cookie accepted"))
     bads["valid-tag-out-of-range"] = None
 
     # The fast path only decodes a supported, in-range full cookie. If a
@@ -164,8 +179,8 @@ def mutant_checks():
     runtime_aux = list(good.aux)
     runtime_aux[0] = cookie(1)
     wrong_runtime = decode(runtime_aux[0], n)
-    assert wrong_runtime == 1 and wrong_runtime != 0
-    assert good.enabled
+    _require((wrong_runtime == 1 and wrong_runtime != 0), ('scripts/models/smp-cpu-binding.py: wrong_runtime == 1 and wrong_runtime != 0'))
+    _require((good.enabled), ('scripts/models/smp-cpu-binding.py: good.enabled'))
     return list(bads), wrong_runtime
 
 

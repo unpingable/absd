@@ -5,6 +5,21 @@ reads. Only xHCI-required capabilities, no network listener or USB forwarding.
 Wire definitions: https://github.com/SPICEorg/usbredir/blob/master/usb-redirection-protocol.txt
 This is an independent implementation of that protocol, not imported source.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 import json
 from pathlib import Path
 import socket
@@ -34,7 +49,7 @@ class LargeDescriptor:
         self.config = bytes([9, 2, 10, 4, 1, 1, 0, 0x80, 0,
                              9, 4, 0, 0, 0, 0xff, 0, 0, 0])
         self.config += bytes([254, 0xff] + [0] * 252) * 4
-        assert len(self.config) == 1034
+        _require((len(self.config) == 1034), ('scripts/usb-large-descriptor.py: len(self.config) == 1034'))
         if keyboard:
             self.config = bytes([9, 2, 34, 0, 1, 1, 0, 0x80, 0,
                                  9, 4, 0, 0, 1, 3, 1, 1, 0,

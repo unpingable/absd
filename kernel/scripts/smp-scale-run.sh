@@ -1,4 +1,5 @@
 #!/bin/sh
+boot_iso_tool=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/boot_iso.py
 # One fresh bounded fixed-work scaling qualification/control capture.
 set -eu
 kernel=${1:?qualified ELF}; out=${2:?new output directory}; cpus=${3:?1/2/4/6}; mode=${4:-positive}
@@ -29,22 +30,36 @@ case "$mode" in
 esac
 printf '%s\n' 'set timeout=0' 'menuentry "ABSD SMP scale qualification" {' \
     " multiboot2 /boot/absd-kernel $options" ' boot' '}' > "$out/iso/boot/grub/grub.cfg"
-grub-mkrescue -o "$out/boot.iso" "$out/iso" > "$out/iso.log" 2>&1
+python3 -I "$boot_iso_tool" -o "$out/boot.iso" "$out/iso" > "$out/iso.log" 2>&1
 qstatus=0
-SMP_BENCH_VCPUS=$cpus SMP_TOPOLOGY=separate python3 scripts/smp-user-qemu.py "$out" > "$out/runner.log" 2>&1 || qstatus=$?
+SMP_BENCH_VCPUS=$cpus SMP_TOPOLOGY=separate python3 -I scripts/smp-user-qemu.py "$out" > "$out/runner.log" 2>&1 || qstatus=$?
 if [ "$mode" = positive ]; then
     test "$qstatus" -eq 3
-    python3 scripts/check-smp-scale.py "$out/serial.log" "$out/vcpu-placement.json" \
+    python3 -I scripts/check-smp-scale.py "$out/serial.log" "$out/vcpu-placement.json" \
         --metrics "$out/run-metrics.json" --cpus "$cpus" --meter 1 \
         --results "$out/results.json" --mutants > "$out/oracle.log" 2>&1
 elif [ "$mode" = meter-off ]; then
     test "$qstatus" -eq 3
-    python3 scripts/check-smp-scale.py "$out/serial.log" "$out/vcpu-placement.json" \
+    python3 -I scripts/check-smp-scale.py "$out/serial.log" "$out/vcpu-placement.json" \
         --metrics "$out/run-metrics.json" --cpus "$cpus" --meter 0 \
         --results "$out/results.json" > "$out/oracle.log" 2>&1
 else
     test "$qstatus" -eq 7
-    python3 - "$out/serial.log" "$expected" "$mode" "$cpus" "$out" <<'PY'
+    python3 -I - "$out/serial.log" "$expected" "$mode" "$cpus" "$out" <<'PY'
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 import sys
 from pathlib import Path
 lines=Path(sys.argv[1]).read_text(errors='replace').splitlines()
@@ -64,13 +79,13 @@ if sys.argv[3] == 'wrong':
         work=[(i,int(m[1])) for i,m in work if m]
         starts=[i for i,x in enumerate(rows) if x.startswith('SMP SCALE START phase=2 ')]
         panics=[i for i,x in enumerate(rows) if x.startswith('ABSD PANIC:')]
-        assert len(inject)==len(starts)==len(panics)==1 and rows[inject[0]]==exact
-        assert len(work)==6 and {index for _,index in work}==set(range(6))
-        assert starts[0] < inject[0] < min(i for i,_ in work) <= max(i for i,_ in work) < panics[0]
+        _require((len(inject)==len(starts)==len(panics)==1 and rows[inject[0]]==exact), ('scripts/smp-scale-run.sh: len(inject) == len(starts) == len(panics) == 1 and rows[inject[0]] == exact'))
+        _require((len(work)==6 and {index for _,index in work}==set(range(6))), ('scripts/smp-scale-run.sh: len(work) == 6 and {index for _, index in work} == set(range(6))'))
+        _require((starts[0] < inject[0] < min(i for i,_ in work) <= max(i for i,_ in work) < panics[0]), ('scripts/smp-scale-run.sh: starts[0] < inject[0] < min((i for i, _ in work)) <= max((i for i, _ in work)) < panics[0]'))
     check_wrong(lines)
     changed=list(lines); injection=next(i for i,x in enumerate(changed) if x==exact)
     record=changed.pop(injection); changed.insert(next(i for i,x in enumerate(changed) if x.startswith('ABSD PANIC:'))+1,record)
-    assert changed!=lines
+    _require((changed!=lines), ('scripts/smp-scale-run.sh: changed != lines'))
     try: check_wrong(changed)
     except AssertionError: pass
     else: raise SystemExit('moved injection control accepted')

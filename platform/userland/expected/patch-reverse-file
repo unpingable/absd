@@ -1,0 +1,14 @@
+status 0
+--- stdout
+patching pt-patched.c
+--- stderr
+--- files
+file pt-patched.c 16
+a
+b
+c
+d
+e
+f
+g
+h

@@ -5,8 +5,8 @@ clock_gettime for -atime/-ctime/-mtime, and (through libutil/mode.o's
 getumask) umask; the kit refuses fork and exec at link time
 (C-INTERFACE.md 10) and no archive defines clock_gettime or umask
 (userland/DEMAND.tsv: find, unresolved clock_gettime execve fork umask
-waitpid). And every file time is 0 on ABSD (C-INTERFACE.md 11, CPA-012),
-so -atime/-ctime/-mtime/-newer would answer without meaning.
+waitpid). C V2 exposes whole-second mtime with zero meaning unknown; atime/ctime
+remain unavailable. Time-comparison behavior remains unadmitted.
 
 Change, under the controller's D4 ruling (port-local ENOSYS stubs,
 in the port's own patch, disclosed here, in userland/README.md and in
@@ -15,8 +15,8 @@ that fails with ENOSYS, and -exec and -ok are refused while the
 expression is parsed, before any path is visited: status 1,
 "find: -exec: cannot run commands on this system: Function not
 implemented" (or -ok). Both builds, so the host reference pins the
-refusal. With ABSD_NO_MTIME (the ABSD build; temporary until R3 brings
-file times to C) -atime, -ctime, -mtime and -newer are refused the same
+refusal. With ABSD_NO_MTIME (the ABSD build; comparison behavior
+remains unadmitted) -atime, -ctime, -mtime and -newer are refused the same
 way ("find: -atime/-ctime/-mtime/-newer: file times are not available on
 this system", status 1) and clock_gettime is not called (only those
 primaries read the start time). With ABSD_NO_UMASK (the ABSD build) find
@@ -143,10 +143,10 @@ defines the time primaries behave as upstream. No adapter or kit change.
  }
  
 +/* ABSD (userland/patches/find-absd.patch): with ABSD_NO_MTIME (the ABSD
-+ * build, while C-INTERFACE.md 11 says no file time reaches a program and
-+ * no clock_gettime exists) -atime, -ctime, -mtime and -newer are refused
-+ * while the expression is parsed, instead of comparing times that are all
-+ * 0. Without it (the reference) they parse as upstream. */
++ * build), time comparisons remain unadmitted despite V2 whole-second mtime.
++ * With no atime/ctime or clock_gettime, keep all four time primaries refused
++ * while parsing. Metadata exposure alone does not admit comparisons.
++ * Without it (the reference) they parse as upstream. */
 +static void
 +refuse_times(void)
 +{

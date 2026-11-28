@@ -181,6 +181,7 @@ pub extern "C" fn xhci_interrupt() {
 
 /// Deterministic entry fixture uses the real gate/stub/ISR, with no device
 /// claim that these software interrupts were hardware MSI-X messages.
+#[cfg(feature = "test-init")]
 pub fn inject_storm() {
     for _ in 0..=xhci_irq::INTERRUPT_BUDGET {
         unsafe {
@@ -190,6 +191,7 @@ pub fn inject_storm() {
 }
 
 /// Explicit recovery qualification fixture, never a device MSI-X claim.
+#[cfg(feature = "fault-qualification")]
 pub fn inject_late_entry() {
     unsafe {
         core::arch::asm!("int {vector}", vector=const interrupt_vector::USB);

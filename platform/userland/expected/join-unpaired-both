@@ -1,0 +1,8 @@
+status 0
+--- stdout
+bin/cat 1111 1111
+bin/cc 2222
+bin/make 3333 9999
+lib/libc.a 4444 4444
+lib/libm.a 5555
+--- stderr

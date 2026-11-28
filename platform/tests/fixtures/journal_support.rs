@@ -64,6 +64,10 @@ pub mod kernel_log {
         Ok(read)
     }
 }
+// One-shot latency belongs to the substituted block device, not the RPC
+// classifier. Existing recovery cases run serially with the shared NOW clock.
+static FLUSH_DELAY_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FLUSH_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[derive(Clone)]
 struct Disk(Rc<RefCell<BTreeMap<u64, [u8; SECTOR]>>>);
 impl Device for Disk {
@@ -79,6 +83,9 @@ impl Device for Disk {
         Ok(())
     }
     fn flush(&mut self) -> Result<(), Error> {
+        use std::sync::atomic::Ordering::Relaxed;
+        FLUSH_CALLS.fetch_add(1, Relaxed);
+        NOW.fetch_add(FLUSH_DELAY_TICKS.swap(0, Relaxed), Relaxed);
         Ok(())
     }
 }

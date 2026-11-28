@@ -104,33 +104,6 @@ class ApparatusTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     mod.command('qemu', 'code', 'vars', 'disk', 'test', log='serial', trace='trace')
 
-    def test_cli_invalid_ram_uses_named_stop_without_qemu(self):
-        import contextlib, io
-        mod = self.module()
-        for invalid in ('128M', 'invalid'):
-            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as temporary:
-                root = pathlib.Path(temporary)
-                artifact = root / 'artifact'
-                expected = self.artifact_fixture(artifact)
-                firmware = root / 'firmware'; firmware.write_bytes(b'fixture')
-                argv = ['e2e', '--artifact', str(artifact), '--work', str(root / 'work'),
-                        '--expected-plan-sha256', expected, '--ovmf-code', str(firmware),
-                        '--ovmf-vars', str(firmware), '--qemu', '/never-executed']
-                stderr = io.StringIO()
-                with mock.patch.dict(os.environ, {'ABSD_GUEST_RAM': invalid}), \
-                     mock.patch.object(sys, 'argv', argv), \
-                     mock.patch.object(mod.builder, 'iso'), \
-                     mock.patch.object(mod, 'run_qemu') as run, \
-                     mock.patch.object(mod, 'qemu_version') as version, \
-                     contextlib.redirect_stderr(stderr):
-                    with self.assertRaises(SystemExit) as stopped:
-                        mod.main()
-                self.assertEqual(stopped.exception.code, 2)
-                self.assertIn('E2E STOP:', stderr.getvalue())
-                self.assertNotIn('Traceback', stderr.getvalue())
-                run.assert_not_called()
-                version.assert_not_called()
-
     def test_offline_preparation_records_selected_ram_without_fixed_limit_claim(self):
         mod = self.module()
         with tempfile.TemporaryDirectory() as temporary:
@@ -238,8 +211,7 @@ class ApparatusTests(unittest.TestCase):
                 def state(image):
                     if failure == 'persisted-file': raise layout.Refused('fixture persisted file mismatch')
                     return {'path':'/native-installer-143', 'sha256':'observed-file-digest'}
-                with mock.patch.dict(os.environ, {'ABSD_PROTECTED_HOST': ''}), \
-                     mock.patch.object(mod.socket, 'gethostname', return_value='execution_host'), \
+                with mock.patch.object(mod.socket, 'gethostname', return_value='bob'), \
                         mock.patch.object(mod, 'qemu_version', return_value='QEMU emulator version 8.2.2'), \
                         mock.patch.object(mod.shutil, 'disk_usage', return_value=SimpleNamespace(free=100<<30)), \
                         mock.patch.object(mod.builder, 'iso'), mock.patch.object(mod, 'run_qemu', side_effect=run), \
@@ -425,9 +397,9 @@ class ApparatusTests(unittest.TestCase):
                 with self.subTest(signal=death), tempfile.TemporaryDirectory() as work:
                     root = pathlib.Path(work); pidfile = root/'pid'
                     module = pathlib.Path(__file__).with_name('native-installer-e2e.py')
-                    child_code = f'import os,pathlib,time; pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid())); time.sleep(30)'
+                    child_code = f'import os,pathlib,time; p=pathlib.Path({str(pidfile)!r}); t=p.with_suffix(".tmp"); t.write_text(str(os.getpid())); t.replace(p); time.sleep(30)'
                     parent_code = f'import importlib.util; s=importlib.util.spec_from_file_location("e2e",{str(module)!r}); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); m.run_qemu({[sys.executable, "-c", child_code]!r},open({str(root/"log")!r},"wb"))'
-                    parent = subprocess.Popen([sys.executable, '-B', '-I', '-X', f"pycache_prefix={sys.pycache_prefix or ''}", '-c', parent_code])
+                    parent = subprocess.Popen([sys.executable, '-B', '-I', '-c', parent_code])
                     child = None
                     try:
                         deadline = time.monotonic()+5

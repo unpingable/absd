@@ -21,6 +21,13 @@ const size_t (*__absd_std_environ(size_t *count))[2];
 uint64_t __absd_std_ticks(void);
 int64_t __absd_std_wall_clock_seconds(void);
 
+/* Fallible RDRAND bridge (runtime/src/random.rs). For nonzero length, bytes
+   must name an initialized, exclusively mutable buffer of that length.
+   Zero length succeeds without dereferencing bytes (which may be NULL).
+   Returns 0 only after filling the whole buffer; -1 may leave a partial fill.
+   This hook returns on failure; only Rust std's infallible adapter exits. */
+int32_t __absd_std_random_fill(unsigned char *bytes, size_t length);
+
 /* Working directory (runtime/src/cwd.rs). */
 ptrdiff_t __absd_std_getcwd(unsigned char *out, size_t capacity);
 int64_t __absd_std_chdir(const unsigned char *path, size_t length);
@@ -79,15 +86,90 @@ ptrdiff_t __absd_std_fs_readdir(const unsigned char *path, size_t length, uint64
                                 unsigned char *name, size_t capacity, struct absd_raw_attr *out);
 ptrdiff_t __absd_std_fs_canonical(const unsigned char *path, size_t length, unsigned char *out, size_t capacity);
 
-/* Processes (runtime/src/process.rs, runtime/src/broker.rs). RawSpawn is
-   opaque here until the process lane lays it out: process.rs:68-82. */
-struct absd_raw_spawn;
+/* Processes (runtime/src/process.rs, runtime/src/broker.rs). All strings
+   have explicit lengths. env is the complete KEY=VALUE environment; empty
+   cwd inherits the caller's logical cwd. Request data remains caller-owned. */
+#define ABSD_STDIO_NULL          0u
+#define ABSD_STDIO_PIPE          1u
+#define ABSD_STDIO_INHERIT       2u
+#define ABSD_STDIO_PARENT_STDOUT 3u
+#define ABSD_STDIO_PARENT_STDERR 4u
+#define ABSD_STDIO_HANDLE        5u
+struct absd_raw_spawn {
+    const unsigned char *path;
+    size_t path_length;
+    const size_t (*args)[2];
+    size_t argc;
+    const size_t (*env)[2];
+    size_t envc;
+    const unsigned char *cwd;
+    size_t cwd_length;
+    uint32_t stdio[3];
+    uint64_t handles[3];
+};
+/* Account mode: 1 accounted, 0 legacy, negative error. Accounted consumers
+   must require 1; closing or unexpected modes never select a legacy fallback.
+   One process-local construction scope; finish stops publication but retains
+   any real failed-start child. No scope operation kills or waits. */
+int64_t __absd_std_process_account_mode(void);
+int64_t __absd_std_process_construction_begin(void);
+int64_t __absd_std_process_construction_finish(void);
+/* failed_start: 1 with [actual child token, signed error bits], 0 with zeros,
+   or negative error. This view does not transfer custody. Submit every owned
+   child end intent before any reap. failed_start_end is intent-only;
+   Both require the exact observed child token; stale tokens refuse -116.
+   failed_start_reap is nonblocking and clears custody only on result 1,
+   storing the actual four-word outcome. Pending/error retains the obligation. */
+int64_t __absd_std_process_failed_start(uint64_t (*out)[2]);
+int64_t __absd_std_process_failed_start_end(uint64_t token);
+int64_t __absd_std_process_failed_start_reap(uint64_t token, uint64_t (*out)[4]);
 uint64_t __absd_std_process_brokered(void);
 int64_t __absd_std_process_spawn_image(const struct absd_raw_spawn *request, uint64_t (*out)[5]);
+/* #234, EXPERIMENTAL and not a supported ABI: one resumable spawn per
+   process (runtime/src/pending_spawn.rs), the binding of std's unstable
+   CommandExt::spawn_pending. Visible only to a translation unit that
+   defines ABSD_UNSTABLE_SPAWN_PENDING; no C caller exists. begin: a
+   generation (> 0) or a refusal, -11 while another is unretired. poll: 0
+   pending, 1 moved, 2 ready, else the refusal (retirement continues).
+   retirement/cancel: -1 none, 0 retiring, 1 nothing started, 2 aborted,
+   3 unreconciled, 4 failed-start custody, 5 fenced, release unconfirmed.
+   Nothing here waits. */
+#ifdef ABSD_UNSTABLE_SPAWN_PENDING
+int64_t __absd_std_process_spawn_pending_begin(const struct absd_raw_spawn *request, uint64_t ticks);
+int64_t __absd_std_process_spawn_pending_poll(uint64_t generation);
+int64_t __absd_std_process_spawn_pending_complete(uint64_t generation, uint64_t (*out)[5]);
+int64_t __absd_std_process_spawn_pending_cancel(uint64_t generation);
+int64_t __absd_std_process_spawn_pending_retirement(uint64_t generation);
+void __absd_std_process_spawn_pending_drop(uint64_t generation);
+#endif
+/* Crash records (#231): INHERIT for the next spawn only. The kernel gives
+   that child capture iff this process's own spawn flag still holds when the
+   child is published. 1 requested, 0 the kernel does not take it (spawn
+   without it; not a refusal). The only C crash-record request; only
+   cports/spawn/absd_spawn.c may call it (scripts/check-wait-outcome-pc-contract.py). */
+int64_t __absd_std_process_crash_record_inherit_next_child(void);
 int64_t __absd_std_process_kill(uint64_t token);
+int64_t __absd_std_process_end_intent(uint64_t token);
 int64_t __absd_std_process_spawn(const unsigned char *path, size_t path_length,
                                  const size_t (*args)[2], size_t argc, uint64_t (*out)[5]);
 int64_t __absd_std_process_wait(uint64_t slot, uint64_t nonblocking, int64_t *value);
+/* As __absd_std_process_wait, also storing the outcome record {kind (1 exited,
+   2 faulted, 3 killed), status or vector, fault address, error code}: 1 when it
+   is the kernel's own record, 2 when rebuilt from init's EXITED value (a
+   brokered child: fault address and error code unknown, stored as zero). */
+int64_t __absd_std_process_wait_outcome(uint64_t slot, uint64_t nonblocking, int64_t *value,
+                                        uint64_t (*record)[4]);
+/* As __absd_std_process_wait_outcome with the faulting PC as a fifth word (#231):
+   1 for the kernel's record with the PC, 3 for the kernel's record without it
+   (a kernel predating wait_outcome_pc; the word is zero), 2 for a brokered
+   child (address, error and PC unknown, zero). */
+int64_t __absd_std_process_wait_outcome_pc(uint64_t slot, uint64_t nonblocking, int64_t *value,
+                                           uint64_t (*record)[5]);
+/* handle_read with a nonzero timeout (ticks) returns this, the kernel's own
+   number (runtime/src/broker.rs ERROR_TIMEOUT), when the timeout passes
+   first. Compare against it, never against a libc's -ETIMEDOUT: Picolibc
+   numbers ETIMEDOUT 116. */
+#define ABSD_RUNTIME_TIMEOUT (-110)
 ptrdiff_t __absd_std_handle_read(uint64_t handle, unsigned char *bytes, size_t length, uint64_t timeout);
 ptrdiff_t __absd_std_handle_write(uint64_t handle, const unsigned char *bytes, size_t length);
 int64_t __absd_std_handle_close(uint64_t handle);

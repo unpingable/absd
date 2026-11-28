@@ -27,7 +27,8 @@ done
 kit=${ABSD_CKIT:-$(sed -n 's/^kit //p' "$cxx/BUILT-FROM")}
 [ -x "$kit/bin/absd-cc" ] || die "$kit is not a C kit (ABSD_CKIT)"
 want=$(sed -n 's|^kit-lib/libc.a ||p' "$cxx/BUILT-FROM")
-got=$(sha256sum "$kit/lib/libc.a" | cut -d' ' -f1)
+got=$(sha256sum "$kit/lib/libc.a") || { printf '%s\n' "$got" >&2; exit 1; }
+got=${got%% *}
 [ "$want" = "$got" ] || die "$kit/lib/libc.a is $got; the C++ runtime was built against $want"
 clang=${ABSD_CLANG:-clang-18}
 clang_version=$("$clang" -dumpversion 2>/dev/null) || die "$clang not found: the kit needs clang 18 (clang-18, or ABSD_CLANG)"

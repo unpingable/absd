@@ -5,15 +5,20 @@ use super::*;
 pub use crate::stream::{
     ABORT, CLOSE, CONNECT, Error, READ, SHUTDOWN_WRITE, STATUS, Status, WRITE,
 };
+#[cfg(feature = "smoltcp")]
 use smoltcp::wire::Ipv6Address;
 pub mod channel;
 pub mod client;
 pub mod server;
+mod service;
 pub use channel::Channel;
 pub use client::Client;
+pub use service::Service;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "smoltcp")]
 use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "smoltcp")]
 use smoltcp::socket::Socket as EngineSocket;
 
 pub const MAX_ENDPOINTS: usize = 8;
@@ -37,6 +42,7 @@ pub struct Endpoint {
     slot: usize,
     epoch: u64,
 }
+#[cfg(feature = "smoltcp")]
 struct Entry {
     grant: Grant,
     epoch: u64,
@@ -53,12 +59,15 @@ struct Entry {
     inbound: bool,
     accepted: bool,
 }
+#[cfg(feature = "smoltcp")]
 pub(crate) struct Endpoints {
     instance: u64,
     next_epoch: u64,
     entries: Vec<Entry>,
 }
+#[cfg(feature = "smoltcp")]
 static INSTANCE: AtomicU64 = AtomicU64::new(1);
+#[cfg(feature = "smoltcp")]
 impl Endpoints {
     pub(crate) fn new() -> Result<Self, NetError> {
         let instance = INSTANCE
@@ -92,6 +101,7 @@ impl Endpoints {
         self.next_epoch = epoch;
     }
 }
+#[cfg(feature = "smoltcp")]
 impl<L: Link> Stack<L> {
     /// Reserves authority/resources only; no TCP handshake until CONNECT.
     pub fn ipv6_stream_grant(&mut self, grant: Grant) -> Result<Endpoint, Error> {
@@ -201,10 +211,7 @@ impl<L: Link> Stack<L> {
         if self.ipv6_streams.entries[slot].started.is_none() {
             let grant = self.ipv6_streams.entries[slot].grant;
             let address = self.ipv6_config().ok_or(Error::Denied)?.address;
-            let mut socket = tcp::Socket::new(
-                tcp::SocketBuffer::new(vec![0; BUFFER_BYTES]),
-                tcp::SocketBuffer::new(vec![0; BUFFER_BYTES]),
-            );
+            let mut socket = self.tcp_socket(BUFFER_BYTES, BUFFER_BYTES);
             socket.set_timeout(None); // this grant has explicit connect/lifetime deadlines
             socket
                 .connect(
@@ -386,20 +393,20 @@ impl<L: Link> Stack<L> {
                 if let Some(handle) = e.socket {
                     let socket = self.sockets.get_mut::<tcp::Socket>(handle);
                     let state = socket.state();
-                    if matches!(state, TcpState::Established | TcpState::CloseWait) {
+                    if matches!(state, SocketState::Established | SocketState::CloseWait) {
                         e.connected = true;
                     }
                     if matches!(
                         state,
-                        TcpState::CloseWait
-                            | TcpState::Closing
-                            | TcpState::LastAck
-                            | TcpState::TimeWait
+                        SocketState::CloseWait
+                            | SocketState::Closing
+                            | SocketState::LastAck
+                            | SocketState::TimeWait
                     ) {
                         e.peer_finished = true;
                     }
                     if e.live && !e.connected && e.error.is_none() {
-                        if state == TcpState::Closed {
+                        if state == SocketState::Closed {
                             e.error = Some(Error::Closed);
                         } else if e.started.is_some_and(|start| {
                             now.saturating_sub(start) >= e.grant.connect_timeout_ms
@@ -409,7 +416,7 @@ impl<L: Link> Stack<L> {
                     }
                     if e.live
                         && e.connected
-                        && state == TcpState::Closed
+                        && state == SocketState::Closed
                         && !e.peer_finished
                         && e.error.is_none()
                     {
@@ -428,13 +435,13 @@ impl<L: Link> Stack<L> {
                 // An aborted socket is Closed immediately, but smoltcp emits
                 // its reset during poll. Preserve that single opportunity;
                 // authority is already spent and Closed cannot transmit data.
-                if after_poll && !aborted_now && e.closing.is_some() && state == TcpState::Closed {
+                if after_poll && !aborted_now && e.closing.is_some() && state == SocketState::Closed {
                     self.sockets.remove(handle);
                     e.socket = None;
                     e.closing = None;
                     self.port.ipv6_tcp_peers[slot] = None;
                     self.port.stats.released += 1;
-                } else if state != TcpState::Closed
+                } else if state != SocketState::Closed
                     && e.closing
                         .is_some_and(|start| now.saturating_sub(start) >= CLOSE_LINGER_MS)
                 {
@@ -446,6 +453,7 @@ impl<L: Link> Stack<L> {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(feature = "smoltcp")]
 pub(crate) struct Flow {
     pub(crate) local_port: u16,
     pub(crate) peer: Address,
@@ -457,18 +465,18 @@ pub struct Session {
     peer: Address,
 }
 impl Session {
-    pub fn grant<L: Link>(stack: &mut Stack<L>, grant: Grant) -> Result<Self, Error> {
+    pub fn grant<S: Service + ?Sized>(stack: &mut S, grant: Grant) -> Result<Self, Error> {
         Ok(Self {
             endpoint: stack.ipv6_stream_grant(grant)?,
             peer: grant.peer,
         })
     }
-    pub fn revoke<L: Link>(&mut self, stack: &mut Stack<L>) {
+    pub fn revoke<S: Service + ?Sized>(&mut self, stack: &mut S) {
         let _ = stack.ipv6_stream_abort(self.endpoint);
     }
-    pub fn request<L: Link>(
+    pub fn request<S: Service + ?Sized>(
         &mut self,
-        stack: &mut Stack<L>,
+        stack: &mut S,
         request: &[u8],
         reply: &mut [u8; MAX_MESSAGE],
     ) -> usize {
@@ -559,6 +567,7 @@ impl Session {
 /// this predicate, and the engine derives MSS from that immutable MTU. No extension headers,
 /// fragments, listener or ICMPv6 PTB behavior is implied. An off-link flow still
 /// requires its separate exact route and stream grant before it reaches here.
+#[cfg(feature = "smoltcp")]
 pub(crate) fn ingress(
     frame: &[u8],
     config: Option<super::Config>,

@@ -1,0 +1,268 @@
+.\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
+.Dd November 19, 2026
+.Dt SVC 8
+.Os ABSD
+.Sh NAME
+.Nm svc
+.Nd inspect, stop and start the services init supervises
+.Sh SYNOPSIS
+.Nm
+.Cm status
+.Op Ar service
+.Nm
+.Cm history Ar service
+.Nm
+.Cm stop Ar service Ns @ Ns Ar generation Ns Op : Ns Ar pid
+.Nm
+.Cm kill Ar service Ns @ Ns Ar generation Ns Op : Ns Ar pid
+.Nm
+.Cm start Ar service Ns @ Ns Ar generation Ns Op : Ns Ar pid
+.Nm
+.Cm restart Ar service Ns @ Ns Ar generation Ns Op : Ns Ar pid
+.Sh DESCRIPTION
+.Nm
+is an authenticated operator shell builtin of
+.Xr absd-sh 1 .
+It manages services, not processes: it names a service and the incarnation
+of it the operator means, and init, which started the service and alone
+may end it, decides and acts.
+There is no
+.Nm kill
+of arbitrary processes; see
+.Sx AUTHORITY .
+.Pp
+The services are
+.Cm sshd ,
+.Cm fsd
+and
+.Cm logd .
+Only
+.Cm logd
+can be stopped and started.
+The SSH server and the file server are essential: a request to stop, kill
+or start them is refused, and they end only with the machine
+.Pq Xr shutdown 8 , Xr reboot 8 .
+.Pp
+An incarnation is named by its generation, the boot-local count of
+.Cm logd
+processes init has created
+.Pq Ql logd@3 .
+.Nm Cm status
+shows the current one.
+A request naming any other generation is refused as
+.Ql stale_incarnation ,
+so a request made against an old incarnation can never stop its
+replacement.
+A request also names the incarnation's process id: given as
+.Ql logd@3:12 ,
+or, when only the generation is given, the pid
+.Nm Cm status
+reports for that generation.
+If status names no pid for it,
+.Nm
+sends nothing and exits 1
+.Pq Ql init reports no logd@3 .
+That lookup is a convenience, not the check:
+a request naming its pid
+.Pq Ql logd@3:12
+is sent as written, without consulting status, and init alone decides.
+This is how to put a request status would not support in front of init
+(for example
+.Ql svc stop fsd@1:2 ,
+since status lists the essential services without a generation, or a
+start naming an incarnation that has since been replaced);
+init answers with its refusal, which
+.Nm
+prints, exiting 1.
+It grants nothing: the request still travels only on the session's control
+channel and passes every check init makes.
+Init refuses a request whose generation, or named pid, is not the incarnation it means.
+.Bl -tag -width Ds
+.It Cm status Op Ar service
+One line per service: its state, and for
+.Cm logd
+its generation, pid and crash restarts.
+A logger an operator stopped shows
+.Ql state=stopped ... by=operator reaped=yes settlement=unknown :
+init reaped it; the stop request alone never makes it
+.Ql stopped .
+Without a service it also lists every live process init has adopted
+.Pq see Sx CUSTODY .
+.It Cm history Ar service
+The service's records among init's last 24 service-control records,
+oldest first, each with the boot tick it was made at.
+.It Cm stop Ar service Ns @ Ns Ar generation
+A graceful stop: init closes the logger's input; the logger writes what it
+holds and exits.
+If it has not ended 2000 ticks later, init kills it
+.Pq Ql dispatched mode=forced cause=deadline .
+.Nm
+waits for the end init records, and counts it only when it is this
+request's reaped end
+.Pq Ql reaped=yes settlement=unknown ,
+with the same action, service and generation;
+any other end record makes the outcome unknown (exit 3).
+.It Cm kill Ar service Ns @ Ns Ar generation
+A forced stop: init kills the incarnation at once, without the graceful
+step.
+It is also how to cut short a graceful stop under way.
+.It Cm start Ar service Ns @ Ns Ar generation
+Starts a replacement for the named incarnation, which must be the one an
+operator stopped
+.Pq Ql state=stopped
+or the one whose crash budget ran out
+.Pq Ql state=exhausted .
+.Nm
+waits for the new incarnation.
+.It Cm restart Ar service Ns @ Ns Ar generation
+.Cm stop ,
+then, once init has recorded the end,
+.Cm start
+naming the same incarnation.
+A refused or unknown stop starts nothing.
+.El
+.Pp
+An operator's stop is not a crash: it neither uses up the logger's four
+automatic crash replacements nor schedules one.
+The logger stays stopped until an operator starts it again, or until the
+next boot.
+An operator's start does not refund crash replacements already used.
+.Sh RECORDS
+Every step of a stop, kill or start request is a record in the kernel
+log, readable with
+.Xr dmesg 1
+even while the logger is stopped, and in
+.Nm Cm history :
+.Bd -literal -offset indent
+service-control id=7 session=2 action=stop service=logd generation=3 pid=12 transition=requested
+service-control id=7 session=2 action=stop service=logd generation=3 pid=12 transition=authorized via=sshd-session-channel
+service-control id=7 session=2 action=stop service=logd generation=3 pid=12 transition=dispatched mode=graceful deadline_ticks=2000
+service-control id=7 session=2 action=stop service=logd generation=3 pid=12 transition=exited status=0 reaped=yes settlement=unknown
+.Ed
+.Pp
+The transitions are
+.Ql requested ,
+.Ql authorized ,
+.Ql refused
+(with a
+.Ql reason ) ,
+.Ql dispatched
+(with
+.Ql mode=graceful ,
+.Ql mode=forced
+or
+.Ql mode=start ) ,
+.Ql exited
+(with
+.Ql status
+or
+.Ql fault ) ,
+.Ql killed ,
+.Ql outcome-unknown
+(with a
+.Ql reason )
+and, for a start,
+.Ql started
+.Pq Ql replaces=GENERATION .
+.Ql exited
+and
+.Ql killed
+are written only when init has reaped the incarnation
+.Pq Ql reaped=yes ;
+a request alone never reports an end.
+They say
+.Ql settlement=unknown :
+init does not see the logger's file-server work, so nothing says whether
+the journal writes it had accepted are on the disk, and nothing is replayed.
+The end recorded is what init reaped, not what was asked: a stop can end
+.Ql killed
+and a kill
+.Ql exited .
+A kill the kernel refused, a kill not confirmed by a reap within 1000
+ticks, and an incarnation whose identity init lost are each
+.Ql outcome-unknown ;
+the real end is still recorded if init reaps it later.
+.Ql session=0
+is the local console.
+.Pp
+.Cm status
+and
+.Cm history
+are answered without records, so polling them cannot push other records
+out of the kernel's ring.
+.Sh AUTHORITY
+Only the shell the SSH server starts for an authenticated session has the
+control channel that carries
+.Nm
+to the server: an interactive login, the enrolled local console, or the
+shell that runs
+.Ql ssh host svc ... .
+Programs a shell runs do not have it.
+The server numbers each request once per boot and stamps its own session
+number into it; it refuses a request rather than reuse a number or truncate
+a session number that does not fit the request.
+The SSH server relays the request to init on a channel init made for it
+alone, and holds no right over any service itself.
+Init acts with the kernel's own rule: it ends only its direct child, by
+the handle it holds.
+.Sh CUSTODY
+Init adopts a process whose parent ended before it, and can reap it once it
+ends, but holds no handle that can end it: its custody is reaping only, not
+supervision.
+Init reports each such live process once in the kernel log, and
+.Nm Cm status
+lists them:
+.Bd -literal -offset indent
+process pid=19 parent=init program=7 state=waiting custody=reap-only supervisory=none reason=no_kill_handle
+.Ed
+.Pp
+These records are made under the
+.Cm sshd
+service, since in a served boot only SSH sessions start programs.
+If init cannot observe the process table, it says so
+.Pq Ql custody=unknown ;
+it never reports custody it does not have.
+A shell the SSH server had to kill can leave its running commands this way
+.Pq Xr shutdown 8 , Sx CAVEATS .
+.Sh EXIT STATUS
+0 when the answer was given, or the action's end (or the new
+incarnation) was recorded; 1 when the request was refused; 2 for a usage
+error; 3 when the outcome is unknown: init did not answer within 2000
+ticks, recorded
+.Ql outcome-unknown
+for a refused kill or a start, or recorded no end within about 12 seconds.
+A stop whose kill was reported
+.Ql outcome-unknown
+and whose end init then recorded exits 0.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+absd$ svc status logd
+service=logd state=running generation=3 pid=12 crash_restarts=0 control=operator
+absd$ svc stop logd@3
+\&...
+absd$ dmesg | grep service-control
+absd$ svc start logd@3
+.Ed
+.Sh SEE ALSO
+.Xr absd-sh 1 ,
+.Xr dmesg 1 ,
+.Xr logs 1 ,
+.Xr ps 1 ,
+.Xr reboot 8 ,
+.Xr shutdown 8
+.Pp
+In the kernel repository:
+.Pa docs/PROCESS-STARTUP.md
+("Operator service control").
+.Sh CAVEATS
+The SSH server waits up to 2000 ticks for init's answer and serves no
+other session meanwhile.
+Init cannot end a process it adopted; see
+.Sx CUSTODY .
+Stopping
+.Cm logd
+stops the persistent journal and
+.Xr logs 1 ;
+the kernel ring
+.Pq Xr dmesg 1
+stays readable.

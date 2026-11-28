@@ -23,12 +23,12 @@ for file in sshd.elf absd-fsd.elf fsd-probe.elf sshtest.elf fixture-import.elf \
     commands/absd-sh; do
     test -f "$root/$file"
 done
-python3 -B "$root/scripts/test_core_fsd_recovery.py"
-python3 -B "$root/scripts/test_storage_fence_guest.py"
+python3 -B -I "$root/scripts/test_core_fsd_recovery.py"
+python3 -B -I "$root/scripts/test_storage_fence_guest.py"
 # The recovery script keeps one owner-only work root and adds a run under it.
 if [ ! -e "$work" ]; then
     mkdir -p -m 700 "$work"
 fi
 absd_mark_work "$work"
-python3 "$root/scripts/core-fsd-recovery.py" --work "$work" --kernel "$kernel" \
+python3 -I "$root/scripts/core-fsd-recovery.py" --work "$work" --kernel "$kernel" \
     --platform "$root" --shell "$root/commands/absd-sh" --qemu "$qemu"

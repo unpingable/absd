@@ -33,6 +33,21 @@ for. Exits with QEMU's exit status, or 1 on a harness failure.
 `--self-test` checks the `query-pci` selection against canned replies,
 without QEMU.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (
+    not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")
+):
+    raise SystemExit("optimized Python refused")
+
+
+def _require(condition, message):
+    """Keep verdict predicates active and preserve negative-control exceptions."""
+    if not condition:
+        raise AssertionError(message)
+
 import json
 import os
 import re
@@ -208,7 +223,7 @@ def self_test() -> int:
             self.reply = reply
 
         def execute(self, command):
-            assert command == "query-pci"
+            _require((command == "query-pci"), ("scripts/xhci-observe.py: command == 'query-pci'"))
             return json.loads(json.dumps(self.reply))
 
     malformed = {

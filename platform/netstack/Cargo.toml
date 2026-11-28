@@ -1,0 +1,36 @@
+[package]
+name = "absd-netstack"
+version = "0.1.0"
+edition = "2024"
+description = "ABSD-written Ethernet/ARP/IPv4/ICMPv4/UDP engine behind the native datagram contract (#156 N0+N1)"
+
+[dependencies]
+# Link and the unchanged grant/channel contracts, without the reference
+# engine (absd-net's `smoltcp` feature, #156 N4): nothing here links
+# smoltcp. The protocol core (wire, arp, route, engine) uses neither.
+absd-net = { path = "../net", default-features = false }
+
+[target.'cfg(target_os = "absd")'.dependencies]
+absd-runtime = { path = "../runtime" }
+
+[dev-dependencies]
+# The reference engine for the differential host tests.
+absd-net = { path = "../net" }
+# Independent parser oracle for differential host tests only (already pinned
+# through absd-net; never linked into a non-test build of this crate).
+smoltcp = { version = "=0.14.0", default-features = false, features = [
+    "alloc",
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+    "socket-udp",
+    "socket-icmp",
+    "auto-icmp-echo-reply",
+] }
+
+[lib]
+doctest = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("absd"))'] }

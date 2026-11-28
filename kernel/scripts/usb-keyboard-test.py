@@ -26,7 +26,8 @@ CONSOLE_BLOCKED = rb"^SHELL CONSOLE BLOCKED$"
 SHELL_DIAGNOSTIC = re.compile(
     rb"USB KEYBOARD (?:PROGRESS tick=\d+ events=\d+ acknowledged=\d+|"
     rb"ENQUEUED bytes=\d+ total=\d+ dropped=\d+|"
-    rb"IDLE ticks=\d+ outstanding=1 acknowledged=\d+)\n")
+    rb"IDLE ticks=\d+ outstanding=1 acknowledged=\d+)\n|"
+    rb"XHCI EVENT UNCREDITED final-rescan streak=\d+ generation=\d+\n")
 TRACES = ["apic_deliver_irq", "usb_xhci_xfer_start", "usb_xhci_xfer_success",
           "usb_xhci_xfer_nak", "usb_xhci_oper_write", "usb_xhci_runtime_write",
           "usb_xhci_port_write", "usb_xhci_doorbell_write", "msix_write_config"]
@@ -34,7 +35,15 @@ TRACE_RECORD = re.compile(rb"(?:" + b"|".join(name.encode() for name in TRACES +
 CASES = ["keyboard", "nec", "held", "modifiers", "idle", "mixed", "absent",
          "unsupported", "no-msix", "masked", "unplug", "replug", "flood",
          "bootstick", "large-descriptor", "console-test", "combo-probe", "combo-ap",
-         "combo-controller", "combo-user", "combo-test", "combo-recovery"]
+         "combo-controller", "combo-user", "combo-test", "combo-recovery",
+         "sustained", "sustained-nec"]
+ACCEL = os.environ.get("USB_KEYBOARD_ACCEL", "tcg")
+VARIANT = os.environ.get("USB_KEYBOARD_VARIANT", "")
+# Doom run25 failed after 86 runtime reports. The sustained cases deliver
+# this many key reports (press and release each count) on one generation.
+SUSTAINED = int(os.environ.get("USB_KEYBOARD_SUSTAINED_REPORTS", "2000"))
+QUIET_REPORTS = re.compile(rb"^USB KEYBOARD QUIET late=\d+ max_events=\d+ reports=(\d+)$", re.M)
+UNCREDITED = re.compile(rb"XHCI EVENT UNCREDITED final-rescan streak=\d+ generation=\d+\n")
 
 
 def require(value, message):
@@ -54,6 +63,14 @@ def shell_bytes(data):
     # complete records reconstructs the user writes without changing case,
     # control bytes or malformed/unrecognized records.
     return SHELL_DIAGNOSTIC.sub(b"", console_bytes(data))
+
+
+def complete_lines(text):
+    """Text up to and including its last newline. A line the guest is still writing must not match: with re.M,
+    `$` also matches at the end of the buffer, so a half-written "tick=254" read as 254 before its final 0
+    arrived (merge73 deck r2's false usb-keyboard-test-cases failure). Applied after normalization, because a
+    trace record's LF is not a UART LF and can follow a half-written UART line."""
+    return text[:text.rfind(b"\n") + 1]
 
 
 def raw_position(data, serial_position):
@@ -90,7 +107,29 @@ def normal_reports(data):
     return reports
 
 
-def check(data, keyboard=True, masked=False):
+def check_sustained(data, reports):
+    """Every report of one uninterrupted generation, with no runtime fault,
+    fence, recovery or route refusal before the final process stop."""
+    serial = console_bytes(data)
+    require(reports >= 200, "sustained case below 200 reports")
+    for marker in [b"CompletedWithoutInterrupt", b"USB KEYBOARD FAILED", b"USB KEYBOARD SUCCESSOR",
+                   b"USB KEYBOARD RECOVERY", b"USB KEYBOARD RECLAIM"]:
+        require(marker not in serial, f"sustained run hit {marker!r}")
+    fences = re.findall(rb"^USB KEYBOARD FENCED reason=(.*)$", serial, re.M)
+    require(fences == [b"processes finished"], f"sustained run fenced: {fences!r}")
+    quiet = QUIET_REPORTS.findall(serial)
+    require(len(quiet) == 1 and int(quiet[0]) >= reports, f"sustained reports {quiet!r} below {reports}")
+    require(normal_reports(data) >= reports, "fewer actual eight-byte completions than sustained reports")
+    uncredited = len(UNCREDITED.findall(serial))
+    # A PASS with zero uncredited events never ran the final-rescan path:
+    # it is regression evidence, not evidence that the lost-edge race was
+    # met and absorbed.
+    return {"reports": int(quiet[0]), "completions": normal_reports(data),
+            "uncredited": uncredited, "final_rescan_exercised": uncredited > 0}
+
+
+def check(data, keyboard=True, masked=False, accel="tcg"):
+    require(accel in {"tcg", "kvm"}, "unsupported acceleration")
     serial = console_bytes(data)
     for marker in [b"SHELL SESSION OK\n", b"ABSD BOOT OK\n"]:
         require(marker in serial, f"missing {marker!r}")
@@ -102,7 +141,10 @@ def check(data, keyboard=True, masked=False):
     require(all(a[2] < b[2] for a, b in zip(progress, progress[1:])), "event acknowledgement did not advance")
     if keyboard:
         require(b"USB KEYBOARD READY\n" in serial, "keyboard not initialized")
-        require(DELIVERY.search(data), "no USB message to the BSP")
+        if accel == "tcg":
+            require(DELIVERY.search(data), "no USB message to the BSP")
+        else:
+            require(progress, "no guest-side interrupt credit or completion progress")
         require(normal_reports(data) > 0, "no actual eight-byte normal-IN completion")
         enqueues = len(re.findall(rb"USB KEYBOARD ENQUEUED ", serial))
         require(normal_reports(data) >= enqueues, "enqueue receipts exceed actual report completions")
@@ -129,8 +171,10 @@ def check(data, keyboard=True, masked=False):
 
 class Guest:
     def __init__(self, name, qemu, work, serial=False, variant=None, keyboard=True,
-                 devices=None, paused=False, extra_traces=()):
+                 devices=None, paused=False, extra_traces=(), accel="tcg"):
+        require(accel in {"tcg", "kvm"}, "unsupported acceleration")
         self.name = name
+        self.accel = accel
         self.path = work / (name + ".log")
         self.path.write_bytes(b"")
         self.output = self.path.open("ab")
@@ -140,8 +184,8 @@ class Guest:
         self.qmp = None
         self.fixture = None
         self.deadline = time.monotonic() + 90
-        variant = variant or (name if name in {"masked", "console-test"} or name.startswith("combo-") else "base")
-        args = qemu + ["-accel", "tcg", "-m", "128M", "-display", "none", "-nic", "none", "-no-reboot", "-no-shutdown",
+        variant = variant or VARIANT or (name if name in {"masked", "console-test"} or name.startswith("combo-") else "base")
+        args = qemu + ["-accel", self.accel, "-m", "128M", "-display", "none", "-nic", "none", "-no-reboot", "-no-shutdown",
             "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04", "-cdrom", str(ROOT / f"build/absd-usb-keyboard-{variant}.iso"),
             "-qmp", f"unix:{self.qmp_path},server=on,wait=off"]
         # One inherited append descriptor preserves emitted UART/trace byte order.
@@ -154,7 +198,7 @@ class Guest:
         if devices is not None:
             args += devices
         elif name not in {"absent", "combo-probe", "combo-ap"}:
-            device = "nec-usb-xhci" if name in {"nec", "no-msix"} else "qemu-xhci"
+            device = "nec-usb-xhci" if name in {"nec", "no-msix", "sustained-nec"} else "qemu-xhci"
             extra = ",msix=off" if name == "no-msix" else ",p2=12,p3=4" if name == "flood" else ",p2=8,p3=4" if name == "bootstick" else ""
             args += ["-device", device + ",id=xhci" + extra]
             if name == "unsupported":
@@ -192,11 +236,15 @@ class Guest:
     def console(self):
         return console_bytes(self.data())
 
-    def wait(self, pattern, start=0, *, shell=False):
+    def wait(self, pattern, start=0, *, shell=False, prompt=False):
+        """Wait for PATTERN in complete lines. prompt=True is only for a prompt such as `> `, which is legitimately
+        an incomplete line: it searches the whole buffer and may not capture a value."""
         normalize = shell_bytes if shell else console_bytes
+        lines = (lambda text: text) if prompt else complete_lines
+        require(not (prompt and re.compile(pattern).groups), "a prompt wait must not capture a value")
         while time.monotonic() < self.deadline:
             data = self.data()
-            match = re.search(pattern, normalize(data[start:]), re.M)
+            match = re.search(pattern, lines(normalize(data[start:])), re.M)
             if match:
                 return match
             require(self.process.poll() is None, f"guest exited before {pattern!r}")
@@ -265,7 +313,7 @@ class Guest:
 
 def run_case(name, qemu, work):
     writable = name in {"mixed", "absent", "unsupported", "no-msix", "masked", "unplug", "replug"}
-    g = Guest(name, qemu, work, serial=writable)
+    g = Guest(name, qemu, work, serial=writable, accel=ACCEL)
     try:
         if name.startswith("combo-"):
             status = g.process.wait(timeout=60)
@@ -292,7 +340,7 @@ def run_case(name, qemu, work):
             require(int(released[1]) >= int(held[1]), "fixture released before timed wait expired")
             g.wait(rb"^USB CONSOLE RACE OK$")
         else:
-            g.wait(rb"^> ")
+            g.wait(rb"^> ", prompt=True)
             if name in {"keyboard", "nec", "bootstick", "large-descriptor"}:
                 g.type("hello-b\n")
                 g.wait(rb"shell: hello-b exited 0", shell=True)
@@ -346,6 +394,13 @@ def run_case(name, qemu, work):
                     time.sleep(.1)
                     require(b"USB KEYBOARD ENQUEUED" not in console_bytes(g.data()[before:]), "terminal driver rebound implicitly")
                 g.write_serial("quit\n")
+            elif name in {"sustained", "sustained-nec"}:
+                # Modifier-only reports reach the report path without
+                # filling the shell line. Each tap waits for its progress.
+                g.deadline = time.monotonic() + 120 + SUSTAINED * 0.25
+                for n in range(SUSTAINED // 2):
+                    g.tap("shift" if n % 2 else "ctrl")
+                g.type("quit\n", final=True)
             elif name == "flood":
                 idle = g.wait(IDLE)
                 for action in ["add", "del"]:
@@ -373,7 +428,8 @@ def run_case(name, qemu, work):
                     g.wait(rb"^USB KEYBOARD QUIET ")
                 g.write_serial("quit\n")
         data = g.finish()
-        check(data, keyboard=keyboard, masked=name == "masked")
+        check(data, keyboard=keyboard, masked=name == "masked", accel=g.accel)
+        extra = check_sustained(data, SUSTAINED) if name.startswith("sustained") else {}
         serial = console_bytes(data)
         if not keyboard:
             require(b"USB KEYBOARD READY" not in serial, "refused device became keyboard")
@@ -388,6 +444,7 @@ def run_case(name, qemu, work):
             require(not VECTOR.search(data), "pre-arm refusal received USB delivery")
         if name == "bootstick":
             require(g.disk.read_bytes() == b"USB unsupported-class fixture\n".ljust(65536, b"\0"), "read-only storage fixture changed")
+        return extra
     finally:
         g.close()
 
@@ -419,6 +476,58 @@ def self_test():
         except RuntimeError:
             continue
         raise RuntimeError("shell reconstruction accepted wrong bytes or a malformed diagnostic")
+    # Only complete lines match. A buffer that ends mid-number never satisfies a wait (it times out), even
+    # when a complete trace record follows the half-written UART text; the same guest, once the line is
+    # complete, yields the full number.
+    class RunningGuest(CapturedGuest):
+        def poll(self):
+            return None  # Still running: only the deadline can end the wait.
+
+    class GrowingGuest(RunningGuest):
+        def __init__(self, reads):
+            super().__init__(b"")
+            self.reads = list(reads)
+
+        def data(self):
+            if len(self.reads) > 1:
+                self.observation = self.reads.pop(0)
+            else:
+                self.observation = self.reads[0]
+            return self.observation
+
+    released = rb"^USB KEYBOARD TEST RACE RELEASED tick=(\d+)$"
+    trace = b"usb_xhci_doorbell_write off 0x0000 val 0x00000001\n"
+    for partial in (b"USB KEYBOARD TEST RACE RELEASED tick=254",
+                    b"USB KEYBOARD TEST RACE RELEASED tick=254" + trace):
+        guest = RunningGuest(b"USB KEYBOARD TEST RACE HELD deadline=2540\n" + partial)
+        guest.deadline = time.monotonic() + 0.05
+        try:
+            Guest.wait(guest, released)
+        except RuntimeError as error:
+            require(str(error).startswith("deadline waiting"), f"incomplete line refused for another reason: {error}")
+        else:
+            raise RuntimeError(f"wait matched an incomplete line: {partial!r}")
+    grown = Guest.wait(GrowingGuest([b"USB KEYBOARD TEST RACE RELEASED tick=254",
+                                     b"USB KEYBOARD TEST RACE RELEASED tick=254" + trace,
+                                     b"USB KEYBOARD TEST RACE RELEASED tick=254" + trace + b"0\n"]), released)
+    require(grown[1] == b"2540", f"completed line read as {grown[1]!r}, expected 2540")
+    # A prompt has no newline of its own: prompt=True finds it at the end of the buffer, a line wait does not,
+    # and a prompt wait cannot capture a value.
+    Guest.wait(RunningGuest(b"ABSD shell\n> "), rb"^> ", prompt=True)
+    guest = RunningGuest(b"ABSD shell\n> ")
+    guest.deadline = time.monotonic() + 0.05
+    try:
+        Guest.wait(guest, rb"^> ")
+    except RuntimeError as error:
+        require(str(error).startswith("deadline waiting"), f"prompt refused for another reason: {error}")
+    else:
+        raise RuntimeError("a line wait matched a newline-less prompt")
+    try:
+        Guest.wait(RunningGuest(b"tick=254"), rb"tick=(\d+)", prompt=True)
+    except RuntimeError as error:
+        require("must not capture" in str(error), f"capturing prompt wait refused for another reason: {error}")
+    else:
+        raise RuntimeError("a prompt wait was allowed to capture a value")
     class SerialFixture:
         def __init__(self, observation):
             self.serial = io.BytesIO()
@@ -453,6 +562,30 @@ def self_test():
             b"USB KEYBOARD STATE Clean\nUSB KEYBOARD QUIET late=0 max_events=1 reports=1\n"
             b"SHELL SESSION OK\nABSD BOOT OK\n")
     check(good)
+    kvm_good = good.replace(b"apic_deliver_irq dest 0 dest_mode 0 delivery_mode 0 vector 208 trigger_mode 0\n", b"")
+    check(kvm_good, accel="kvm")
+    for missing in (b"USB KEYBOARD READY\n", b"USB KEYBOARD PROGRESS tick=1 events=1 acknowledged=20\n"):
+        try:
+            check(kvm_good.replace(missing, b""), accel="kvm")
+        except RuntimeError:
+            continue
+        raise RuntimeError("KVM oracle accepted missing guest-side credit")
+    sustained_good = good.replace(b"USB KEYBOARD QUIET late=0 max_events=1 reports=1\n",
+                                  b"USB KEYBOARD QUIET late=0 max_events=1 reports=200\n").replace(
+        b"USB KEYBOARD STATE Fenced\n", b"USB KEYBOARD FENCED reason=processes finished\nUSB KEYBOARD STATE Fenced\n")
+    completion = b"usb_xhci_xfer_start 0x1: slotid 1, epid 3, streamid 0\nusb_xhci_xfer_success 0x1: len 8\n"
+    sustained_good += completion * 200
+    assert check_sustained(sustained_good, 200)["reports"] == 200
+    for bad in [sustained_good.replace(b"reports=200", b"reports=86"),
+                sustained_good + b"USB KEYBOARD FAILED Interrupt(CompletedWithoutInterrupt)\n",
+                sustained_good.replace(b"reason=processes finished", b"reason=runtime fault"),
+                sustained_good + b"USB KEYBOARD SUCCESSOR retired=1 generation=2 attempt=1\n",
+                sustained_good.replace(completion * 200, completion * 150)]:
+        try:
+            check_sustained(bad, 200)
+        except RuntimeError:
+            continue
+        raise RuntimeError("sustained oracle accepted a short, faulted or recovered run")
     prefixed = good
     for marker in [b"apic_deliver_irq", b"usb_xhci_xfer_start", b"usb_xhci_xfer_success"]:
         prefixed = prefixed.replace(marker, b"> " + marker)
@@ -488,12 +621,13 @@ def self_test():
         except RuntimeError:
             continue
         raise RuntimeError("keyboard oracle accepted an incomplete initial stop")
-    print(f"usb-keyboard-test: oracle passed 4 positive and {len(bad) + 2} negative controls")
+    print(f"usb-keyboard-test: oracle passed 6 positive and {len(bad) + 9} negative controls")
 
 
 def main():
     if sys.argv[1:] == ["--self-test"]:
         self_test(); return
+    require(ACCEL in {"tcg", "kvm"}, "unsupported acceleration")
     qemu = shlex.split(sys.argv[1] if len(sys.argv) > 1 else "qemu-system-x86_64")
     parent = ROOT / "build/usb-keyboard"; parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="run-", dir=parent))
@@ -504,9 +638,10 @@ def main():
     try:
         for name in selected:
             start = time.monotonic()
-            run_case(name, qemu, work)
-            results.append({"case": name, "result": "PASS", "seconds": round(time.monotonic() - start, 3)})
-            print(f"usb-keyboard-test: {name}: PASS", flush=True)
+            extra = run_case(name, qemu, work) or {}
+            results.append({"case": name, "result": "PASS", "accel": ACCEL,
+                            "seconds": round(time.monotonic() - start, 3), **extra})
+            print(f"usb-keyboard-test: {name}: PASS {extra or ''}".rstrip(), flush=True)
     except BaseException as error:
         results.append({"case": name, "result": "FAIL", "reason": str(error)})
         raise

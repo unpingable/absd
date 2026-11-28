@@ -1,5 +1,5 @@
 #![cfg_attr(target_os = "absd", feature(restricted_std))]
-//! Plain-text, bounded journal inspection. A slow stdout never owns the collector.
+//! Bounded text/JSONL journal inspection. A slow stdout never owns the collector.
 use absd_fsd::journal::{FILE_LIMIT, FILES, Record};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "usage: logs [--volatile] [--list-boots|--sources|--health] [-b 0|-1|all|BOOT] [-u SOURCE] [-p 0..7] [--since TICKS] [--after SEQ] [-n COUNT] [-f] [--export|--raw-file PATH]";
+const USAGE: &str = "usage: logs [--volatile] [--jsonl] [--list-boots|--sources|--health] [-b 0|-1|all|BOOT] [-u SOURCE] [-p 0..7] [--since TICKS] [--after SEQ] [-n COUNT] [-f] [--export|--raw-file PATH]";
 
 #[derive(Default)]
 struct Options {
@@ -25,6 +25,7 @@ struct Options {
     sources: bool,
     health: bool,
     export: bool,
+    jsonl: bool,
     raw_file: Option<PathBuf>,
 }
 fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -37,6 +38,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
         match a.as_str(){
         "--list-boots"=>o.boots=true,"--sources"=>o.sources=true,"--health"=>o.health=true,
         "-f"|"--follow"=>o.follow=true,"--volatile"=>o.volatile=true,"--export"=>o.export=true,
+        "--jsonl"=>o.jsonl=true,
         "-b"|"--boot"=>o.boot=Some(args.next().ok_or("missing boot")?),
         "-u"|"--service"|"--source"=>o.source=Some(args.next().ok_or("missing service")?),
         "-p"|"--priority"=>{let p=args.next().ok_or("missing priority")?.parse::<u8>().map_err(|_|"invalid priority")?;if p>7{return Err("priority must be 0..7".into())}o.priority=Some(p)},
@@ -48,14 +50,16 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, String> {
         _=>return Err(format!("unknown option {a}")),
     }
     }
-    if let Some(b) = &o.boot {
-        if !["0", "-1", "all"].contains(&b.as_str())
+    if let Some(b) = &o.boot
+        && !["0", "-1", "all"].contains(&b.as_str())
             && !(b.len() == 32
                 && b.bytes()
                     .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v)))
         {
             return Err("boot must be 0, -1, all, or 32 lowercase hex digits".into());
         }
+    if o.jsonl && (o.health || o.boots || o.sources || o.raw_file.is_some()) {
+        return Err("--jsonl cannot be combined with --health, --list-boots, --sources or --raw-file".into());
     }
     if o.raw_file.is_some() && o.follow {
         return Err("--raw-file does not follow".into());
@@ -69,6 +73,8 @@ fn read_limit(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 }
 enum HealthRead {
     Sample(Vec<u8>),
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
     Unavailable(String),
 }
 // Only VERSION is bounded here. After admission, ordinary sample I/O may
@@ -81,18 +87,39 @@ fn read_health(path: &Path) -> io::Result<HealthRead> {
     read_limit(path, 2048).map(HealthRead::Sample)
 }
 fn acquire(root: &Path) -> io::Result<Vec<Record>> {
+    acquire_entries(root, None)
+}
+#[derive(PartialEq, Eq)]
+struct InvalidRecord {
+    file: &'static str,
+    offset: usize,
+    raw: Vec<u8>,
+}
+fn acquire_entries(
+    root: &Path,
+    mut invalid: Option<&mut Vec<InvalidRecord>>,
+) -> io::Result<Vec<Record>> {
     let mut records = Vec::new();
     let mut found = false;
     for f in FILES {
         match read_limit(&root.join(f), FILE_LIMIT) {
             Ok(data) => {
                 found = true; // Refuse partial last record after interrupted write.
+                let mut offset = 0;
                 for raw in data.split_inclusive(|b| *b == b'\n') {
-                    if raw.last() == Some(&b'\n') {
-                        if let Some(r) = Record::parse(raw) {
-                            records.push(r);
-                        }
+                    if let Some(r) = (raw.last() == Some(&b'\n'))
+                        .then(|| Record::parse(raw))
+                        .flatten()
+                    {
+                        records.push(r);
+                    } else if let Some(invalid) = invalid.as_deref_mut() {
+                        invalid.push(InvalidRecord {
+                            file: f,
+                            offset,
+                            raw: raw.to_vec(),
+                        });
                     }
+                    offset += raw.len();
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -107,6 +134,79 @@ fn acquire(root: &Path) -> io::Result<Vec<Record>> {
     }
     Ok(records)
 }
+fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+// message_escaped is reversible even when the producer bytes are not UTF-8.
+// valid describes J1 syntax/completeness; producer LOSS flags remain intact.
+fn json_record(record: &Record, volatile: bool) -> String {
+    let decoded = absd_fsd::journal::decode_text(&record.message)
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    format!(
+        "{{\"v\":1,\"valid\":true,\"boot\":{},\"sequence\":{},\"ticks\":{},\"source\":{},\"severity\":{},\"kernel_sequence\":{},\"flags\":{},\"message\":{},\"message_escaped\":{}}}\n",
+        json_string(std::str::from_utf8(&record.boot).unwrap_or("invalid")),
+        record.sequence,
+        if volatile && record.ticks == 0 {
+            "null".into()
+        } else {
+            record.ticks.to_string()
+        },
+        if record.source == "unknown" {
+            "null".into()
+        } else {
+            json_string(&record.source)
+        },
+        record.severity,
+        record
+            .kernel_sequence
+            .map_or("null".into(), |value| value.to_string()),
+        record.flags,
+        decoded.as_deref().map_or("null".into(), json_string),
+        json_string(&record.message),
+    )
+}
+impl InvalidRecord {
+    fn json(&self) -> String {
+        format!(
+            "{{\"v\":1,\"valid\":false,\"boot\":null,\"sequence\":null,\"ticks\":null,\"source\":null,\"severity\":null,\"kernel_sequence\":null,\"flags\":null,\"message\":null,\"message_escaped\":null,\"error\":{},\"file\":{},\"offset\":{},\"raw_escaped\":{}}}\n",
+            json_string(if self.raw.last() == Some(&b'\n') {
+                "invalid_record"
+            } else {
+                "partial_record"
+            }),
+            json_string(self.file),
+            self.offset,
+            json_string(&absd_fsd::journal::escape_text(&self.raw)),
+        )
+    }
+}
+fn write_record(out: &mut dyn Write, record: &Record, o: &Options) -> io::Result<()> {
+    if o.jsonl {
+        out.write_all(json_record(record, o.volatile).as_bytes())
+    } else {
+        out.write_all(&record.encode())
+    }
+}
+
 fn boot_id(records: &[Record], asked: Option<&str>) -> Option<[u8; 32]> {
     match asked.unwrap_or("0") {
         "all" => None,
@@ -134,6 +234,8 @@ fn retained_boot(records: &[Record], asked: Option<&str>) -> Result<Option<[u8; 
         }),
     }
 }
+// Unused in the Linux host build; used on ABSD or by other includers of this file.
+#[allow(dead_code)]
 fn validate_volatile_boot(boot: [u8; 32], asked: Option<&str>) -> io::Result<()> {
     match asked.unwrap_or("0") {
         "0" | "all" => Ok(()),
@@ -224,10 +326,20 @@ fn health_snapshot(data: &[u8]) -> String {
 }
 #[derive(Debug, PartialEq, Eq)]
 enum SupervisorState {
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
     Retrying,
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
     Collected,
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
     Exhausted,
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
     Quarantined,
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
     Unconfirmed,
 }
 impl SupervisorState {
@@ -260,6 +372,8 @@ pub(crate) struct SupervisorObservation {
     retry_ticks: Option<u64>,
     state: SupervisorState,
 }
+// Unused in the Linux host build; used on ABSD or by other includers of this file.
+#[allow(dead_code)]
 pub(crate) fn supervisor_record(record: &Record) -> Option<SupervisorObservation> {
     // INFERRED/LOSS records do not carry init's typed lifecycle attribution.
     if record.source != "service.logd" || record.flags & (8 | 16) != 0 {
@@ -331,6 +445,8 @@ pub(crate) fn supervisor_record(record: &Record) -> Option<SupervisorObservation
     })
 }
 /// One finite current-boot ring snapshot, even under concurrent producers.
+// Unused in the Linux host build; used on ABSD or by other includers of this file.
+#[allow(dead_code)]
 fn supervisor_observation(
     mut read: impl FnMut() -> io::Result<ViewRead>,
 ) -> io::Result<Option<SupervisorObservation>> {
@@ -473,7 +589,8 @@ fn run_retained(o: Options, root: &Path, health_path: &Path, display: &mut dyn W
         return run_retained_health(&o, root, read_health(health_path), display);
     }
     let mut display = DisplayWriter(display);
-    let mut records = acquire(root)?;
+    let mut invalid = Vec::new();
+    let mut records = acquire_entries(root, o.jsonl.then_some(&mut invalid))?;
     // Without a selector, list-boots continues to enumerate all retained IDs.
     let boot = if o.boots && o.boot.is_none() { None } else { retained_boot(&records, o.boot.as_deref())? };
     if o.boots {
@@ -510,28 +627,50 @@ fn run_retained(o: Options, root: &Path, health_path: &Path, display: &mut dyn W
     };
     let mut cursors = BTreeMap::<[u8; 32], u64>::new();
     let mut first_pass = true;
+    let mut previous_invalid: Vec<InvalidRecord> = Vec::new();
     loop {
-        let chosen: Vec<_> = records.iter().filter(|r| selected(r, &o, boot)).collect();
-        let start = if first_pass && !o.export && o.raw_file.is_none() {
-            chosen.len().saturating_sub(o.lines)
+        // Invalid entries cannot be attributed to a boot/source or sequence.
+        // Show them outside record selection; never invent metadata to match it.
+        for entry in &invalid {
+            let unchanged = previous_invalid
+                .binary_search_by_key(&(entry.file, entry.offset), |old| (old.file, old.offset))
+                .is_ok_and(|index| previous_invalid[index] == *entry);
+            if !unchanged {
+                output.write_all(entry.json().as_bytes())?;
+            }
+        }
+        previous_invalid = std::mem::take(&mut invalid);
+        previous_invalid.sort_by_key(|entry| (entry.file, entry.offset));
+        let mut skip = if first_pass && !o.export && o.raw_file.is_none() {
+            records
+                .iter()
+                .filter(|r| selected(r, &o, boot))
+                .count()
+                .saturating_sub(o.lines)
         } else {
             0
         };
-        for r in &chosen[start..] {
+        // Check retained continuity before display filters or the recent cap.
+        // Present but unselected records are not gaps; each boot starts at 1.
+        for r in records.iter().filter(|r| boot.is_none_or(|b| r.boot == b)) {
             let cursor = cursors.get(&r.boot).copied().unwrap_or(o.after);
             if r.sequence <= cursor {
                 continue;
             }
-            if cursors.contains_key(&r.boot)
-                && r.sequence > cursor.saturating_add(1)
-                && o.source.is_none()
-                && o.priority.is_none()
-            {
+            if r.sequence > cursor.saturating_add(1) {
                 eprintln!(
                     "logs: retained sequence gap {}..{} (rotation/suppression/restart)",
                     cursor.saturating_add(1),
                     r.sequence - 1
                 );
+            }
+            cursors.insert(r.boot, r.sequence);
+            if !selected(r, &o, boot) {
+                continue;
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
             }
             if o.raw_file.is_some() {
                 output.write_all(
@@ -539,9 +678,8 @@ fn run_retained(o: Options, root: &Path, health_path: &Path, display: &mut dyn W
                 )?;
                 output.write_all(b"\n")?;
             } else {
-                output.write_all(&r.encode())?;
+                write_record(&mut output, r, &o)?;
             }
-            cursors.insert(r.boot, r.sequence);
         }
         output.flush()?;
         first_pass = false;
@@ -552,9 +690,11 @@ fn run_retained(o: Options, root: &Path, health_path: &Path, display: &mut dyn W
         absd_runtime::sleep_ticks(250);
         #[cfg(not(target_os = "absd"))]
         std::thread::sleep(std::time::Duration::from_millis(250));
-        records = acquire(root)?;
+        records = acquire_entries(root, o.jsonl.then_some(&mut invalid))?;
     }
 }
+// Unused in the Linux host build; used on ABSD or by other includers of this file.
+#[allow(dead_code)]
 struct ViewRead {
     record: Option<Record>,
     next: u64,
@@ -563,9 +703,34 @@ struct ViewRead {
     lost: u64,
     producer_dropped: u64,
 }
+/// What the read that returned a volatile entry also reported about the ring.
+// Unused in the Linux host build; used on ABSD or by other includers of this file.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+struct ReadState {
+    ring_end: u64,
+    producer_dropped: u64,
+}
+/// A volatile entry as `write_record` prints it; its JSONL object also carries
+/// the ring state of the read that returned it, after the shared members.
+// Unused in the Linux host build; used on ABSD or by other includers of this file.
+#[allow(dead_code)]
+fn write_volatile_record(out: &mut dyn Write, record: &Record, state: ReadState, o: &Options) -> io::Result<()> {
+    if !o.jsonl {
+        return write_record(out, record, o);
+    }
+    let line = json_record(record, o.volatile);
+    let object = line.strip_suffix("}\n").ok_or_else(|| io::Error::other("unterminated JSONL record"))?;
+    out.write_all(format!(
+        "{object},\"ring_end\":{},\"producer_dropped\":{}}}\n",
+        state.ring_end, state.producer_dropped
+    ).as_bytes())
+}
+// Unused in the Linux host build; used on ABSD or by other includers of this file.
+#[allow(dead_code)]
 fn finish_volatile_initial(
     o: &Options,
-    buffer: &mut std::collections::VecDeque<Record>,
+    buffer: &mut std::collections::VecDeque<(Record, ReadState)>,
     sources: &BTreeSet<String>,
     truncated: u64,
     out: &mut dyn Write,
@@ -582,14 +747,16 @@ fn finish_volatile_initial(
             writeln!(out, "{source}")?;
         }
     } else {
-        while let Some(record) = buffer.pop_front() {
-            out.write_all(&record.encode())?;
+        while let Some((record, state)) = buffer.pop_front() {
+            write_volatile_record(out, &record, state, o)?;
         }
     }
     out.flush()
 }
 /// Freeze the initial end sequence. Export streams that finite window;
 /// follow streams every later record directly, with no hidden recent cap.
+// Unused in the Linux host build; used on ABSD or by other includers of this file.
+#[allow(dead_code)]
 fn volatile_view(
     boot: [u8; 32],
     mut acquire: impl FnMut() -> io::Result<ViewRead>,
@@ -635,22 +802,22 @@ fn volatile_view(
             }
         }
         let empty = read.record.is_none();
-        if let Some(record) = read.record {
-            if selected(&record, o, Some(boot)) {
+        let state = ReadState { ring_end: read.end, producer_dropped: read.producer_dropped };
+        if let Some(record) = read.record
+            && selected(&record, o, Some(boot)) {
                 if o.sources {
                     sources.insert(record.source.clone());
                 } else if initial && !o.export {
-                    buffer.push_back(record);
+                    buffer.push_back((record, state));
                     if buffer.len() > o.lines {
                         buffer.pop_front();
                         truncated = truncated.saturating_add(1);
                     }
                 } else {
-                    out.write_all(&record.encode())?;
+                    write_volatile_record(&mut out, &record, state, o)?;
                     out.flush()?;
                 }
             }
-        }
         if initial && (read.next >= end || empty) {
             finish_volatile_initial(o, &mut buffer, &sources, truncated, &mut out, notices)?;
             initial = false;
@@ -1157,7 +1324,7 @@ mod tests {
         let mut journal = absd_fsd::journal::Journal::new(record.boot);
         journal.sink_error = Some(absd_fs::Error::Corrupt("detail boot=ffffffffffffffffffffffffffffffff collector_pid=Some(999)"));
         let sample = journal.health();
-        validate_health_selection(sample.as_bytes(), &[record.clone()], Some(record.boot)).unwrap();
+        validate_health_selection(sample.as_bytes(), std::slice::from_ref(&record), Some(record.boot)).unwrap();
     }
 
     #[test]
@@ -1165,10 +1332,10 @@ mod tests {
         let r = record(1);
         let good = absd_fsd::journal::Journal::new(r.boot).health();
         for bad in [Vec::new(), b"unknown boot=0123456789abcdef0123456789abcdef error=None".to_vec(), b"journal boot=0123456789abcdef0123456789abcdef collector_pid=None".to_vec(), good.replace("journal boot=", "journal boot=bad extra=").into_bytes(), good.replace(" sample_ticks=", " boot=ffffffffffffffffffffffffffffffff sample_ticks=").into_bytes()] {
-            assert!(validate_health_selection(&bad, &[r.clone()], Some(r.boot)).is_err());
+            assert!(validate_health_selection(&bad, std::slice::from_ref(&r), Some(r.boot)).is_err());
         }
         let wrong = absd_fsd::journal::Journal::new(*b"ffffffffffffffffffffffffffffffff").health();
-        assert!(validate_health_selection(wrong.as_bytes(), &[r.clone()], Some(r.boot)).is_err());
+        assert!(validate_health_selection(wrong.as_bytes(), std::slice::from_ref(&r), Some(r.boot)).is_err());
     }
     #[test]
     fn default_health_remains_independent_of_retained_journal() {

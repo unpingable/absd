@@ -1,4 +1,6 @@
 //! Read-only observation v1 kind4, independent of per-row process snapshots.
+// Shared module included by several harnesses; this one does not use the item.
+#[allow(dead_code)]
 pub const QUERY: u64 = 257;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Capacity {
@@ -35,6 +37,13 @@ pub fn decode(bytes: &[u8; 256]) -> Result<Capacity, i64> {
 mod tests {
     use super::*;
     #[test]
+    fn shared_512_profile_preserves_the_v1_layout() {
+        let hex = include_str!("../fixtures/capacity-v1-512.hex").trim();
+        let mut frame = [0;256];
+        for (at,out) in frame.iter_mut().enumerate() { *out = u8::from_str_radix(&hex[at*2..at*2+2],16).unwrap(); }
+        assert_eq!(decode(&frame), Ok(Capacity { processes:64, handles_per_process:128, spawn_handles:64, pipes:512, cells:32 }));
+    }
+    #[test]
     fn shared_kernel_profile_and_strict_unknowns() {
         let hex = include_str!("../fixtures/capacity-v1.hex").trim();
         let mut frame = [0; 256];
@@ -44,10 +53,10 @@ mod tests {
         assert_eq!(
             decode(&frame),
             Ok(Capacity {
-                processes: 32,
+                processes: 64,
                 handles_per_process: 128,
                 spawn_handles: 64,
-                pipes: 128,
+                pipes: 256,
                 cells: 32
             })
         );

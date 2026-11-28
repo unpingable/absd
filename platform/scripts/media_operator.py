@@ -64,7 +64,7 @@ MANIFEST = "MANIFEST"
 RECEIPT = "MEDIA-RECEIPT.json"
 VALIDATION = "VALIDATION.json"
 COMMIT = re.compile(r"[0-9a-f]{40}")
-ARTIFACTS = (ISO, IMAGE, MANIFEST)
+ARTIFACTS = (ISO, IMAGE, MANIFEST, ISO + ".kernel.debug", ISO + ".kernel.json")
 KERNEL_OUTPUT = "build/external/target/debug/absd-kernel"
 # The platform tree's ELFs the build embeds: the served worker and file
 # server in the ISO's kernel, the importer in the boots that write the disk.
@@ -191,10 +191,18 @@ def check_iso_grub(grub_dir, profile, modules, font_sha256):
     return {"modules": len(copied), "generated": len(generated), "font": 1}
 
 
+def kernel_metadata(kernel, boot, debug, manifest):
+    """The pinned kernel owns loader metadata admission."""
+    checked = subprocess.run(["/usr/bin/python3", "-I", "-B", str(pathlib.Path(kernel) / "scripts/boot_kernel.py"),
+                              "verify", "--boot", str(boot), "--debug", str(debug),
+                              "--manifest", str(manifest)], capture_output=True, text=True, check=True)
+    return json.loads(checked.stdout)
+
+
 def operator_binding(platform, kernel, profile):
     """What a build is bound to, read from the trees themselves: the kernel
     checkout's tree, its served-boot ISO tree (exactly the profile's files)
-    and build output (which must be the ISO's kernel), the platform tree
+    and original build output (bound to the ISO boot ELF), the platform tree
     and the ELFs it lends the build, and the GRUB module inventory. Every
     file is mandatory."""
     m = _media()
@@ -204,8 +212,17 @@ def operator_binding(platform, kernel, profile):
     output = pathlib.Path(kernel) / KERNEL_OUTPUT
     if output.is_symlink() or not output.is_file():
         raise m.Refused(f"build_unbound {output} is missing (the kernel checkout's build output)")
-    if m.sha(output) != iso_tree["boot/absd-kernel"]:
-        raise m.Refused("build_unbound the kernel checkout's build output is not the served-boot kernel")
+    import kernel_artifacts
+    iso = pathlib.Path(kernel) / "build/durable/absd-durable-0.iso"
+    debug, manifest = kernel_artifacts.sidecars(iso)
+    try:
+        artifact = kernel_artifacts.verify(tree / "boot/absd-kernel", debug, manifest)
+        if kernel_metadata(kernel, tree / "boot/absd-kernel", debug, manifest) != artifact:
+            raise ValueError("kernel metadata verifier and portable correspondence disagree")
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        raise m.Refused(f"build_unbound kernel artifacts: {error}") from None
+    if m.sha(output) != artifact["original"]["sha256"]:
+        raise m.Refused("build_unbound original full ELF is not the kernel checkout's build output")
     elfs = {name: m.sha(m.confined(platform, name)) for name in PLATFORM_ELFS}
     inventory, modules = grub_inventory()
     copied, _ = expected_grub(profile, modules)
@@ -214,7 +231,8 @@ def operator_binding(platform, kernel, profile):
                      font_sha256=m.sha(profile["iso"]["grub"]["font"]))
     return {"kernel_tree": m.git(kernel, "rev-parse", "HEAD^{tree}").decode().strip(),
             "platform_tree": m.git(platform, "rev-parse", "HEAD^{tree}").decode().strip(),
-            "iso_tree": iso_tree, "kernel_output_sha256": m.sha(output), "platform_elfs": elfs,
+            "iso_tree": iso_tree, "kernel_output_sha256": m.sha(output),
+            "kernel_artifacts": artifact, "platform_elfs": elfs,
             "grub_inventory": inventory, "remap_root": profile["kernel"]["remap_root"]}
 
 
@@ -233,7 +251,7 @@ def bound_operator_build(platform, kernel, profile, receipt):
 
 
 def artifact_paths(out, receipt):
-    """The three outputs, by their fixed names only: the receipt must name
+    """The required outputs, by their fixed names only: the receipt must name
     exactly them, each entry under its own name."""
     m = _media()
     artifacts = receipt.get("artifacts")
@@ -415,12 +433,9 @@ def operator_image(args):
         raise m.Refused("media bound importer needs input path and independent pin")
     if binding_inputs:
         selected_qemu = bound_importer_qemu(platform, m.tool("qemu-system-x86_64"), binding_inputs, binding_pin, env)
-    command = ["/usr/bin/python3", "-I", "-B", "-X", f"pycache_prefix={work / 'pycache'}",
-               str(platform / "scripts" / "operator_image.py"), "build", "--kernel", str(kernel),
+    command = ["/usr/bin/python3", "-I", str(platform / "scripts" / "operator_image.py"), "build", "--kernel", str(kernel),
                "--authorized-keys", str(keys), "--release-id", args.release_id,
                "--qemu", selected_qemu]
-    if getattr(args, "no_local_login", False):
-        command += ["--no-local-login"]
     if args.etc:
         command += ["--etc", str(pathlib.Path(args.etc).resolve())]
     with open(out / "operator-image.log", "wb") as log:
@@ -445,7 +460,7 @@ def operator_image(args):
     (out / MANIFEST).write_text("\n".join(f"iso {iso_sha}" if line.startswith("iso ") else line
                                           for line in lines) + "\n")
     artifacts = {name: {"name": name, "sha256": m.sha(out / name), "bytes": (out / name).stat().st_size}
-                 for name in (ISO, IMAGE, MANIFEST)}
+                 for name in ARTIFACTS}
     receipt = {
         "profile": args.profile, "profile_sha256": m.profile_sha(args.profile),
         "profile_text": (m.PROFILES / f"{args.profile}.toml").read_text(),
@@ -537,6 +552,14 @@ def operator_validate(args):
                           capture_output=True, text=True, env=env)
     if done.returncode:
         raise m.Refused(f"iso_unreadable xorriso status {done.returncode}: {done.stderr.strip()[-200:]}")
+    import kernel_artifacts
+    try:
+        released_kernel = kernel_artifacts.verify(extracted / "boot/absd-kernel",
+                                                  paths[ISO + ".kernel.debug"], paths[ISO + ".kernel.json"])
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        raise m.Refused(f"artifact_changed kernel correspondence: {error}") from None
+    if released_kernel != binding["kernel_artifacts"]:
+        raise m.Refused("artifact_changed released kernel correspondence differs from build binding")
     for name, digest in binding["iso_tree"].items():
         if m.sha(extracted / name) != digest:
             raise m.Refused(f"iso_content {name} is not the bound served-boot file")
@@ -619,7 +642,7 @@ def bound_operator_launch(command, iso, disk, iso_pin, disk_pin, kernel, platfor
     import boot_artifacts as ba
     import operator_boot_binding as ob
     grub = (iso_tree_expected(kernel, profile) / "boot/grub/grub.cfg").read_bytes()
-    binary = (kernel / KERNEL_OUTPUT).read_bytes()
+    binary = (iso_tree_expected(kernel, profile) / "boot/absd-kernel").read_bytes()
     ob.verify_iso(iso.read_bytes(), binary, grub)
     catalog = ob.verify_kernel_catalog(binary, {
         "external-workload": (platform / "sshd.elf").read_bytes(),
@@ -634,7 +657,8 @@ def operator_boot(args, timeout=420):
     host key, /home, /tmp, /var/log). Passes when sshd listens and answers
     with an SSH banner and no fault marker appears; with --login-key, also
     a session runs `release` and `uname` and `shutdown` halts the machine
-    (QEMU status 3). The validated disk itself is never attached. The
+    (QEMU status 3, or ACPI S5 with status 0 for an `acpi-poweroff` entry).
+    The validated disk itself is never attached. The
     copy holds the guest's private host key after the boot, so it is
     deleted when the boot ends (its digest is kept in RESULT.json)."""
     m = _media()
@@ -731,9 +755,15 @@ def operator_boot(args, timeout=420):
                 status = process.wait(timeout=180)
             except subprocess.TimeoutExpired:
                 raise m.Refused("boot_failed shutdown did not halt the machine") from None
-            if status != 3:
-                raise m.Refused(f"boot_failed shutdown ended QEMU with {status}, not 3 (halt)")
+            import operator_boot_binding as ob
+            # An `acpi-poweroff` entry (the operator recipe's default) ends in
+            # ACPI S5 (status 0 and the kernel's S5 line); otherwise debug-exit 3.
+            expected = "poweroff" if ob.POWEROFF_WORD in profile["expect"]["grub_entry"].split() else "halt"
+            end = ob.orderly_end(status, console.read_bytes())
+            if end != expected:
+                raise m.Refused(f"boot_failed shutdown ended QEMU with {status} ({end}), not the {expected} its entry promises")
             record["session"] = session
+            record["end"] = end
             record["halted"] = True
         record["passed"] = True
     finally:

@@ -1,0 +1,4 @@
+status 2
+--- stdout
+--- stderr
+usage: /bin/patch [-Rsu] [--dry-run] [-p N] [-F N] [-d DIR] [-i PATCHFILE] [FILE]

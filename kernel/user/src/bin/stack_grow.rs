@@ -1,11 +1,37 @@
-//! A real workload that descends ten pages, crossing below the old eight-page
-//! stack ceiling, then restores RSP and returns normally.
+//! A real workload that reads before writing on one fresh stack page, then
+//! descends ten more pages, restores RSP and returns normally.
 #![no_std]
 #![no_main]
 
 use absd_user::Start;
 
 absd_user::entry!(main);
+
+#[inline(never)]
+fn read_first_boundary() -> (u64, u64) {
+    let mut result = (0u64, 0u64);
+    let out = core::ptr::addr_of_mut!(result);
+    unsafe {
+        core::arch::asm!(
+            "mov r11, rsp",
+            "sub rsp, 8192",
+            "mov rdx, [rsp]",
+            "mov r12, rdx",
+            "mov r10, 0x13579bdf2468ace0",
+            "mov [rsp], r10",
+            "mov rdx, [rsp]",
+            "mov rsp, r11",
+            "mov [{out}], r12",
+            "mov [{out} + 8], rdx",
+            out = inout(reg) out => _,
+            lateout("rdx") _,
+            lateout("r12") _,
+            lateout("r10") _,
+            lateout("r11") _,
+        );
+    }
+    result
+}
 
 #[inline(never)]
 fn cross_growth_boundaries() -> (u64, u64, u64) {
@@ -44,6 +70,10 @@ fn main(start: Start) -> i32 {
     let before: u64;
     unsafe {
         core::arch::asm!("mov {}, rsp", out(reg) before, options(nomem, preserves_flags));
+    }
+    let (zero_seen, sentinel_seen) = read_first_boundary();
+    if zero_seen != 0 || sentinel_seen != 0x1357_9bdf_2468_ace0 {
+        return 87;
     }
     let (deepest, gpr_seen, xmm_seen) = cross_growth_boundaries();
     if before.saturating_sub(deepest) < 10 * 4096

@@ -1,15 +1,62 @@
 //! Private operator observation frames. Versioned bytes, never native layout.
-//! A PID is boot scoped; table slot positions are traversal cursors, not identity.
+//! A PID published after `SPAWN EXHAUSTION OK` is never reused in the boot
+//! (record contract 4); the kernel's own self-test processes before that line
+//! are rewound before any reader can exist.
+//! An unpublished construction child's PID can be rewound and later given to a
+//! different process with a new incarnation, so rows are joined by pid and
+//! incarnation (word 20, `INCARNATION_WORD`), never by PID alone. Table slot
+//! positions are traversal cursors, not identity.
 use crate::process::{Process, ProcessState, WaitKind};
 
 pub const BYTES: usize = 256;
 pub const SYS_OBSERVATION: u64 = 0x7fc1;
 pub const QUERY_NIC: u64 = 256;
 pub const QUERY_CAPACITY: u64 = 257;
+pub const QUERY_FRAME_PEAK: u64 = 258;
+
+/// A new peak query requires Diagnostics; old queries retain their existing
+/// explicit root Console exception.
+pub fn authorize_reader(
+    handles: &crate::handle::HandleTable,
+    handle: u64,
+    allow_console: bool,
+    query: u64,
+) -> Result<(), crate::handle::HandleError> {
+    crate::kernel_log::authorize_reader_for(
+        handles,
+        handle,
+        allow_console && query != QUERY_FRAME_PEAK,
+    )
+}
+
+/// Separate v1/kind5 frame. This is the allocator's existing high-water
+/// count since its last reset, excluding frames reserved before tracking.
+pub fn frame_peak_record(ticks: u64, peak_frames: u64) -> [u8; BYTES] {
+    let mut record = [0; BYTES];
+    for (at, value) in [1, 5, ticks, peak_frames, crate::memory::PAGE_SIZE]
+        .into_iter()
+        .enumerate()
+    {
+        put(&mut record, at, value);
+    }
+    record
+}
 
 pub fn put(record: &mut [u8; BYTES], at: usize, value: u64) {
     record[at * 8..at * 8 + 8].copy_from_slice(&value.to_le_bytes());
 }
+
+/// Words 15..=19 of a process record carry the parent-declared display label
+/// (length, then the zero-padded bytes). It is shown to Diagnostics readers,
+/// whose sessions may differ from the labelled process's; set this false to
+/// withhold it (the words then stay zero, as before).
+pub const OBSERVE_DISPLAY_LABELS: bool = true;
+pub const DISPLAY_LABEL_WORD: usize = 15;
+/// Words 20..=22 of a process record: the row's incarnation, then its bound
+/// root's pid and incarnation (both zero for an unbound process). They were
+/// zero before; older readers ignore them. Incarnation 0 is never issued, so
+/// word 20 is zero only where the kernel does not report it.
+pub const INCARNATION_WORD: usize = 20;
 
 pub fn process_record(process: &Process, ticks: u64, slot: usize) -> [u8; BYTES] {
     let mut record = [0; BYTES];
@@ -22,6 +69,7 @@ pub fn process_record(process: &Process, ticks: u64, slot: usize) -> [u8; BYTES]
         ProcessState::Exited => 5,
         ProcessState::Faulted => 6,
         ProcessState::Killed => 7,
+        ProcessState::Terminating => 8,
     };
     let wait = match process.wait_kind {
         WaitKind::None => 0,
@@ -58,6 +106,22 @@ pub fn process_record(process: &Process, ticks: u64, slot: usize) -> [u8; BYTES]
     .enumerate()
     {
         put(&mut record, at, value);
+    }
+    if OBSERVE_DISPLAY_LABELS {
+        for (at, value) in process.display_label.words().into_iter().enumerate() {
+            put(&mut record, DISPLAY_LABEL_WORD + at, value);
+        }
+    }
+    let root = process.bound_root();
+    for (at, value) in [
+        process.incarnation,
+        root.map_or(0, |root| root.pid),
+        root.map_or(0, |root| root.incarnation),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        put(&mut record, INCARNATION_WORD + at, value);
     }
     record
 }

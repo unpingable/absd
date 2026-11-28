@@ -15,10 +15,12 @@ test -f "$kernel/Makefile"
 if [ "${ABSD_SKIP_BUILD:-0}" != 1 ]; then
     "$root/scripts/prepare-and-build.sh"
 fi
-test "$(readelf -h "$root/ag-sqlite.elf" | awk '$1 == "Type:" { print $2 }')" = EXEC
-test -z "$(nm -u "$root/ag-sqlite.elf")"
+elf_header=$(readelf -h "$root/ag-sqlite.elf") || { printf '%s\n' "$elf_header" >&2; exit 1; }
+test "$(printf '%s\n' "$elf_header" | awk '$1 == "Type:" { print $2 }')" = EXEC
+elf_undefined=$(nm -u "$root/ag-sqlite.elf") || { printf '%s\n' "$elf_undefined" >&2; exit 1; }
+test -z "$elf_undefined"
 rm -rf "$work"
-python3 "$root/scripts/fs-matrix.py" \
+python3 -I "$root/scripts/fs-matrix.py" \
     --kernel "$kernel" --elf "$root/ag-sqlite.elf" \
     --work "$work" --qemu "$ABSD_QEMU" ${ABSD_FS_ARGS:-}
 rm -rf "$work"

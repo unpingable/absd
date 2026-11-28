@@ -31,6 +31,9 @@ pub mod ahci_command;
 pub mod amdvi;
 pub mod ap_page;
 pub mod arch;
+pub mod authority_trace;
+pub mod boot_info;
+pub mod boot_line;
 pub mod byte_move;
 pub mod civil_clock;
 pub mod defer_log;
@@ -38,11 +41,22 @@ pub mod dma_contain;
 pub mod dma_policy;
 pub mod e1000_ring;
 pub mod elf;
+pub mod fsd_enrollment;
+pub mod fsd_escrow;
+#[cfg(test)]
+mod fsd_escrow_process_tests;
 pub mod handle;
 pub mod i219;
 pub mod i219_pci;
 pub mod i219_ring;
+pub mod init_entry;
 pub mod ivrs;
+pub mod kernel_record;
+pub mod keyboard;
+#[path = "syscalls/keyboard.rs"]
+pub mod keyboard_control;
+mod keyboard_control_types;
+pub mod maintenance_target;
 pub mod mcfg;
 pub mod memory;
 pub mod nic_link;
@@ -50,7 +64,11 @@ pub mod nvme_ready;
 pub mod object;
 pub mod observation;
 pub mod operator_policy;
+pub mod poll_gate;
+pub mod power_button;
 pub mod process;
+pub mod ram_block;
+pub mod ram_module;
 pub mod ram_plan;
 pub mod readable_wait;
 pub mod rt;
@@ -58,6 +76,10 @@ pub mod rtc;
 pub mod rtl8125;
 pub mod rtl8125_pci;
 pub mod rtl8125_ring;
+pub mod session_retirement;
+pub mod spawn_transition;
+pub mod staged_attachment;
+pub mod staged_spawn;
 pub mod storage_fence;
 pub mod survey_facts;
 pub mod user_memory;
@@ -71,8 +93,10 @@ pub mod user_program;
 pub mod user_program;
 
 pub mod run_queue;
+pub mod tick_wait;
 pub mod topology;
 
+pub mod virtio_blk;
 pub mod virtio_completion;
 pub mod xhci_legacy;
 pub mod xhci_ring;
@@ -82,7 +106,9 @@ pub mod console_input;
 pub mod console_presentation;
 pub mod interrupt_vector;
 pub mod kernel_log;
+pub mod kernel_stack_guard;
 pub mod owner_lock;
+pub mod serial_tx;
 
 #[cfg(all(
     feature = "frame-admission-v0",
@@ -132,6 +158,8 @@ const _: () = assert!(
 );
 
 #[cfg(test)]
+mod holder_accounting_red_tests;
+#[cfg(test)]
 mod kernel_log_tests;
 pub mod native_installer;
 #[cfg(test)]
@@ -148,3 +176,6 @@ mod local_console_startup;
 #[cfg(test)]
 #[path = "../user/src/console_text.rs"]
 mod local_console_text;
+
+#[path = "../user/src/init_profile.rs"]
+pub mod init_profile;

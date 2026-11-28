@@ -223,19 +223,63 @@ ap_user_page_fault:
     subq $8, %rsp
     call ap_user_kernel_leave
     addq $8, %rsp
-    addq $120, %rsp                  /* discard saved GPRs, keep error */
+    /* Restore the user's GPRs, r14 included, so the common path spills
+       them and re-derives its own CPU-local pointer (#231). */
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rax
     pushq $14
     jmp ap_user_exception_common
 
 ap_user_exception_common:
     nway_epoch 24, 1
     cld
+    testb $3, 24(%rsp)               /* CS */
+    jz 2f
+    /* Ring 3 (#231): spill the user's GPRs before anything clobbers them,
+       in the syscall/preemption frame order, then copy them and the iret
+       frame into this CPU's crash frame in ExecutionContext order. After the
+       pushes: GPRs 0..120, vector 120, error 128, RIP 136, CS 144,
+       RFLAGS 152, RSP 160, SS 168. */
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
     ap_local %r15
+    leaq {cpu_crash_frame}(%r15), %rdi
+    movq %rsp, %rsi
+    movl $15, %ecx
+    rep movsq
+    leaq 136(%rsp), %rsi
+    movl $5, %ecx
+    rep movsq
+    addq $120, %rsp
     movq (%rsp), %rdi                /* vector */
     movq 8(%rsp), %rsi               /* error code */
     movq 16(%rsp), %rdx              /* faulting RIP */
-    testb $3, 24(%rsp)               /* CS */
-    jz 2f
     movq %rdi, %r12
     movq %rsi, %r13
     movq %rdx, %r14
@@ -250,6 +294,10 @@ ap_user_exception_common:
     call user_exception
     hlt
 2:
+    ap_local %r15
+    movq (%rsp), %rdi                /* vector */
+    movq 8(%rsp), %rsi               /* error code */
+    movq 16(%rsp), %rdx              /* faulting RIP */
     leaq {cpu_report_stack_top}(%r15), %rsp
     call kernel_exception_report
     hlt

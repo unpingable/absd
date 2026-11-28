@@ -191,6 +191,7 @@ allowed = [
   "Unicode-DFS-2016",  # unicode-ident 1.0.13 (with MIT OR Apache-2.0)
   "BSL-1.0",           # clipboard-win, error-code (Boost Software License)
   "Apache-2.0 WITH LLVM-exception",  # compiler_builtins, wasi crates, llvm-project (cxx/PIN), libc++ in the C++ kit
+  "LicenseRef-pdpmake-public-domain-dedication",  # owner-approved pinned pdpmake import; GPLv2 testsuite excluded
   "LicenseRef-font-misc-misc-public-domain",  # kernel console font (X.Org misc-fixed 8x13) and its component record
 ]
 # Copyleft and source-available families, by SPDX id glob. A term here fails
@@ -470,7 +471,7 @@ reason = "one reviewed test comment saying why the real device trees are not in 
 peer_required = true
 
 [shared_tools.sha256]
-"scripts/provenance.py" = "cf0211241e7565ce9be9d801e40e8500452d766f0291c0ef660c594555e39697"
+"scripts/provenance.py" = "57f03edafd49f10e605d7756c9e9c815699c87c247a55ede578b53547086caa2"
 "scripts/spdx-check.py" = "c2f2d8e1d7d6af4b1bc0fe6cad0ce2b361a0e53186c087b85cbb6cc746211c93"
 "scripts/provenance-counterexamples.toml" = "39a72947d8a004595bd8892345c9a23fccc327a87ffafcf846639b4c0a1c9f34"
-"scripts/test_provenance.py" = "e21e8e3c5e755e20cdbae61332b478937da32859652ef71500d4d111c6275a40"
+"scripts/test_provenance.py" = "1562e7459665949bf800e6a5d27cd00d4fb91f75656ff82540b4266a0bf42000"

@@ -12,27 +12,28 @@ pub(crate) mod display;
 mod pcm;
 use crate::block;
 use crate::sched::{
-    Transfer, UserImage, abort_spawn, activate_spawn, cells, deadline, deliver_outcome,
+    Transfer, UserImage, activate_spawn, cells, deadline, deliver_outcome, discard_unpublished,
     enter_kernel_context_and_reap, now, pipes, spawn_image, spawn_many_copy, spawn_with, stats,
     switch_from_frame, table, terminate,
 };
 use crate::serial;
 use crate::vm;
 use absd_kernel::arch::ExecutionState;
-use absd_kernel::handle::{
-    ALL_RIGHTS, HandleError, Object, RIGHT_KILL, RIGHT_READ, RIGHT_WAIT, RIGHT_WRITE,
-};
+use absd_kernel::authority_trace;
+use absd_kernel::handle::{HandleError, Object, RIGHT_KILL, RIGHT_READ, RIGHT_WAIT, RIGHT_WRITE};
+use absd_kernel::init_entry::RootGrants;
 use absd_kernel::layout::{USER_HEAP_BASE, USER_HEAP_END};
 use absd_kernel::memory::PAGE_SIZE;
 use absd_kernel::object::{CellError, CellId, PipeId, PipeStatus};
-use absd_kernel::process::{MAX_PROCESSES, ProcessState, TransferWait, WaitKind};
+use absd_kernel::process::{MAX_PROCESSES, ProcessState, SpawnBinding, TransferWait, WaitKind};
 use absd_kernel::syscall::{
     BLOCK_INFO_BYTES, BLOCK_MAX_TRANSFER_SECTORS, BLOCK_SECTOR_BYTES, BLOCK_TRANSFER_BYTES,
     BOOT_ID_BYTES, BlockTransfer, ERROR_IO, MACHINE_RIGHT_RECOVER, MACHINE_RIGHT_RESTART,
-    MACHINE_RIGHT_STOP, RESOURCE_CENSUS_BYTES, ResourceCensus, STOP_CODE_MAX, STOP_CODE_MIN,
-    SYS_ABI_VERSION, SYS_BLOCK_FLUSH, SYS_BLOCK_INFO, SYS_BLOCK_READ, SYS_BLOCK_READ_MANY,
-    SYS_BLOCK_WRITE, SYS_BLOCK_WRITE_MANY, SYS_BOOT_ID, SYS_MACHINE_RECOVER, SYS_MACHINE_RESTART,
-    SYS_MACHINE_STOP, SYS_RESOURCE_CENSUS, SYS_WALL_CLOCK,
+    MACHINE_RIGHT_STOP, MAINTENANCE_INFO_BYTES, RESOURCE_CENSUS_BYTES, ResourceCensus,
+    STOP_CODE_MAX, STOP_CODE_MIN, SYS_ABI_VERSION, SYS_BLOCK_FLUSH, SYS_BLOCK_INFO,
+    SYS_BLOCK_MAINTENANCE_INFO, SYS_BLOCK_READ, SYS_BLOCK_READ_MANY, SYS_BLOCK_WRITE,
+    SYS_BLOCK_WRITE_MANY, SYS_BOOT_ID, SYS_MACHINE_RECOVER, SYS_MACHINE_RESTART, SYS_MACHINE_STOP,
+    SYS_RESOURCE_CENSUS, SYS_WALL_CLOCK,
 };
 use absd_kernel::syscall::{
     CELL_RECORD_BYTES, ERROR_BAD_HANDLE, ERROR_FAULT, ERROR_INVALID, ERROR_NO_CHILD,
@@ -49,16 +50,16 @@ use absd_kernel::syscall::{
 use absd_kernel::syscall::{FRAME_LIMIT_NONE, FRAME_STATS_BYTES, FrameStats, SYS_FRAME_STATS};
 use absd_kernel::syscall::{
     INFO_BYTES, INFO_STATE_LIVE, INFO_STATE_TERMINAL, INFO_STATE_WAITING, MAX_SPAWN_HANDLES,
-    ProcessInfo, SPAWN_CONSOLE, SPAWN_HANDLE_COPY_BYTES, SPAWN_HANDLE_COPY_CONSOLE, SPAWN_NO_SPAWN,
-    SPAWN_PROGRAM_MASK, SYS_INFO, SYS_KILL, SYS_SPAWN_MANY_COPY, SYS_TRANSFER, SpawnHandleCopy,
-    TRANSFER_BYTES, TRANSFER_READ, TRANSFER_WRITE,
+    ProcessInfo, SPAWN_CONSOLE, SPAWN_HANDLE_COPY_BYTES, SPAWN_NO_SPAWN, SPAWN_PROGRAM_MASK,
+    SYS_INFO, SYS_KILL, SYS_SPAWN_MANY_COPY, SYS_TRANSFER, TRANSFER_BYTES, TRANSFER_READ,
+    TRANSFER_WRITE,
 };
 use absd_kernel::user_memory::{check_user_range, copy_from_user, copy_to_user};
 
 const MAX_USER_WRITE: usize = 256;
 /// Qualification-time stop observation deadline in BSP PIT ticks. Expiry
 /// fails closed; it never presents an unfenced termination as completed.
-const STOP_OBSERVE_TICKS: u64 = 1_000;
+pub(crate) const STOP_OBSERVE_TICKS: u64 = 1_000;
 
 #[path = "syscalls/nic.rs"]
 mod nic;
@@ -71,8 +72,15 @@ mod platform;
 #[path = "arch/aarch64/syscall_platform.rs"]
 mod platform;
 pub(crate) use nic::wake_nic_receivers;
+#[path = "syscalls/fsd_escrow.rs"]
+mod fsd_escrow;
+#[path = "syscalls/keyboard_io.rs"]
+pub(crate) mod keyboard;
 #[path = "syscalls/readable.rs"]
 mod readable;
+#[path = "syscalls/staged_spawn.rs"]
+mod staged_spawn;
+use absd_kernel::syscall::{SYS_SPAWN_ABORT, SYS_SPAWN_BEGIN, SYS_SPAWN_COMMIT, SYS_SPAWN_LOAD};
 pub(crate) use readable::wake_readable_waiters;
 
 #[unsafe(no_mangle)]
@@ -99,6 +107,8 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
         }
         crate::smp_user::syscall_entry(frame, number);
         crate::smp_app_pressure::refusal_entry(pid, program, number);
+        #[cfg(feature = "test-init")]
+        crate::sched::kernel_stack_overflow_fixture(current);
         let [arg0, arg1, arg2] = crate::arch_runtime::frame_arguments(frame);
         #[cfg(feature = "frame-admission-v0")]
         let supported = absd_kernel::frame_admission::dispatch(
@@ -112,6 +122,49 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
             result
         } else {
             match number {
+                absd_kernel::syscall::SYS_KEYBOARD_CONTROL => {
+                    let result = {
+                        let table = table();
+                        absd_kernel::keyboard_control::call(table, current, arg0, arg1, arg2)
+                    };
+                    wake_readable_waiters();
+                    result
+                }
+                absd_kernel::syscall::SYS_FSD_ISSUER_MINT => {
+                    fsd_escrow::mint(current, arg0, arg1, arg2)
+                }
+                absd_kernel::syscall::SYS_FSD_ISSUER_HELLO => {
+                    fsd_escrow::hello(current, arg0, arg1, arg2)
+                }
+                absd_kernel::syscall::SYS_FSD_CONSTRUCTOR_ENROLL => {
+                    fsd_escrow::enroll_constructor(current, arg0, arg1, arg2)
+                }
+                absd_kernel::syscall::SYS_FSD_TARGET => {
+                    fsd_escrow::target(current, arg0, arg1, arg2)
+                }
+                absd_kernel::syscall::SYS_FSD_ACCOUNT_MODE => {
+                    fsd_escrow::account_mode(current, arg0, arg1, arg2)
+                }
+                absd_kernel::syscall::SYS_FSD_PREPARE => {
+                    fsd_escrow::prepare(current, arg0, arg1, arg2)
+                }
+                absd_kernel::syscall::SYS_FSD_CANCEL => {
+                    fsd_escrow::cancel(current, arg0, arg1, arg2)
+                }
+                absd_kernel::syscall::SYS_FSD_FENCE => fsd_escrow::fence(current, arg0, arg1, arg2),
+                absd_kernel::syscall::SYS_FSD_RETIRE => {
+                    fsd_escrow::retire(current, arg0, arg1, arg2)
+                }
+                absd_kernel::syscall::SYS_FSD_STATUS => {
+                    fsd_escrow::status(current, arg0, arg1, arg2)
+                }
+                absd_kernel::syscall::SYS_SPAWN_COMMIT_R => {
+                    fsd_escrow::commit_r(current, arg0, arg1, arg2)
+                }
+                absd_kernel::syscall::SYS_FSD_FINISH => {
+                    fsd_escrow::finish(current, arg0, arg1, arg2)
+                }
+                absd_kernel::syscall::SYS_FSD_PIPE => fsd_escrow::pipe(current, arg0, arg1, arg2),
                 0x7fb0 => civil_info(current, arg0, arg1, arg2),
                 0x7fb1 => civil_update(current, arg0, arg1, arg2),
                 0x7fb2 => civil_mint(current, arg0, arg1, arg2),
@@ -120,6 +173,21 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
                 0x7fc3 => syscall_diagnostics_mint(current, arg0, arg1, arg2),
                 absd_kernel::console_presentation::SYS_PRESENTATION => {
                     syscall_console_presentation(current, arg0, arg1, arg2)
+                }
+                absd_kernel::syscall::SYS_WAIT_OUTCOME_PC
+                | absd_kernel::syscall::SYS_WAIT_CRASH_RECORD => {
+                    let bytes = if number == absd_kernel::syscall::SYS_WAIT_CRASH_RECORD {
+                        absd_kernel::syscall::CRASH_RECORD_BYTES
+                    } else {
+                        absd_kernel::syscall::OUTCOME_PC_BYTES
+                    };
+                    match syscall_wait(current, arg0, arg1, arg2, bytes) {
+                        WaitOutcome::Done(result) => result,
+                        WaitOutcome::Blocked => {
+                            crate::arch_runtime::set_frame_result(frame, 0);
+                            switch_from_frame(frame, false);
+                        }
+                    }
                 }
                 absd_kernel::syscall::SYS_WAIT_READABLE => {
                     match readable::call(current, arg0, arg1, arg2) {
@@ -194,27 +262,60 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
                     switch_from_frame(frame, false);
                 }
                 SYS_EXIT => {
-                    let process = &mut table().entries[current];
-                    serial::presenter_ended(process.pid, process.parent, process.program);
-                    process.exit_status = arg0 as i32;
-                    process.state = ProcessState::Exited;
-                    stats().exits += 1;
-                    serial::write("USER EXIT pid=");
-                    serial::decimal(pid);
-                    serial::write(" status=");
-                    serial::signed(arg0 as i32);
-                    serial::write("\n");
+                    {
+                        let process = &table().entries[current];
+                        serial::presenter_ended(process.pid, process.parent, process.program);
+                    }
+                    let status = arg0 as i32;
+                    if !crate::sched::begin_bound_end(
+                        current,
+                        absd_kernel::syscall::Outcome::Exited(status),
+                    ) && table().entries[current].end_outcome().is_none()
+                    {
+                        // The FSD fence closes before the unbound outcome is fixed.
+                        fence_fsd_process(current);
+                    }
+                    // Record contract 1: `ProcessTable::exit` decides from the
+                    // table's current outcome alone: it fixes `exited` only if
+                    // nothing ended first and gives a `USER EXIT` line only for
+                    // that outcome, once; a latched kill or fault writes nothing.
+                    let exit = table().exit(current, status);
+                    if exit.fixed {
+                        stats().exits += 1;
+                    }
+                    if let Some(line) = exit.record {
+                        serial::write(line.as_str());
+                    }
+                    if let Some(line) = exit.cause {
+                        serial::write(line.as_str());
+                    }
                     enter_kernel_context_and_reap()
                 }
                 SYS_GETPID => pid as i64,
                 SYS_SPAWN => syscall_spawn(current, arg0, arg1, arg2),
                 SYS_SPAWN_MANY_COPY => syscall_spawn_many_copy(current, arg0, arg1, arg2),
                 SYS_SPAWN_IMAGE => syscall_spawn_image(current, arg0, arg1, arg2),
+                SYS_SPAWN_BEGIN | SYS_SPAWN_LOAD | SYS_SPAWN_COMMIT | SYS_SPAWN_ABORT => {
+                    staged_spawn::call(current, number, arg0, arg1, arg2)
+                }
+                absd_kernel::syscall::SYS_SPAWN_CONSTRUCT
+                | absd_kernel::syscall::SYS_SPAWN_ATTACH => {
+                    staged_spawn::construct_call(current, number, arg0, arg1, arg2)
+                }
                 SYS_MAP => syscall_map(current, arg0),
                 SYS_UNMAP => syscall_unmap(current, arg0, arg1),
                 SYS_CLOSE => syscall_close(current, arg0),
                 SYS_DUPLICATE => syscall_duplicate(current, arg0, arg1),
-                SYS_PIPE_CREATE => syscall_pipe_create(current),
+                SYS_PIPE_CREATE => {
+                    if arg0 == 0 && arg1 == 0 && arg2 == 0 {
+                        syscall_pipe_create(current)
+                    } else {
+                        fsd_escrow::bootstrap_pipe(current, arg0, arg1, arg2)
+                    }
+                }
+                absd_kernel::syscall::SYS_CONSTRUCTION_PIPE => {
+                    fsd_escrow::construction_pipe(current, arg0, arg1, arg2)
+                }
                 SYS_PIPE_INFO => syscall_pipe_info(current, arg0, arg1),
                 SYS_CELL_CREATE => syscall_cell_create(current, arg0),
                 SYS_READ => match syscall_read(current, arg0, arg1, arg2, 0) {
@@ -226,7 +327,7 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
                 },
                 SYS_CELL_READ => syscall_cell_read(current, arg0, arg1),
                 SYS_CELL_TRANSITION => syscall_cell_transition(current, arg0, arg1, arg2),
-                SYS_WAIT => match syscall_wait(current, arg0, arg1, arg2) {
+                SYS_WAIT => match syscall_wait(current, arg0, arg1, arg2, OUTCOME_BYTES) {
                     WaitOutcome::Done(result) => result,
                     WaitOutcome::Blocked => {
                         crate::arch_runtime::set_frame_result(frame, 0);
@@ -240,6 +341,7 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
                 SYS_BLOCK_FLUSH => syscall_block_flush(current, arg0),
                 SYS_BLOCK_READ_MANY => syscall_block_read_many(current, arg0, arg1, arg2),
                 SYS_BLOCK_WRITE_MANY => syscall_block_write_many(current, arg0, arg1, arg2),
+                SYS_BLOCK_MAINTENANCE_INFO => syscall_maintenance_info(current, arg0, arg1),
                 SYS_MACHINE_STOP => syscall_machine_stop(current, pid, arg0, arg1),
                 SYS_MACHINE_RESTART => syscall_machine_restart(current, pid, arg0),
                 SYS_MACHINE_RECOVER => syscall_machine_recover(current, pid, arg0),
@@ -261,7 +363,7 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
                     }
                 }
                 SYS_INFO => syscall_info(current, arg0, arg1),
-                SYS_KILL => match syscall_kill(current, arg0) {
+                SYS_KILL => match syscall_kill(current, arg0, arg1, arg2) {
                     WaitOutcome::Done(result) => result,
                     WaitOutcome::Blocked => {
                         crate::arch_runtime::set_frame_result(frame, 0);
@@ -297,6 +399,7 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
                     waiter.state = ProcessState::Waiting;
                     waiter.wait_kind = WaitKind::Sleep;
                     waiter.wake_at = deadline(arg0);
+                    #[cfg(feature = "test-init")]
                     crate::sched::rt_arm_fixture(table(), current);
                     stats().sleeps += 1;
                     crate::arch_runtime::set_frame_result(frame, 0);
@@ -316,6 +419,17 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
             }
         };
         crate::smp_user::commit_gap(number);
+        #[cfg(feature = "e24-headroom")]
+        report_reservation_exhaustion(vm::frames());
+        #[cfg(feature = "e24-init-census")]
+        census_line(
+            vm::frames(),
+            if number == absd_kernel::syscall::SYS_SPAWN_RESERVED_COPY && result > 0 {
+                Some("SPAWN")
+            } else {
+                None
+            },
+        );
         // A stop committed while a bounded handler yielded serialization
         // retires the handler and pivots off its task resources. No result
         // (including a spawn publication) reaches user mode afterward.
@@ -324,6 +438,8 @@ pub extern "C" fn user_syscall_dispatch(frame: *mut u64) -> u64 {
             switch_from_frame(frame, false);
         }
         crate::arch_runtime::set_frame_result(frame, (result as u64) as i64);
+        // Before anything this syscall did reaches user mode.
+        crate::sched::check_kernel_stack(current, "syscall-return");
         root
     }
 }
@@ -357,10 +473,21 @@ unsafe fn handle_error(error: HandleError) -> i64 {
 /// child's console. `arg` is passed through. Everything is validated
 /// before the process is created, so a refusal has no side effects.
 unsafe fn syscall_spawn(current: usize, program: u64, handle: u64, arg: u64) -> i64 {
-    let flags = program & !SPAWN_PROGRAM_MASK;
-    if flags & !(SPAWN_CONSOLE | SPAWN_NO_SPAWN) != 0 {
-        return ERROR_INVALID;
+    if !unsafe { fsd_legacy_spawn_allowed(current) } {
+        return ERROR_RIGHTS;
     }
+    // SPAWN_CRASH_RECORD and _INHERIT are accepted here and resolved on the
+    // child before publication, in this one kernel turn; the binding parser
+    // stays strict for every other bit.
+    let (flags, crash) =
+        match absd_kernel::syscall::CrashRequest::split(program & !SPAWN_PROGRAM_MASK) {
+            Ok(split) => split,
+            Err(code) => return code,
+        };
+    let binding = match SpawnBinding::from_flags(flags) {
+        Ok(binding) => binding,
+        Err(code) => return code,
+    };
     let as_console = flags & SPAWN_CONSOLE != 0;
     let no_spawn = flags & SPAWN_NO_SPAWN != 0;
     let program = (program & SPAWN_PROGRAM_MASK) as usize;
@@ -375,52 +502,38 @@ unsafe fn syscall_spawn(current: usize, program: u64, handle: u64, arg: u64) -> 
         }
         return ERROR_TOO_MANY_HANDLES;
     }
-    let transfer = if handle == 0 {
-        if as_console {
-            return unsafe { handle_error(HandleError::Invalid) };
-        }
-        None
-    } else {
-        match table.entries[current].handles.lookup(handle) {
-            Ok(found) => {
-                // Process control is parent-local: genealogy and reaping are
-                // not transferable to another process.
-                if matches!(found.object, Object::Process(_)) {
-                    return unsafe { handle_error(HandleError::Invalid) };
-                }
-                if as_console {
-                    if !matches!(found.object, Object::Console | Object::Pipe(_)) {
-                        return unsafe { handle_error(HandleError::Invalid) };
-                    }
-                    if let Err(error) = found.require(RIGHT_WRITE) {
-                        return unsafe { handle_error(error) };
-                    }
-                    // A pipe console must be the write end only: a child
-                    // that also reads its own console could wait for ever
-                    // on a full pipe once the parent stops draining it.
-                    if matches!(found.object, Object::Pipe(_)) && found.rights & RIGHT_READ != 0 {
-                        return unsafe { handle_error(HandleError::Rights) };
-                    }
-                }
-                Some(Transfer {
-                    object: found.object,
-                    rights: found.rights,
-                    as_console,
-                })
-            }
-            Err(error) => return unsafe { handle_error(error) },
+    let transfer = match table.entries[current]
+        .handles
+        .legacy_spawn_transfer(handle, as_console)
+    {
+        Ok(transfer) => transfer,
+        Err(code) => {
+            unsafe { count_handle_refusal(0) };
+            return code;
         }
     };
-    let child = match unsafe { spawn_with(program, pid, transfer, arg) } {
-        Ok(child) => child,
-        Err(error) => return error.code(),
-    };
+    let child =
+        match unsafe { spawn_with(program, pid, transfer, arg, RootGrants::Withheld, binding) } {
+            Ok(child) => child,
+            Err(error) => return error.code(),
+        };
+    {
+        let entries = unsafe { crate::sched::table() };
+        let index = entries.slot_of(child).expect("spawned child has a slot");
+        let caller_live = entries.entries[current].crash_record;
+        entries.entries[index].crash_record = crash.resolve(caller_live);
+    }
     unsafe { publish_child(current, child, no_spawn) }
 }
 
 #[cfg(feature = "frame-reservation-experiment")]
 unsafe fn experimental_spawn(current: usize, program: u64, total: u64, cell: u64) -> i64 {
-    if program & !SPAWN_PROGRAM_MASK & !SPAWN_NO_SPAWN != 0 {
+    let flags = program & !SPAWN_PROGRAM_MASK;
+    let binding = match SpawnBinding::from_flags(flags) {
+        Ok(binding) => binding,
+        Err(code) => return code,
+    };
+    if flags & SPAWN_CONSOLE != 0 {
         return ERROR_INVALID;
     }
     let parent = unsafe { table() };
@@ -439,6 +552,7 @@ unsafe fn experimental_spawn(current: usize, program: u64, total: u64, cell: u64
                 object: found.object,
                 rights: found.rights,
                 as_console: false,
+                source_handle: cell,
             }),
             Ok(_) => return ERROR_INVALID,
             Err(error) => return unsafe { handle_error(error) },
@@ -450,6 +564,8 @@ unsafe fn experimental_spawn(current: usize, program: u64, total: u64, cell: u64
             pid,
             total as usize,
             transfer,
+            RootGrants::Withheld,
+            binding,
         )
     } {
         Ok(child) => unsafe { publish_child(current, child, program & SPAWN_NO_SPAWN != 0) },
@@ -480,14 +596,92 @@ unsafe fn frame_admission_allowed(current: usize) -> bool {
 unsafe fn supported_admit_self(current: usize, total: u64, reserved1: u64, reserved2: u64) -> i64 {
     let allowed = unsafe { frame_admission_allowed(current) };
     let pid = unsafe { table() }.entries[current].pid;
-    absd_kernel::frame_admission::admit_self(
+    let result = absd_kernel::frame_admission::admit_self(
         unsafe { vm::frames() },
         pid as u32,
         allowed,
         total,
         reserved1,
         reserved2,
-    )
+    );
+    #[cfg(feature = "e24-init-census")]
+    if result >= 0 {
+        let frames = unsafe { vm::frames() };
+        frames.census_begin(pid as u32);
+        census_line(frames, Some("ADMIT"));
+    }
+    result
+}
+
+/// E24: names a reserved process's refusal at its own reservation, once, so
+/// an exhausted headroom budget is intelligible rather than a bare fault.
+#[cfg(feature = "e24-headroom")]
+pub(crate) fn report_reservation_exhaustion(frames: &mut absd_kernel::memory::FrameAllocator) {
+    let Some((pid, need, have)) = frames.take_reservation_exhaustion() else {
+        return;
+    };
+    let total = frames.reservation(pid).map_or(0, |(total, _)| total);
+    let mut line = CensusLine([0; 256], 0);
+    let _ = core::fmt::Write::write_fmt(
+        &mut line,
+        format_args!(
+            "FRAME RESERVATION EXHAUSTED pid={pid} need={need} have={have} total={total}\n"
+        ),
+    );
+    serial::com1_write(
+        core::str::from_utf8(&line.0[..line.1]).unwrap_or("FRAME RESERVATION EXHAUSTED\n"),
+    );
+}
+
+/// E24 measurement only (`e24-init-census`): the watched reservation's
+/// ownership. `tag` forces a line; otherwise one is written for each new peak.
+#[cfg(feature = "e24-init-census")]
+pub(crate) fn census_line(frames: &mut absd_kernel::memory::FrameAllocator, tag: Option<&str>) {
+    let census = frames.census();
+    if census.pid == 0 || (tag.is_none() && census.peak <= census.reported) {
+        return;
+    }
+    let used = frames
+        .reservation(census.pid)
+        .map_or(0, |(_, used)| used as u64);
+    let mut line = CensusLine([0; 256], 0);
+    let _ = core::fmt::Write::write_fmt(
+        &mut line,
+        format_args!("E24 CENSUS {}", tag.unwrap_or("PEAK")),
+    );
+    for (name, value) in [
+        (" pid=", u64::from(census.pid)),
+        (" total=", u64::from(census.total)),
+        (" admitted_used=", u64::from(census.admitted_used)),
+        (" used=", used),
+        (" peak=", u64::from(census.peak)),
+        (" idle_own=", u64::from(census.total) - used),
+        (" idle_all=", frames.idle_reserved_frames() as u64),
+        (" free=", frames.free_frames() as u64),
+        (" allocated=", frames.allocated_frames() as u64),
+    ] {
+        let _ = core::fmt::Write::write_fmt(&mut line, format_args!("{name}{value}"));
+    }
+    let _ = core::fmt::Write::write_str(&mut line, "\n");
+    // The line is ASCII built above; it fits 256 bytes.
+    serial::com1_write(core::str::from_utf8(&line.0[..line.1]).unwrap_or("E24 CENSUS INVALID\n"));
+    frames.census_reported(census.peak);
+}
+
+#[cfg(any(feature = "e24-init-census", feature = "e24-headroom"))]
+struct CensusLine([u8; 256], usize);
+
+#[cfg(any(feature = "e24-init-census", feature = "e24-headroom"))]
+impl core::fmt::Write for CensusLine {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.1 + s.len();
+        if end > self.0.len() {
+            return Err(core::fmt::Error);
+        }
+        self.0[self.1..end].copy_from_slice(s.as_bytes());
+        self.1 = end;
+        Ok(())
+    }
 }
 #[cfg(feature = "frame-admission-v0")]
 unsafe fn supported_spawn_reserved(
@@ -537,10 +731,18 @@ unsafe fn syscall_spawn_many_copy_inner(
     count: u64,
     reservation: Option<usize>,
 ) -> i64 {
+    if !unsafe { fsd_legacy_spawn_allowed(current) } {
+        return ERROR_RIGHTS;
+    }
     #[cfg(not(feature = "frame-admission-v0"))]
     let _ = reservation;
 
-    if program & !SPAWN_PROGRAM_MASK & !SPAWN_NO_SPAWN != 0 || count > MAX_SPAWN_HANDLES as u64 {
+    let flags = program & !SPAWN_PROGRAM_MASK;
+    let binding = match SpawnBinding::from_flags(flags) {
+        Ok(binding) => binding,
+        Err(code) => return code,
+    };
+    if flags & SPAWN_CONSOLE != 0 || count > MAX_SPAWN_HANDLES as u64 {
         return ERROR_INVALID;
     }
     let no_spawn = program & SPAWN_NO_SPAWN != 0;
@@ -567,12 +769,30 @@ unsafe fn syscall_spawn_many_copy_inner(
                 parent,
                 &transfers[..count],
                 total,
+                RootGrants::Withheld,
+                binding,
             )
         },
-        None => unsafe { spawn_many_copy(program as usize, parent, &transfers[..count]) },
+        None => unsafe {
+            spawn_many_copy(
+                program as usize,
+                parent,
+                &transfers[..count],
+                RootGrants::Withheld,
+                binding,
+            )
+        },
     };
     #[cfg(not(feature = "frame-admission-v0"))]
-    let result = unsafe { spawn_many_copy(program as usize, parent, &transfers[..count]) };
+    let result = unsafe {
+        spawn_many_copy(
+            program as usize,
+            parent,
+            &transfers[..count],
+            RootGrants::Withheld,
+            binding,
+        )
+    };
     let child = match result {
         Ok(child) => child,
         Err(crate::sched::SpawnError::NoHandles) => {
@@ -583,7 +803,7 @@ unsafe fn syscall_spawn_many_copy_inner(
     };
     #[cfg(feature = "frame-admission-v0")]
     if reservation.is_some() && !unsafe { frame_admission_allowed(current) } {
-        unsafe { abort_spawn(child) };
+        unsafe { discard_unpublished(child) };
         return ERROR_RIGHTS;
     }
     let result = unsafe { publish_child(current, child, no_spawn) };
@@ -620,10 +840,16 @@ unsafe fn syscall_spawn_image_inner(
     reservation: Option<usize>,
     qualification_abort: bool,
 ) -> i64 {
+    if !unsafe { fsd_legacy_spawn_allowed(current) } {
+        return ERROR_RIGHTS;
+    }
     #[cfg(not(feature = "frame-reservation-experiment"))]
     let _ = reservation;
-    if flags & !SPAWN_NO_SPAWN != 0 || reserved != 0 && !cfg!(feature = "spawn-image-rollback-test")
-    {
+    let binding = match SpawnBinding::from_flags(flags) {
+        Ok(binding) => binding,
+        Err(code) => return code,
+    };
+    if flags & SPAWN_CONSOLE != 0 || reserved != 0 && !cfg!(feature = "spawn-image-rollback-test") {
         return ERROR_INVALID;
     }
     // The qualification build accepts a bounded per-call frame allowance in
@@ -692,12 +918,37 @@ unsafe fn syscall_spawn_image_inner(
     }
     #[cfg(feature = "frame-reservation-experiment")]
     let result = if let Some(total) = reservation {
-        unsafe { crate::sched::spawn_image_reserved(&image, parent, &transfers[..count], total) }
+        unsafe {
+            crate::sched::spawn_image_reserved(
+                &image,
+                parent,
+                &transfers[..count],
+                total,
+                RootGrants::Withheld,
+                binding,
+            )
+        }
     } else {
-        unsafe { spawn_image(&image, parent, &transfers[..count]) }
+        unsafe {
+            spawn_image(
+                &image,
+                parent,
+                &transfers[..count],
+                RootGrants::Withheld,
+                binding,
+            )
+        }
     };
     #[cfg(not(feature = "frame-reservation-experiment"))]
-    let result = unsafe { spawn_image(&image, parent, &transfers[..count]) };
+    let result = unsafe {
+        spawn_image(
+            &image,
+            parent,
+            &transfers[..count],
+            RootGrants::Withheld,
+            binding,
+        )
+    };
     #[cfg(feature = "spawn-image-rollback-test")]
     if reserved != 0 {
         unsafe { vm::frames() }.set_quota(None);
@@ -755,57 +1006,14 @@ unsafe fn read_transfers(
         return Err(ERROR_FAULT);
     }
 
-    let mut console_seen = false;
-    for (index, transfer) in transfers.iter_mut().enumerate() {
-        let offset = index * SPAWN_HANDLE_COPY_BYTES;
-        let raw = &bytes[offset..offset + SPAWN_HANDLE_COPY_BYTES];
-        let mut words = [0u64; 3];
-        for (word_index, word) in words.iter_mut().enumerate() {
-            let offset = word_index * 8;
-            let chunk = &raw[offset..offset + 8];
-            let mut encoded = [0u8; 8];
-            encoded.copy_from_slice(chunk);
-            *word = u64::from_le_bytes(encoded);
-        }
-        let request = SpawnHandleCopy::from_words(words);
-        if request.flags & !SPAWN_HANDLE_COPY_CONSOLE != 0 {
-            return Err(ERROR_INVALID);
-        }
-        if request.rights & !(ALL_RIGHTS as u64) != 0 {
-            return Err(unsafe { handle_error(HandleError::Rights) });
-        }
-        let source = match table.entries[current].handles.lookup(request.source) {
-            Ok(source) => source,
-            Err(error) => return Err(unsafe { handle_error(error) }),
-        };
-        // Process handles may be narrowed locally, but cannot be inherited:
-        // child genealogy and reaping stay owned by the actual parent.
-        if matches!(source.object, Object::Process(_)) {
-            return Err(unsafe { handle_error(HandleError::Invalid) });
-        }
-        let rights = request.rights as u8;
-        if let Err(error) = source.require(rights) {
-            return Err(unsafe { handle_error(error) });
-        }
-        let as_console = request.flags & SPAWN_HANDLE_COPY_CONSOLE != 0;
-        if as_console {
-            if console_seen || !matches!(source.object, Object::Console | Object::Pipe(_)) {
-                return Err(unsafe { handle_error(HandleError::Invalid) });
+    table.entries[current]
+        .handles
+        .spawn_copy_transfers(&bytes[..byte_count], transfers)
+        .inspect_err(|code| {
+            if *code == ERROR_BAD_HANDLE || *code == ERROR_RIGHTS {
+                unsafe { count_handle_refusal(0) };
             }
-            if rights & RIGHT_WRITE == 0
-                || (matches!(source.object, Object::Pipe(_)) && rights & RIGHT_READ != 0)
-            {
-                return Err(unsafe { handle_error(HandleError::Rights) });
-            }
-            console_seen = true;
-        }
-        *transfer = Transfer {
-            object: source.object,
-            rights,
-            as_console,
-        };
-    }
-    Ok(())
+        })
 }
 
 /// Installs the parent's wait-and-kill handle to a fully built child and
@@ -826,9 +1034,10 @@ unsafe fn publish_child_inner(
     let stopped = {
         let table = unsafe { self::table() };
         table.entries[current].stop != absd_kernel::process::StopState::Active
+            || !table.can_publish(child)
     };
     if stopped {
-        unsafe { abort_spawn(child) };
+        unsafe { discard_unpublished(child) };
         return ERROR_INVALID;
     }
     if no_spawn {
@@ -851,7 +1060,10 @@ unsafe fn publish_child_inner(
             }
             // A controlled qualification gap may yield serialization here.
             // The Created child remains invisible until the exact commit.
-            unsafe { prepublication_fixture_gap(current, child, handle) };
+            #[cfg(feature = "test-init")]
+            unsafe {
+                prepublication_fixture_gap(current, child, handle)
+            };
             crate::smp_user::created_gap();
             #[cfg(feature = "frame-admission-v0")]
             if unsafe { vm::frames() }.reservation(child as u32).is_some()
@@ -862,18 +1074,20 @@ unsafe fn publish_child_inner(
             }
             if unsafe { self::table() }.entries[current].stop
                 != absd_kernel::process::StopState::Active
+                || !unsafe { self::table() }.can_publish(child)
             {
                 unsafe { discard_unpublished_child(current, child, handle) };
                 return ERROR_INVALID;
             }
             unsafe { activate_spawn(child) };
+            #[cfg(feature = "test-init")]
             if crate::sched::boot_mode() == crate::sched::BootMode::SmpLifecycle {
                 crate::smp_fixture::after_publication(current, child);
             }
             handle as i64
         }
         Err(error) => {
-            unsafe { abort_spawn(child) };
+            unsafe { discard_unpublished(child) };
             unsafe { handle_error(error) }
         }
     }
@@ -886,11 +1100,12 @@ unsafe fn discard_unpublished_child(current: usize, child: u64, handle: u64) {
         .close(handle)
         .expect("new child handle vanished before publication");
     unsafe { release_object(closed.object, closed.rights) };
-    unsafe { abort_spawn(child) };
+    unsafe { discard_unpublished(child) };
 }
 
 /// No scheduling gap is admitted on the ordinary path. The kernel-only AP
 /// fixture replaces this hook with a bounded, exact stop/publication race.
+#[cfg(feature = "test-init")]
 unsafe fn prepublication_fixture_gap(current: usize, child: u64, handle: u64) {
     if crate::sched::boot_mode() == crate::sched::BootMode::SmpCreatedStop {
         crate::smp_fixture::prepublication_gap(current, child, handle);
@@ -950,6 +1165,13 @@ unsafe fn syscall_transfer(
     record: u64,
     direction: u64,
 ) -> WaitOutcome {
+    if direction == absd_kernel::syscall::TRANSFER_POLL_QUERY {
+        return WaitOutcome::Done(if handle == 0 && record == 0 {
+            absd_kernel::syscall::TRANSFER_POLL_V1
+        } else {
+            ERROR_INVALID
+        });
+    }
     let space = unsafe { table() }.entries[current].address_space;
     let mut bytes = [0u8; TRANSFER_BYTES];
     if unsafe { copy_from_user(&space, record, &mut bytes) }.is_err() {
@@ -967,6 +1189,20 @@ unsafe fn syscall_transfer(
     match direction {
         TRANSFER_READ => unsafe { syscall_read(current, handle, address, length, timeout) },
         TRANSFER_WRITE => unsafe { syscall_write(current, handle, address, length, timeout) },
+        absd_kernel::syscall::TRANSFER_READ_POLL | absd_kernel::syscall::TRANSFER_WRITE_POLL => {
+            if timeout != 0 {
+                return WaitOutcome::Done(ERROR_INVALID);
+            }
+            unsafe {
+                pipe_poll(
+                    current,
+                    handle,
+                    address,
+                    length,
+                    direction == absd_kernel::syscall::TRANSFER_WRITE_POLL,
+                )
+            }
+        }
         _ => WaitOutcome::Done(ERROR_INVALID),
     }
 }
@@ -974,45 +1210,106 @@ unsafe fn syscall_transfer(
 /// `kill(handle)`: ends a child now, wherever it is blocked, and releases
 /// everything it owned; its outcome becomes `Killed` for a later `wait`.
 /// A child that has already ended is left as it is and the call succeeds.
-unsafe fn syscall_kill(current: usize, handle: u64) -> WaitOutcome {
-    let table = unsafe { table() };
-    let caller = table.entries[current].pid;
-    let pid = match table.entries[current].handles.process(handle, RIGHT_KILL) {
-        Ok(pid) => pid,
-        Err(error) => return WaitOutcome::Done(unsafe { handle_error(error) }),
+unsafe fn syscall_kill(current: usize, handle: u64, mode: u64, reserved: u64) -> WaitOutcome {
+    use absd_kernel::syscall::{KILL_END_INTENT_V1, KillMode};
+    let mode = match KillMode::decode(mode, reserved) {
+        Ok(mode) => mode,
+        Err(code) => return WaitOutcome::Done(code),
     };
-    let Some(index) = table.slot_of(pid) else {
-        return WaitOutcome::Done(unsafe { handle_error(HandleError::Invalid) });
-    };
-    if !table.has_child(caller, pid) {
-        unsafe {
-            stats().wait_refusals += 1;
+    if mode == KillMode::Query {
+        return WaitOutcome::Done(if handle == 0 {
+            KILL_END_INTENT_V1
+        } else {
+            ERROR_INVALID
+        });
+    }
+    let (caller, pid, index) = {
+        let table = unsafe { table() };
+        let caller = table.entries[current].pid;
+        let pid = match table.entries[current].handles.process(handle, RIGHT_KILL) {
+            Ok(pid) => pid,
+            Err(error) => return WaitOutcome::Done(unsafe { handle_error(error) }),
+        };
+        let Some(index) = table.slot_of(pid) else {
+            return WaitOutcome::Done(unsafe { handle_error(HandleError::Invalid) });
+        };
+        if !table.has_child(caller, pid) {
+            unsafe {
+                stats().wait_refusals += 1;
+            }
+            return WaitOutcome::Done(ERROR_NO_CHILD);
         }
-        return WaitOutcome::Done(ERROR_NO_CHILD);
+        if mode == KillMode::EndIntent && !table.has_bound_end_scope(pid) {
+            return WaitOutcome::Done(ERROR_INVALID);
+        }
+        if table.entries[index].is_terminal() {
+            return WaitOutcome::Done(0);
+        }
+        (caller, pid, index)
+    };
+    if mode == KillMode::EndIntent {
+        // Only latch/fence and signal; do not drain or wait before the caller
+        // can submit intents for its remaining children.
+        return WaitOutcome::Done(
+            if unsafe {
+                crate::sched::begin_bound_end(index, absd_kernel::syscall::Outcome::Killed)
+            } {
+                0
+            } else {
+                ERROR_INVALID
+            },
+        );
     }
-    let child = &mut table.entries[index];
-    if child.is_terminal() {
-        return WaitOutcome::Done(0);
+    if unsafe { crate::sched::begin_bound_end(index, absd_kernel::syscall::Outcome::Killed) } {
+        unsafe { crate::sched::progress_bound_ends() };
+        let table = unsafe { table() };
+        let index = table
+            .slot_of(pid)
+            .expect("bound kill lost its unreaped child");
+        if table.entries[index].is_terminal() {
+            return WaitOutcome::Done(0);
+        }
+        let until = table.entries[index]
+            .pending_end
+            .expect("bound kill lost continuation")
+            .deadline;
+        let waiter = &mut table.entries[current];
+        waiter.state = ProcessState::Waiting;
+        waiter.wait_kind = WaitKind::StopFence;
+        waiter.wait_target = pid;
+        waiter.wake_at = Some(until);
+        return WaitOutcome::Blocked;
     }
-    // This closed fixture counts active-victim stop fences, rather than
-    // the equally valid termination of an already departed runnable child.
-    // Rights, parentage and terminal checks precede this side-effect-free gate.
-    #[cfg(any(feature = "smp-scheduler-test", feature = "arm64-smp-qualification"))]
-    if child.cpu_owner.is_none() && crate::smp_nway::requires_running_stop(current, index) {
-        return WaitOutcome::Done(absd_kernel::syscall::ERROR_AGAIN);
-    }
-    if let Some(owner) = child.cpu_owner {
-        crate::modern_smp::before_stop(child);
-        let first_request = child.stop == absd_kernel::process::StopState::Active;
+    let (owner, first_request) = {
+        let table = unsafe { table() };
+        let child = &mut table.entries[index];
+        // A refused closed-fixture request must not fence a live role.
+        #[cfg(any(feature = "smp-scheduler-test", feature = "arm64-smp-qualification"))]
+        if child.cpu_owner.is_none() && crate::smp_nway::requires_running_stop(current, index) {
+            return WaitOutcome::Done(absd_kernel::syscall::ERROR_AGAIN);
+        }
+        let owner = child.cpu_owner;
+        if owner.is_some() {
+            crate::modern_smp::before_stop(child);
+        }
+        let first_request =
+            owner.is_some() && child.stop == absd_kernel::process::StopState::Active;
         if first_request {
             child.stop = absd_kernel::process::StopState::Requested;
         }
+        (owner, first_request)
+    };
+    // No ProcessTable borrow may span pending endpoint release/wakeup.
+    unsafe { fence_fsd_process(index) };
+    if let Some(owner) = owner {
+        let table = unsafe { table() };
         let waiter = &mut table.entries[current];
         waiter.state = ProcessState::Waiting;
         waiter.wait_kind = WaitKind::StopFence;
         waiter.wait_target = pid;
         waiter.wake_at = deadline(STOP_OBSERVE_TICKS);
         if first_request {
+            #[cfg(feature = "test-init")]
             if crate::sched::boot_mode() == crate::sched::BootMode::SmpLifecycle {
                 crate::smp_fixture::record_remote_request(crate::ap::StopToken {
                     slot: index,
@@ -1026,31 +1323,135 @@ unsafe fn syscall_kill(current: usize, handle: u64) -> WaitOutcome {
     }
     // The caller is the running process, so the child is runnable or
     // blocked: its stack and page tables are not in use.
+    let child = &mut unsafe { table() }.entries[index];
     child.clear_wait();
     child.state = ProcessState::Killed;
     unsafe {
         stats().kills += 1;
     }
-    serial::write("USER KILLED pid=");
-    serial::decimal(pid);
-    serial::write(" by=");
-    serial::decimal(caller);
-    serial::write("\n");
+    let victim = child.identity();
+    let killer = unsafe { table() }.identity_of(caller);
+    absd_kernel::kernel_record::write_unbound_kill(victim, killer, serial::write);
     unsafe { terminate(index) };
     WaitOutcome::Done(0)
+}
+
+pub(crate) unsafe fn fsd_legacy_spawn_allowed(current: usize) -> bool {
+    unsafe { fsd_escrow::legacy_spawn_allowed(current) }
+}
+pub(crate) unsafe fn fsd_construction_live(
+    target: absd_kernel::fsd_escrow::TargetIdentity,
+) -> Result<(), i64> {
+    unsafe { fsd_escrow::construction_live(target) }
+}
+pub(crate) unsafe fn fsd_construction_preflight(current: usize, flags: u64) -> Result<(), i64> {
+    unsafe { fsd_escrow::construction_preflight(current, flags) }
+}
+pub(crate) unsafe fn fsd_construction_created(
+    current: usize,
+    pid: u64,
+    flags: u64,
+    token: u64,
+) -> Result<Option<absd_kernel::fsd_escrow::ConstructionReservation>, i64> {
+    unsafe { fsd_escrow::construction_created(current, pid, flags, token) }
+}
+pub(crate) unsafe fn fsd_construction_discard(target: absd_kernel::fsd_escrow::TargetIdentity) {
+    unsafe { fsd_escrow::construction_discard(target) };
+}
+
+/// No ProcessTable borrow may span escrow endpoint release/wakeup callbacks.
+pub(crate) unsafe fn fence_fsd_process(current: usize) {
+    unsafe { fsd_escrow::process_ending(current) };
+}
+
+pub(crate) unsafe fn retire_fsd_accounts() -> usize {
+    unsafe { fsd_escrow::retire_accounts() }
+}
+
+pub(crate) unsafe fn fsd_escrow_empty() -> bool {
+    unsafe {
+        fsd_escrow::retire_accounts();
+        !fsd_escrow::state().has_live_state()
+    }
 }
 
 /// `close(handle)`: releases a handle; the value is never valid again.
 /// Closing a process handle does not affect the child, which `wait(0)` can
 /// still reap. Closing the last handle to a cell frees the cell.
 unsafe fn syscall_close(current: usize, handle: u64) -> i64 {
-    let table = unsafe { table() };
-    match table.entries[current].handles.close(handle) {
+    let closed = {
+        let table = unsafe { table() };
+        table.entries[current].handles.close(handle)
+    };
+    match closed {
         Ok(closed) => {
+            let table = unsafe { table() };
+            let process = &table.entries[current];
+            let (object_kind, generation) = authority_trace::object_identity(closed.object);
+            authority_trace::revocation(
+                authority_trace::make_revocation(
+                    process.pid,
+                    process.parent,
+                    handle,
+                    object_kind,
+                    generation,
+                ),
+                process.incarnation,
+                closed,
+                boot_identity().unwrap_or([0; 16]),
+                now(),
+            );
             unsafe { release_object(closed.object, closed.rights) };
+            unsafe { retire_fsd_accounts() };
             0
         }
         Err(error) => unsafe { handle_error(error) },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trace_check(
+    current: usize,
+    handle: u64,
+    object: Object,
+    operation: u8,
+    required: u8,
+    effective: u8,
+    decision: u8,
+    reason: u8,
+    outcome: u8,
+) {
+    let table = unsafe { table() };
+    let process = &table.entries[current];
+    let (object_kind, generation) = authority_trace::object_identity(object);
+    authority_trace::authority_check(
+        authority_trace::make_authority_check(
+            process.pid,
+            process.parent,
+            operation,
+            object_kind,
+            generation,
+            handle,
+            required,
+            effective,
+            decision,
+            reason,
+            outcome,
+        ),
+        authority_trace::Incarnations {
+            subject: process.incarnation,
+            related: 0,
+        },
+        boot_identity().unwrap_or([0; 16]),
+        now(),
+    );
+}
+
+fn trace_outcome(outcome: &WaitOutcome) -> u8 {
+    match outcome {
+        WaitOutcome::Done(code) if *code >= 0 => authority_trace::OUTCOME_DONE,
+        WaitOutcome::Done(_) => authority_trace::OUTCOME_ERROR,
+        WaitOutcome::Blocked => authority_trace::OUTCOME_BLOCKED,
     }
 }
 
@@ -1062,8 +1463,52 @@ unsafe fn syscall_duplicate(current: usize, handle: u64, rights: u64) -> i64 {
         return unsafe { handle_error(HandleError::Rights) };
     };
     let table = unsafe { table() };
+    if table.entries[current]
+        .handles
+        .lookup(handle)
+        .is_ok_and(|h| {
+            matches!(
+                h.object,
+                Object::KeyboardControl(_) | Object::KeyboardRead(_)
+            )
+        })
+    {
+        let process = &mut table.entries[current];
+        return match table.keyboard.as_mut() {
+            Some(a) => a
+                .duplicate(process.pid, &mut process.handles, handle, rights)
+                .map_or_else(|e| e, |h| h as i64),
+            None => ERROR_BAD_HANDLE,
+        };
+    }
+    let source = table.entries[current].handles.lookup(handle);
     match table.entries[current].handles.duplicate(handle, rights) {
         Ok((issued, object)) => {
+            if let Ok(source) = source {
+                let (object_kind, generation) = authority_trace::object_identity(object);
+                let process = &table.entries[current];
+                let retained = authority_trace::attenuation(
+                    authority_trace::make_attenuation(
+                        process.pid,
+                        process.parent,
+                        handle,
+                        issued,
+                        object_kind,
+                        generation,
+                        source.rights,
+                        rights,
+                    ),
+                    authority_trace::Incarnations {
+                        subject: process.incarnation,
+                        related: process.incarnation,
+                    },
+                    boot_identity().unwrap_or([0; 16]),
+                    now(),
+                );
+                if retained {
+                    table.entries[current].handles.mark_traced(issued);
+                }
+            }
             unsafe { retain_object(object, rights) };
             issued as i64
         }
@@ -1074,6 +1519,10 @@ unsafe fn syscall_duplicate(current: usize, handle: u64, rights: u64) -> i64 {
 /// Takes the reference a new handle with `rights` holds on a kernel object.
 pub(crate) unsafe fn retain_object(object: Object, rights: u8) {
     match object {
+        Object::FsdEscrowIssuer(_) => panic!("FSD issuer authority cannot be retained or copied"),
+        Object::KeyboardControl(_) | Object::KeyboardRead(_) => {
+            panic!("keyboard references require checked process-local enrollment or duplication");
+        }
         #[cfg(feature = "native-pcm-experiment")]
         Object::Playback => unsafe { pcm::retain(rights) },
         Object::Cell(id) => {
@@ -1093,7 +1542,7 @@ pub(crate) unsafe fn retain_object(object: Object, rights: u8) {
         Object::None
         | Object::Console
         | Object::Process(_)
-        | Object::Block
+        | Object::Block(_)
         | Object::Nic
         | Object::Machine
         | Object::Diagnostics
@@ -1105,6 +1554,18 @@ pub(crate) unsafe fn retain_object(object: Object, rights: u8) {
 /// Losing the last reader or writer of a pipe wakes the other side.
 pub(crate) unsafe fn release_object(object: Object, rights: u8) {
     match object {
+        Object::FsdEscrowIssuer(identity) => unsafe { fsd_escrow::close(identity) },
+        Object::KeyboardControl(_) | Object::KeyboardRead(_) => {
+            {
+                let table = unsafe { table() };
+                if let Some(a) = &mut table.keyboard {
+                    a.release(object, rights);
+                }
+            }
+            unsafe {
+                wake_readable_waiters();
+            }
+        }
         #[cfg(feature = "native-pcm-experiment")]
         Object::Playback => unsafe { pcm::release(rights) },
         Object::Cell(id) => {
@@ -1131,10 +1592,11 @@ pub(crate) unsafe fn release_object(object: Object, rights: u8) {
                 crate::framebuffer::clear();
             }
         },
+        // A released maintenance-target handle may be the last one.
+        Object::Block(id) => block::released(id),
         Object::None
         | Object::Console
         | Object::Process(_)
-        | Object::Block
         | Object::Nic
         | Object::Machine
         | Object::Diagnostics
@@ -1287,6 +1749,34 @@ unsafe fn try_pipe_transfer(
     }
 }
 
+/// Atomic pipe-only attempt. Refuses before changing any wait state.
+unsafe fn pipe_poll(
+    current: usize,
+    handle: u64,
+    address: u64,
+    length: u64,
+    write: bool,
+) -> WaitOutcome {
+    let found = match unsafe { table() }.entries[current].handles.lookup(handle) {
+        Ok(found) => found,
+        Err(error) => return WaitOutcome::Done(unsafe { handle_error(error) }),
+    };
+    if let Err(error) = found.require(if write { RIGHT_WRITE } else { RIGHT_READ }) {
+        return WaitOutcome::Done(unsafe { handle_error(error) });
+    }
+    let Object::Pipe(id) = found.object else {
+        return WaitOutcome::Done(ERROR_BAD_HANDLE);
+    };
+    let outcome = unsafe { pipe_operation(current, id, address, length, write, 0, true) };
+    if let WaitOutcome::Done(count) = outcome
+        && count > 0
+        && let Ok(status) = unsafe { pipes() }.status(id)
+    {
+        unsafe { wake_pipe_waiters(id, status) };
+    }
+    outcome
+}
+
 /// Shared entry for `read` and `write` on a pipe: validate the buffer, try
 /// once, and otherwise block with the transfer recorded for retry.
 unsafe fn pipe_operation(
@@ -1296,6 +1786,7 @@ unsafe fn pipe_operation(
     length: u64,
     write: bool,
     timeout: u64,
+    poll: bool,
 ) -> WaitOutcome {
     let Ok(length) = usize::try_from(length) else {
         return WaitOutcome::Done(ERROR_INVALID);
@@ -1314,6 +1805,7 @@ unsafe fn pipe_operation(
     match unsafe { try_pipe_transfer(current, &space, id, address, length, write) } {
         Ok(Some(count)) => WaitOutcome::Done(count as i64),
         Err(error) => WaitOutcome::Done(error),
+        Ok(None) if poll => WaitOutcome::Done(absd_kernel::syscall::ERROR_AGAIN),
         Ok(None) => {
             let waiter = &mut table.entries[current];
             waiter.state = ProcessState::Waiting;
@@ -1373,7 +1865,7 @@ pub(crate) unsafe fn wake_pipe_waiters(id: PipeId, _status: PipeStatus) {
 
 /// `read(handle, buffer, length)`: from the console (serial input) or a
 /// pipe, decided by the handle's object; requires the read right. Returns
-/// the bytes moved (at most 256). A pipe read blocks while the pipe is empty
+/// the bytes moved (at most 1,024). A pipe read blocks while the pipe is empty
 /// and a writer remains and returns 0 once it is empty with no writer left;
 /// a console read blocks until at least one byte has arrived.
 unsafe fn syscall_read(
@@ -1383,20 +1875,67 @@ unsafe fn syscall_read(
     length: u64,
     timeout: u64,
 ) -> WaitOutcome {
-    let table = unsafe { table() };
-    let found = match table.entries[current].handles.lookup(handle) {
+    let (pid, lookup) = {
+        let table = unsafe { table() };
+        (
+            table.entries[current].pid,
+            table.entries[current].handles.lookup(handle),
+        )
+    };
+    let found = match lookup {
         Ok(found) => found,
-        Err(error) => return WaitOutcome::Done(unsafe { handle_error(error) }),
+        Err(error) => {
+            trace_check(
+                current,
+                handle,
+                Object::None,
+                authority_trace::OP_PIPE_READ,
+                RIGHT_READ,
+                0,
+                authority_trace::DECISION_INVALID,
+                authority_trace::REASON_BAD_HANDLE,
+                authority_trace::OUTCOME_ERROR,
+            );
+            return WaitOutcome::Done(unsafe { handle_error(error) });
+        }
     };
     if let Err(error) = found.require(RIGHT_READ) {
+        trace_check(
+            current,
+            handle,
+            found.object,
+            authority_trace::OP_PIPE_READ,
+            RIGHT_READ,
+            found.rights,
+            authority_trace::DECISION_DENIED,
+            authority_trace::REASON_RIGHTS,
+            authority_trace::OUTCOME_ERROR,
+        );
         return WaitOutcome::Done(unsafe { handle_error(error) });
     }
     let id = match found.object {
         Object::Pipe(id) => id,
         Object::Console => return unsafe { console_read(current, address, length, timeout) },
+        Object::KeyboardRead(_) => {
+            if let Err(error) = absd_kernel::keyboard_control::read_shape(length, timeout) {
+                return WaitOutcome::Done(error);
+            }
+            return WaitOutcome::Done(keyboard::read(pid, handle, address, length));
+        }
         _ => return WaitOutcome::Done(unsafe { handle_error(HandleError::Invalid) }),
     };
-    let outcome = unsafe { pipe_operation(current, id, address, length, false, timeout) };
+    let outcome = unsafe { pipe_operation(current, id, address, length, false, timeout, false) };
+    trace_check(
+        current,
+        handle,
+        Object::Pipe(id),
+        authority_trace::OP_PIPE_READ,
+        RIGHT_READ,
+        found.rights,
+        authority_trace::DECISION_ALLOWED,
+        authority_trace::REASON_NONE,
+        trace_outcome(&outcome),
+    );
     if let WaitOutcome::Done(count) = outcome
         && count > 0
         && let Ok(status) = unsafe { pipes() }.status(id)
@@ -1620,15 +2159,51 @@ unsafe fn syscall_write(
     let table = unsafe { table() };
     let found = match table.entries[current].handles.lookup(handle) {
         Ok(found) => found,
-        Err(error) => return WaitOutcome::Done(unsafe { handle_error(error) }),
+        Err(error) => {
+            trace_check(
+                current,
+                handle,
+                Object::None,
+                authority_trace::OP_PIPE_WRITE,
+                RIGHT_WRITE,
+                0,
+                authority_trace::DECISION_INVALID,
+                authority_trace::REASON_BAD_HANDLE,
+                authority_trace::OUTCOME_ERROR,
+            );
+            return WaitOutcome::Done(unsafe { handle_error(error) });
+        }
     };
     if let Err(error) = found.require(RIGHT_WRITE) {
+        trace_check(
+            current,
+            handle,
+            found.object,
+            authority_trace::OP_PIPE_WRITE,
+            RIGHT_WRITE,
+            found.rights,
+            authority_trace::DECISION_DENIED,
+            authority_trace::REASON_RIGHTS,
+            authority_trace::OUTCOME_ERROR,
+        );
         return WaitOutcome::Done(unsafe { handle_error(error) });
     }
     match found.object {
         Object::Console => WaitOutcome::Done(unsafe { console_write(current, address, length) }),
         Object::Pipe(id) => {
-            let outcome = unsafe { pipe_operation(current, id, address, length, true, timeout) };
+            let outcome =
+                unsafe { pipe_operation(current, id, address, length, true, timeout, false) };
+            trace_check(
+                current,
+                handle,
+                Object::Pipe(id),
+                authority_trace::OP_PIPE_WRITE,
+                RIGHT_WRITE,
+                found.rights,
+                authority_trace::DECISION_ALLOWED,
+                authority_trace::REASON_NONE,
+                trace_outcome(&outcome),
+            );
             if let WaitOutcome::Done(count) = outcome
                 && count > 0
                 && let Ok(status) = unsafe { pipes() }.status(id)
@@ -1827,14 +2402,23 @@ unsafe fn wake_cell_waiters(id: CellId, version: u64) {
 /// record to `record`. `handle` names a child through the caller's table;
 /// zero means any child. Blocks while a matching child is still live; fails
 /// immediately when there is nothing to wait for.
-unsafe fn syscall_wait(current: usize, handle: u64, record: u64, timeout: u64) -> WaitOutcome {
+/// `bytes` is `OUTCOME_BYTES` for `wait`, `OUTCOME_PC_BYTES` for
+/// `wait_outcome_pc` and `CRASH_RECORD_BYTES` for `wait_crash_record`,
+/// which are otherwise the same call.
+unsafe fn syscall_wait(
+    current: usize,
+    handle: u64,
+    record: u64,
+    timeout: u64,
+    bytes: usize,
+) -> WaitOutcome {
     let table = unsafe { table() };
     let caller = table.entries[current].pid;
     let space = table.entries[current].address_space;
     // Validate the record address without writing it: a refused wait must
     // leave the caller's memory untouched, and a later wake-up must not
     // fail on the address.
-    if unsafe { check_user_range(&space, record, OUTCOME_BYTES, true) }.is_err() {
+    if unsafe { check_user_range(&space, record, bytes, true) }.is_err() {
         unsafe {
             stats().pointer_refusals += 1;
         }
@@ -1855,13 +2439,10 @@ unsafe fn syscall_wait(current: usize, handle: u64, record: u64, timeout: u64) -
         return WaitOutcome::Done(ERROR_NO_CHILD);
     }
     if let Some(child) = table.terminal_child(caller, target) {
-        return WaitOutcome::Done(unsafe { deliver_outcome(child, current, record) });
+        return WaitOutcome::Done(unsafe { deliver_outcome(child, current, record, bytes) });
     }
     let waiter = &mut table.entries[current];
-    waiter.state = ProcessState::Waiting;
-    waiter.wait_kind = WaitKind::Child;
-    waiter.wait_target = target;
-    waiter.wait_record = record;
+    waiter.block_for_child(target, record, bytes);
     waiter.wake_at = deadline(timeout);
     WaitOutcome::Blocked
 }
@@ -1872,34 +2453,38 @@ fn block_error(error: block::BlockError) -> i64 {
         // Unreachable through a handle: a read-only device is granted
         // without the write right.
         block::BlockError::ReadOnly => ERROR_RIGHTS,
-        block::BlockError::Absent | block::BlockError::Device | block::BlockError::Timeout => {
-            ERROR_IO
-        }
+        block::BlockError::Absent
+        | block::BlockError::Device
+        | block::BlockError::Timeout
+        | block::BlockError::Retired => ERROR_IO,
     }
 }
 
-/// Resolves a block handle carrying `rights`.
-unsafe fn block_handle(current: usize, handle: u64, rights: u8) -> Result<(), i64> {
+/// Resolves a block handle carrying `rights` without discarding its device identity.
+unsafe fn block_handle(current: usize, handle: u64, rights: u8) -> Result<block::BlockId, i64> {
     let table = unsafe { table() };
     let found = table.entries[current]
         .handles
         .lookup(handle)
         .map_err(|error| unsafe { handle_error(error) })?;
-    if found.object != Object::Block {
+    let Object::Block(id) = found.object else {
         return Err(unsafe { handle_error(HandleError::Invalid) });
-    }
+    };
     found
         .require(rights)
-        .map_err(|error| unsafe { handle_error(error) })
+        .map_err(|error| unsafe { handle_error(error) })?;
+    Ok(id)
 }
 
 /// `block_info(handle, record)`: stores `{sector_count, sector_bytes}`.
 unsafe fn syscall_block_info(current: usize, handle: u64, record: u64) -> i64 {
-    if let Err(error) = unsafe { block_handle(current, handle, RIGHT_READ) } {
-        return error;
-    }
-    let Some(sectors) = block::sector_count() else {
-        return ERROR_IO;
+    let id = match unsafe { block_handle(current, handle, RIGHT_READ) } {
+        Ok(id) => id,
+        Err(error) => return error,
+    };
+    let sectors = match block::sector_count_for(id) {
+        Ok(sectors) => sectors,
+        Err(error) => return block_error(error),
     };
     let mut bytes = [0u8; BLOCK_INFO_BYTES];
     bytes[..8].copy_from_slice(&sectors.to_le_bytes());
@@ -1917,9 +2502,10 @@ unsafe fn syscall_block_info(current: usize, handle: u64, record: u64) -> i64 {
 /// `block_read(handle, lba, buffer)`: one sector into 512 bytes of user
 /// memory. The range is validated before the device is touched.
 unsafe fn syscall_block_read(current: usize, handle: u64, lba: u64, address: u64) -> i64 {
-    if let Err(error) = unsafe { block_handle(current, handle, RIGHT_READ) } {
-        return error;
-    }
+    let id = match unsafe { block_handle(current, handle, RIGHT_READ) } {
+        Ok(id) => id,
+        Err(error) => return error,
+    };
     let space = unsafe { table() }.entries[current].address_space;
     if unsafe { check_user_range(&space, address, BLOCK_SECTOR_BYTES, true) }.is_err() {
         unsafe {
@@ -1928,7 +2514,7 @@ unsafe fn syscall_block_read(current: usize, handle: u64, lba: u64, address: u64
         return ERROR_FAULT;
     }
     let mut sector = [0u8; BLOCK_SECTOR_BYTES];
-    if let Err(error) = block::read_sector(lba, &mut sector) {
+    if let Err(error) = block::read_sector_for(id, lba, &mut sector) {
         return block_error(error);
     }
     if unsafe { table() }.entries[current].stop != absd_kernel::process::StopState::Active {
@@ -1945,9 +2531,10 @@ unsafe fn syscall_block_read(current: usize, handle: u64, lba: u64, address: u64
 /// `block_write(handle, lba, buffer)`: 512 user bytes to one sector. Returns
 /// only after the device reports the write complete.
 unsafe fn syscall_block_write(current: usize, handle: u64, lba: u64, address: u64) -> i64 {
-    if let Err(error) = unsafe { block_handle(current, handle, RIGHT_WRITE) } {
-        return error;
-    }
+    let id = match unsafe { block_handle(current, handle, RIGHT_WRITE) } {
+        Ok(id) => id,
+        Err(error) => return error,
+    };
     let space = unsafe { table() }.entries[current].address_space;
     let mut sector = [0u8; BLOCK_SECTOR_BYTES];
     if unsafe { copy_from_user(&space, address, &mut sector) }.is_err() {
@@ -1956,7 +2543,7 @@ unsafe fn syscall_block_write(current: usize, handle: u64, lba: u64, address: u6
         }
         return ERROR_FAULT;
     }
-    match block::write_sector(lba, &sector) {
+    match block::write_sector_for(id, lba, &sector) {
         Ok(()) => 0,
         Err(error) => block_error(error),
     }
@@ -2006,9 +2593,10 @@ unsafe fn block_transfer_request(
 /// sectors in one device command, copied out only after the whole command
 /// completed. The range is validated before the device is touched.
 unsafe fn syscall_block_read_many(current: usize, handle: u64, request: u64, buffer: u64) -> i64 {
-    if let Err(error) = unsafe { block_handle(current, handle, RIGHT_READ) } {
-        return error;
-    }
+    let id = match unsafe { block_handle(current, handle, RIGHT_READ) } {
+        Ok(id) => id,
+        Err(error) => return error,
+    };
     let (transfer, bytes) = match unsafe { block_transfer_request(current, request, buffer, true) }
     {
         Ok(found) => found,
@@ -2016,7 +2604,7 @@ unsafe fn syscall_block_read_many(current: usize, handle: u64, request: u64, buf
     };
     let page = unsafe { &mut *core::ptr::addr_of_mut!(TRANSFER) };
     let staging = &mut page.0[..bytes];
-    if let Err(error) = block::read_sectors(transfer.lba, staging) {
+    if let Err(error) = block::read_sectors_for(id, transfer.lba, staging) {
         return block_error(error);
     }
     if unsafe { table() }.entries[current].stop != absd_kernel::process::StopState::Active {
@@ -2035,9 +2623,10 @@ unsafe fn syscall_block_read_many(current: usize, handle: u64, request: u64, buf
 /// whole command complete; an error leaves zero or more leading sectors on
 /// the device, and completion is acceptance, not durability.
 unsafe fn syscall_block_write_many(current: usize, handle: u64, request: u64, buffer: u64) -> i64 {
-    if let Err(error) = unsafe { block_handle(current, handle, RIGHT_WRITE) } {
-        return error;
-    }
+    let id = match unsafe { block_handle(current, handle, RIGHT_WRITE) } {
+        Ok(id) => id,
+        Err(error) => return error,
+    };
     let (transfer, bytes) = match unsafe { block_transfer_request(current, request, buffer, false) }
     {
         Ok(found) => found,
@@ -2052,7 +2641,7 @@ unsafe fn syscall_block_write_many(current: usize, handle: u64, request: u64, bu
         }
         return ERROR_FAULT;
     }
-    match block::write_sectors(transfer.lba, staging) {
+    match block::write_sectors_for(id, transfer.lba, staging) {
         Ok(()) => 0,
         Err(error) => block_error(error),
     }
@@ -2060,13 +2649,35 @@ unsafe fn syscall_block_write_many(current: usize, handle: u64, request: u64, bu
 
 /// `block_flush(handle)`: the device's own durability barrier.
 unsafe fn syscall_block_flush(current: usize, handle: u64) -> i64 {
-    if let Err(error) = unsafe { block_handle(current, handle, RIGHT_WRITE) } {
-        return error;
-    }
-    match block::flush() {
+    let id = match unsafe { block_handle(current, handle, RIGHT_WRITE) } {
+        Ok(id) => id,
+        Err(error) => return error,
+    };
+    match block::flush_for(id) {
         Ok(()) => 0,
         Err(error) => block_error(error),
     }
+}
+
+/// `block_maintenance_info(handle, record)`: the live target identity and effects.
+unsafe fn syscall_maintenance_info(current: usize, handle: u64, record: u64) -> i64 {
+    let id = match unsafe { block_handle(current, handle, RIGHT_READ) } {
+        Ok(id) => id,
+        Err(error) => return error,
+    };
+    let info = match block::maintenance_info_for(id) {
+        Ok(info) => info,
+        Err(error) => return block_error(error),
+    };
+    let bytes: [u8; MAINTENANCE_INFO_BYTES] = info.encode();
+    let space = unsafe { table() }.entries[current].address_space;
+    if unsafe { copy_to_user(&space, record, &bytes) }.is_err() {
+        unsafe {
+            stats().pointer_refusals += 1;
+        }
+        return ERROR_FAULT;
+    }
+    0
 }
 
 /// `stop(code)`: abrupt machine stop for the durable qualification boots.
@@ -2077,20 +2688,26 @@ static mut BOOT_ID: Option<[u8; BOOT_ID_BYTES]> = None;
 /// `None` when the CPU has no RDRAND or it keeps failing.
 pub(crate) use platform::rdrand64;
 
-/// `boot_id(address)`: this boot's identity (see the ABI).
-unsafe fn syscall_boot_id(current: usize, address: u64) -> i64 {
-    let id = match unsafe { BOOT_ID } {
-        Some(id) => id,
+pub(crate) fn boot_identity() -> Option<[u8; BOOT_ID_BYTES]> {
+    match unsafe { BOOT_ID } {
+        Some(id) => Some(id),
         None => {
             let (Some(high), Some(low)) = (rdrand64(), rdrand64()) else {
-                return ERROR_NOT_IMPLEMENTED;
+                return None;
             };
             let mut id = [0u8; BOOT_ID_BYTES];
             id[..8].copy_from_slice(&high.to_le_bytes());
             id[8..].copy_from_slice(&low.to_le_bytes());
             unsafe { BOOT_ID = Some(id) };
-            id
+            Some(id)
         }
+    }
+}
+
+/// `boot_id(address)`: this boot's identity (see the ABI).
+unsafe fn syscall_boot_id(current: usize, address: u64) -> i64 {
+    let Some(id) = boot_identity() else {
+        return ERROR_NOT_IMPLEMENTED;
     };
     let space = unsafe { &table().entries[current].address_space };
     if unsafe { check_user_range(space, address, BOOT_ID_BYTES, true) }.is_err()
@@ -2247,6 +2864,7 @@ unsafe fn syscall_machine_recover(current: usize, pid: u64, handle: u64) -> i64 
             ProcessState::Exited => "exited",
             ProcessState::Faulted => "faulted",
             ProcessState::Killed => "killed",
+            ProcessState::Terminating => "terminating",
         });
         serial::write(" handles=");
         serial::decimal(entry.handles.live_count() as u64);

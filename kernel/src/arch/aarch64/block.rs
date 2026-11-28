@@ -1,4 +1,7 @@
 use super::virtio::{self, Descriptor, Queue};
+pub use absd_kernel::maintenance_target::BlockId;
+use absd_kernel::maintenance_target::MaintenanceInfo;
+
 #[derive(Clone, Copy, Debug)]
 pub enum BlockError {
     Absent,
@@ -6,6 +9,10 @@ pub enum BlockError {
     ReadOnly,
     Device,
     Timeout,
+    /// Never produced on this transport: there is no maintenance target to
+    /// retire. The shared syscall layer names it.
+    #[allow(dead_code)]
+    Retired,
 }
 #[repr(C)]
 struct Request {
@@ -56,6 +63,55 @@ pub fn writable() -> bool {
 }
 pub fn sector_count() -> Option<u64> {
     unsafe { if BASE == 0 { None } else { Some(CAPACITY) } }
+}
+/// The one identity this transport serves: the virtio device is the RAM
+/// block device of boot generation 1. There is no maintenance target on
+/// this architecture, so no other identity is ever issued or resolved.
+pub fn ram_id() -> BlockId {
+    BlockId::RAM
+}
+pub fn maintenance_id() -> Option<BlockId> {
+    None
+}
+/// Refuses every identity this transport did not issue, like the x86
+/// registry's identity failure.
+fn resolve(id: BlockId) -> Result<(), BlockError> {
+    if id == BlockId::RAM {
+        Ok(())
+    } else {
+        Err(BlockError::Device)
+    }
+}
+/// No target can be issued on this transport, so a released handle never
+/// retires anything.
+pub fn released(_id: BlockId) {}
+pub fn maintenance_info_for(id: BlockId) -> Result<MaintenanceInfo, BlockError> {
+    resolve(id)?;
+    Err(BlockError::Device)
+}
+pub fn sector_count_for(id: BlockId) -> Result<u64, BlockError> {
+    resolve(id)?;
+    sector_count().ok_or(BlockError::Absent)
+}
+pub fn read_sector_for(id: BlockId, lba: u64, d: &mut [u8; 512]) -> Result<(), BlockError> {
+    resolve(id)?;
+    read_sector(lba, d)
+}
+pub fn write_sector_for(id: BlockId, lba: u64, d: &[u8; 512]) -> Result<(), BlockError> {
+    resolve(id)?;
+    write_sector(lba, d)
+}
+pub fn read_sectors_for(id: BlockId, lba: u64, d: &mut [u8]) -> Result<(), BlockError> {
+    resolve(id)?;
+    read_sectors(lba, d)
+}
+pub fn write_sectors_for(id: BlockId, lba: u64, d: &[u8]) -> Result<(), BlockError> {
+    resolve(id)?;
+    write_sectors(lba, d)
+}
+pub fn flush_for(id: BlockId) -> Result<(), BlockError> {
+    resolve(id)?;
+    flush()
 }
 fn request(kind: u32, lba: u64) -> Result<(), BlockError> {
     unsafe {

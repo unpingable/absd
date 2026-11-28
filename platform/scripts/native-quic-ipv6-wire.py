@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import re
 
-ACCOUNTING_SHA256 = "22d5f091c23c0d436be538d3695b43b3ed52b48ec5b4b30668be215a08001ad3"
+ACCOUNTING_SHA256 = "36d5dac51169831831c5247dd2afb708039bfd5a984017d2487d01c135d0802c"
 GUEST = "fd00:ab5d::15"
 PEER = "fd00:ab5d::2"
 CASES = {"Q01": ("echo", 7800), "Q08": ("wrong-root", 7807),

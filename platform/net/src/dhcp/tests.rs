@@ -302,6 +302,9 @@ impl Link for Recording {
     fn receive(&mut self, _: &mut [u8; FRAME_MAX], _: u64) -> Result<Option<usize>, i64> {
         Ok(None)
     }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
+    }
 }
 struct Script {
     now: Rc<Cell<u64>>,
@@ -448,4 +451,43 @@ fn acquisition_and_clock_overflow_are_bounded() {
     ));
     let mut g = Guard::new(Policy::fixture(), MAC, 100).unwrap();
     assert_eq!(g.check(100 + ACQUIRE_MS, up()), Err(Error::Timeout));
+}
+
+/// The DHCP owner's smoltcp interface seeds the transaction id from the
+/// link's entropy; without it acquisition refuses before any frame.
+struct NoEntropy {
+    now: Rc<Cell<u64>>,
+    frames: Rc<RefCell<Vec<Vec<u8>>>>,
+}
+impl Link for NoEntropy {
+    fn mac(&self) -> [u8; 6] {
+        MAC
+    }
+    fn now_ms(&self) -> u64 {
+        self.now.get()
+    }
+    fn pause(&self, ms: u64) {
+        self.now.set(self.now.get() + ms);
+    }
+    fn send(&mut self, frame: &[u8]) -> Result<(), i64> {
+        self.frames.borrow_mut().push(frame.to_vec());
+        Ok(())
+    }
+    fn receive(&mut self, _: &mut [u8; FRAME_MAX], _: u64) -> Result<Option<usize>, i64> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn acquisition_refuses_without_entropy_and_sends_nothing() {
+    let frames = Rc::new(RefCell::new(Vec::new()));
+    let link = NoEntropy {
+        now: Rc::new(Cell::new(200)),
+        frames: frames.clone(),
+    };
+    assert!(matches!(
+        Owner::acquire(link, Policy::fixture()),
+        Err(Error::Entropy)
+    ));
+    assert!(frames.borrow().is_empty());
 }

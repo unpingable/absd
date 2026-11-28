@@ -4,6 +4,21 @@
 The old readiness helper and its failed case are unchanged. A captured frame
 is a possible source for a logged destination, not a synchronized DMA event.
 """
+
+import os as _oracle_os
+import sys as _oracle_sys
+
+if not __debug__ or (not _oracle_sys.flags.ignore_environment and _oracle_os.environ.get("PYTHONOPTIMIZE")):
+    raise SystemExit("native-ipv6-reason-accounting: optimized Python is refused")
+
+
+def _oracle_require(condition, message=None):
+    """Keep verdict checks and lazy AssertionError diagnostics under optimization."""
+    if not condition:
+        if message is None:
+            raise AssertionError("oracle check failed")
+        raise AssertionError(message())
+
 from collections import Counter
 import importlib.util
 import json
@@ -26,10 +41,10 @@ LIMITS = ("Capture-prefix uncertainty remains: capture starts before device rece
 def evaluate(work, marker, fields, guest_mac, host_mac, profile):
     work = Path(work)
     annotation = marker.annotation
-    assert annotation is not None, "seal raw-file sidecar after producer termination"
+    _oracle_require((annotation is not None), lambda: ("seal raw-file sidecar after producer termination"))
     capture = original.bounded(marker.capture, original.MAX_PCAP)
     serial = original.bounded(marker.serial, original.MAX_SERIAL)
-    assert profile in original.PROFILES, "unknown explicit peer profile"
+    _oracle_require((profile in original.PROFILES), lambda: ("unknown explicit peer profile"))
     station = bytes.fromhex(guest_mac.replace(":", ""))
     records, _ = original.capture_records(capture)
     classes = [original.classify(r, station, bytes.fromhex(host_mac.replace(":", "")),
@@ -99,5 +114,5 @@ def evaluate(work, marker, fields, guest_mac, host_mac, profile):
               "annotation_sha256": original.digest(sidecar),
               "limits": LIMITS}
     original.write_new(work / "NIC-REASON-ACCOUNTING.json", result)
-    assert result["disposition"] == "PASS", ("IPv6 reason accounting FAIL", failures, ambiguities)
+    _oracle_require((result["disposition"] == "PASS"), lambda: (("IPv6 reason accounting FAIL", failures, ambiguities)))
     return result

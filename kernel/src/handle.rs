@@ -8,7 +8,42 @@
 
 use crate::object::{CellId, PipeId};
 
+/// The exact GPT range a block identity is bound to (`maintenance_target`).
+/// Defined here, beside the handle object that carries it, so the handle
+/// table stands alone: host fixtures compile `handle.rs` with `object.rs`
+/// and nothing else of the kernel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PartitionRange {
+    pub device_sectors: u64,
+    pub first_lba: u64,
+    pub sectors: u64,
+    pub disk_guid: [u8; 16],
+    pub partition_guid: [u8; 16],
+}
+
+/// Which block device a handle names: the ordinary device of this boot, or
+/// one read-only maintenance target with its generation and range. The
+/// registry that resolves it is `maintenance_target`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockId {
+    Ram {
+        boot_generation: u64,
+    },
+    MaintenanceTarget {
+        boot_generation: u64,
+        target_generation: u64,
+        range: PartitionRange,
+    },
+}
+
+impl BlockId {
+    pub const RAM: Self = Self::Ram { boot_generation: 1 };
+}
+
 pub const MAX_HANDLES: usize = absd_abi::syscall::MAX_PROCESS_HANDLES;
+/// The admitted FSD role uses the same table with a smaller sticky ceiling.
+pub const MAX_FSD_ISSUER_HANDLES: usize = 112;
+const _: () = assert!(MAX_FSD_ISSUER_HANDLES <= MAX_HANDLES);
 const INDEX_BITS: u32 = 8;
 const INDEX_MASK: u64 = (1 << INDEX_BITS) - 1;
 const _: () = assert!(MAX_HANDLES <= 1 << INDEX_BITS);
@@ -29,14 +64,20 @@ pub enum Object {
     Diagnostics,
     /// Boot-local civil clock adjustment; granted only to the trusted time owner.
     Clock,
+    /// Exact FSD issuer generation; init installs it in that child only.
+    FsdEscrowIssuer(crate::fsd_escrow::IssuerIdentity),
+    /// Process-local admin or explicitly enrolled claim-only view.
+    KeyboardControl(crate::keyboard_control::Control),
+    /// A nontransferable event lease, including full owner and generation.
+    KeyboardRead(crate::keyboard::Lease),
     /// A child process, by PID.
     Process(u64),
     /// A versioned cell in the kernel object table.
     Cell(CellId),
     /// A bounded byte stream in the kernel object table.
     Pipe(PipeId),
-    /// The one probed block storage device, addressed by sector.
-    Block,
+    /// One device-bound block identity, addressed by partition-relative sector.
+    Block(BlockId),
     /// The one probed network interface: whole Ethernet frames.
     Nic,
     /// The machine itself: the authority to end or restart it. The kernel
@@ -49,18 +90,32 @@ pub enum Object {
 }
 
 impl Object {
+    /// Process genealogy and keyboard authority are local to their owner.
+    /// Rights-zero copies remain copies and are refused at every spawn route.
+    pub const fn transferable(self) -> bool {
+        !matches!(
+            self,
+            Self::Process(_)
+                | Self::KeyboardControl(_)
+                | Self::KeyboardRead(_)
+                | Self::FsdEscrowIssuer(_)
+        )
+    }
     /// Rights have object-local meaning. Reject impossible combinations at
     /// the single handle-issue boundary rather than trusting every caller.
     pub const fn valid_rights(self) -> u8 {
         match self {
             Self::None => 0,
             Self::Diagnostics => RIGHT_READ,
-            Self::Clock => RIGHT_WRITE,
+            Self::Clock | Self::FsdEscrowIssuer(_) => RIGHT_WRITE,
+            Self::KeyboardControl(crate::keyboard_control::Control::Admin { .. }) => RIGHT_WRITE,
+            Self::KeyboardControl(crate::keyboard_control::Control::Claim(_))
+            | Self::KeyboardRead(_) => RIGHT_READ,
             #[cfg(feature = "native-pcm-experiment")]
             Self::Playback => RIGHT_READ | RIGHT_WRITE,
             #[cfg(feature = "mwm-experiment")]
             Self::Display(_) => RIGHT_READ | RIGHT_WRITE,
-            Self::Console | Self::Cell(_) | Self::Pipe(_) | Self::Block | Self::Nic => {
+            Self::Console | Self::Cell(_) | Self::Pipe(_) | Self::Block(_) | Self::Nic => {
                 RIGHT_READ | RIGHT_WRITE
             }
             Self::Process(_) => RIGHT_WAIT | RIGHT_KILL,
@@ -73,11 +128,35 @@ impl Object {
     }
 }
 
+/// A handle duplicated into a child at spawn, with the rights it carries.
+/// With `as_console` it replaces the child's console (slot 0) so the
+/// program's ordinary output flows into it; otherwise it arrives in `RSI`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Transfer {
+    pub object: Object,
+    pub rights: u8,
+    pub as_console: bool,
+    pub source_handle: u64,
+}
+
+impl Transfer {
+    pub const EMPTY: Self = Self {
+        object: Object::None,
+        rights: 0,
+        as_console: false,
+        source_handle: 0,
+    };
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Handle {
     pub object: Object,
     pub rights: u8,
     tag: u64,
+    /// The authority trace recorded a delegation or attenuation issuing
+    /// this handle, so its end must be recorded even after that event is
+    /// overwritten (`authority_trace::EDGE_EVICTED`).
+    traced: bool,
 }
 
 impl Handle {
@@ -85,7 +164,12 @@ impl Handle {
         object: Object::None,
         rights: 0,
         tag: 0,
+        traced: false,
     };
+    /// Whether an authority-trace edge was recorded for this handle.
+    pub const fn traced(&self) -> bool {
+        self.traced
+    }
     /// Every bit of `rights` must be held; a handle of the right kind that
     /// lacks a right is a distinct failure from a handle of the wrong kind.
     pub const fn require(&self, rights: u8) -> Result<(), HandleError> {
@@ -114,9 +198,25 @@ pub enum HandleError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpawnAttachError {
+    Handles,
+    Write,
+}
+
+/// Kernel-private reservation of the two child FSD endpoint slots.
+/// Not a userspace handle and never sufficient authority to obtain endpoints.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReservedPipePair {
+    indices: [usize; 2],
+    issue: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HandleTable {
     slots: [Handle; MAX_HANDLES],
     next_tag: u64,
+    fsd_pair: Option<ReservedPipePair>,
+    ceiling: usize,
 }
 
 impl HandleTable {
@@ -125,13 +225,145 @@ impl HandleTable {
         Self {
             slots: [Handle::EMPTY; MAX_HANDLES],
             next_tag: (seed << 24) | 1,
+            fsd_pair: None,
+            ceiling: MAX_HANDLES,
         }
+    }
+    /// Makes this table what `new(seed)` returns, slot by slot in place. A
+    /// table is about 12 KiB: assigning `new(seed)` can build it on the
+    /// caller's stack first (twice in some builds), which the spawn path's
+    /// kernel stack cannot hold.
+    pub fn reset(&mut self, seed: u64) {
+        self.slots.fill(Handle::EMPTY);
+        self.next_tag = (seed << 24) | 1;
+        self.fsd_pair = None;
+        self.ceiling = MAX_HANDLES;
     }
     const fn encode(index: usize, tag: u64) -> u64 {
         (tag << INDEX_BITS) | index as u64
     }
+    fn free_index(&self, index: usize) -> bool {
+        index < self.ceiling
+            && self.slots[index].object == Object::None
+            && !self
+                .fsd_pair
+                .is_some_and(|pair| pair.indices.contains(&index))
+    }
     pub fn has_free_slot(&self) -> bool {
-        self.slots.iter().any(|slot| slot.object == Object::None)
+        (0..MAX_HANDLES).any(|index| self.free_index(index))
+    }
+    pub fn reserved_count(&self) -> usize {
+        if self.fsd_pair.is_some() { 2 } else { 0 }
+    }
+    /// Reserve exactly two entries before ordinary transfer attachment.
+    /// No object references or live handles are created here.
+    pub fn reserve_fsd_pair(&mut self) -> Result<ReservedPipePair, HandleError> {
+        if self.fsd_pair.is_some() {
+            return Err(HandleError::Full);
+        }
+        let mut indices = [0; 2];
+        let mut found = 0;
+        for index in 0..MAX_HANDLES {
+            if self.free_index(index) {
+                indices[found] = index;
+                found += 1;
+                if found == 2 {
+                    break;
+                }
+            }
+        }
+        if found != 2 {
+            return Err(HandleError::Full);
+        }
+        let next = self.next_tag.checked_add(1).ok_or(HandleError::Full)?;
+        let pair = ReservedPipePair {
+            indices,
+            issue: self.next_tag,
+        };
+        self.next_tag = next;
+        self.fsd_pair = Some(pair);
+        Ok(pair)
+    }
+    pub fn owns_fsd_pair(&self, pair: ReservedPipePair) -> bool {
+        self.fsd_pair == Some(pair)
+            && pair
+                .indices
+                .iter()
+                .all(|&i| self.slots[i].object == Object::None)
+    }
+    pub fn cancel_fsd_pair(&mut self, pair: ReservedPipePair) -> Result<(), HandleError> {
+        if !self.owns_fsd_pair(pair) {
+            return Err(HandleError::Invalid);
+        }
+        self.fsd_pair = None;
+        Ok(())
+    }
+    /// Atomically install the owned request writer and reply reader.
+    /// The escrow caller moves its references; this table never retains them.
+    pub fn install_fsd_pair(
+        &mut self,
+        pair: ReservedPipePair,
+        pipes: [PipeId; 2],
+    ) -> Result<[u64; 2], HandleError> {
+        if !self.owns_fsd_pair(pair) {
+            return Err(HandleError::Invalid);
+        }
+        let second_tag = self.next_tag.checked_add(1).ok_or(HandleError::Full)?;
+        let next_tag = second_tag.checked_add(1).ok_or(HandleError::Full)?;
+        let tags = [self.next_tag, second_tag];
+        let rights = [RIGHT_WRITE, RIGHT_READ];
+        let issued = core::array::from_fn(|i| Self::encode(pair.indices[i], tags[i]));
+        for i in 0..2 {
+            self.slots[pair.indices[i]] = Handle {
+                object: Object::Pipe(pipes[i]),
+                rights: rights[i],
+                tag: tags[i],
+                traced: false,
+            };
+        }
+        self.next_tag = next_tag;
+        self.fsd_pair = None;
+        Ok(issued)
+    }
+    /// Install both moved references and their startup vector as one finite
+    /// transaction. On write refusal only these entries are removed; the
+    /// escrow guards still own the references, so no retain/release occurs.
+    /// No user execution or other handle mutation may occur in `write`.
+    pub fn install_fsd_pair_with_write(
+        &mut self,
+        pair: ReservedPipePair,
+        pipes: [PipeId; 2],
+        write: impl FnOnce([u64; 2]) -> Result<(), ()>,
+    ) -> Result<[u64; 2], SpawnAttachError> {
+        let issued = self
+            .install_fsd_pair(pair, pipes)
+            .map_err(|_| SpawnAttachError::Handles)?;
+        if write(issued).is_err() {
+            for handle in issued {
+                self.close(handle)
+                    .expect("new FSD pair changed during vector write");
+            }
+            self.fsd_pair = Some(pair);
+            return Err(SpawnAttachError::Write);
+        }
+        Ok(issued)
+    }
+
+    /// Whether the whole table is exactly one console handle: the authority
+    /// of the production no-option console shell (#185). An empty table or
+    /// any other live handle, including a second console, is not.
+    pub fn holds_only_console(&self) -> bool {
+        let mut live = self.slots.iter().filter(|slot| slot.object != Object::None);
+        matches!(
+            (live.next(), live.next()),
+            (
+                Some(Handle {
+                    object: Object::Console,
+                    ..
+                }),
+                None
+            )
+        )
     }
     pub fn live_count(&self) -> usize {
         self.slots
@@ -147,17 +379,36 @@ impl HandleTable {
         if rights & !object.valid_rights() != 0 {
             return Err(HandleError::Rights);
         }
-        let index = self
-            .slots
-            .iter()
-            .position(|slot| slot.object == Object::None)
+        let ceiling = if matches!(object, Object::FsdEscrowIssuer(_)) {
+            self.ceiling.min(MAX_FSD_ISSUER_HANDLES)
+        } else {
+            self.ceiling
+        };
+        // No existing entry or receiver reservation may be hidden by a role
+        // restriction. Refusal leaves the table and policy unchanged.
+        if ceiling < self.ceiling
+            && (self.slots[ceiling..]
+                .iter()
+                .any(|slot| slot.object != Object::None)
+                || self
+                    .fsd_pair
+                    .is_some_and(|pair| pair.indices.iter().any(|&index| index >= ceiling)))
+        {
+            return Err(HandleError::Full);
+        }
+        let index = (0..ceiling)
+            .find(|&index| self.free_index(index))
             .ok_or(HandleError::Full)?;
         let tag = self.next_tag;
         self.next_tag += 1;
+        // Closing the issuer fences authority, but cannot raise its handle
+        // budget again. Only retiring this whole process table resets policy.
+        self.ceiling = ceiling;
         self.slots[index] = Handle {
             object,
             rights,
             tag,
+            traced: false,
         };
         Ok(Self::encode(index, tag))
     }
@@ -235,11 +486,220 @@ impl HandleTable {
         requested: &[(Object, u8)],
         issued: &mut [u64],
     ) -> Result<(), HandleError> {
+        if requested.iter().any(|(object, _)| !object.transferable()) {
+            return Err(HandleError::Invalid);
+        }
         if let Some(handle) = default_console {
             let _ = self.close(handle);
         }
         self.insert_batch(requested, issued)
     }
+    /// Attach unpublished-child transfers and write their startup vector.
+    /// Failure closes this batch and restores the original console, without
+    /// rewinding issue tags or copying a whole table onto the kernel stack.
+    /// Object references must be retained only after this returns success.
+    pub fn attach_spawn_transfers(
+        &mut self,
+        default_console: u64,
+        requested: &[(Object, u8)],
+        issued: &mut [u64],
+        write: impl FnOnce(&[u64]) -> Result<(), ()>,
+    ) -> Result<(), SpawnAttachError> {
+        if issued.len() < requested.len() {
+            return Err(SpawnAttachError::Handles);
+        }
+        let original = if default_console == 0 {
+            None
+        } else {
+            let handle = self
+                .lookup(default_console)
+                .map_err(|_| SpawnAttachError::Handles)?;
+            if handle.object != Object::Console {
+                return Err(SpawnAttachError::Handles);
+            }
+            let index = self
+                .slot(default_console)
+                .map_err(|_| SpawnAttachError::Handles)?;
+            Some((index, handle))
+        };
+        let result =
+            self.install_spawn_transfers(original.map(|_| default_console), requested, issued);
+        let write_failed = if result.is_ok() {
+            write(&issued[..requested.len()]).is_err()
+        } else {
+            false
+        };
+        if result.is_err() || write_failed {
+            if result.is_ok() {
+                for &handle in &issued[..requested.len()] {
+                    let _ = self.close(handle);
+                }
+            }
+            if let Some((index, handle)) = original {
+                self.slots[index] = handle;
+            }
+            return Err(if write_failed {
+                SpawnAttachError::Write
+            } else {
+                SpawnAttachError::Handles
+            });
+        }
+        Ok(())
+    }
+
+    /// Actual legacy spawn transfer validation, before child allocation or retain.
+    pub fn legacy_spawn_transfer(
+        &self,
+        value: u64,
+        as_console: bool,
+    ) -> Result<Option<Transfer>, i64> {
+        use crate::syscall::{ERROR_BAD_HANDLE, ERROR_RIGHTS};
+        if value == 0 {
+            return if as_console {
+                Err(ERROR_BAD_HANDLE)
+            } else {
+                Ok(None)
+            };
+        }
+        let found = self.lookup(value).map_err(|_| ERROR_BAD_HANDLE)?;
+        if !found.object.transferable() {
+            return Err(ERROR_BAD_HANDLE);
+        }
+        if as_console {
+            if !matches!(found.object, Object::Console | Object::Pipe(_)) {
+                return Err(ERROR_BAD_HANDLE);
+            }
+            found.require(RIGHT_WRITE).map_err(|_| ERROR_RIGHTS)?;
+            if matches!(found.object, Object::Pipe(_)) && found.rights & RIGHT_READ != 0 {
+                return Err(ERROR_RIGHTS);
+            }
+        }
+        Ok(Some(Transfer {
+            object: found.object,
+            rights: found.rights,
+            as_console,
+            source_handle: value,
+        }))
+    }
+
+    /// Actual descriptor-validation phase shared by spawn_many_copy and
+    /// spawn_image, after checked user-memory copy and before any child exists.
+    pub fn spawn_copy_transfers(
+        &self,
+        bytes: &[u8],
+        transfers: &mut [Transfer],
+    ) -> Result<(), i64> {
+        use crate::syscall::{
+            ERROR_BAD_HANDLE, ERROR_INVALID, ERROR_RIGHTS, MAX_SPAWN_HANDLES,
+            SPAWN_HANDLE_COPY_BYTES, SPAWN_HANDLE_COPY_CONSOLE, SpawnHandleCopy,
+        };
+        if transfers.len() > MAX_SPAWN_HANDLES
+            || bytes.len() != transfers.len() * SPAWN_HANDLE_COPY_BYTES
+        {
+            return Err(ERROR_INVALID);
+        }
+        let mut console_seen = false;
+        for (raw, transfer) in bytes
+            .as_chunks::<SPAWN_HANDLE_COPY_BYTES>()
+            .0
+            .iter()
+            .zip(transfers)
+        {
+            let mut words = [0; 3];
+            for (word, chunk) in words.iter_mut().zip(raw.as_chunks::<8>().0) {
+                *word = u64::from_le_bytes(*chunk);
+            }
+            let request = SpawnHandleCopy::from_words(words);
+            if request.flags & !SPAWN_HANDLE_COPY_CONSOLE != 0 {
+                return Err(ERROR_INVALID);
+            }
+            if request.rights & !(ALL_RIGHTS as u64) != 0 {
+                return Err(ERROR_RIGHTS);
+            }
+            let source = self.lookup(request.source).map_err(|_| ERROR_BAD_HANDLE)?;
+            if !source.object.transferable() {
+                return Err(ERROR_BAD_HANDLE);
+            }
+            let rights = request.rights as u8;
+            source.require(rights).map_err(|_| ERROR_RIGHTS)?;
+            let as_console = request.flags & SPAWN_HANDLE_COPY_CONSOLE != 0;
+            if as_console {
+                if console_seen || !matches!(source.object, Object::Console | Object::Pipe(_)) {
+                    return Err(ERROR_BAD_HANDLE);
+                }
+                if rights & RIGHT_WRITE == 0
+                    || (matches!(source.object, Object::Pipe(_)) && rights & RIGHT_READ != 0)
+                {
+                    return Err(ERROR_RIGHTS);
+                }
+                console_seen = true;
+            }
+            *transfer = Transfer {
+                object: source.object,
+                rights,
+                as_console,
+                source_handle: request.source,
+            };
+        }
+        Ok(())
+    }
+    /// Move only the two outbound child ends from an issuer into escrow.
+    /// All tags, rights and matching server ends are validated before either
+    /// slot changes. Reference counts belong to the caller and do not change.
+    pub fn move_fsd_pair(
+        &mut self,
+        request_write: u64,
+        reply_read: u64,
+        server_request_read: u64,
+        server_reply_write: u64,
+    ) -> Result<[Handle; 2], HandleError> {
+        let values = [
+            request_write,
+            reply_read,
+            server_request_read,
+            server_reply_write,
+        ];
+        let held = [
+            self.lookup(values[0])?,
+            self.lookup(values[1])?,
+            self.lookup(values[2])?,
+            self.lookup(values[3])?,
+        ];
+        let expected = [RIGHT_WRITE, RIGHT_READ, RIGHT_READ, RIGHT_WRITE];
+        for i in 0..4 {
+            if held[i].rights != expected[i] {
+                return Err(HandleError::Rights);
+            }
+        }
+        let pipe = |handle: Handle| match handle.object {
+            Object::Pipe(id) => Ok(id),
+            _ => Err(HandleError::Invalid),
+        };
+        let request = pipe(held[0])?;
+        let reply = pipe(held[1])?;
+        if request == reply || pipe(held[2])? != request || pipe(held[3])? != reply {
+            return Err(HandleError::Invalid);
+        }
+        // Fresh transports have only one local server and child end each.
+        // Global counts/class ownership are checked by the escrow caller.
+        for id in [request, reply] {
+            if self
+                .slots
+                .iter()
+                .filter(|h| h.object == Object::Pipe(id))
+                .count()
+                != 2
+            {
+                return Err(HandleError::Invalid);
+            }
+        }
+        let request_slot = self.slot(request_write)?;
+        let reply_slot = self.slot(reply_read)?;
+        self.slots[request_slot] = Handle::EMPTY;
+        self.slots[reply_slot] = Handle::EMPTY;
+        Ok([held[0], held[1]])
+    }
+
     /// Resolves a handle that must refer to a pipe with `rights`.
     pub fn pipe(&self, value: u64, rights: u8) -> Result<PipeId, HandleError> {
         let handle = self.lookup(value)?;
@@ -263,6 +723,9 @@ impl HandleTable {
     /// object reference the new handle implies.
     pub fn duplicate(&mut self, value: u64, rights: u8) -> Result<(u64, Object), HandleError> {
         let handle = self.lookup(value)?;
+        if matches!(handle.object, Object::FsdEscrowIssuer(_)) {
+            return Err(HandleError::Rights);
+        }
         if (rights & !handle.rights != 0
             && !(cfg!(absd_mutant_cell_duplicate_widen)
                 && matches!(handle.object, Object::Cell(_))))
@@ -275,6 +738,7 @@ impl HandleTable {
     }
     /// Removes and returns every live handle, for termination.
     pub fn drain(&mut self) -> impl Iterator<Item = Handle> + '_ {
+        self.fsd_pair = None;
         self.slots.iter_mut().filter_map(|slot| {
             if slot.object == Object::None {
                 None
@@ -292,6 +756,22 @@ impl HandleTable {
             .find(|slot| slot.object != Object::None)?;
         Some(core::mem::replace(slot, Handle::EMPTY))
     }
+    /// Notes that the authority trace recorded an edge issuing `value`.
+    pub fn mark_traced(&mut self, value: u64) {
+        if let Ok(index) = self.slot(value) {
+            self.slots[index].traced = true;
+        }
+    }
+    /// `take_any` that also returns the value the handle was issued under, so
+    /// an ending incarnation can close the authority-trace edge for it.
+    pub fn take_any_issued(&mut self) -> Option<(u64, Handle)> {
+        let index = self
+            .slots
+            .iter()
+            .position(|slot| slot.object != Object::None)?;
+        let handle = core::mem::replace(&mut self.slots[index], Handle::EMPTY);
+        Some((Self::encode(index, handle.tag), handle))
+    }
     /// Resolves a handle that must refer to a process with `rights`.
     pub fn process(&self, value: u64, rights: u8) -> Result<u64, HandleError> {
         let handle = self.lookup(value)?;
@@ -307,6 +787,16 @@ impl HandleTable {
         let index = self.slot(value)?;
         Ok(core::mem::replace(&mut self.slots[index], Handle::EMPTY))
     }
+    /// Removes one handle referring to process `pid`, with the value it was
+    /// issued under, so a reap can close its authority-trace edge.
+    pub fn take_process_issued(&mut self, pid: u64) -> Option<(u64, Handle)> {
+        let index = self
+            .slots
+            .iter()
+            .position(|slot| slot.object == Object::Process(pid))?;
+        let handle = core::mem::replace(&mut self.slots[index], Handle::EMPTY);
+        Some((Self::encode(index, handle.tag), handle))
+    }
     /// Releases every handle referring to process `pid`.
     pub fn close_process(&mut self, pid: u64) -> usize {
         let mut closed = 0;
@@ -321,7 +811,13 @@ impl HandleTable {
     /// Authority whose kernel implementation remains BSP-owned.
     pub fn has_bsp_authority(&self) -> bool {
         self.slots.iter().any(|h| match h.object {
-            Object::Console | Object::Block | Object::Nic | Object::Machine => true,
+            Object::Console
+            | Object::Block(_)
+            | Object::Nic
+            | Object::Machine
+            | Object::KeyboardControl(_)
+            | Object::KeyboardRead(_)
+            | Object::FsdEscrowIssuer(_) => true,
             #[cfg(feature = "native-pcm-experiment")]
             Object::Playback => true,
             #[cfg(feature = "mwm-experiment")]
@@ -334,8 +830,23 @@ impl HandleTable {
             | Object::Pipe(_) => false,
         })
     }
+    /// Whether any slot refers to exactly `object`.
+    pub fn holds(&self, object: Object) -> bool {
+        self.slots.iter().any(|slot| slot.object == object)
+    }
+    pub fn may_observe_process(&self, pid: u64, right: u8) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.object == Object::Process(pid) && slot.rights & right == right)
+    }
     /// Read-only qualification predicate for a Created child whose handle
     /// must be rolled back before its spawner can be reclaimed.
+    /// Recover only an already-owned process handle. No slot or right is minted.
+    pub fn process_handle(&self, pid: u64) -> Option<u64> {
+        self.slots.iter().enumerate().find_map(|(index, handle)| {
+            (handle.object == Object::Process(pid)).then(|| Self::encode(index, handle.tag))
+        })
+    }
     pub fn has_process(&self, pid: u64) -> bool {
         self.slots
             .iter()
@@ -366,6 +877,190 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reset_in_place_equals_a_new_table() {
+        let mut table = HandleTable::new(7);
+        let handle = table.insert(Object::Console, RIGHT_READ).unwrap();
+        table.ceiling = 3;
+        table.reset(9);
+        assert_eq!(table, HandleTable::new(9));
+        assert_eq!(table.lookup(handle), Err(HandleError::Invalid));
+    }
+
+    #[test]
+    fn fsd_issuer_ceiling_is_112_and_survives_cap_close_and_batch_rollback() {
+        let mut table = HandleTable::new(2);
+        let issuer = table
+            .insert(
+                Object::FsdEscrowIssuer(crate::fsd_escrow::IssuerIdentity {
+                    process: 2,
+                    issue: 1,
+                }),
+                RIGHT_WRITE,
+            )
+            .unwrap();
+        let mut held = std::vec::Vec::new();
+        while table.has_free_slot() {
+            held.push(table.insert(Object::Console, 0).unwrap());
+        }
+        assert_eq!(table.live_count(), 112);
+        assert_eq!(table.insert(Object::Console, 0), Err(HandleError::Full));
+        table.close(issuer).unwrap();
+        let before = table.live_count();
+        let mut issued = [0; 2];
+        assert_eq!(
+            table.insert_batch(&[(Object::Console, 0); 2], &mut issued),
+            Err(HandleError::Full)
+        );
+        assert_eq!(table.live_count(), before);
+        for handle in held {
+            assert!(table.lookup(handle).is_ok());
+        }
+        table.insert(Object::Console, 0).unwrap();
+        assert_eq!(table.live_count(), 112);
+        assert_eq!(table.insert(Object::Console, 0), Err(HandleError::Full));
+    }
+    #[test]
+    fn refused_issuer_install_does_not_narrow_or_mutate_a_nonissuer_table() {
+        let issuer = Object::FsdEscrowIssuer(crate::fsd_escrow::IssuerIdentity {
+            process: 2,
+            issue: 1,
+        });
+        let mut table = HandleTable::new(2);
+        assert_eq!(table.insert(issuer, RIGHT_READ), Err(HandleError::Rights));
+        let mut handles = std::vec::Vec::new();
+        while table.has_free_slot() {
+            handles.push(table.insert(Object::Console, 0).unwrap());
+        }
+        assert_eq!(handles.len(), MAX_HANDLES);
+        table.close(handles[0]).unwrap();
+        let before = table;
+        assert_eq!(table.insert(issuer, RIGHT_WRITE), Err(HandleError::Full));
+        assert_eq!(table, before);
+        table.insert(Object::Console, 0).unwrap();
+        assert_eq!(table.live_count(), MAX_HANDLES);
+    }
+    #[test]
+    fn fsd_vector_failure_restores_only_its_reserved_pair_without_releasing_refs() {
+        let mut table = HandleTable::new(19);
+        let console = table.insert(Object::Console, RIGHT_WRITE).unwrap();
+        let pair = table.reserve_fsd_pair().unwrap();
+        let pipes = [PipeId::for_tests(1), PipeId::for_tests(2)];
+        let mut refused = [0; 2];
+        assert_eq!(
+            table.install_fsd_pair_with_write(pair, pipes, |issued| {
+                refused = issued;
+                Err(())
+            }),
+            Err(SpawnAttachError::Write)
+        );
+        assert!(table.owns_fsd_pair(pair));
+        assert_eq!(table.live_count(), 1);
+        assert!(table.lookup(console).is_ok());
+        for h in refused {
+            assert_eq!(table.lookup(h), Err(HandleError::Invalid));
+        }
+        let installed = table
+            .install_fsd_pair_with_write(pair, pipes, |_| Ok(()))
+            .unwrap();
+        assert_ne!(installed, refused);
+        assert_eq!(table.pipe(installed[0], RIGHT_WRITE), Ok(pipes[0]));
+        assert_eq!(table.pipe(installed[1], RIGHT_READ), Ok(pipes[1]));
+        assert_eq!(table.reserved_count(), 0);
+        assert_eq!(table.live_count(), 3);
+        assert_eq!(
+            table.install_fsd_pair_with_write(pair, pipes, |_| panic!("stale pair reached write")),
+            Err(SpawnAttachError::Handles)
+        );
+    }
+
+    #[test]
+    fn fsd_issuer_is_not_duplicated_or_transferred_even_with_zero_rights() {
+        let object = Object::FsdEscrowIssuer(crate::fsd_escrow::IssuerIdentity {
+            process: 2,
+            issue: 7,
+        });
+        let mut table = HandleTable::new(2);
+        let value = table.insert(object, RIGHT_WRITE).unwrap();
+        assert!(!object.transferable());
+        for rights in [0, RIGHT_WRITE] {
+            assert_eq!(table.duplicate(value, rights), Err(HandleError::Rights));
+        }
+        assert_eq!(
+            table.legacy_spawn_transfer(value, false),
+            Err(crate::syscall::ERROR_BAD_HANDLE)
+        );
+        for rights in [0u64, RIGHT_WRITE as u64] {
+            let mut record = [0; crate::syscall::SPAWN_HANDLE_COPY_BYTES];
+            for (chunk, word) in record
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip([value, rights, 0])
+            {
+                chunk.copy_from_slice(&word.to_le_bytes());
+            }
+            assert_eq!(
+                table.spawn_copy_transfers(&record, &mut [Transfer::EMPTY]),
+                Err(crate::syscall::ERROR_BAD_HANDLE)
+            );
+            let mut child = HandleTable::new(3);
+            let console = child.insert(Object::Console, RIGHT_WRITE).unwrap();
+            let mut issued = [0];
+            assert_eq!(
+                child.install_spawn_transfers(
+                    Some(console),
+                    &[(object, rights as u8)],
+                    &mut issued
+                ),
+                Err(HandleError::Invalid)
+            );
+            assert!(child.lookup(console).is_ok());
+            assert_eq!(
+                child.attach_spawn_transfers(
+                    console,
+                    &[(object, rights as u8)],
+                    &mut issued,
+                    |_| panic!("issuer must not reach vector writer")
+                ),
+                Err(SpawnAttachError::Handles)
+            );
+            assert!(child.lookup(console).is_ok());
+            assert_eq!(child.live_count(), 1);
+        }
+        assert_eq!(table.live_count(), 1);
+        assert!(table.has_bsp_authority());
+    }
+
+    #[test]
+    fn console_shell_authority_is_exactly_one_console() {
+        // #185: the production no-option shell holds one console handle and
+        // nothing else; any extra handle, or none at all, is refused.
+        let mut table = HandleTable::new(3);
+        assert!(!table.holds_only_console());
+        let console = table.insert(Object::Console, RIGHT_WRITE).unwrap();
+        assert!(table.holds_only_console());
+        for extra in [
+            Object::Machine,
+            Object::Block(BlockId::RAM),
+            Object::Nic,
+            Object::Diagnostics,
+            Object::Clock,
+            Object::Process(7),
+            Object::Console,
+        ] {
+            let handle = table.insert(extra, extra.valid_rights()).unwrap();
+            assert!(!table.holds_only_console(), "{extra:?} accepted");
+            table.close(handle).unwrap();
+            assert!(table.holds_only_console());
+        }
+        table.close(console).unwrap();
+        let _ = table
+            .insert(Object::Machine, Object::Machine.valid_rights())
+            .unwrap();
+        assert!(!table.holds_only_console());
+    }
+
+    #[test]
     fn w1_live_kinds_are_accounted_for() {
         // This exhaustive match is a review tripwire: adding an Object
         // variant must account for its kind here and in the W1 disposition.
@@ -376,17 +1071,20 @@ mod tests {
                 Object::Process(_) => Some(1),
                 Object::Cell(_) => Some(2),
                 Object::Pipe(_) => Some(3),
-                Object::Block => Some(4),
+                Object::Block(_) => Some(4),
                 Object::Nic => Some(5),
                 Object::Machine => Some(6),
                 Object::Diagnostics => Some(7),
                 Object::Clock => Some(8),
+                Object::KeyboardControl(_) => Some(9),
+                Object::KeyboardRead(_) => Some(10),
+                Object::FsdEscrowIssuer(_) => Some(11),
                 #[cfg(feature = "native-pcm-experiment")]
-                Object::Playback => Some(9),
+                Object::Playback => Some(12),
                 #[cfg(all(feature = "native-pcm-experiment", feature = "mwm-experiment"))]
-                Object::Display(_) => Some(10),
+                Object::Display(_) => Some(13),
                 #[cfg(all(not(feature = "native-pcm-experiment"), feature = "mwm-experiment"))]
-                Object::Display(_) => Some(9),
+                Object::Display(_) => Some(12),
             }
         }
 
@@ -395,20 +1093,34 @@ mod tests {
             Object::Process(1),
             Object::Cell(CellId::for_tests(1)),
             Object::Pipe(PipeId::for_tests(1)),
-            Object::Block,
+            Object::Block(BlockId::RAM),
             Object::Nic,
             Object::Machine,
             Object::Diagnostics,
             Object::Clock,
+            Object::KeyboardControl(crate::keyboard_control::Control::Admin {
+                owner: 1,
+                generation: 1,
+            }),
+            Object::KeyboardRead(crate::keyboard::Lease {
+                designation: crate::keyboard::Designation {
+                    seat: 1,
+                    attachment: 1,
+                    generation: 1,
+                    owner: 1,
+                },
+                epoch: 1,
+            }),
+            Object::FsdEscrowIssuer(crate::fsd_escrow::IssuerIdentity {
+                process: 2,
+                issue: 1,
+            }),
             #[cfg(feature = "native-pcm-experiment")]
             Object::Playback,
             #[cfg(feature = "mwm-experiment")]
             Object::Display(1),
         ];
-        let kinds = 9
-            + usize::from(cfg!(feature = "native-pcm-experiment"))
-            + usize::from(cfg!(feature = "mwm-experiment"));
-        assert_eq!(witnesses.len(), kinds);
+        let kinds = witnesses.len();
         assert_eq!(kind(Object::None), None);
         let mut seen = 0u16;
         for object in witnesses {
@@ -659,5 +1371,172 @@ mod mixed_capacity_tests {
         assert!(table.lookup(old).is_err());
         assert_eq!(table.live_count(), 128);
         assert_eq!(absd_abi::syscall::MAX_SPAWN_HANDLES, 64);
+    }
+}
+
+#[cfg(test)]
+mod staged_receiver_tests {
+    use super::*;
+    #[test]
+    fn one_free_slot_cannot_reserve_half_a_pair() {
+        let mut t = HandleTable::new(1);
+        for _ in 0..MAX_HANDLES - 1 {
+            t.insert(Object::Console, RIGHT_WRITE).unwrap();
+        }
+        assert_eq!(t.reserve_fsd_pair(), Err(HandleError::Full));
+        assert_eq!(t.reserved_count(), 0);
+        assert!(t.insert(Object::Console, RIGHT_WRITE).is_ok());
+    }
+    #[test]
+    fn pair_excludes_ordinary_inserts_and_redeems_exactly_once() {
+        let mut t = HandleTable::new(1);
+        let r = t.reserve_fsd_pair().unwrap();
+        for _ in 0..MAX_HANDLES - 2 {
+            t.insert(Object::Console, RIGHT_WRITE).unwrap();
+        }
+        assert!(!t.has_free_slot());
+        assert_eq!(t.live_count(), MAX_HANDLES - 2);
+        assert_eq!(t.reserved_count(), 2);
+        assert_eq!(
+            t.insert(Object::Console, RIGHT_WRITE),
+            Err(HandleError::Full)
+        );
+        let mut pipe_table = crate::object::PipeTable::boxed_for_test();
+        let pipes = [
+            pipe_table.create(RIGHT_WRITE).unwrap(),
+            pipe_table.create(RIGHT_READ).unwrap(),
+        ];
+        let h = t.install_fsd_pair(r, pipes).unwrap();
+        assert_eq!(t.lookup(h[0]).unwrap().object, Object::Pipe(pipes[0]));
+        assert_eq!(t.lookup(h[0]).unwrap().rights, RIGHT_WRITE);
+        assert_eq!(t.lookup(h[1]).unwrap().object, Object::Pipe(pipes[1]));
+        assert_eq!(t.lookup(h[1]).unwrap().rights, RIGHT_READ);
+        assert_eq!(t.live_count(), MAX_HANDLES);
+        assert_eq!(t.reserved_count(), 0);
+        assert_eq!(t.install_fsd_pair(r, pipes), Err(HandleError::Invalid));
+        assert_eq!(t.cancel_fsd_pair(r), Err(HandleError::Invalid));
+    }
+    #[test]
+    fn stale_or_foreign_pair_cannot_cancel_or_redeem_a_successor() {
+        let mut a = HandleTable::new(1);
+        let mut b = HandleTable::new(2);
+        let old = a.reserve_fsd_pair().unwrap();
+        a.cancel_fsd_pair(old).unwrap();
+        let current = a.reserve_fsd_pair().unwrap();
+        let foreign = b.reserve_fsd_pair().unwrap();
+        let mut pipe_table = crate::object::PipeTable::boxed_for_test();
+        let pipes = [
+            pipe_table.create(RIGHT_WRITE).unwrap(),
+            pipe_table.create(RIGHT_READ).unwrap(),
+        ];
+        for bad in [old, foreign] {
+            assert_eq!(a.cancel_fsd_pair(bad), Err(HandleError::Invalid));
+            assert_eq!(a.install_fsd_pair(bad, pipes), Err(HandleError::Invalid));
+            assert_eq!(a.reserved_count(), 2);
+            assert_eq!(a.live_count(), 0);
+        }
+        a.cancel_fsd_pair(current).unwrap();
+        assert_eq!(a.reserved_count(), 0);
+        assert_eq!(b.reserved_count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod outbound_move_tests {
+    use super::*;
+    use crate::object::PipeTable;
+    fn fixture() -> (std::boxed::Box<PipeTable>, HandleTable, [u64; 4]) {
+        let mut pipes = PipeTable::boxed_for_test();
+        let mut table = HandleTable::new(7);
+        let request = pipes.create(RIGHT_READ).unwrap();
+        let reply = pipes.create(RIGHT_WRITE).unwrap();
+        pipes.retain(request, false, true).unwrap();
+        pipes.retain(reply, true, false).unwrap();
+        let server_request = table.insert(Object::Pipe(request), RIGHT_READ).unwrap();
+        let server_reply = table.insert(Object::Pipe(reply), RIGHT_WRITE).unwrap();
+        let request_write = table.insert(Object::Pipe(request), RIGHT_WRITE).unwrap();
+        let reply_read = table.insert(Object::Pipe(reply), RIGHT_READ).unwrap();
+        (
+            pipes,
+            table,
+            [request_write, reply_read, server_request, server_reply],
+        )
+    }
+    #[test]
+    fn move_then_receiver_install_and_close_has_one_reference_owner() {
+        let (mut pipes, mut issuer, h) = fixture();
+        let request = issuer.pipe(h[0], RIGHT_WRITE).unwrap();
+        let reply = issuer.pipe(h[1], RIGHT_READ).unwrap();
+        let before = [pipes.status(request).unwrap(), pipes.status(reply).unwrap()];
+        let moved = issuer.move_fsd_pair(h[0], h[1], h[2], h[3]).unwrap();
+        assert_eq!(issuer.lookup(h[0]), Err(HandleError::Invalid));
+        assert_eq!(issuer.lookup(h[1]), Err(HandleError::Invalid));
+        assert!(issuer.lookup(h[2]).is_ok() && issuer.lookup(h[3]).is_ok());
+        assert_eq!(issuer.live_count(), 2);
+        assert_eq!(
+            [pipes.status(request).unwrap(), pipes.status(reply).unwrap()],
+            before
+        );
+        assert_eq!(moved[0].object, Object::Pipe(request));
+        assert_eq!(moved[1].object, Object::Pipe(reply));
+        let mut receiver = HandleTable::new(9);
+        let reservation = receiver.reserve_fsd_pair().unwrap();
+        let child = receiver
+            .install_fsd_pair(reservation, [request, reply])
+            .unwrap();
+        assert_eq!(
+            [pipes.status(request).unwrap(), pipes.status(reply).unwrap()],
+            before
+        );
+        for h in child {
+            let held = receiver.close(h).unwrap();
+            let Object::Pipe(id) = held.object else {
+                panic!("pipe expected")
+            };
+            pipes
+                .release(
+                    id,
+                    held.rights & RIGHT_READ != 0,
+                    held.rights & RIGHT_WRITE != 0,
+                )
+                .unwrap();
+        }
+        assert_eq!(pipes.status(request).unwrap().writers, 0);
+        assert_eq!(pipes.status(reply).unwrap().readers, 0);
+        assert_eq!(issuer.live_count(), 2);
+    }
+    #[test]
+    fn invalid_foreign_rights_or_server_endpoint_never_moves_half_a_pair() {
+        let (_, mut table, h) = fixture();
+        let before = table;
+        let mut foreign = HandleTable::new(99);
+        let wrong = foreign.insert(Object::Console, RIGHT_READ).unwrap();
+        for args in [
+            [h[0], h[1] ^ 0x100, h[2], h[3]],
+            [h[0], wrong, h[2], h[3]],
+            [h[0], h[3], h[2], h[1]],
+            [h[0], h[1], h[3], h[2]],
+        ] {
+            assert!(
+                table
+                    .move_fsd_pair(args[0], args[1], args[2], args[3])
+                    .is_err()
+            );
+            assert_eq!(table, before);
+        }
+    }
+    #[test]
+    fn extra_local_client_keeper_refuses_without_changing_table() {
+        let (mut pipes, mut table, h) = fixture();
+        let (extra, object) = table.duplicate(h[0], RIGHT_WRITE).unwrap();
+        let Object::Pipe(id) = object else {
+            panic!("pipe expected")
+        };
+        pipes.retain(id, false, true).unwrap();
+        let before = table;
+        assert!(table.move_fsd_pair(h[0], h[1], h[2], h[3]).is_err());
+        assert_eq!(table, before);
+        assert!(table.lookup(extra).is_ok());
+        assert_eq!(pipes.status(id).unwrap().writers, 2);
     }
 }

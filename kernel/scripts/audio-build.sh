@@ -1,4 +1,5 @@
 #!/bin/sh
+boot_iso_tool=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/boot_iso.py
 # Build the isolated native PCM tone/probe image. Does not launch a guest.
 set -eu
 mode=${1:-pcm-tone}
@@ -18,5 +19,5 @@ menuentry "ABSD native PCM experiment" {
     boot
 }
 CFG
-grub-mkrescue -o "$output/guest.iso" "$output/iso"
+python3 -I "$boot_iso_tool" -o "$output/guest.iso" "$output/iso"
 sha256sum "$output/iso/boot/absd-kernel" "$output/guest.iso"

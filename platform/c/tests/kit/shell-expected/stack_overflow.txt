@@ -1,5 +1,5 @@
 about to overflow
 --
-absd-sh: /bin/stack: ended abnormally
+absd-sh: /bin/stack: fault: page fault writing {address} (not mapped, error {error}) at pc {pc}, vector 14
 --
 status=128

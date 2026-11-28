@@ -70,7 +70,7 @@ fn ioapic(handle: u8, source: u16) -> Vec<u8> {
     vec![0x48, 0, 0, 0, handle, s[0], s[1], 1]
 }
 
-/// QEMU 10.2.1's own table for q35 + amd-iommu, observed on execution_host
+/// QEMU 10.2.1's own table for q35 + amd-iommu, observed on bobcephala
 /// (corrective evidence `inc3/qemu-10.2.1-ivrs/`), with an `edu` function
 /// at 00:05.0 added to the device list as QEMU lists every present
 /// function: IVinfo EFRSup | PAsize 40; 10h flags d1h, feature 44h; 11h

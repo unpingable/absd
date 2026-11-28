@@ -1,0 +1,32 @@
+ABSD per-port patch for sbase 0.1 split (userland/README.md, "Patches").
+
+Failure: when the input needs more pieces than the suffix length allows
+(`split -a 1` past 26 pieces), nextfile() returns NULL without a failing
+call, and main() reports `fopen: NAME:` with whatever errno happens to hold
+(the host reference prints "fopen: xa: Success", naming a truncated
+buffer). The status is correct (1); the diagnostic is wrong, and its errno
+text is not stable across C libraries.
+
+Change: that one diagnostic says "too many output files for a N-letter
+suffix" with no errno text. Applied to both builds (ABSD and the reference),
+so both run the same source.
+
+Preserved: the pieces already written stay (upstream behaviour, documented
+in split(1)); no name outside the suffix space is written; existing files
+with piece names are replaced, as upstream; fopen failures inside nextfile()
+keep upstream's errno diagnostic; the status remains 1.
+
+--- a/split.c
++++ b/split.c
+@@ -95,8 +95,10 @@
+ 	n = 0;
+ 	while ((ch = getc(in)) != EOF) {
+ 		if (!out || n >= size) {
++			/* ABSD (userland/patches/split-suffix.patch): name the
++			   exhausted suffix space instead of a stale errno. */
+ 			if (!(out = nextfile(out, name, plen, slen)))
+-				eprintf("fopen: %s:", name);
++				eprintf("too many output files for a %d-letter suffix\n", slen);
+ 			n = 0;
+ 		}
+ 		n += (always || ch == '\n');

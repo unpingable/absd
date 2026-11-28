@@ -19,7 +19,9 @@ stage=$(dirname "$root")/absd-std-staged-ag-loopctl
 rm -rf "${stage:?}"
 mkdir -p "$stage"
 absd_stage_input AG "$ag" "$commit" "$tree" "$stage"
-if git apply --numstat "$root/patches/ag-loopctl-absd.patch" | awk '{print $3}' |
+# Inspect every patch path, even when the caller is in another Git subdirectory.
+patch_stats=$(GIT_CEILING_DIRECTORIES=$(dirname "$root") git -C "$root" apply --numstat "$root/patches/ag-loopctl-absd.patch") || exit 1
+if printf '%s\n' "$patch_stats" | awk '{print $3}' |
     grep -v '^crates/ag-app/src/'; then
     echo "ag-loopctl-absd.patch touches something outside ag-app's sources" >&2
     exit 1
@@ -31,7 +33,8 @@ for patch in "$root/patches/ag-store-absd.patch" "$root/patches/ag-loopctl-absd.
 done
 (cd "$stage" &&
     GIT_CEILING_DIRECTORIES=$(dirname "$stage") git apply --reverse --check "$root/patches/ag-loopctl-absd.patch")
-test -z "$(find "$stage" \( -name '*.rej' -o -name '*.orig' \) -print -quit)"
+rejected=$(find "$stage" \( -name '*.rej' -o -name '*.orig' \) -print -quit) || exit 1
+test -z "$rejected"
 test -f "$stage/crates/ag-store/src/platform.rs"
 test -f "$stage/crates/ag-app/src/platform.rs"
 # ring 0.17.14 exactly as AG's lock pins it (the registry archive, checked
@@ -51,7 +54,7 @@ mkdir "$stage/absd-ag"
 cp "$root/ag/Cargo.toml" "$stage/absd-ag/Cargo.toml"
 cp "${ABSD_AG_SEED_LOCK:-$root/pins/ag-absd.Cargo.lock}" "$stage/absd-ag/Cargo.lock"
 if [ -f "$stage/absd-ag/Cargo.lock" ]; then
-python3 - "$stage/Cargo.lock" "$stage/absd-ag/Cargo.lock" <<'PY'
+python3 -I - "$stage/Cargo.lock" "$stage/absd-ag/Cargo.lock" <<'PY'
 import sys, tomllib
 ag = {}
 for package in tomllib.load(open(sys.argv[1], "rb"))["package"]:

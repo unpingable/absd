@@ -1,0 +1,59 @@
+.\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
+.Dd November 22, 2026
+.Dt CHOWN 1
+.Os ABSD
+.Sh NAME
+.Nm chown
+.Nd explain absent Unix ownership commands and native filesystem access
+.Sh STATUS
+Not provided as an ABSD executable.
+This is an informational manual page, not a command or an alias in
+.Pa /bin .
+Invoking
+.Nm
+still fails as an unknown command.
+.Sh WHY
+Native ABSD filesystem objects have no Unix owner, group, UID/GID identity,
+or mode bits.
+There is no inode ownership metadata for
+.Nm
+to change, and ABSD does not emulate a Unix ownership or permission model.
+.Pp
+Instead, each FSD channel has a filesystem view defined by normalized-path
+mounts and their read-only or read-write restrictions.
+That view determines what a process can see and change.
+It is separate from the object-wide read-only flag.
+Narrowing the view given to one child does not transfer ownership of an
+object or change the parent's or a sibling's view.
+.Sh CURRENTLY AVAILABLE
+.Xr df 1
+shows this session's mount access,
+.Xr ls 1 Fl l
+shows native object metadata without owner or group fields, and
+.Xr stat 1
+shows object identity, the object read-only flag, the covering mount, and
+this session's access.
+These are inspection tools, not ownership or access-changing commands.
+.Sh PLANNED
+Under absd-coord issue #261,
+.Ql access show
+and
+.Ql access run
+are planned to inspect an effective FSD view and start a program with a
+narrower view.
+They are planned, not currently available, and are not a
+.Nm
+equivalent.
+.Pp
+Multiple human principals, distinct accounts, and custody or transfer of
+grants remain future work under absd-coord issue #233.
+No Unix owner/group emulation or implicit file
+.Nm
+equivalent is promised.
+.Sh SEE ALSO
+.Xr chmod 1 ,
+.Xr df 1 ,
+.Xr ls 1 ,
+.Xr stat 1 ,
+.Xr filesystem 7 ,
+.Xr handles 7

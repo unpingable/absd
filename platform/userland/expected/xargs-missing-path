@@ -1,0 +1,4 @@
+status 127
+--- stdout
+--- stderr
+/bin/xargs: ./missing: No such file or directory

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic artifact predicates, not Linux interoperability or native tests.
 
-Execute later on the resource owner's VM; source-only authoring on build_host.
+Execute later on the resource owner's VM; source-only authoring on crow.
 """
 import importlib.util
 from pathlib import Path

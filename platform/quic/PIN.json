@@ -300,7 +300,10 @@
       "license_declared": "0BSD",
       "license_taken": "0BSD",
       "archive_sha256": "b6f8b28ad56c6e35524a37dd492af5d1a47e31e1a4d175cd12f89c075f01980f",
-      "metadata_url": "https://crates.io/api/v1/crates/smoltcp/0.14.0"
+      "metadata_url": "https://crates.io/api/v1/crates/smoltcp/0.14.0",
+      "existing_patches": {
+        "smoltcp-0.14-absd-isn.patch": "fdb0ea45c283a649d7c368d1b56da7d42f1b67a5263a8ae546a67a8e8fdd23ba"
+      }
     },
     {
       "name": "stable_deref_trait",

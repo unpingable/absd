@@ -7,6 +7,7 @@ description = "ABSD file server: the wire protocol, mount lists, and the request
 [dependencies]
 absd-fs = { path = "../fs" }
 absd-release = { path = "../release" }
+sha2 = { version = "0.10", default-features = false }
 
 [[test]]
 name = "heap_scenario_counting"
@@ -15,3 +16,6 @@ harness = false
 [[test]]
 name = "heap_scenario_pool"
 harness = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("absd"))'] }

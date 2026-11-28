@@ -114,14 +114,12 @@ fn partial_io_backpressure_and_stream_boundaries() {
     let mut small = [0; 137];
     for _ in 0..10000 {
         step(&wire, &mut server, &mut owner);
-        if server.send_room(peer).unwrap() >= small.len() {
-            if let Ok(n) = server.recv(peer, &mut small) {
-                if n > 0 {
+        if server.send_room(peer).unwrap() >= small.len()
+            && let Ok(n) = server.recv(peer, &mut small)
+                && n > 0 {
                     received.extend_from_slice(&small[..n]);
                     server.send(peer, &small[..n]).unwrap();
                 }
-            }
-        }
         match owner.stream_read(e, &mut small) {
             Ok(n) => reply.extend_from_slice(&small[..n]),
             Err(s::Error::Again) => {}
@@ -253,6 +251,9 @@ impl Link for LateClock {
     }
     fn pause(&self, ms: u64) {
         self.end.pause(ms)
+    }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        crate::predictable_test_entropy(bytes)
     }
 }
 #[test]
@@ -604,4 +605,84 @@ fn client_clock_rewind_during_framed_io_stops_before_more_bytes() {
     io.borrow_mut().now = 10;
     assert_eq!(client.connect(1000), Err(s::Error::Stale));
     assert_eq!(io.borrow().output.len(), size);
+}
+/// Virtual milliseconds for an application stream to receive `total` bytes
+/// from a peer that always has data queued, with a reader that drains the
+/// socket on every pass; also the largest TCP payload burst the peer was
+/// allowed to have in the owner's NIC queue at once.
+fn bulk_receive(total: usize) -> (u64, usize) {
+    let (wire, mut server, mut owner, peer, endpoint) = connected();
+    let started = wire.borrow().now_ms;
+    let (mut sent, mut received, mut burst) = (0usize, 0usize, 0usize);
+    let mut chunk = [0u8; 1024];
+    let mut out = [0u8; s::MAX_IO];
+    while received < total {
+        assert!(wire.borrow().now_ms - started < 600_000, "transfer stalled at {received}");
+        while sent < total {
+            let count = (total - sent).min(chunk.len());
+            for (offset, byte) in chunk[..count].iter_mut().enumerate() {
+                *byte = pattern(sent + offset);
+            }
+            match server.send(peer, &chunk[..count]).unwrap() {
+                0 => break,
+                n => sent += n,
+            }
+        }
+        server.poll();
+        burst = burst.max(wire.borrow().queues[1].iter().map(Vec::len).sum());
+        owner.poll();
+        wire.borrow_mut().now_ms += 1;
+        loop {
+            match owner.stream_read(endpoint, &mut out) {
+                Ok(n) => {
+                    for (offset, byte) in out[..n].iter().enumerate() {
+                        assert_eq!(*byte, pattern(received + offset));
+                    }
+                    received += n;
+                }
+                Err(s::Error::Again) => break,
+                Err(error) => panic!("read failed at {received}: {error:?}"),
+            }
+        }
+    }
+    (wire.borrow().now_ms - started, burst)
+}
+/// #263: a bulk receive is not held to one segment per delayed ACK (at one
+/// frame per window this transfer takes more than eight virtual seconds),
+/// and what the peer may have in flight stays within the burst cap and the
+/// stream's receive buffer.
+#[test]
+fn bulk_receive_is_window_paced_within_the_burst_and_buffer_bounds() {
+    let (ms, burst) = bulk_receive(1 << 20);
+    assert!(ms <= 1_000, "1 MiB took {ms} virtual ms");
+    assert!(burst > FRAME_MAX, "peer was held to one frame per window");
+    assert!(burst <= RX_BURST_FRAMES * FRAME_MAX, "burst {burst}");
+    assert!(burst <= s::BUFFER_BYTES + RX_BURST_FRAMES * 54, "burst {burst}");
+}
+/// A reader that stops reading holds the peer at the stream buffer: the
+/// wider window never lets more than the buffer accumulate, and reading
+/// reopens the window.
+#[test]
+fn stalled_reader_bounds_the_peer_to_the_stream_buffer() {
+    let (wire, mut server, mut owner, peer, endpoint) = connected();
+    let chunk = [0x5au8; 1024];
+    let mut queued = 0usize;
+    for _ in 0..400 {
+        while let Ok(n @ 1..) = server.send(peer, &chunk) {
+            queued += n;
+        }
+        step(&wire, &mut server, &mut owner);
+    }
+    let unsent = server.send_queue(peer).unwrap();
+    assert_eq!(queued - unsent, s::BUFFER_BYTES, "delivered beyond the receive buffer");
+    let mut out = [0u8; s::MAX_IO];
+    let mut read = 0usize;
+    while let Ok(n) = owner.stream_read(endpoint, &mut out) {
+        read += n;
+    }
+    assert_eq!(read, s::BUFFER_BYTES);
+    for _ in 0..50 {
+        step(&wire, &mut server, &mut owner);
+    }
+    assert!(server.send_queue(peer).unwrap() < unsent, "window did not reopen");
 }

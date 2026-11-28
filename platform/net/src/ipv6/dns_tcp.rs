@@ -3,7 +3,6 @@
 //! neither question family nor request bytes creates TCP authority.
 use super::{Address, Grant as DatagramGrant, channel::Handler, dns::Datagram, session, stream};
 use crate::{
-    Link, Stack,
     datagram::channel::Pipe,
     dns::{Error, MAX_TCP_RESPONSE, Transport},
 };
@@ -18,8 +17,8 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn grant<L: Link>(
-        stack: &mut Stack<L>,
+    pub fn grant<S: super::Service + stream::Service>(
+        stack: &mut S,
         udp: DatagramGrant,
         tcp: stream::Grant,
     ) -> Result<Self, stream::Error> {
@@ -45,13 +44,13 @@ impl Session {
     }
 }
 
-impl Handler for Session {
+impl<S: super::Service + stream::Service> Handler<S> for Session {
     fn feedback_endpoint(&self) -> Option<super::Endpoint> {
         Some(self.udp.feedback_endpoint())
     }
-    fn request<L: Link>(
+    fn request(
         &mut self,
-        stack: &mut Stack<L>,
+        stack: &mut S,
         request: &[u8],
         reply: &mut [u8; session::MAX_MESSAGE],
     ) -> usize {
@@ -64,7 +63,7 @@ impl Handler for Session {
             self.udp.request(stack, request, reply)
         }
     }
-    fn revoke<L: Link>(&mut self, stack: &mut Stack<L>) {
+    fn revoke(&mut self, stack: &mut S) {
         self.udp.revoke(stack);
         self.tcp.revoke(stack);
     }

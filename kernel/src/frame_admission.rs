@@ -8,9 +8,47 @@ pub fn boot_minimum_bytes(usable: u64, free_frames: u64, total_frames: u64) -> O
     overhead.checked_add(total_frames.checked_mul(4096)?)
 }
 
+/// The boot minimum against frames still uncommitted: free frames less every
+/// idle reservation already held before init (E22's settlement account, for
+/// one). A reservation's used frames are already off the free count and its
+/// idle frames come off here, so each frame is counted once.
+#[cfg(feature = "frame-admission-core")]
+pub fn served_boot_minimum(
+    frames: &crate::memory::FrameAllocator,
+    usable: u64,
+    total_frames: u64,
+) -> Option<u64> {
+    let uncommitted = frames
+        .free_frames()
+        .checked_sub(frames.idle_reserved_frames())?;
+    boot_minimum_bytes(usable, uncommitted as u64, total_frames)
+}
+
 #[cfg(test)]
 mod boot_tests {
     use super::*;
+    #[test]
+    #[cfg(feature = "frame-admission-core")]
+    fn reservations_held_before_init_count_once_as_reserved() {
+        use crate::memory::{FrameAllocator, FrameOwner};
+        let usable = 64 * 4096;
+        let mut f = FrameAllocator::new();
+        f.add_usable(4096, 65 * 4096);
+        let free = f.free_frames() as u64;
+        let bare = boot_minimum_bytes(usable, free, 10).unwrap();
+        assert_eq!(served_boot_minimum(&f, usable, 10), Some(bare));
+        // A 4-frame account (E22's settlement shape) with nothing used yet:
+        // all four are reserved, so the minimum rises by four frames.
+        f.admit(5, 4).unwrap();
+        assert_eq!(served_boot_minimum(&f, usable, 10), Some(bare + 4 * 4096));
+        // Using the account moves frames from idle to allocated: still four.
+        f.allocate(FrameOwner::UserPage(5)).unwrap();
+        f.allocate(FrameOwner::UserPage(5)).unwrap();
+        assert_eq!(served_boot_minimum(&f, usable, 10), Some(bare + 4 * 4096));
+        // An unreserved allocation is plain overhead: one more frame.
+        f.allocate(FrameOwner::Kernel).unwrap();
+        assert_eq!(served_boot_minimum(&f, usable, 10), Some(bare + 5 * 4096));
+    }
     #[test]
     fn backing_not_nominal_ram_controls_admission() {
         let total = 35194;
@@ -125,7 +163,7 @@ mod tests {
     }
     #[test]
     fn reused_pipe_and_overflow_cannot_close_or_rebind_generation() {
-        let mut pipes = crate::object::PipeTable::new();
+        let mut pipes = crate::object::PipeTable::boxed_for_test();
         let pipe = pipes
             .create(crate::handle::RIGHT_READ | crate::handle::RIGHT_WRITE)
             .unwrap();
@@ -213,6 +251,12 @@ mod dispatch_tests {
     }
 }
 
+/// `reserved1` value selecting headroom admission (feature `e24-headroom`):
+/// `total` then names frames beyond the caller's complete current ownership,
+/// and success returns the resulting total.
+#[cfg(feature = "e24-headroom")]
+pub const FRAME_ADMIT_HEADROOM: u64 = 1;
+
 /// Authority precedes every argument and caller-memory observation.
 pub fn admit_self(
     frames: &mut crate::memory::FrameAllocator,
@@ -225,6 +269,19 @@ pub fn admit_self(
     use crate::syscall::*;
     if !allowed {
         return ERROR_RIGHTS;
+    }
+    #[cfg(feature = "e24-headroom")]
+    if reserved1 == FRAME_ADMIT_HEADROOM {
+        if reserved2 != 0 || !(1..=MAX_FRAME_ADMISSION_FRAMES).contains(&total) {
+            return ERROR_INVALID;
+        }
+        return match frames.admit_headroom(pid, total as usize) {
+            Ok(admitted) => admitted as i64,
+            Err(
+                crate::memory::AdmissionError::NoCapacity | crate::memory::AdmissionError::NoRecord,
+            ) => ERROR_NO_MEMORY,
+            Err(_) => ERROR_INVALID,
+        };
     }
     if reserved1 != 0 || reserved2 != 0 || !(1..=MAX_FRAME_ADMISSION_FRAMES).contains(&total) {
         return ERROR_INVALID;
@@ -323,5 +380,215 @@ mod refusal_tests {
         assert_eq!(admit_self(&mut frames, 7, true, 8, 0, 0), -22);
         assert_eq!(admit_self(&mut frames, 7, false, 8, 0, 0), -1);
         assert_eq!(frames.reservation(7), Some((8, 2)));
+    }
+}
+
+#[cfg(all(test, not(feature = "e24-headroom")))]
+mod headroom_off_tests {
+    use super::*;
+    use crate::memory::{FrameAllocator, FrameOwner};
+
+    #[test]
+    fn without_the_feature_every_nonzero_reserved1_is_refused_unchanged() {
+        let mut f = FrameAllocator::new();
+        f.add_usable(4096, 1025 * 4096);
+        f.allocate_contiguous(48, FrameOwner::UserPage(1)).unwrap();
+        for reserved1 in [1, 2, 3, u64::MAX] {
+            assert_eq!(
+                admit_self(&mut f, 1, true, 128, reserved1, 0),
+                -22,
+                "{reserved1}"
+            );
+            assert_eq!(f.reservation(1), None);
+            assert_eq!(f.idle_reserved_frames(), 0);
+            assert_eq!((f.free_frames(), f.allocated_frames()), (976, 48));
+        }
+        assert_eq!(admit_self(&mut f, 1, true, 176, 0, 0), 0);
+    }
+}
+
+#[cfg(all(test, feature = "e24-headroom"))]
+mod headroom_hostile_tests;
+
+#[cfg(all(test, feature = "e24-headroom"))]
+#[test]
+fn init_requests_the_kernel_headroom_flag() {
+    // Init and kernel share this tree; the flag is not in absd-abi.
+    let init = include_str!("../user/src/bin/init.rs");
+    let expected = format!("const FRAME_ADMIT_HEADROOM: u64 = {FRAME_ADMIT_HEADROOM};");
+    assert_eq!(init.matches(&expected).count(), 1);
+}
+
+#[cfg(all(test, feature = "e24-headroom"))]
+mod e24_headroom_tests {
+    use super::*;
+    use crate::{
+        memory::{AdmissionError, FrameAllocator, FrameOwner},
+        syscall::*,
+    };
+
+    /// 48 pre-owned frames like E20's init: 34 user, 6 tables, 8 stack.
+    fn owner_with_48(frames: usize) -> FrameAllocator {
+        let mut f = FrameAllocator::new();
+        f.add_usable(4096, (frames as u64 + 1) * 4096);
+        f.allocate_contiguous(34, FrameOwner::UserPage(1)).unwrap();
+        f.allocate_contiguous(6, FrameOwner::PageTable(1)).unwrap();
+        f.allocate_contiguous(8, FrameOwner::KernelStack(1))
+            .unwrap();
+        f
+    }
+
+    #[test]
+    fn headroom_is_relative_to_complete_current_ownership() {
+        let mut f = owner_with_48(1024);
+        assert_eq!(
+            admit_self(&mut f, 1, true, 128, FRAME_ADMIT_HEADROOM, 0),
+            176
+        );
+        assert_eq!(f.reservation(1), Some((176, 48)));
+        assert_eq!(f.idle_reserved_frames(), 128);
+        // Exactly the headroom is backed; the next frame is the reservation cap.
+        f.allocate_contiguous(128, FrameOwner::UserPage(1)).unwrap();
+        assert_eq!(f.idle_reserved_frames(), 0);
+        assert_eq!(f.allocate(FrameOwner::UserPage(1)), None);
+        assert!(f.admission_accounting().consistent);
+    }
+
+    #[test]
+    fn total_mode_is_compliant_yet_not_viable_for_the_same_demand() {
+        // ObligationViability.budget_compliance_does_not_imply_viability:
+        // an accepted total of 128 leaves 80 idle for a 128-frame demand.
+        let mut old = owner_with_48(1024);
+        assert_eq!(admit_self(&mut old, 1, true, 128, 0, 0), 0);
+        assert_eq!(old.idle_reserved_frames(), 80);
+        assert_eq!(old.allocate_contiguous(128, FrameOwner::UserPage(1)), None);
+        // preserves_required_reserve_implies_viable: the reserve is the demand.
+        let mut new = owner_with_48(1024);
+        assert_eq!(
+            admit_self(&mut new, 1, true, 128, FRAME_ADMIT_HEADROOM, 0),
+            176
+        );
+        assert!(
+            new.allocate_contiguous(128, FrameOwner::UserPage(1))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn authority_precedes_flag_size_and_state() {
+        let mut f = owner_with_48(1024);
+        for (headroom, r2) in [(128, 0), (0, 0), (u64::MAX, 7)] {
+            assert_eq!(
+                admit_self(&mut f, 1, false, headroom, FRAME_ADMIT_HEADROOM, r2),
+                -1
+            );
+        }
+        assert_eq!(f.reservation(1), None);
+        assert_eq!(f.idle_reserved_frames(), 0);
+    }
+
+    #[test]
+    fn malformed_headroom_refuses_without_state_change() {
+        let mut f = owner_with_48(1024);
+        for (headroom, r1, r2) in [
+            (0, FRAME_ADMIT_HEADROOM, 0),
+            (128, FRAME_ADMIT_HEADROOM, 1),
+            (128, 2, 0),
+            (128, FRAME_ADMIT_HEADROOM | 2, 0),
+            (MAX_FRAME_ADMISSION_FRAMES + 1, FRAME_ADMIT_HEADROOM, 0),
+            // 48 owned + MAX exceeds the per-record maximum.
+            (MAX_FRAME_ADMISSION_FRAMES, FRAME_ADMIT_HEADROOM, 0),
+        ] {
+            assert_eq!(
+                admit_self(&mut f, 1, true, headroom, r1, r2),
+                -22,
+                "{headroom} {r1} {r2}"
+            );
+        }
+        assert_eq!(f.reservation(1), None);
+        assert_eq!(f.idle_reserved_frames(), 0);
+        assert_eq!(f.admit_headroom(1, 0), Err(AdmissionError::Invalid));
+        assert_eq!(f.admit_headroom(0, 1), Err(AdmissionError::Invalid));
+        assert_eq!(
+            f.admit_headroom(1, usize::MAX),
+            Err(AdmissionError::Invalid)
+        );
+        assert_eq!(
+            admit_self(&mut f, 1, true, 128, FRAME_ADMIT_HEADROOM, 0),
+            176
+        );
+    }
+
+    #[test]
+    fn second_admission_cannot_top_up_backing() {
+        let mut f = owner_with_48(1024);
+        assert_eq!(
+            admit_self(&mut f, 1, true, 128, FRAME_ADMIT_HEADROOM, 0),
+            176
+        );
+        assert_eq!(
+            admit_self(&mut f, 1, true, 64, FRAME_ADMIT_HEADROOM, 0),
+            -22
+        );
+        assert_eq!(admit_self(&mut f, 1, true, 512, 0, 0), -22);
+        assert_eq!(f.reservation(1), Some((176, 48)));
+        assert_eq!(f.idle_reserved_frames(), 128);
+        assert!(f.admission_accounting().consistent);
+    }
+
+    #[test]
+    fn headroom_cannot_steal_another_reservation_or_exceed_quota() {
+        let mut f = owner_with_48(400);
+        f.allocate_contiguous(2, FrameOwner::UserPage(2)).unwrap();
+        // pid 2 reserves 300 total: 298 idle of the 350 unallocated frames.
+        assert_eq!(admit_self(&mut f, 2, true, 300, 0, 0), 0);
+        assert_eq!(f.idle_reserved_frames(), 298);
+        // 52 unreserved frames remain; 53 must refuse, 52 must succeed.
+        assert_eq!(
+            admit_self(&mut f, 1, true, 53, FRAME_ADMIT_HEADROOM, 0),
+            -12
+        );
+        assert_eq!(f.reservation(1), None);
+        assert_eq!(f.idle_reserved_frames(), 298);
+        assert_eq!(
+            admit_self(&mut f, 1, true, 52, FRAME_ADMIT_HEADROOM, 0),
+            100
+        );
+        assert_eq!(f.idle_reserved_frames(), 350);
+        assert_eq!(f.allocate(FrameOwner::UserPage(3)), None);
+        assert!(f.admission_accounting().consistent);
+        // Quota counts too: a quota-limited allocator has no unreserved room.
+        let mut q = owner_with_48(1024);
+        q.set_quota(Some(100));
+        assert_eq!(
+            admit_self(&mut q, 1, true, 53, FRAME_ADMIT_HEADROOM, 0),
+            -12
+        );
+        assert_eq!(
+            admit_self(&mut q, 1, true, 52, FRAME_ADMIT_HEADROOM, 0),
+            100
+        );
+    }
+
+    #[test]
+    fn retired_or_undesignated_holder_cannot_admit_headroom() {
+        let mut gate = BootstrapAdmission::new();
+        gate.designate(1);
+        assert!(gate.allowed(1, true));
+        assert!(!gate.allowed(2, true));
+        gate.retire(1);
+        let mut f = owner_with_48(1024);
+        assert_eq!(
+            admit_self(
+                &mut f,
+                1,
+                gate.allowed(1, true),
+                128,
+                FRAME_ADMIT_HEADROOM,
+                0
+            ),
+            -1
+        );
+        assert_eq!(f.reservation(1), None);
     }
 }

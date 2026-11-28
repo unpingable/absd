@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 6, 2026
+.Dd November 11, 2026
 .Dt AFTERBOOT 8
 .Os ABSD
 .Sh NAME
@@ -9,7 +9,7 @@
 This page is for the operator of an ABSD system: how to get the operator
 image, boot it, check it, and look after it, and what it cannot do yet.
 It describes the served
-.Ql net fsd
+.Ql net fsd served acpi-poweroff
 operator composition, whose file server holds the disk and whose session
 service provides SSH and two enrolled local text sessions.
 Local login and init's read-only kernel maintenance do not require networking;
@@ -19,38 +19,26 @@ Exact-image qualification and hardware limitations are separate from the
 facilities described here (see
 .Xr intro 1 ,
 .Sx QUALIFICATION ) .
-.Ss Downloaded preview
-If you started a downloaded preview with
-.Nm absd-try ,
-you have already booted the machine and enrolled your SSH key.
-The
-.Pa QUICKSTART.md
-in your downloaded release files on the host explains how to start it again.
-.Pp
-To stop cleanly, run
-.Ic shutdown
-in this session and wait for the machine to halt.
-Ctrl-C in the host's
-.Nm absd-try
-also requests a clean shutdown.
-If it cannot confirm shutdown, it leaves the machine running and prints
-instructions for trying again.
-A second Ctrl-C while it is waiting forces a stop; the next boot may need recovery.
-.Pp
-After a clean halt, start the same machine directory again with
-.Nm absd-try .
-Files saved in your home directory remain for the next boot.
-Do not create a replacement machine just to restart it.
 .Ss Build the image
 The operator image is built on a Linux host from the ABSD platform
-repository and a checkout of the ABSD kernel at the commit the platform's
+repository and a disposable checkout of the ABSD kernel at the commit paired
+with that platform commit (a release manifest's
+.Ql source.kernel_commit ;
+the platform README names the current pair).
+The kernel's
+.Ql KERNEL_ABI
+must equal the platform's; programs refuse another generation with status 103.
+The
+.Ql kernel_commit=
+default in
 .Pa scripts/check-all.sh
-names:
+names an ABI-compatible kernel, not necessarily the exact pair; this build uses
+the kernel checkout given explicitly:
 .Bd -literal -offset indent
 $ ssh-keygen -t ed25519 -f operator-key
 $ ABSD_KERNEL_RUN=/path/to/kernel-checkout \e
     scripts/build-operator-image.sh \e
-    --authorized-keys operator-key.pub [--etc DIR] [--disk-profile 128m|2g] OUT
+    --authorized-keys operator-key.pub [--etc DIR] [--disk-profile 128m|512m|2g] OUT
 .Ed
 .Pp
 It builds the platform, then writes
@@ -61,6 +49,8 @@ It builds the platform, then writes
 .Pa OUT/MANIFEST
 (the two commits and the SHA-256 of every file installed).
 For a larger fresh disk, select
+.Ql --disk-profile 512m
+(512 MiB of device space, with a 256 MiB filesystem region), or
 .Ql --disk-profile 2g :
 2 GiB of device space, with a 1 GiB filesystem region.
 The default
@@ -68,6 +58,15 @@ The default
 profile has a 64 MiB filesystem region.
 Filesystem metadata and installed files use part of each region.
 The profile applies only to fresh construction; it does not grow an existing disk.
+The private native C development image (resident
+.Xr cc 1 ,
+not publishable) is built with
+.Ev ABSD_NATIVE_C_TOOLCHAIN
+set, needs the 512m or 2g profile, and should be booted with
+.Ql ABSD_GUEST_RAM=2G ;
+see the platform's
+.Pa docs/OPERATOR-RUNBOOK.md ,
+section 2.
 Host inspection and recovery read the whole disk into memory, and backup or
 restore may allocate a full copy even when the input file is sparse.
 The disk holds every command under
@@ -105,9 +104,26 @@ the address and port the disk's
 .Pa /etc
 files name, and the serial console in
 .Pa OUT/console.log .
-It returns when the machine halts
+It returns when the machine powers off or halts
 .Pq status 0
 or the boot fails (QEMU's status, 7 for a failed boot).
+The image's boot line carries
+.Ql acpi-poweroff ,
+so an orderly
+.Xr shutdown 8
+ends in ACPI S5: the console's last line is
+.Ql ACPI S5 POWEROFF ... ,
+QEMU exits 0 without needing its debug-exit device, and the script prints
+.Ql the machine powered off (ACPI S5) .
+A boot that fails still halts with its failure status, and so does a
+machine whose ACPI tables give no usable S5
+.Pq Ql ACPI POWEROFF REFUSED fallback=halt .
+.Ql build-operator-image.sh --no-acpi-poweroff
+builds the halt-only
+.Ql net fsd served
+ISO, which halts
+.Pq Ql the machine halted ,
+debug-exit status 3.
 A
 .Xr reboot 8
 boots the same image again within the same run.
@@ -283,14 +299,41 @@ sshd: port 22, at most 4 connections, login grace 30 s, idle
 timeout 1800 s, 6 authentication tries (/etc/sshd.conf)
 .Ed
 .Pp
-A missing file means the defaults, and the line says so.
-A malformed file is refused: the console says which file, which line, and
-why, the SSH server does not start, and the boot fails.
-Sessions cannot write
-.Pa /etc ,
-so a session can never lock the operator out.
-To change or fix a file, halt the machine and replace the file on the
-image, then boot again:
+At initial startup a missing file means the defaults, and the line says so.
+Malformed input prevents SSH startup; inspect the console for the reason
+and use the Local next-boot recovery procedure in
+.Xr config 8
+when available.
+Ordinary session writes to
+.Pa /etc
+are restricted, but authenticated operators can change the selected
+configuration on-box through
+.Xr config 8 .
+Use
+.Cm config show
+and
+.Cm config check
+to inspect the current revision and validate desired input before changing it.
+.Pp
+Timed
+.Cm config try
+is limited to network settings and the SSH port; keys and SSH
+authentication/admission policy must remain unchanged.
+Reconnect independently to the candidate address and port and confirm the
+pending ID from that new session before its deadline, or the trial reverts.
+Explicit
+.Cm config apply
+can select hostname, keys, policy, or transport settings and has no timed
+rollback. An Apply acknowledgment can precede runtime activation: inspect
+show and verify the intended result from an independent connection.
+A bad authority or transport change can prevent new access; an existing
+session is not proof of new reachability. Keep a usable local recovery route.
+An error or missing acknowledgment requires inspection of the actual selected
+state, not a blind retry. Apply does not revoke existing authenticated
+sessions or their delegated effects, and cannot recover unreadable storage.
+.Pp
+Halted-image reconfiguration is a separate host-side route.
+With the machine stopped, replace the desired files, then boot again:
 .Bd -literal -offset indent
 $ ABSD_KERNEL_RUN=/path/to/kernel-checkout \e
     scripts/build-operator-image.sh --reconfigure --etc DIR OUT
@@ -430,7 +473,11 @@ is run by
 and so is a command whose program is a path other than
 .Pa /bin/ Ns Ar name
 (an uploaded program:
-.Ql ssh host /home/operator/prog in.txt ) ;
+.Ql ssh host /home/operator/prog in.txt ) ,
+or the installed
+.Xr cc 1
+script
+.Pq Ql ssh host cc ... ;
 any other command runs directly.
 Paths are absolute, or relative to
 .Pa / ,
@@ -489,7 +536,10 @@ session slot, file-server binding, or banner. The console records
 Once a session releases its slot, an authenticated connection can use it.
 .It
 At most two accepted unauthenticated connections from one IPv4 source
-while global slots remain. A further one is closed with
+while global slots remain. A further one receives SSH identification and
+the client-visible disconnect reason
+.Ql Too many unauthenticated connections from this source (limit 2)
+before the server sends FIN. The console records
 .Ql SSH PREAUTH REFUSED ... reason=source-limit .
 An authenticated connection still counts toward the global four.
 This source limit applies after TCP accept, not to the SYN/listener backlog.
@@ -558,7 +608,13 @@ see
 .Ss What you cannot do yet
 .Bl -bullet -compact
 .It
-Change the configuration from a session, or without a reboot.
+Change arbitrary configuration from a session. The
+.Nm config
+builtin supports timed network/SSH-port trials and immediate Apply of network,
+SSH service, public-key and hostname settings. Keys, hostname and non-port SSH
+policy are Apply-only, with no timed rollback; see
+.Xr config 8 .
+Time-service settings and local-token enrollment remain startup-only.
 .It
 Run a remote syslog service or automatic log forwarding.
 Use
@@ -627,3 +683,12 @@ The seed in
 is an ordinary file to anyone with the image.
 Building needs the platform and kernel sources and their pinned
 toolchains; there is no prebuilt release.
+.Sh CONFIGURATION RECOVERY
+Use
+.Xr config 8
+for bounded transport trials, new-session confirmation, and explicit immediate
+Apply of keys or authentication policy. Authority changes never use a timed
+trial. A token-authenticated local operator can explicitly Apply a valid
+next-boot replacement when networking is unavailable. Show distinguishes persisted
+selection from observed runtime availability. Unconfirmed trials revert;
+an immediate local recovery requires an ordinary reboot to activate.

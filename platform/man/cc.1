@@ -1,0 +1,145 @@
+.\" ABSD manual page source (mdoc(7)).
+.Dd November 11, 2026
+.Dt CC 1
+.Os ABSD
+.Sh NAME
+.Nm cc
+.Nd compile and link small C programs using the resident native toolchain
+.Sh SYNOPSIS
+.Nm
+.Op Fl I Ar dir
+.Op Fl D Ar name Ns Op =value
+.Fl c Ar source.c
+.Op Fl o Ar object.o
+.Nm
+.Op Fl I Ar dir
+.Op Fl D Ar name Ns Op =value
+.Ar input ...
+.Fl o Ar program
+.Sh DESCRIPTION
+.Nm
+is an absd-sh script installed by the optional private native C development
+image profile. It runs the resident LLVM 18 front end, object generator and
+linker in sequence, using the installed ABSD headers, startup object and
+libraries. It compiles at optimization level zero and produces a static ABSD
+executable. It does not upload tools or invoke a host compiler.
+.Pp
+In absd-sh, the bare name
+.Nm
+finds the installed
+.Pa /bin/cc
+script through the shell's fixed
+.Pa /bin
+lookup. The shell interprets it with its existing authority to spawn the
+compiler stages; PATH does not configure this lookup.
+A plain SSH exec request beginning with
+.Nm
+or
+.Pa /bin/cc
+also runs through absd-sh. SSH exec starts in
+.Pa / ;
+use absolute source and output paths or change directory in the shell.
+.Pp
+Run it from a writable directory, for example:
+.Bd -literal -offset indent
+cd /home/operator
+ed hello.c
+cc hello.c -o hello
+\&./hello
+.Ed
+.Pp
+After editing, run the same compile command again. The source and executable
+live on the persistent disk and remain available after a clean reboot.
+The compiler is part of the selected release and remains resident too.
+.Pp
+Use
+.Fl c
+with exactly one C source to produce an object without linking. Without
+.Fl o ,
+the output is the source basename with .c replaced by .o, in the current
+directory. Linking requires an explicit output and accepts one or more .c
+or .o inputs, including a mixture; objects retain command-line order.
+.Pp
+The only other options are repeated
+.Fl I Ar dir
+and
+.Fl D Ar name Ns Op =value .
+They apply to every C source, regardless of their position on the command
+line. Macro names must be identifiers (ASCII letters, digits and underscore,
+not starting with a digit). A definition without a value means 1.
+Include directories and macro definitions accept both attached and separate
+operands: -Iinclude or -I include, -DDEBUG or -D DEBUG, and -DANSWER=42 or
+-D ANSWER=42. An empty or missing operand is refused with usage.
+There are no optimization, library-search, linker, dependency,
+response-file or language-selection options. Unsupported forms print a
+usage line and return status 2 before running a compiler stage.
+.Pp
+Paths and macro values containing spaces or shell metacharacters must be
+quoted. Empty arguments and newlines are unsupported. Prefix input names
+beginning with a dash with ./ . Named inputs must be regular files; the
+output must not name a directory or alias any named input.
+.Pp
+Intermediate files are created in a new directory beside the output, named
+OUTPUT.cc-PID after the shell running cc, with a -N suffix when that name is
+taken. The previous object or executable is replaced by one rename, and only
+after all required stages succeed. A failure leaves named inputs and the
+previous output intact. An interruption leaves the previous output or the
+complete new one, never a partial file; this rests on the file server's
+rename and write guarantees, which are host-tested but not observed under a
+real kill. File-system durability across a crash or a kill is not
+established; see
+.Xr filesystem 7 .
+.Pp
+An interrupted invocation can leave its intermediate directory behind. A
+later cc whose shell has the same PID removes it when it holds only cc
+intermediates (N.bc and N.o with a decimal N, and program) and reuses the
+name. Any other entry, including a dot entry, leaves the directory whole and
+cc uses the next suffix. Other such directories are left for manual removal,
+since their compile may still be running. Changing the scratch path while cc
+inspects or reclaims it is not covered. Avoid concurrent builds to the same
+output and concurrent changes to input/output paths.
+.Pp
+For example, with declarations in include/pair.h:
+.Bd -literal -offset indent
+cc -I include -D ANSWER=42 main.c pair.c -o pair
+\&./pair
+cc -I include -c main.c
+cc -I include -D ANSWER=42 -c pair.c -o pair.o
+cc main.o pair.o -o pair
+.Ed
+.Pp
+The attached spelling also supports a separate compile and link workflow:
+.Bd -literal -offset indent
+cc -Iinclude -DDEBUG -c main.c -o main.o
+cc -Iinclude -c helper.c -o helper.o
+cc main.o helper.o -o program
+.Ed
+.Sh ENVIRONMENT
+.Bl -tag -width ABSD_CC_ROOT
+.It Ev ABSD_CC_ROOT
+Alternate toolchain directory; the default is
+.Pa /share/absd-clang .
+It contains bin/cc1-fe-o0, bin/llc, bin/lld, cc1.rsp, include and lib.
+.El
+.Sh EXIT STATUS
+Zero means that the object or executable was installed. A failing compiler stage's
+status is preserved. Invalid arguments return status 2.
+.Sh NOTES
+The profile is built with a 512m or 2g disk; the default 128 MiB disk
+cannot hold the toolchain.
+A single-file compile has been observed at 256 MiB to 2 GiB of guest
+memory; larger builds below 2 GiB have not been measured, and 2 GiB remains
+the comfortable configuration.
+Reboot persistence of sources, executables and the toolchain has been observed
+on an attached disk with this toolchain; a machine booted from a RAM disk image
+keeps nothing.
+.Pp
+This development composition uses the pinned relinked native tools and
+Picolibc. Picolibc distribution remains on hold; this profile is not an
+approval to publish the toolchain or image. The toolchain directory carries
+.Pa NOT-FOR-PUBLICATION ,
+a component NOTICE and upstream licence/copyright texts under notices/.
+.Sh SEE ALSO
+.Xr absd-sh 1 ,
+.Xr ed 1 ,
+.Xr release 1

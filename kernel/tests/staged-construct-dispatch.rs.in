@@ -1,0 +1,257 @@
+//! Actual staged syscall dispatcher with bounded host memory/scheduler adapters.
+//! Tests error-path ownership, not ELF mapping, hardware or quota enforcement.
+#![allow(dead_code, static_mut_refs)]
+use absd_kernel::{handle::{HandleTable, Transfer, Object, RIGHT_WRITE}, process::SpawnBinding};
+use absd_kernel::syscall::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[derive(Clone, Copy)] struct Space;
+struct Entry { may_spawn: bool, handles: HandleTable, address_space: Space }
+struct Table { entries: [Entry; 2] }
+static mut TABLE: Table = Table { entries: [
+    Entry { may_spawn: true, handles: HandleTable::new(1), address_space: Space },
+    Entry { may_spawn: true, handles: HandleTable::new(2), address_space: Space },
+] };
+unsafe fn table() -> &'static mut Table { unsafe { &mut *std::ptr::addr_of_mut!(TABLE) } }
+struct Stats { pointer_refusals: usize }
+static mut STATS: Stats = Stats { pointer_refusals: 0 };
+unsafe fn stats() -> &'static mut Stats { unsafe { &mut *std::ptr::addr_of_mut!(STATS) } }
+struct UserImage { space: Space, address: u64, length: usize }
+/// An address the mock treats as unmapped (address 0 is "no label" for arg2).
+const UNMAPPED: u64 = 1;
+unsafe fn copy_from_user(_: &Space, address: u64, out: &mut [u8]) -> Result<(), ()> {
+    if address == 0 || address == UNMAPPED { return Err(()); }
+    unsafe { std::ptr::copy_nonoverlapping(address as *const u8, out.as_mut_ptr(), out.len()); }
+    Ok(())
+}
+unsafe fn check_user_range(_: &Space, address: u64, _: usize, _: bool) -> Result<(), ()> {
+    if address == 0 { Err(()) } else { Ok(()) }
+}
+unsafe fn read_transfers(current: usize, address: u64, out: &mut [Transfer]) -> Result<(), i64> {
+    if address == 0 { return Err(ERROR_FAULT); }
+    let raw = unsafe { std::slice::from_raw_parts(address as *const u8, out.len()*SPAWN_HANDLE_COPY_BYTES) };
+    unsafe { table() }.entries[current].handles.spawn_copy_transfers(raw, out)
+}
+unsafe fn publish_child(_: usize, pid: u64, _: bool) -> i64 { pid as i64 }
+static DISCARDS: AtomicUsize = AtomicUsize::new(0);
+static mut LAST_LABEL: Option<DisplayLabel> = None;
+/// The flags and crash-record request the last stage received (#231).
+static mut LAST_CRASH: Option<(u64, CrashRequest)> = None;
+mod sched {
+    pub mod staged {
+        use super::super::*;
+        use absd_kernel::staged_spawn::{Slot, Stage};
+        pub struct Resource { count: usize, attached: bool }
+        static mut SLOTS: [Slot<Resource>; 2] = [const { Slot::new() }; 2];
+        static mut NEXT: u64 = 101;
+        unsafe fn slot(current: usize) -> &'static mut Slot<Resource> {
+            unsafe { &mut (*std::ptr::addr_of_mut!(SLOTS))[current] }
+        }
+        pub unsafe fn discard(current: usize) {
+            DISCARDS.fetch_add(1,Ordering::Relaxed);
+            unsafe { slot(current) }.clear();
+        }
+        pub unsafe fn admit(current: usize) -> Result<(),i64> {
+            unsafe { slot(current) }.admit().map_err(|_| ERROR_AGAIN)
+        }
+        pub unsafe fn take(current: usize, token: u64) -> Result<Stage<Resource>,i64> {
+            unsafe { slot(current) }.take(token).map_err(|_| ERROR_INVALID)
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe fn begin(current: usize, prefix: &UserImage, length: usize, copies: &[Transfer], flags: u64, binding: SpawnBinding, label: DisplayLabel, crash: CrashRequest) -> Result<u64,i64> {
+            unsafe { begin_construct(current,prefix,length,copies.len(),flags,binding,label,crash) }
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe fn begin_construct(current: usize, _: &UserImage, length: usize, count: usize, flags: u64, _: SpawnBinding, label: DisplayLabel, crash: CrashRequest) -> Result<u64,i64> {
+            if !unsafe { slot(current) }.is_empty() { return Err(ERROR_AGAIN); }
+            unsafe { LAST_LABEL = Some(label); }
+            unsafe { LAST_CRASH = Some((flags, crash)); }
+            let token = unsafe { NEXT }; unsafe { NEXT+=1; }
+            unsafe { slot(current) }.put(Stage::new(token,length,Resource {count,attached:false}).unwrap());
+            Ok(token)
+        }
+        pub unsafe fn attach(current: usize, token: u64, copies: &[Transfer]) -> Result<(),i64> {
+            let stage = unsafe { slot(current) }.get_mut(token).map_err(|_| ERROR_INVALID)?;
+            if stage.resource.attached || stage.resource.count != copies.len() { return Err(ERROR_INVALID); }
+            stage.resource.attached=true; Ok(())
+        }
+        pub unsafe fn present(current: usize, token: u64) -> bool { unsafe { slot(current) }.get(token).is_ok() }
+        pub unsafe fn load(_: usize, _: Stage<Resource>, _: usize, _: &UserImage) -> Result<(),i64> { Err(ERROR_INVALID) }
+        pub struct Child { pub flags: u64 }
+        impl Child { pub fn publish(self, _current: usize)->u64 { 999 } }
+        pub unsafe fn complete(_:usize,_: Stage<Resource>) -> Result<Child,i64> { Err(ERROR_INVALID) }
+    }
+}
+#[path="@HANDLER@"] mod dispatcher;
+#[test]
+fn actual_new_dispatch_preserves_live_stage_on_stale_foreign_and_invalid_attach() {
+    unsafe {
+        assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_CONSTRUCT,0,0,0),SPAWN_CONSTRUCT_V1);
+        let prefix=[0u8;120]; let request=[prefix.as_ptr() as u64,120,1024,1];
+        let begin=|current| dispatcher::construct_call(current,SYS_SPAWN_CONSTRUCT,request.as_ptr() as u64,0,0);
+        // Runtime policy can retain a ceiling, never grant one. A NoSpawn
+        // caller cannot create either an accounted root or a descendant,
+        // regardless of the child flags it requests.
+        table().entries[0].may_spawn=false;
+        for flags in [0,SPAWN_NO_SPAWN,SPAWN_PARENT_BOUND_V1|SPAWN_FSD_ROOT_LOCAL,
+            SPAWN_PARENT_BOUND_V1|SPAWN_FSD_ROOT_REMOTE] {
+            assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_CONSTRUCT,request.as_ptr() as u64,flags,0),ERROR_RIGHTS);
+        }
+        assert_eq!(dispatcher::call(0,SYS_SPAWN_BEGIN,request.as_ptr() as u64,0,0),ERROR_RIGHTS);
+        assert_eq!(DISCARDS.swap(0,Ordering::Relaxed),1,"only the legacy refusal invokes generic discard");
+        table().entries[0].may_spawn=true;
+        let old=begin(0) as u64; assert_eq!(old,101);
+        sched::staged::discard(0);
+        let current=begin(0) as u64; let foreign=begin(1) as u64;
+        assert_eq!(begin(0),ERROR_AGAIN);
+        let console=table().entries[0].handles.insert(Object::Console,RIGHT_WRITE).unwrap();
+        let copies=[console,RIGHT_WRITE as u64,SPAWN_HANDLE_COPY_CONSOLE];
+        let attach=[copies.as_ptr() as u64,1];
+        for token in [0,old,foreign,u64::MAX] {
+            assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_ATTACH,token,attach.as_ptr() as u64,0),ERROR_INVALID);
+            assert!(sched::staged::present(0,current));
+            assert!(sched::staged::present(1,foreign));
+        }
+        assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_ATTACH,current,0,0),ERROR_FAULT);
+        assert!(sched::staged::present(0,current));
+        assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_ATTACH,current,attach.as_ptr() as u64,1),ERROR_INVALID);
+        assert!(sched::staged::present(0,current));
+        assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_ATTACH,current,attach.as_ptr() as u64,0),0);
+        assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_ATTACH,current,attach.as_ptr() as u64,0),ERROR_INVALID);
+        assert!(sched::staged::present(0,current));
+        assert_eq!(DISCARDS.load(Ordering::Relaxed),1,"new dispatcher invoked legacy generic discard");
+        sched::staged::discard(0); sched::staged::discard(1);
+        let request64=[prefix.as_ptr() as u64,120,1024,64];
+        assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_CONSTRUCT,request64.as_ptr() as u64,0,0),ERROR_INVALID);
+        let flags=SPAWN_PARENT_BOUND_V1|SPAWN_NO_FSD;
+        let nofs=dispatcher::construct_call(0,SYS_SPAWN_CONSTRUCT,request64.as_ptr() as u64,flags,0);
+        assert!(nofs>0);
+        let mut raw=Vec::new();
+        for i in 0..64 {raw.extend([console,RIGHT_WRITE as u64,if i==63{SPAWN_HANDLE_COPY_CONSOLE}else{0}]);}
+        let attach64=[raw.as_ptr() as u64,64];
+        assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_ATTACH,nofs as u64,attach64.as_ptr() as u64,0),0);
+        assert!(sched::staged::present(0,nofs as u64));
+        sched::staged::discard(0);
+        let request65=[prefix.as_ptr() as u64,120,1024,65];
+        assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_CONSTRUCT,request65.as_ptr() as u64,flags,0),ERROR_INVALID);
+
+    }
+}
+
+fn label_record(len: u64, body: &[u8]) -> [u8; SPAWN_DISPLAY_LABEL_RECORD_BYTES] {
+    let mut raw = [0u8; SPAWN_DISPLAY_LABEL_RECORD_BYTES];
+    raw[..8].copy_from_slice(&len.to_le_bytes());
+    raw[8..8 + body.len()].copy_from_slice(body);
+    raw
+}
+
+#[test]
+fn label_dispatch_takes_a_display_label_only_on_construct_and_begin() {
+    unsafe {
+        for current in [0, 1] { sched::staged::discard(current); }
+        DISCARDS.store(0, Ordering::Relaxed);
+        // Positive capability probe; the existing V1 probe is unchanged.
+        assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_CONSTRUCT,0,0,SPAWN_DISPLAY_LABEL_PROBE),SPAWN_DISPLAY_LABEL_V1);
+        assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_CONSTRUCT,0,0,0),SPAWN_CONSTRUCT_V1);
+        let prefix=[0u8;120]; let request=[prefix.as_ptr() as u64,120,1024,1];
+        let construct=|arg2: u64| dispatcher::construct_call(0,SYS_SPAWN_CONSTRUCT,request.as_ptr() as u64,0,arg2);
+        // A canonical label reaches staging; no label is NONE.
+        let good=label_record(9,b"cc1-fe-o0");
+        let token=construct(good.as_ptr() as u64);
+        assert!(token>0);
+        assert_eq!(LAST_LABEL.unwrap().as_bytes(),b"cc1-fe-o0");
+        // Nonzero arg2 on attach is refused and the stage survives.
+        let console=table().entries[0].handles.insert(Object::Console,RIGHT_WRITE).unwrap();
+        let copies=[console,RIGHT_WRITE as u64,SPAWN_HANDLE_COPY_CONSOLE];
+        let attach=[copies.as_ptr() as u64,1];
+        assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_ATTACH,token as u64,attach.as_ptr() as u64,good.as_ptr() as u64),ERROR_INVALID);
+        assert!(sched::staged::present(0,token as u64));
+        sched::staged::discard(0);
+        assert!(construct(0)>0);
+        assert_eq!(LAST_LABEL.unwrap(),DisplayLabel::NONE);
+        sched::staged::discard(0);
+        // Every non-canonical record is refused before any staging.
+        DISCARDS.store(0, Ordering::Relaxed);
+        let full=[b'a';32];
+        let mut padded=label_record(4,b"make"); padded[8+4]=b'x';
+        let mut bad=vec![label_record(0,b""),label_record(33,&full),padded];
+        for byte in [0u8,b'\n',b' ',b'=',b'/',0x7f,0x80] { bad.push(label_record(3,&[b'a',byte,b'b'])); }
+        for record in &bad {
+            LAST_LABEL=None;
+            assert_eq!(construct(record.as_ptr() as u64),ERROR_INVALID);
+            assert_eq!(LAST_LABEL,None,"refused label reached staging");
+        }
+        // An unmapped label pointer is a fault, counted as a pointer refusal.
+        let before=stats().pointer_refusals;
+        assert_eq!(construct(UNMAPPED),ERROR_FAULT);
+        assert_eq!(stats().pointer_refusals,before+1);
+        assert_eq!(LAST_LABEL,None);
+        assert_eq!(DISCARDS.load(Ordering::Relaxed),0,"construct refusals never use generic discard");
+        // Legacy begin takes the same label; load/commit/abort keep arg2 zero.
+        let no_copies=[0u64;3];
+        let begin_request=[prefix.as_ptr() as u64,120,1024,no_copies.as_ptr() as u64,0];
+        let token=dispatcher::call(0,SYS_SPAWN_BEGIN,begin_request.as_ptr() as u64,0,good.as_ptr() as u64);
+        assert!(token>0);
+        assert_eq!(LAST_LABEL.unwrap().as_bytes(),b"cc1-fe-o0");
+        assert_eq!(dispatcher::call(0,SYS_SPAWN_BEGIN,begin_request.as_ptr() as u64,0,bad[0].as_ptr() as u64),ERROR_INVALID);
+        for op in [SYS_SPAWN_LOAD,SYS_SPAWN_COMMIT,SYS_SPAWN_ABORT] {
+            sched::staged::discard(0);
+            let token=dispatcher::call(0,SYS_SPAWN_BEGIN,begin_request.as_ptr() as u64,0,0);
+            assert!(token>0);
+            assert_eq!(dispatcher::call(0,op,token as u64,0,good.as_ptr() as u64),ERROR_INVALID,"op {op}");
+        }
+        sched::staged::discard(0); sched::staged::discard(1);
+        DISCARDS.store(0, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn crash_record_flag_reaches_staging_stripped_and_is_probed() {
+    unsafe {
+        for current in [0, 1] { sched::staged::discard(current); }
+        DISCARDS.store(0, Ordering::Relaxed);
+        // Positive capability probe; the other probes are unchanged.
+        assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_CONSTRUCT,0,0,SPAWN_CRASH_RECORD_PROBE),SPAWN_CRASH_RECORD_V1);
+        assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_CONSTRUCT,0,0,SPAWN_CRASH_RECORD_INHERIT_PROBE),SPAWN_CRASH_RECORD_INHERIT_V1);
+        assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_CONSTRUCT,0,0,SPAWN_DISPLAY_LABEL_PROBE),SPAWN_DISPLAY_LABEL_V1);
+        assert_eq!(dispatcher::construct_call(0,SYS_SPAWN_CONSTRUCT,0,0,0),SPAWN_CONSTRUCT_V1);
+        let prefix=[0u8;120]; let request=[prefix.as_ptr() as u64,120,1024,1];
+        let construct=|flags: u64| dispatcher::construct_call(0,SYS_SPAWN_CONSTRUCT,request.as_ptr() as u64,flags,0);
+        // The bit reaches the child's stage as a request, and is stripped
+        // from the flags every other parser sees.
+        for (flags, expected) in [
+            (SPAWN_CRASH_RECORD, (0, CrashRequest::On)),
+            (0, (0, CrashRequest::Off)),
+            (SPAWN_CRASH_RECORD | SPAWN_NO_SPAWN, (SPAWN_NO_SPAWN, CrashRequest::On)),
+            (SPAWN_CRASH_RECORD_INHERIT, (0, CrashRequest::Inherit)),
+            (SPAWN_CRASH_RECORD_INHERIT | SPAWN_NO_SPAWN, (SPAWN_NO_SPAWN, CrashRequest::Inherit)),
+        ] {
+            LAST_CRASH = None;
+            assert!(construct(flags) > 0, "flags {flags:#x}");
+            assert_eq!(LAST_CRASH, Some(expected));
+            sched::staged::discard(0);
+        }
+        let no_copies=[0u64;3];
+        let begin_request=[prefix.as_ptr() as u64,120,1024,no_copies.as_ptr() as u64,0];
+        LAST_CRASH = None;
+        assert!(dispatcher::call(0,SYS_SPAWN_BEGIN,begin_request.as_ptr() as u64,SPAWN_CRASH_RECORD,0) > 0);
+        assert_eq!(LAST_CRASH, Some((0, CrashRequest::On)));
+        sched::staged::discard(0);
+        LAST_CRASH = None;
+        assert!(dispatcher::call(0,SYS_SPAWN_BEGIN,begin_request.as_ptr() as u64,SPAWN_CRASH_RECORD_INHERIT,0) > 0);
+        assert_eq!(LAST_CRASH, Some((0, CrashRequest::Inherit)));
+        sched::staged::discard(0);
+        // Both requests at once is refused before staging.
+        LAST_CRASH = None;
+        assert_eq!(construct(SPAWN_CRASH_RECORD | SPAWN_CRASH_RECORD_INHERIT), ERROR_INVALID);
+        assert_eq!(dispatcher::call(0,SYS_SPAWN_BEGIN,begin_request.as_ptr() as u64,SPAWN_CRASH_RECORD | SPAWN_CRASH_RECORD_INHERIT,0), ERROR_INVALID);
+        assert_eq!(LAST_CRASH, None);
+        // Any other unknown bit is still refused before staging.
+        LAST_CRASH = None;
+        assert_eq!(construct(SPAWN_CRASH_RECORD | (1 << 40)), ERROR_INVALID);
+        assert_eq!(construct(SPAWN_CRASH_RECORD_INHERIT | (1 << 40)), ERROR_INVALID);
+        assert_eq!(dispatcher::call(0,SYS_SPAWN_BEGIN,begin_request.as_ptr() as u64,1 << 40,0), ERROR_INVALID);
+        assert_eq!(LAST_CRASH, None);
+        sched::staged::discard(0); sched::staged::discard(1);
+        DISCARDS.store(0, Ordering::Relaxed);
+    }
+}

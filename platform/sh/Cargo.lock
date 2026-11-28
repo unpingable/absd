@@ -6,9 +6,14 @@ version = 4
 name = "absd-sh"
 version = "0.1.0"
 dependencies = [
+ "absd-utils",
  "conch-parser",
  "glob",
 ]
+
+[[package]]
+name = "absd-utils"
+version = "0.1.0"
 
 [[package]]
 name = "conch-parser"

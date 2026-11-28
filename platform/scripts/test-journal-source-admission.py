@@ -16,7 +16,7 @@ ROOT=Path(__file__).resolve().parent.parent
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--kernel',type=Path,required=True);parser.add_argument('--work',type=Path,required=True);parser.add_argument('--target-dir',type=Path,required=True)
-    parser.add_argument('--scenario',choices=['admission','recovery'],default='admission')
+    parser.add_argument('--scenario',choices=['admission','recovery','projection'],default='admission')
     args=parser.parse_args();kernel=args.kernel.resolve();work=args.work.resolve();work.mkdir(parents=True,exist_ok=True);(work/'src').mkdir(exist_ok=True)
     for golden in ['logd-lifecycle-v1.txt','logd-startup-v1.hex','logd-supervision-v1.txt']:
         if (kernel/'tests/fixtures'/golden).read_bytes() != (ROOT/'tests/fixtures'/golden).read_bytes(): parser.error('cross-repository golden differs: '+golden)
@@ -34,7 +34,7 @@ def main():
     startup_prefix=startup_source.read_text().split('/// A parsed startup record:',1)[0]
     (work/'src/kernel_startup.rs').write_text(startup_prefix)
     text=''.join('#[allow(dead_code)]\n#[path='+json.dumps(str(path))+']\npub mod '+name+';\n' for name,path in modules.items())
-    fixture=ROOT/('tests/fixtures/journal_source_admission.rs' if args.scenario=='admission' else 'tests/fixtures/journal_recovery.rs')
+    fixture=ROOT/('tests/fixtures/journal_source_admission.rs' if args.scenario=='admission' else 'tests/fixtures/journal_recovery.rs' if args.scenario=='recovery' else 'tests/fixtures/journal_projection_receipt.rs')
     text+='pub mod kernel_startup;\n'
     text+='include!('+json.dumps(str(fixture))+');\n';(work/'src/lib.rs').write_text(text)
     identity={'scope':'host producer/wire/collector/RPC/filesystem; no VM or authorization claim','runner_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),'kernel_checkout':str(kernel),'kernel_revision':subprocess.check_output(['git','-C',str(kernel),'rev-parse','HEAD'],text=True).strip(),'source_sha256':{str(path):hashlib.sha256(path.read_bytes()).hexdigest() for path in [*modules.values(),startup_source,ROOT/'fsd/src/journal.rs',ROOT/'fsd/src/journal_rpc.rs',fixture,ROOT/'tests/fixtures/journal_support.rs',ROOT/'src/bin/absd_logd.rs',ROOT/'tests/fixtures/logd-lifecycle-v1.txt',kernel/'tests/fixtures/logd-lifecycle-v1.txt',ROOT/'tests/fixtures/logd-startup-v1.hex',kernel/'tests/fixtures/logd-startup-v1.hex',ROOT/'tests/fixtures/logd-supervision-v1.txt',kernel/'tests/fixtures/logd-supervision-v1.txt',ROOT/'fsd/src/client_startup.rs',ROOT/'runtime/src/fsd.rs',ROOT/'runtime/src/lib.rs']}}

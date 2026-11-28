@@ -4,7 +4,8 @@
 set -eu
 compiler=${RUSTC:-rustc}
 sysroot=$("$compiler" --print sysroot)
-commit=$("$compiler" -vV | sed -n 's/^commit-hash: //p')
+commit=$("$compiler" -vV) || { printf '%s\n' "$commit" >&2; exit 1; }
+commit=$(printf '%s\n' "$commit" | sed -n 's/^commit-hash: //p')
 case "$commit" in
     ''|*[!0-9a-f]*) echo 'rust-source-map: compiler lacks a full commit hash' >&2; exit 1 ;;
 esac

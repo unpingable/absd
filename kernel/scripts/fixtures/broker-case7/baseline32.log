@@ -1,0 +1,56 @@
+KLOG early retention active (Rust console start; boot scoped)
+MULTIBOOT INFO at=0x000000000105a950 bytes=2648 map=first-gib tags=read-validated klog=last-128-records
+DMA INHERITED bdf=00:02.0 vendor:device=1234:1111 bme=1 class=0x030000 command=0x0007 containment=uncontained
+DMA INHERITED total=1
+ABSD KERNEL BOOT
+boot protocol: multiboot2
+multiboot info: 0x000000000105a950
+multiboot bytes: 0x0000000000000a58
+FRAMEBUFFER PROBE !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~
+FRAMEBUFFER CONSOLE OK width=1024 height=768 pitch=4096 bpp=32 rgb=16:8,8:8,0:8 columns=128 rows=59 scale=1 probe_row=4 cells=112 address=0x00000000fd000000
+IDT BREAKPOINT OK
+FRAMES TRACKED usable=32639 limit=268435456 clipped=0 bound=68719476736 table=builtin direct_map_pages=0
+usable memory regions: 0x0000000000000002
+free frames: 31256
+allocated frame 0: 0x00000000005c6000
+allocated frame 1: 0x00000000005c7000
+FRAME OWNER CHECK OK
+paging probe pml4 index: 0x0000000000000100
+paging entry frame: 0x00000000005c6000
+PAGE MAP OK
+TIMER OK ticks=5
+TIMER CALIBRATION tsc_per_tick=2594624 min=2594392 max=2594873 samples=5 ticks=100 tsc_hz=2595019102 virtualized=yes cpuid15=absent cpuid16=absent invariant=no
+HEAP OK
+ATA DMA pci=0x0000000000000000:0x0000000000000001.0x0000000000000001 id=0x0000000070108086 bar4=0x000000000000c040 identify-udma=0x000000000000203f primary compatibility static-prdt admitted
+BLOCK DEVICE OK sectors=4096
+BLOCK BACKEND ata access=read-write
+STORAGE FENCE fence=none reason=not_declared
+SPAWN OK pid=1 parent=0 program=init
+SPAWN EXHAUSTION frames_per_process=46
+SPAWN EXHAUSTION OK
+SPAWN OK pid=1 parent=0 program=init
+PROCESS MODEL OK
+KLOG userspace handoff retained early message
+USER INIT STARTED
+SPAWN OK pid=2 parent=1 program=external-workload
+USER PREEMPT pid=1 -> pid=2
+USER PREEMPT pid=2 -> pid=1
+USER PREEMPT pid=1 -> pid=2
+USER PREEMPT pid=2 -> pid=1
+USER PREEMPT pid=1 -> pid=2
+USER PREEMPT pid=2 -> pid=1
+USER PREEMPT pid=1 -> pid=2
+USER PREEMPT pid=2 -> pid=1
+EXTERNAL OUTPUT BEGIN encoding=hex
+DURABLE WORKER GENERATION generation=1 pid=2
+SPAWN OK pid=3 parent=1 program=owner-2
+BROKER STARTED requester=worker slot=0 path=/owners/sleep program=owner-2 pid=3 block=none
+EXTERNAL OUTPUT CHUNK offset=0000000000000000 data=42524f4b45522050524f4245206162616e646f6e696e6720696e6974277320776169740a
+USER KILLED pid=2 by=1
+USER KILLED pid=3 by=1
+BROKER RECLAIMED pid=3 slot=0 outcome=-1
+BROKER SUMMARY generation=1 requests=1 dropped=0 started=1 refused=0 exited=0 reclaimed=1 idle=true
+init: FAILED at external workload deadline
+USER EXIT pid=1 status=99
+DURABLE status=99 frames=0 processes=0 cells=0 pipes=0 block_reads=0 block_writes=0 block_flushes=0 block_errors=0 block_waits=0 block_irqs=0 ticks=120543
+DURABLE WORKLOAD FAILED

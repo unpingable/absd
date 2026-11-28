@@ -47,14 +47,14 @@ enum Head {
     Whole(usize, u64),
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Inbox {
     input: Vec<u8>,
 }
 
 impl Inbox {
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self { input: Vec::new() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -115,11 +115,43 @@ impl Inbox {
         self.input.extend_from_slice(bytes);
     }
 
+    /// One whole verified frame from a delimited channel
+    /// (`delimit::Deframer`), taken without a copy when nothing waits.
+    pub fn push_frame(&mut self, frame: Vec<u8>) {
+        if self.input.is_empty() {
+            self.input = frame;
+        } else {
+            self.push(&frame);
+        }
+    }
+
+    /// The sequence word of the whole frame at the head, not yet verified.
+    pub fn head_seq(&self) -> Option<u64> {
+        match self.head_at(0) {
+            Head::Whole(_, seq) => Some(seq),
+            _ => None,
+        }
+    }
+
     /// Once nothing is buffered, a large buffer goes back to the allocator
     /// for any channel's next frame.
     fn release_buffer(&mut self) {
         if self.input.is_empty() && self.input.capacity() > 4096 {
             self.input = Vec::new();
+        }
+    }
+
+    /// Single-owner channel framing: preserve the exact partial frame and
+    /// refuse malformed bytes. Never scan a payload for another header.
+    pub fn take_exact(&mut self)->Result<Taken,i64>{
+        match self.head_at(0){
+            Head::Short|Head::Partial(_)=>Ok(Taken::Nothing),
+            Head::Garbage=>Err(-74),
+            Head::Whole(total,seq)=>{
+                if !proto::verify(&self.input[..total]){return Err(-74);}
+                let body=self.input[proto::HEADER..total-proto::TRAILER].to_vec();
+                self.input.drain(..total);self.release_buffer();Ok(Taken::Frame{seq,body})
+            }
         }
     }
 

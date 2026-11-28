@@ -31,7 +31,7 @@ import re
 # `absd-release` crate's constants compiled into the services; the file
 # server compares its own to the record at every boot (RELEASE.md §3), so a
 # drift here is caught there.
-IDENTITY = {"kernel_abi": 1, "fsd_protocol": 2, "fs_format": 2, "app_abi": 1}
+IDENTITY = {"kernel_abi": 2, "fsd_protocol": 3, "fs_format": 2, "app_abi": 1}
 RECORD_HEADER = "absd-release 1"
 ID_RE = re.compile(r"\A[a-z0-9.-]{1,64}\Z")
 # The id the services are compiled with when ABSD_RELEASE_ID is unset.
@@ -111,21 +111,25 @@ def parse_record(data):
     return fields
 
 
-def selected_bytes(release_id):
-    """The selection file's bytes: the id and one newline."""
-    return f"{check_id(release_id)}\n".encode()
+CONFIG_SELECTED_PREFIX=b"absd-selected 2\nrelease="
+CONFIG_SELECTED_SUFFIX=b"\nrequires-config=1\n"
 
+def selected_bytes(release_id,requires_config=False):
+    identity=check_id(release_id).encode()
+    return CONFIG_SELECTED_PREFIX+identity+CONFIG_SELECTED_SUFFIX if requires_config else identity+b"\n"
 
-def parse_selected(data):
-    """The id a selection names (one trailing newline allowed, as the file
-    server allows), or Malformed("malformed_selected")."""
-    if not isinstance(data, bytes):
-        raise Malformed("malformed_selected")
-    text = data[:-1] if data.endswith(b"\n") else data
-    release_id = text.decode("ascii", errors="replace")
-    if not valid_id(release_id):
-        raise Malformed("malformed_selected")
-    return release_id
+def parse_selection(data):
+    if not isinstance(data,bytes):raise Malformed("malformed_selected")
+    required=data.startswith(CONFIG_SELECTED_PREFIX)
+    if required:
+        if not data.endswith(CONFIG_SELECTED_SUFFIX):raise Malformed("malformed_selected")
+        identity=data[len(CONFIG_SELECTED_PREFIX):-len(CONFIG_SELECTED_SUFFIX)]
+    else:identity=data[:-1] if data.endswith(b"\n") else data
+    release_id=identity.decode("ascii",errors="replace")
+    if not valid_id(release_id):raise Malformed("malformed_selected")
+    return release_id,required
+
+def parse_selected(data):return parse_selection(data)[0]
 
 
 def tree_root(release_id):

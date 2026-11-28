@@ -230,6 +230,42 @@ class RunWiring(unittest.TestCase):
             self.assertIn(identity, rows)
             self.assertEqual((rows[identity]['use'], rows[identity]['licence']), ('consumed', licence), identity)
 
+    @unittest.skipUnless(USERLAND and PICOLIBC_BUILD and PICOLIBC_TARBALL,
+                         'set ABSD_TEST_PICOLIBC_BUILD, ABSD_TEST_PICOLIBC_TARBALL and a matching userland build')
+    def test_receipt_map_hashes_ignore_only_build_paths(self):
+        paths = {pp.ROOT / name for name in (pp.TABLE, pp.NOTICE, pp.RECEIPT)}
+
+        def generate(prep):
+            prep.mkdir()
+            for name in ('userland-build', 'ckit-build', 'cports-build'):
+                (prep / name).symlink_to(USERLAND.parent / name, target_is_directory=True)
+            captured = {}
+
+            def capture(path, text, *args, **kwargs):
+                self.assertIn(path, paths, 'unexpected writer outside the three publication outputs')
+                self.assertNotIn(path, captured, 'output written twice')
+                captured[path] = text
+                return len(text)
+
+            with mock.patch.object(Path, 'write_text', autospec=True, side_effect=capture), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                pp.run(PICOLIBC_TARBALL, PICOLIBC_BUILD, prep / 'userland-build',
+                       prep / 'ckit-build/kit', prep / 'cports-build/lib/libabsd-posix.a')
+            self.assertEqual(set(captured), paths)
+            return captured[pp.ROOT / pp.RECEIPT]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            receipts = [generate(tmp / name) for name in ('prep-a', 'prep-b')]
+        self.assertEqual(receipts[0], receipts[1])
+
+        roots = {'<USERLAND_BUILD>': Path('/prep/userland-build'),
+                 '<C_KIT>': Path('/prep/ckit-build/kit'),
+                 '<POSIX_ADAPTER>': Path('/prep/cports-build/lib/libabsd-posix.a')}
+        before = '/prep/userland-build/obj/absd/grep.o:(.ltext.main)\n'
+        after = '/prep/userland-build/obj/absd/grep.o:(.ltext.usage)\n'
+        self.assertNotEqual(pp.map_sha256(before, roots), pp.map_sha256(after, roots))
+
 
 class LinkedMembers(unittest.TestCase):
     @unittest.skipUnless(USERLAND, "no retained userland build whose grep is the ELF userland/PORTS.tsv records "

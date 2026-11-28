@@ -65,6 +65,9 @@ class CKitSourceTests(unittest.TestCase):
         (self.root / 'man').mkdir()
         for name in ('absd-sh', 'sh', 'printf'):
             shutil.copyfile(ROOT / 'man' / f'{name}.1', self.root / 'man' / f'{name}.1')
+        utils_man = self.root / 'target/absd-utils-source/man'
+        utils_man.mkdir(parents=True)
+        (utils_man / 'authpath.1').write_text('.Dt AUTHPATH 1\n.Nd authority paths\n')
         self.head = self.commit('first')
         self.write_kit()
         self.run_helper('capture', check=True)

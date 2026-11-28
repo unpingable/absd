@@ -72,13 +72,13 @@ if os.environ.get('IGNORE_TERM'):signal.signal(signal.SIGTERM, signal.SIG_IGN)
 args=sys.argv[1:]
 spec=args[args.index('-chardev')+1]
 console=spec.split('logfile=',1)[1].split(',logappend=',1)[0]
-Path(console).write_text('ABSD KERNEL BOOT\\n' if os.environ.get('FAKE_BOOT') else 'substitute did not boot\\n')
+Path(console).write_text(('ABSD KERNEL BOOT\\n' + os.environ.get('FAKE_END_TEXT', '')) if os.environ.get('FAKE_BOOT') else 'substitute did not boot\\n')
 with open(os.environ['CHILD_READY'],'w') as ready:ready.write(str(os.getpid()))
 if os.environ.get('FAKE_CONSUME'):
     image=args[args.index('-drive')+1].split('file=',1)[1].split(',format=',1)[0]
-    subprocess.run([sys.executable,'-I','-B','-X',f"pycache_prefix={sys.pycache_prefix or ''}",os.environ['FAKE_CONSUME'],image,console],check=True)
+    subprocess.run([sys.executable,'-I',os.environ['FAKE_CONSUME'],image,console],check=True)
 while not os.environ.get('AUTO_HALT') and not Path(os.environ['CHILD_READY']+'.halt').exists():time.sleep(0.005)
-sys.exit(3)
+sys.exit(int(os.environ.get('FAKE_STATUS', '3')))
 ''')
         self.fake.chmod(0o700)
         self.consume = self.work/'consume.py'
@@ -262,6 +262,32 @@ sys.exit(3)
         self.assertEqual(self.proc.returncode, 0, (stdout, stderr))
         self.assertIn(b'the machine halted', stdout)
         with self.assertRaises(ProcessLookupError): os.kill(int(self.ready.read_text()), 0)
+
+    def run_to_end(self, status, text):
+        self.proc = subprocess.Popen(['sh', str(self.launcher), '--local-only', '--console', str(self.out)],
+                                     env=dict(self.env, AUTO_HALT='1', FAKE_BOOT='1', FAKE_STATUS=str(status),
+                                              FAKE_END_TEXT=text),
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stdout, stderr = self.proc.communicate(timeout=6)
+        return self.proc.returncode, stdout, stderr
+
+    def test_acpi_s5_end_reports_power_off(self):
+        s5 = 'ACPI S5 POWEROFF pm1a=0x604 slp-typa=0 pm1b=0x0 slp-typb=0\n'
+        status, stdout, stderr = self.run_to_end(0, s5)
+        self.assertEqual(status, 0, (stdout, stderr))
+        self.assertIn(b'the machine powered off (ACPI S5)', stdout)
+        self.assertNotIn(b'the machine halted', stdout)
+
+    def test_status_zero_without_a_clean_s5_is_not_power_off(self):
+        # QEMU exits 0 on SIGTERM too: without the kernel's S5 line, or with
+        # a failed attempt or distress after it, it is only a QEMU status.
+        for text in ('', 'ACPI S5 POWEROFF pm1a=0x604 slp-typa=0 pm1b=0x0 slp-typb=0\nACPI S5 POWEROFF FAILED fallback=halt\n',
+                     'ACPI S5 POWEROFF pm1a=0x604 slp-typa=0 pm1b=0x0 slp-typb=0\nABSD PANIC fixture\n'):
+            with self.subTest(text=text):
+                self.ready.unlink(missing_ok=True)
+                status, stdout, stderr = self.run_to_end(0, text)
+                self.assertNotIn(b'powered off', stdout + stderr)
+                self.assertIn(b'QEMU exited with status 0', stderr)
 
     def test_signals_across_spawn_cleanup_and_completed_wait_preserve_one_outcome(self):
         source = (SCRIPTS/'boot_operator_supervisor.py').read_text()

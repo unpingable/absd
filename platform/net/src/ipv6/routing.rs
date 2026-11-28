@@ -11,11 +11,13 @@ pub struct Route {
     pub peer: Address,
 }
 
+#[cfg(feature = "smoltcp")]
 pub(crate) struct State {
     pub(crate) route: Route,
     pub(super) ports: [Option<u16>; MAX_ENDPOINTS],
 }
 
+#[cfg(feature = "smoltcp")]
 impl State {
     pub(crate) fn active(&self, tcp: &[Option<stream::Flow>; stream::MAX_ENDPOINTS]) -> bool {
         self.ports.iter().any(Option::is_some)
@@ -50,6 +52,7 @@ impl State {
     }
 }
 
+#[cfg(feature = "smoltcp")]
 impl<L: Link> Stack<L> {
     /// Install exactly once with no active IPv6 grant. No default route,
     /// discovery, replacement or delegated route-administration operation.

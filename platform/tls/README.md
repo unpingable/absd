@@ -67,3 +67,8 @@ This connection is single use. There is no exported live TLS state, authority
 transfer, generation rebind or restoration from native Rust layout. Replacement
 requires a fresh authorized grant and handshake; externally emitted bytes and
 fenced handles cannot be rolled back or revived.
+
+The [HTTPS fetch client](../docs/NATIVE-HTTPS-FETCH.md), which the release
+image installs, reuses the same TLS engine beneath the shell
+application-network grant. Its file output and provisioned trust profile
+are separate from the fixture.

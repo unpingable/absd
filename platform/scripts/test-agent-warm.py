@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import agent_warm as aw
 
 here = pathlib.Path(__file__).parent
@@ -112,12 +113,40 @@ class Tests(unittest.TestCase):
         changed=copy.deepcopy(cold);changed[0]['accepted_reclaimed']+=1;changed[1]['settled_releases']+=1
         changed[0]['frames']+=6;changed[0]['heap_pages_peak']+=6
         with self.assertRaises(aw.wb.BaselineError):a.warm.measured_group(changed)
-    def test_original_core_methods_are_pinned_unchanged(self):
+    def test_original_core_methods_preserve_reviewed_reader_delta(self):
         import subprocess
         old=subprocess.check_output(['git','show','aa70b94c3721ac97f202d157a3fb7e34d832812a:scripts/agent-exec.py'],cwd=here)
-        def methods(data):
+        def methods(data, migrate_reader=False):
             klass=next(x for x in ast.parse(data).body if isinstance(x,ast.ClassDef) and x.name=='Runner')
+            if migrate_reader:
+                # The shared SERVED reader intentionally replaces exactly two
+                # count sites and names observation separately from settlement.
+                # Keep the historical pin and every other original AST node.
+                call=next(x for x in klass.body if isinstance(x,ast.FunctionDef) and x.name=='call')
+                old_count=ast.dump(ast.parse('len(CAPACITY.findall(self.t.worker()))',mode='eval').body)
+                replacements=[0,0]
+                class ReaderDelta(ast.NodeTransformer):
+                    def visit_Call(self,node):
+                        if ast.dump(node)==old_count:
+                            replacements[0]+=1
+                            return ast.parse('served_capacity.count(self.t.worker())',mode='eval').body
+                        return self.generic_visit(node)
+                    def visit_Name(self,node):
+                        if node.id=='settled':
+                            replacements[1]+=1
+                            node.id='capacity_observed'
+                        return node
+                ReaderDelta().visit(call)
+                self.assertEqual(replacements,[2,3])
             return {x.name:ast.dump(x,include_attributes=False) for x in klass.body if isinstance(x,ast.FunctionDef)}
-        self.assertEqual(methods(old),methods((here/'agent-exec.py').read_bytes()))
+        expected=methods(old,migrate_reader=True)
+        current=(here/'agent-exec.py').read_bytes()
+        self.assertEqual(expected,methods(current))
+        # This allowance cannot hide changed capacity thresholds or commands.
+        for before,after in ((b'>= (before or {}).get("accepted_reclaimed", 0) + accepted',
+                              b'>= (before or {}).get("accepted_reclaimed", 0)'),
+                             (b'self.t.worker()',b'self.t.serial()')):
+            self.assertIn(before,current)
+            self.assertNotEqual(expected,methods(current.replace(before,after,1)))
 
 if __name__=='__main__':unittest.main()

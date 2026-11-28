@@ -1,7 +1,10 @@
 //! Observed ICMPv6 errors about complete, recently submitted UDP packets.
 //! No route, socket, address, retry or packet-construction authority follows.
+#[cfg(feature = "smoltcp")]
 use super::{Address, MAX_ENDPOINTS};
+#[cfg(feature = "smoltcp")]
 use alloc::vec::Vec;
+#[cfg(feature = "smoltcp")]
 use smoltcp::wire::{Icmpv6Packet, IpAddress, Ipv6Address, UdpPacket};
 
 pub const RECENT_MS: u64 = 1000;
@@ -40,16 +43,33 @@ impl Observation {
     }
 }
 /// Internal proof-framer stamp, not a transferable capability or wire token.
-#[derive(Clone, Copy)]
-pub(super) struct Stamp {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
     pub(super) endpoint: super::Endpoint,
     pub(super) generation: u64,
 }
+impl Stamp {
+    /// For a [`super::Service`] implementation only: the endpoint and the
+    /// engine's feedback generation when FEEDBACK answered. The engine
+    /// validates it; it carries no authority of its own.
+    #[doc(hidden)]
+    pub const fn engine(endpoint: super::Endpoint, generation: u64) -> Self {
+        Self { endpoint, generation }
+    }
+    pub const fn endpoint(self) -> super::Endpoint {
+        self.endpoint
+    }
+    pub const fn generation(self) -> u64 {
+        self.generation
+    }
+}
+#[cfg(feature = "smoltcp")]
 struct Submitted {
     packet: Vec<u8>,
     peer_mac: [u8; 6],
     at: u64,
 }
+#[cfg(feature = "smoltcp")]
 struct Flow {
     local: [u8; 16],
     port: u16,
@@ -59,12 +79,14 @@ struct Flow {
     next: usize,
     pending: Option<(Observation, u64)>,
 }
+#[cfg(feature = "smoltcp")]
 pub(crate) struct Feedback {
     mac: [u8; 6],
     flows: [Option<Flow>; MAX_ENDPOINTS],
     last: u64,
     fault_generation: Option<u64>,
 }
+#[cfg(feature = "smoltcp")]
 impl Feedback {
     pub(crate) fn new(mac: [u8; 6]) -> Self {
         Self {
@@ -280,9 +302,11 @@ impl Feedback {
         }
     }
 }
+#[cfg(feature = "smoltcp")]
 fn word(b: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([b[at], b[at + 1]])
 }
+#[cfg(feature = "smoltcp")]
 fn ipv6(frame: &[u8]) -> Option<&[u8]> {
     if frame.len() < 54 || frame[12..14] != [0x86, 0xdd] || frame[14] >> 4 != 6 {
         return None;

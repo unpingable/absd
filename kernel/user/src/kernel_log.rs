@@ -17,7 +17,7 @@ pub fn read_decoded(handle: u64, cursor: u64) -> Result<Read, i64> {
     read(handle, cursor, &mut frame)?;
     decode(&frame)
 }
-/// Init only. Services: 1 sshd, 2 fsd, 3 logd. Streams: 1 stdout, 2 stderr,
+/// Init only. Services: 1 sshd, 2 fsd, 3 logd, 4 svcmgr. Streams: 1 stdout, 2 stderr,
 /// 3 lifecycle. Attribution is asserted by the kernel-established init role,
 /// never by the service's own text. At most 256 bytes per append.
 pub fn append_service(

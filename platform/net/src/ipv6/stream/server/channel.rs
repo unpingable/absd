@@ -102,7 +102,7 @@ pub struct Channel {
 }
 
 impl Channel {
-    pub fn grant<L: Link>(stack: &mut Stack<L>, grant: Grant) -> Result<Self, Error> {
+    pub fn grant<S: Service + ?Sized>(stack: &mut S, grant: Grant) -> Result<Self, Error> {
         Ok(Self::new(Session::grant(stack, grant)?))
     }
     pub fn new(session: Session) -> Self {
@@ -120,7 +120,7 @@ impl Channel {
         }
     }
 
-    pub fn revoke<L: Link>(&mut self, stack: &mut Stack<L>) {
+    pub fn revoke<S: Service + ?Sized>(&mut self, stack: &mut S) {
         self.session.revoke(stack);
         self.live = false;
         self.pending = 0;
@@ -131,18 +131,23 @@ impl Channel {
         self.live
     }
 
-    fn fail<L: Link>(&mut self, stack: &mut Stack<L>) {
-        stack.ipv6_server_discard(self.session.endpoint);
+    /// The engine reference this channel serves (no authority of its own).
+    pub fn endpoint(&self) -> Endpoint {
+        self.session.endpoint
+    }
+
+    fn fail<S: Service + ?Sized>(&mut self, stack: &mut S) {
+        stack.ipv6_stream_server_discard(self.session.endpoint);
         self.revoke(stack);
     }
 
     /// Returns whether the channel remains usable. At false the owner must
     /// drop both pipe ends, and reap/stop its consumer under existing policy.
-    pub fn poll<L: Link, P: Pipe>(&mut self, stack: &mut Stack<L>, pipe: &mut P) -> bool {
+    pub fn poll<S: Service + ?Sized, P: Pipe>(&mut self, stack: &mut S, pipe: &mut P) -> bool {
         if !self.live {
             return false;
         }
-        if !stack.ipv6_server_authorized(self.session.endpoint, self.session.terminal_ack) {
+        if !stack.ipv6_stream_server_authorized(self.session.endpoint, self.session.terminal_ack) {
             self.fail(stack);
             return false;
         }
@@ -164,7 +169,7 @@ impl Channel {
                 if after < now
                     || self.deadline.is_none_or(|bound| after >= bound)
                     || !stack
-                        .ipv6_server_authorized(self.session.endpoint, self.session.terminal_ack)
+                        .ipv6_stream_server_authorized(self.session.endpoint, self.session.terminal_ack)
                 {
                     self.fail(stack);
                     return false;
@@ -192,7 +197,7 @@ impl Channel {
             let bound = self.deadline.or_else(|| now.checked_add(FRAME_TIMEOUT_MS));
             if after < now
                 || bound.is_none_or(|end| after >= end)
-                || !stack.ipv6_server_authorized(self.session.endpoint, self.session.terminal_ack)
+                || !stack.ipv6_stream_server_authorized(self.session.endpoint, self.session.terminal_ack)
             {
                 self.fail(stack);
                 return false;
