@@ -2,6 +2,7 @@
 // Scheduler function bodies below are supplied from their owning source files.
 #![allow(dead_code, unused_imports)]
 extern crate self as absd_kernel;
+// REGIONS_BINDING
 #[path = "SOURCE_ROOT/src/keyboard.rs"]
 pub mod keyboard;
 #[path = "SOURCE_ROOT/src/keyboard_control_types.rs"]
@@ -18,6 +19,8 @@ pub mod arch;
 pub mod elf;
 #[path = "SOURCE_ROOT/src/frame_geometry.rs"]
 pub mod frame_geometry;
+#[path = "SOURCE_ROOT/src/foreign.rs"]
+pub mod foreign;
 #[path = "SOURCE_ROOT/src/handle.rs"]
 pub mod handle;
 #[path = "SOURCE_ROOT/abi/src/layout.rs"]
@@ -32,6 +35,14 @@ pub mod fsd_escrow;
 pub mod owner_lock;
 #[path = PROCESS_BINDING]
 pub mod process;
+// ProcessTable::claim records the authority trace ring's next sequence (answer floor).
+#[path = "SOURCE_ROOT/src/authority_trace.rs"]
+pub mod authority_trace;
+// The authority trace reports an index latch to the kernel log.
+#[path = "SOURCE_ROOT/src/kernel_log.rs"]
+pub mod kernel_log;
+#[path = "SOURCE_ROOT/abi/src/program.rs"]
+pub mod program;
 // Lifecycle record lines (record contract), which ProcessTable::exit returns.
 #[path = "SOURCE_ROOT/src/kernel_record.rs"]
 pub mod kernel_record;

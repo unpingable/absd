@@ -32,7 +32,7 @@ class ProbeRole(unittest.TestCase):
         runtime = (ROOT / 'runtime/src/lib.rs').read_text()
         block = re.findall(r'^static BLOCK: AtomicU64 = AtomicU64::new\(0\);$', runtime, re.M)
         assert len(block) == 1
-        getter = runtime[runtime.index('pub fn block_handle()'):runtime.index('pub(crate) fn map(')]
+        getter = runtime[runtime.index('pub fn block_handle()'):runtime.index('pub fn map(')]
         fixture = '''#![allow(dead_code)]
 mod absd_runtime {
     use core::sync::atomic::{AtomicU64,Ordering};

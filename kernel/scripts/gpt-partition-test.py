@@ -520,8 +520,32 @@ QUALIFY_NO_DEVICE = literal('BLOCK PARTITION QUALIFY FAILED no device lba=0')
 
 
 def partition_line(sectors):
-    return literal(f'BLOCK PARTITION guid={ABSD_GUID} first_lba={ABSD_FIRST} sectors={sectors} '
-                   f'(of device_sectors={DISK_SECTORS})')
+    return literal(f'BLOCK PARTITION guid={ABSD_GUID} disk_guid={DISK_GUID} first_lba={ABSD_FIRST} '
+                   f'sectors={sectors} (of device_sectors={DISK_SECTORS})')
+
+
+def line_shape(line):
+    """A line with every `key=value` reduced to `key=`."""
+    return re.sub(r'=[^ )]*', '=', line)
+
+
+def kernel_partition_shape():
+    """The partition line's shape as src/block.rs writes it: the string
+    literals of its consecutive `serial::write` calls, from the one that
+    starts the line to the one that ends it. The expected line above is
+    held to this, so a field the kernel adds, drops or reorders fails the
+    self-test without a boot."""
+    source = (ROOT / 'src' / 'block.rs').read_text()
+    start = source.find('serial::write("BLOCK PARTITION guid=")')
+    if start < 0 or source.find('serial::write("BLOCK PARTITION guid=")', start + 1) >= 0:
+        raise ValueError('src/block.rs: expected exactly one write of the BLOCK PARTITION guid= line')
+    shape = ''
+    for found in re.finditer(r'serial::write\("((?:[^"\\]|\\.)*)"\)', source[start:]):
+        piece = found.group(1)
+        if piece.endswith('\\n'):
+            return shape + piece[:-2]
+        shape += piece
+    raise ValueError('src/block.rs: the BLOCK PARTITION guid= line has no end')
 
 
 def served(layout, access, partition_access, backend_access, fence):
@@ -652,6 +676,17 @@ def controls(name, case, log, status):
             token = f'fnv1a=0x{good:016x}'
             if token in log:
                 negatives[f'digest {wrong:x}'] = (log.replace(token, f'fnv1a=0x{wrong:016x}'), status)
+    # The partition line: each field missing, and each field's value
+    # changed, must be rejected (the line is matched whole).
+    for pattern, example in required:
+        if not example.startswith('BLOCK PARTITION guid='):
+            continue
+        for field in re.findall(r'\(?\b\w+=[^ )]*', example):
+            key = field.split('=', 1)[0]
+            dropped = example.replace(field + ' ', '', 1) if field + ' ' in example else example.replace(' ' + field, '', 1)
+            _require((dropped != example), (f'{name}: could not drop {key}'))
+            negatives[f'partition line without {key}'] = (log.replace(example, dropped, 1), status)
+            negatives[f'partition line with another {key}'] = (log.replace(example, example.replace(field, field + '0', 1), 1), status)
     for label, (negative, code) in negatives.items():
         try:
             judge(name, case, negative, code)
@@ -762,6 +797,9 @@ def simulate_block_probe(image, base, sectors):
                                                 for offset in range(SECTOR)))
     for lba in range(sectors - 4, sectors):
         put(lba, bytes(checker.pattern(lba, offset) for offset in range(SECTOR)))
+    for start in checker.long_regions(sectors):
+        for lba in range(start, start + checker.LONG):
+            put(lba, checker.long_sector(lba))
     put(0, b'ledger'.ljust(SECTOR, b'\x01'))
     return bytes(image)
 
@@ -934,6 +972,10 @@ def self_test(rust=None):
                 continue
             raise AssertionError(f'image negative survived: {label}')
 
+    # The expected partition line has the shape the kernel source writes.
+    expected_shape = line_shape(partition_line(ABSD_SECTORS)[1])
+    _require((kernel_partition_shape() == expected_shape),
+             (f'partition line: src/block.rs writes {kernel_partition_shape()!r}, the test expects {expected_shape!r}'))
     cases = dict(CASES, platform=platform_case(3)) if PARTITION_WRITES else CASES
     for name, case in cases.items():
         log = sample(case)

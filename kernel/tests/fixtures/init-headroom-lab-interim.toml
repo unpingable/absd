@@ -1,0 +1,54 @@
+# LAB-ONLY interim record for a census build; never a measured budget or landed change.
+
+[legacy]
+ram_mib = 256
+admitted_used = 66
+startup_peak = 71
+steady_peak = 71
+life_peak = 71
+margin = 10
+headroom = 15
+evidence = "LAB BOOTSTRAP, not measured (w4-headroom-modes census interim)"
+margin_reason = "LAB BOOTSTRAP, not measured (w4-headroom-modes census interim)"
+measured_kernel = "LAB BOOTSTRAP, not measured (w4-headroom-modes census interim)"
+measured_platform = "LAB BOOTSTRAP, not measured (w4-headroom-modes census interim)"
+measured_features = "LAB BOOTSTRAP, not measured (w4-headroom-modes census interim)"
+identity_sha256 = "LAB BOOTSTRAP, not measured (w4-headroom-modes census interim)"
+census_iso_sha256 = "LAB BOOTSTRAP, not measured (w4-headroom-modes census interim)"
+kernel_elf_sha256 = "LAB BOOTSTRAP, not measured (w4-headroom-modes census interim)"
+init_elf_sha256 = "LAB BOOTSTRAP, not measured (w4-headroom-modes census interim)"
+evidence_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+fsd_accounted = "0"
+
+[accounted]
+# Accounted FSD profile, ABSD_FSD_ACCOUNTED=1: the platform's served default.
+# Converted by hand from the single-entry record of 66ea54c3/da266ec6
+# (census-w4-07 at e9f2859d); figures and identity unchanged. The gate calls it
+# STALE at later kernel trees; a census at the candidate replaces it.
+# Startup ends at FSD READY; steady ends at halt request; life includes RETIRE.
+# All ADMIT/PEAK/SPAWN/RETIRE counters contribute, with interval carry.
+ram_mib = 256
+admitted_used = 65
+startup_peak = 69
+steady_peak = 69
+life_peak = 69
+evidence = "followups-20261204/census-w4-07/RECEIPT.json"
+evidence_sha256 = "7ac3d7cce06e1892aeca9386d65c83929316eff3db2634ee7e20fabff6a08479"
+# Init has no heap; touched stack pages remain mapped. Retain the existing
+# ten-frame allowance for deeper console login, recover_served,
+# escalate_served, inspector and finaliser chains. Prior source analysis
+# estimated Terminal::step at 4.7 KiB, run_external_with at 11 KiB (measured),
+# spawn_worker_brokered at 2.4 KiB: 1-2 further pages plus tables, with room.
+# These are not a proven call-depth bound for this revision. Independent
+# source/margin review is required; census alone cannot establish sufficiency.
+margin = 10
+margin_reason = "engineering allowance set for the mode-0 profile, retained unchanged for the accounted served default, for deeper console/recovery/inspector/finaliser chains: 1-2 stack pages plus tables; independent source review required"
+headroom = 14
+measured_kernel = "e9f2859d34fe52442ae62f6320fc01115e156279"
+measured_platform = "9783c286a81b412116c49c9adaa4b871d993cf6d"
+measured_features = "frame-admission-v0,e24-headroom,e24-init-census"
+fsd_accounted = "1"
+identity_sha256 = "db314a8069a8abcdc64dedac497e4798e7f94d4238fd999e62a905de2adb6963"
+census_iso_sha256 = "db794b3a0c655e444bc527f4f98f327ce56d64c13f226a67f4889806a8e9d09d"
+kernel_elf_sha256 = "19f1908f3be4ea72bec6b239a9247c078ac83de1ba4a242b544f530767be1f63"
+init_elf_sha256 = "d40cd2ee024dd721be276f1c8a5112937e7f746af1b180dd5d9591a77483a467"

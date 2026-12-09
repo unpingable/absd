@@ -23,6 +23,10 @@ Not everything in this tree is ABSD's own:
   kit are separate downloads of the release, listed with their digests in
   its checksum files. `BINARY-NOTICES-STATUS.md` names them.
 
+The guest C toolchain carries its LLVM, Picolibc, Rust and crate
+notices under `/share/absd-clang/notices/`. The release includes their
+corresponding sources and the [native toolchain build route](README.md#build-the-guest-c-toolchain-from-extracted-sources).
+
 The boot images the build produces also contain GRUB (GPL-3.0-or-later) and a
 font from the host's GRUB package. The source tree does not carry them; a
 built image does, and redistributing an image carries GRUB's obligations.

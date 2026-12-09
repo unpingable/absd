@@ -142,7 +142,7 @@ From the kernel at ABI 1 and the platform at this revision.
 |---|---|
 | bytes per kernel read or write | 1 to 256; the kit loops (section 4) |
 | file-server request | at most 64 KiB of data per read or write request; path at most 4096 bytes |
-| heap window | 32 MiB per process; map granularity 4 KiB; at most 64 pages (256 KiB) per map call; memory is zeroed when mapped; heap pages are never executable |
+| heap window | 768 MiB per process; map granularity 4 KiB; at most 64 pages (256 KiB) per map call; memory is zeroed when mapped; heap pages are never executable |
 | stack | 8 KiB mapped at entry, 4 MiB reservation with a guard page below. The kernel adds one zeroed page per write fault on the page directly below the mapped bottom, only while RSP lies in that page (or at most 128 bytes above the fault). A first read of an unmapped page, or a frame that moves RSP more than a page below the mapped bottom before touching it, faults (vector 14). The kit pre-touches 256 KiB at entry (64 frames per process) |
 | syscall buffers | the kernel never grows the stack for a syscall buffer: a buffer on an untouched stack page is refused (EFAULT) |
 | handles per process | 64 |
@@ -179,7 +179,7 @@ reached through `c/libabs/malloc.c`. Picolibc's malloc is not built.
   0, not a power of two or not a multiple of `sizeof(void *)`, ENOMEM on
   exhaustion, else 0.
 - `malloc_usable_size(p)` is the size requested (0 for NULL).
-- Exhaustion of the 32 MiB window (or the page-table budget, or the global
+- Exhaustion of the 768 MiB window (or the page-table budget, or the global
   frame pool) returns NULL with ENOMEM and the program continues. A size
   the allocator cannot describe (overflowing with the header, e.g.
   `malloc(SIZE_MAX)`) or an alignment the runtime's layout refuses (e.g.
@@ -825,7 +825,7 @@ callbacks are host stubs; it is not native process evidence.
 | prototype | meaning and arguments | result and refusals |
 |---|---|---|
 | `uint64_t __absd_std_process_brokered(void)` | whether children go through init's broker (a brokered worker) rather than being started from files (process.rs:130-134) | 1 or 0 |
-| `int64_t __absd_std_process_spawn_image(const struct absd_raw_spawn *request, uint64_t (*out)[5])` | starts the file at `request->path` as a child with its own startup record. `struct absd_raw_spawn` is laid out by `RawSpawn` (declared in `runtime.h` and checked against the Rust fields): path and length, `args` (`[pointer, length]` pairs, after argv[0]) and count, `env` (`KEY=VALUE` pairs, the child's whole environment) and count, `cwd` and length (empty: ours), `stdio[3]` (0 null, 1 pipe, 2 inherit, 3 our stdout, 4 our stderr, 5 a handle we pass), `handles[3]` (the pipe end for each mode-5 stream). The child gets this process's file-server channel or a derived one per the runtime's policy (fsd.rs:396-) | 0 with `*out` = `[IMAGE_CHILD \| process handle, pid, stdin writer, stdout reader, stderr reader]` (an end not piped is 0; the three ends belong to the caller) (process.rs:224-239). Refusals (process.rs:242-432): -2002 empty path, NUL, an unknown stdio mode or mode 5 with handle 0; -2010 a path without `/` (no search path); -2011 an environment entry without `=` or with an empty key; -2014 cwd not a directory, -2 cwd missing, -5 cwd of unknown kind (server route); -2012 not a regular file (a directory), -5 an image of unknown kind (server route); -2013 image over 60 MiB; -2003 record too large or too many arguments; the image read's refusals (route as for files); the kernel's staged-spawn (48-51), `pipe_create` and `duplicate` refusals (-1 no spawn right, -24, -11 no process slot, -75, -8 not an executable image, -12, -14, -22); the file server's refusal to derive a channel. If startup delivery fails within an active construction scope, the real published child remains in runtime failed-start custody and the write or info refusal is returned; without that scope, the existing legacy path kills and reaps it |
+| `int64_t __absd_std_process_spawn_image(const struct absd_raw_spawn *request, uint64_t (*out)[5])` | starts the file at `request->path` as a child with its own startup record. `struct absd_raw_spawn` is laid out by `RawSpawn` (declared in `runtime.h` and checked against the Rust fields): path and length, `args` (`[pointer, length]` pairs, after argv[0]) and count, `env` (`KEY=VALUE` pairs, the child's whole environment) and count, `cwd` and length (empty: ours), `stdio[3]` (0 null, 1 pipe, 2 inherit, 3 our stdout, 4 our stderr, 5 a handle we pass), `handles[3]` (the pipe end for each mode-5 stream). The child gets this process's file-server channel or a derived one per the runtime's policy (fsd.rs:396-) | 0 with `*out` = `[IMAGE_CHILD \| process handle, pid, stdin writer, stdout reader, stderr reader]` (an end not piped is 0; the three ends belong to the caller) (process.rs:224-239). Refusals (process.rs:242-432): -2002 empty path, NUL, an unknown stdio mode or mode 5 with handle 0; -2010 a path without `/` (no search path); -2011 an environment entry without `=` or with an empty key; -2014 cwd not a directory, -2 cwd missing, -5 cwd of unknown kind (server route); -2012 not a regular file (a directory), -5 an image of unknown kind (server route); -2013 image over 60 MiB; -2003 record too large or too many arguments; the image read's refusals (route as for files); -2015 no spawn right (a staged begin or accounted construction refused -1, and the kernel confirms the right is absent; the spawn unit maps it to EPERM); -2016 the session's 8-process limit, -2017 its 8-lease limit, -2018 its 24 ordinary pipes, -2019 its one start in progress (an accounted construction's -11 or a construction pipe's -12, named only when the kernel's own-account occupancy, `fsd_account_mode(address, FSD_ACCOUNT_USAGE_V1, 0)`, shows that ceiling full at the stated size; the spawn unit maps them to EAGAIN and `absd_spawn_reason` names the ceiling); the kernel's staged-spawn (48-51), `pipe_create` and `duplicate` refusals (-1 a rights refusal other than that, -24, -11 no process slot, -75, -8 not an executable image, -12, -14, -22); the file server's refusal to derive a channel. If startup delivery fails within an active construction scope, the real published child remains in runtime failed-start custody and the write or info refusal is returned; without that scope, the existing legacy path kills and reaps it |
 | `int64_t __absd_std_process_kill(uint64_t token)` | ends an image child at once (process.rs:462-470) | 0; -2000 for a token without `IMAGE_CHILD` (brokered children cannot be killed here); the kernel's kill refusals (-9, -1 without the kill right) |
 | `int64_t __absd_std_process_spawn(const unsigned char *path, size_t path_length, const size_t (*args)[2], size_t argc, uint64_t (*out)[5])` | asks init's broker to start `path` with `argc` `[pointer, length]` arguments, in the next unspent slot (broker.rs:112-160) | 0 with `*out` = `[slot, pid, stdin writer, stdout reader, stderr reader]`, the ends owned by the caller. Refusals: -2000 no broker; -2005 the broker channel is poisoned (protocol error); -2001 no unspent slot; -2002 invalid request; -2003 too large; `-2100 - code` when init refuses (code 1 not permitted, 2 slot unavailable, 3 malformed, 4 no resources); -2006 init closed the reply channel; the kernel's write and read refusals |
 | `int64_t __absd_std_process_wait(uint64_t slot, uint64_t nonblocking, int64_t *value)` | waits for a child named by its token (image child) or slot (brokered); `nonblocking` non-zero waits about one tick at most (broker.rs `__absd_std_process_wait`, process.rs `wait`) | 1 with `*value` set to the outcome (an image child is then reaped and its handle closed by the kernel); 0 when `nonblocking` and it has not ended; -10 no such child, -9, -2000 no broker for a slot, -2005, -22 (a slot with no pending child), the kernel's wait refusals |
@@ -839,7 +839,7 @@ callbacks are host stubs; it is not native process evidence.
 
 Error text R13 (c-ecosystem REQUESTS.md, 2026-10-12): the kit defines Picolibc's `_user_strerror` hook (`c/libabs/strerror_hook.c`, referenced from `crt0.c`), so programs that call `strerror` or `perror` pass the host check without widening it; ESTALE has text and unknown numbers read "Unknown error N" (section 5); the POSIX adapter's interim hook (`c/posix/picolibc_hooks.c`) is withdrawn; the host check admits Picolibc's weak `stdout` beside `stdin`, a named allowance grounded in `bufio.c:162-163, 191-193` (section 8), so stdio programs that never name stdout (perror-only, files-only) pass; `arc4random`'s weak hooks stay refused and open (section 11).
 
-Allocator R16 (c-ecosystem REQUESTS.md, SPEC A23, 2026-10-12): a request for pages of its own that finds no room in the window unmaps one free, page-aligned pooled run of at most 64 pages and is retried once; held blocks are never moved or unmapped (section 3); the 32 MiB window, the limits (section 2) and the exhaustion clause are unchanged.
+Allocator R16 (c-ecosystem REQUESTS.md, SPEC A23, 2026-10-12): a request for pages of its own that finds no room in the window unmaps one free, page-aligned pooled run of at most 64 pages and is retried once; held blocks are never moved or unmapped (section 3); the heap window, the limits (section 2) and the exhaustion clause are unchanged.
 
 R12 `clock()` scaled to CLOCKS_PER_SEC (section 7); R13 constructors and atexit handlers run (sections 1, 8); R15 session mounts and cwd-relative scratch (section 6); R16 (earlier kit request list, not the allocator R16 above) no contract change (gap closure); final fix wave (2026-10-11): `raise` refuses every signal but SIGABRT (sections 1, 10), `absd_fd_lock` refuses modes above 2 itself (section 4), impossible sizes and alignments stated (section 3), Picolibc built in-tree with its archive hash pinned (section 8; the cross file gains `-fdebug-compilation-dir=.`, no code change).
 
@@ -882,3 +882,31 @@ pointer is null. Non-null output pointers must be valid writable `uint32_t`
 objects. The session owner retains the writer; this is read-only client
 metadata, not a hardware measurement, termios, ioctl, or raw terminal mode.
 The helper adds no supported kernel ABI or process authority.
+
+### Managed foreground keys for C programs
+
+Build a separate C kit with `ABSD_C_FOREGROUND=1` and an explicit
+`ABSD_CKIT_BUILD` directory to link these functions.
+
+A C program with an owner-attested terminal on both stdin and stdout can
+use the existing supervised foreground keyboard endpoint. Call
+`__absd_std_foreground_enter()` before any terminal data read. The call
+declares terminal data input unused and succeeds after the supervisor
+has granted a foreground lease. It may refuse with `-16` while input is
+pending, during a conflicting transition or while a lease is already held.
+An absent endpoint is `-38`, and nonterminal provenance is `-95`.
+
+Read through `__absd_std_foreground_read(bytes, capacity)`, with a writable
+buffer of at least 32 bytes. It waits for one framed 1–32 byte payload and
+returns its size. The owner applies its existing echo, Ctrl-C and paste rules.
+Call `__absd_std_foreground_restore()` to end the lease. It returns zero only
+after the matching restoration acknowledgement. After successful restoration,
+the same process can acquire another lease and the unused-data declaration
+continues to apply. Do not read stdin or use its readiness as a key event
+while taking this route. Stdin and the foreground endpoint are separate.
+
+The runtime returns negative errors without changing `errno`. On a lost,
+ended or invalid exchange it closes the child endpoint and reports failure.
+The supervisor owns subsequent recovery. The C consumer must treat a failed
+restoration as unconfirmed. It uses existing foreground transport and grants
+no terminal-device, POSIX termios or new kernel authority.

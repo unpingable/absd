@@ -1,6 +1,7 @@
-use absd_fsd::{log::Generation, version::Refusal};
-use health_observation::{Issue, Sample, recovery, render, version_issue};
-use std::io::ErrorKind;
+use absd_fsd::{log::Generation, recovery::HEALTH_BYTES, version::Refusal};
+use health_observation::{Issue, Sample, read_recovery, render, version_issue};
+use std::fs;
+use std::path::PathBuf;
 
 const BOOT: &str = "00112233445566778899aabbccddeeff";
 fn sample() -> Sample {
@@ -20,8 +21,28 @@ fn sample() -> Sample {
         }),
     }
 }
-fn log(seq: &str, boot: &str) -> Vec<u8> {
-    format!("0 fsd: started: boot {boot}, release dev\n1 fsd: FSD RECOVERY seq={seq} streak=2 previous=failed\n").into_bytes()
+const FRESH_BOOT: &str = "ffffffffffffffffffffffffffffffff";
+
+fn projection(boot: &str, verdict: &str) -> Vec<u8> {
+    let mut bytes = format!("absd-health-recovery v1 boot={boot} {verdict}\n").into_bytes();
+    bytes.resize(HEALTH_BYTES, 0);
+    bytes
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(case: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("health-{case}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
 }
 
 #[test]
@@ -93,40 +114,32 @@ fn source_refusals_and_rendered_samples() {
         s.release = Ok(bytes);
         collect(s, 1);
     }
-    for (current, rotated, reason) in [
+    let dir = TempDir::new("refusals");
+    let path = dir.0.join("fsd-recovery");
+    let wrong_boot = projection(FRESH_BOOT, "seq=9 streak=2 previous=failed");
+    let mut extra_byte = projection(BOOT, "seq=9 streak=2 previous=failed");
+    extra_byte.push(0);
+    for (bytes, reason) in [
+        (None, "recovery_not_retained"),
+        (Some(wrong_boot), "wrong_boot"),
+        (Some(extra_byte), "recovery_malformed"),
+        (Some(vec![0; HEALTH_BYTES - 1]), "recovery_malformed"),
         (
-            Err(ErrorKind::NotFound),
-            Ok(vec![]),
-            "recovery_not_retained",
+            Some(projection(BOOT, "seq=0 streak=2 previous=failed")),
+            "recovery_malformed",
         ),
-        (Err(ErrorKind::PermissionDenied), Ok(vec![]), "fsd_refused"),
         (
-            Ok(log("9", BOOT)),
-            Err(ErrorKind::PermissionDenied),
-            "fsd_refused",
+            Some(projection(BOOT, "seq=9 streak=2 previous=other")),
+            "recovery_malformed",
         ),
-        (Ok(log("9", BOOT)), Err(ErrorKind::Other), "io_error"),
-        (Ok(log("bad", BOOT)), Ok(vec![]), "recovery_malformed"),
-        (
-            Ok(log("9", "ffffffffffffffffffffffffffffffff")),
-            Ok(vec![]),
-            "recovery_not_retained",
-        ),
-        (Ok(vec![]), Ok(vec![]), "recovery_not_retained"),
     ] {
-        let r = recovery(BOOT, current, rotated);
-        assert_eq!(r.as_ref().unwrap_err().reason, reason);
+        if let Some(bytes) = bytes {
+            fs::write(&path, bytes).unwrap();
+        }
         let mut s = sample();
-        s.recovery = r;
+        s.recovery = read_recovery(BOOT, &path);
+        assert_eq!(s.recovery.as_ref().unwrap_err().reason, reason);
         collect(s, 1);
-    }
-    for (current, rotated) in [
-        (Ok(log("9", BOOT)), Err(ErrorKind::NotFound)),
-        (Ok(vec![]), Ok(log("9", BOOT))),
-    ] {
-        let mut s = sample();
-        s.recovery = recovery(BOOT, current, rotated);
-        collect(s, 0);
     }
     let mut s = sample();
     s.release = Err(Issue::unavailable("fsd_absent"));
@@ -154,58 +167,51 @@ fn interval_refuses_instead_of_inventing_order() {
 }
 
 #[test]
-fn bounded_two_boot_one_rotation_model() {
-    // Each writer history appends a start and a record, rotating at one
-    // boundary. Collection reads current first and rotated at the same or
-    // a later state, matching the actual collector's order. Old boot A and
-    // live boot B have different sequences so an incorrect join is visible.
-    let old_boot = "ffffffffffffffffffffffffffffffff";
-    let old = log("3", old_boot);
-    let start = format!("0 fsd: started: boot {BOOT}, release dev\n").into_bytes();
-    let record = b"1 fsd: FSD RECOVERY seq=9 streak=2 previous=failed\n".to_vec();
-    let mut combinations = 0;
-    let mut successes = 0;
-    for boundary in 0..=2 {
-        let mut current = old.clone();
-        let mut rotated = Vec::new();
-        let mut states = vec![(current.clone(), rotated.clone())];
-        for (step, line) in [start.clone(), record.clone(), Vec::new()]
-            .into_iter()
-            .enumerate()
-        {
-            if step == boundary {
-                rotated = std::mem::take(&mut current);
-                states.push((current.clone(), rotated.clone()));
-            }
-            current.extend(line);
-            states.push((current.clone(), rotated.clone()));
-        }
-        let (current, rotated) = states.last().unwrap();
-        let stable = recovery(BOOT, Ok(current.clone()), Ok(rotated.clone()))
-            .expect("the complete retained B summary must be found at every rotation boundary");
-        assert_eq!(stable.seq, 9);
-        for i in 0..states.len() {
-            for j in i..states.len() {
-                let result = recovery(BOOT, Ok(states[i].0.clone()), Ok(states[j].1.clone()));
-                match result {
-                    Ok(g) => {
-                        successes += 1;
-                        assert_eq!(
-                            g.seq, 9,
-                            "rotation boundary={boundary} current={i} rotated={j}"
-                        );
-                        assert_eq!(g.previous, "failed");
-                    }
-                    Err(issue) => assert_eq!(issue, Issue::unavailable("recovery_not_retained")),
-                }
-                combinations += 1;
-            }
+fn same_boot_recovery_survives_both_log_generations() {
+    let dir = TempDir::new("rotation");
+    let path = dir.0.join("fsd-recovery");
+    let current = dir.0.join("fsd");
+    let rotated = dir.0.join("fsd.0");
+    fs::write(&path, projection(BOOT, "seq=9 streak=2 previous=failed")).unwrap();
+    fs::write(
+        &current,
+        format!(
+            "0 fsd: started: boot {BOOT}, dev\n1 fsd: FSD RECOVERY seq=9 streak=2 previous=failed\n"
+        ),
+    )
+    .unwrap();
+    for rotations in 0..=2 {
+        let verdict = read_recovery(BOOT, &path).unwrap();
+        assert_eq!(
+            (verdict.seq, verdict.streak, verdict.previous),
+            (9, 2, "failed")
+        );
+        if rotations < 2 {
+            fs::rename(&current, &rotated).unwrap();
+            fs::write(&current, b"2 fsd: ordinary activity\n").unwrap();
         }
     }
-    assert_eq!(combinations, 45);
-    // Hand-enumerated complete spans: 3 before-start, 3 between-lines,
-    // and 10 after-record acquisitions. Reject-all cannot satisfy this.
-    assert_eq!(successes, 16);
-    // Does not model arbitrary content mutation, more than one rotation,
-    // process replacement within one boot, or a commit/durability property.
+    assert!(
+        !fs::read_to_string(&rotated)
+            .unwrap()
+            .contains("FSD RECOVERY")
+    );
+    assert_eq!(
+        read_recovery(FRESH_BOOT, &path),
+        Err(Issue::unavailable("wrong_boot"))
+    );
+    fs::write(
+        &path,
+        projection(FRESH_BOOT, "seq=10 streak=0 previous=ended"),
+    )
+    .unwrap();
+    let verdict = read_recovery(FRESH_BOOT, &path).unwrap();
+    assert_eq!(
+        (verdict.seq, verdict.streak, verdict.previous),
+        (10, 0, "ended")
+    );
+    assert_eq!(
+        read_recovery(BOOT, &path),
+        Err(Issue::unavailable("wrong_boot"))
+    );
 }

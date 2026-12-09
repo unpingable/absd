@@ -28,4 +28,5 @@ codegen-units = 1
 [workspace]
 
 [features]
+c-foreground = []
 native-pcm-experiment = ["absd-runtime/native-pcm-experiment"]

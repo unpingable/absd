@@ -1,0 +1,5 @@
+--- a/basename.c
++++ b/basename.c
+@@ -29 +29 @@
+-	if (argc == 2) {
++	if (argc == 2 && argv[1][0] != '\0') {

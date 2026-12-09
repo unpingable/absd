@@ -37,6 +37,8 @@ RELEASE_BUILDERS = {'operator_image.py'}
 # configuration users boot); every other step there keeps the default set.
 PARAMETER_BUILDERS = {'served-matrix.py': '*kernel_make(release=release)'}
 PROBE_RELEASE_CALLS = {'served-matrix.py': ('ram_below_minimum_boot', 't.sshd_iso(release=True)')}
+RECONSTRUCTION_FEATURES = ('features=$(python3 -I "$root/scripts/release_manifest.py" '
+                           'kernel-features --manifest "$manifest") ||')
 
 
 # Classify every current reference file, including receipt vocabulary. This is
@@ -114,12 +116,13 @@ def audit(name, source):
             if line.lstrip().startswith('#') or not re.search(r'\bdurable-iso\b', line):
                 continue
             count += 1
-            # Reconstruction replays a recorded recipe, including an explicit
-            # empty feature set. It must not substitute today's served policy.
+            # Reconstruction validates the recorded selection, including an
+            # explicit empty feature set, before passing it to make.
             if name == 'reconstruct-release.sh':
                 if (line.startswith('make --no-print-directory ')
                         and 'EXTERNAL_KERNEL_FEATURES="$features"' in line
-                        and 'features=$(field build.kernel_image.EXTERNAL_KERNEL_FEATURES' in source):
+                        and any(statement.startswith(RECONSTRUCTION_FEATURES)
+                                for statement in source.splitlines())):
                     continue
                 raise ValueError(f'{name}: reconstruction bypasses recorded kernel features')
             if not line.startswith(('python3 "$root/scripts/served_kernel.py" ',
@@ -206,6 +209,15 @@ class ServedKernelTests(unittest.TestCase):
                 references.add(path.name)
         self.assertEqual(found, BUILDERS)
         self.assertEqual(references, set(EXTERNAL_BUILD_REFERENCES))
+
+    def test_unchecked_manifest_features_are_rejected_by_the_audit(self):
+        script = ROOT / 'reconstruct-release.sh'
+        source = script.read_text()
+        self.assertEqual(source.count(RECONSTRUCTION_FEATURES), 1)
+        unchecked = source.replace(RECONSTRUCTION_FEATURES,
+                                   'features=$(field build.kernel_image.EXTERNAL_KERNEL_FEATURES) ||')
+        with self.assertRaisesRegex(ValueError, 'reconstruction bypasses recorded kernel features'):
+            audit(script.name, unchecked)
 
     def test_unclassified_call_forms_are_refused(self):
         cases = {
@@ -346,6 +358,99 @@ class ServedKernelTests(unittest.TestCase):
                                                 env=env, capture_output=True, text=True)
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(result.stdout.strip(), expected + suffix)
+
+    def test_fsd_profile_defaults_to_accounted_for_served_images_only(self):
+        # Owner GO 2026-11-29: served images default to the accounted profile;
+        # every other image keeps legacy; an explicit 0 or 1 wins; nothing
+        # else is accepted. The recipe sees the selection in its environment
+        # (what the kernel's build.rs reads) and as a make variable.
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'Makefile').write_text(
+                'durable-iso:\n\t@echo "$$ABSD_FSD_ACCOUNTED $(ABSD_FSD_ACCOUNTED)"\n')
+            base = dict(os.environ)
+            for name in ('ABSD_FSD_ACCOUNTED', 'ABSD_SERVED_FAULT_QUALIFICATION'):
+                base.pop(name, None)
+            cases = [('net fsd served', {}, [], '1'),
+                     ('net fsd served acpi-poweroff', {}, [], '1'),
+                     ('net fsd', {}, [], '0'),
+                     ('', {}, [], '0'),
+                     ('net fsd served', {'ABSD_FSD_ACCOUNTED': '0'}, [], '0'),
+                     ('net fsd served', {'ABSD_FSD_ACCOUNTED': ''}, [], '1'),
+                     ('net fsd', {'ABSD_FSD_ACCOUNTED': '1'}, [], '1'),
+                     ('net fsd served', {}, ['ABSD_FSD_ACCOUNTED=0'], '0'),
+                     ('net fsd served', {'ABSD_FSD_ACCOUNTED': '0'}, ['ABSD_FSD_ACCOUNTED=0'], '0')]
+            for options, extra, args, expected in cases:
+                with self.subTest(options=options, extra=extra, args=args):
+                    result = subprocess.run([*served_kernel.kernel_make(), '--no-print-directory', '-C', directory,
+                                             'durable-iso', f'DURABLE_OPTIONS={options}', *args],
+                                            env={**base, **extra}, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.split(), [expected, expected])
+            for extra, args in (({'ABSD_FSD_ACCOUNTED': '2'}, []), ({'ABSD_FSD_ACCOUNTED': 'yes'}, []),
+                                ({'ABSD_FSD_ACCOUNTED': '1'}, ['ABSD_FSD_ACCOUNTED=0']),
+                                ({}, ['ABSD_FSD_ACCOUNTED=0', 'ABSD_FSD_ACCOUNTED=1'])):
+                with self.subTest(refused=(extra, args)):
+                    result = subprocess.run([*served_kernel.kernel_make(), '-C', directory, 'durable-iso',
+                                             'DURABLE_OPTIONS=net fsd served', *args],
+                                            env={**base, **extra}, capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(served_kernel.fsd_accounted('net fsd served'), '1')
+        self.assertEqual(served_kernel.fsd_accounted('net fsd'), '0')
+        self.assertEqual(served_kernel.fsd_accounted('net fsd served', '0'), '0')
+
+    def test_built_profile_is_recorded_beside_the_iso(self):
+        # The release manifest records this file, not a recomputed policy. The
+        # fake make writes an ISO whose bytes name its step and options.
+        makefile = ('DURABLE_STEP ?= 0\n'
+                    'durable-iso:\n\t@mkdir -p build/durable && printf \'%s\\n\' "$(DURABLE_STEP) $(DURABLE_OPTIONS)" '
+                    '> build/durable/absd-durable-$(DURABLE_STEP).iso\n'
+                    'fail:\n\t@false\n')
+        base = {k: v for k, v in os.environ.items() if k not in ('ABSD_FSD_ACCOUNTED', 'DURABLE_STEP')}
+        def make(directory_args, *args, env=None):
+            return subprocess.run([*served_kernel.kernel_make(), '--no-print-directory', *directory_args, *args],
+                                  env={**base, **(env or {})}, capture_output=True, text=True)
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, 'Makefile').write_text(makefile)
+            iso = Path(directory, 'build', 'durable', 'absd-durable-0.iso')
+            for options, extra, expected in (('net fsd served', {}, '1'), ('net fsd', {}, '0'),
+                                             ('net fsd served', {'ABSD_FSD_ACCOUNTED': '0'}, '0')):
+                with self.subTest(options=options, extra=extra):
+                    result = make(['-C', directory], 'durable-iso', f'DURABLE_OPTIONS={options}', env=extra)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(served_kernel.built_fsd_accounted(directory, iso), expected)
+            # Every spelling of make's directory option records beside the ISO it built.
+            for spelling in (['-C', directory], [f'-C{directory}'], [f'--directory={directory}'], ['--directory', directory]):
+                with self.subTest(spelling=spelling):
+                    result = make(spelling, 'durable-iso', 'DURABLE_STEP=3', 'DURABLE_OPTIONS=net fsd served')
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    step3 = Path(directory, 'build', 'durable', 'absd-durable-3.iso')
+                    self.assertEqual(served_kernel.built_fsd_accounted(directory, step3), '1')
+                    Path(str(step3) + served_kernel.FSD_PROFILE_SUFFIX).unlink()
+            # Another step's later build never answers for this ISO.
+            make(['-C', directory], 'durable-iso', 'DURABLE_STEP=5', 'DURABLE_OPTIONS=net fsd')
+            self.assertEqual(served_kernel.built_fsd_accounted(directory, iso), '0')
+            # A copy of the ISO is recognised by its bytes; another ISO is unrecorded.
+            copy = Path(directory, 'copy.iso'); copy.write_bytes(iso.read_bytes())
+            self.assertEqual(served_kernel.built_fsd_accounted(directory, copy), '0')
+            other = Path(directory, 'other.iso'); other.write_bytes(b'not built here\n')
+            self.assertIsNone(served_kernel.built_fsd_accounted(directory, other))
+            # A failed build of a step leaves no record for that step.
+            self.assertNotEqual(make(['-C', directory], 'durable-iso', 'fail', 'DURABLE_OPTIONS=net fsd served').returncode, 0)
+            self.assertIsNone(served_kernel.built_fsd_accounted(directory, iso))
+            record = Path(str(iso) + served_kernel.FSD_PROFILE_SUFFIX)
+            record.write_text('2 ' + '0' * 64 + '\n')
+            with self.assertRaises(ValueError):
+                served_kernel.built_fsd_accounted(directory, iso)
+
+    def test_file_server_start_record_follows_the_profile(self):
+        accounted = 'FILE SERVER START pid=2 channels=3\n'
+        legacy = 'FILE SERVER START pid=2 channels=20\n'
+        self.assertTrue(served_kernel.file_server_started(accounted, logger_present=True, accounted=True))
+        self.assertFalse(served_kernel.file_server_started(legacy, logger_present=True, accounted=True))
+        self.assertTrue(served_kernel.file_server_started(legacy, logger_present=True))
+        self.assertFalse(served_kernel.file_server_started(accounted, logger_present=True))
+        self.assertTrue(served_kernel.file_server_started('FILE SERVER START pid=2 channels=2\n',
+                                                          logger_present=False, accounted=True))
 
     def test_callers_cannot_override_features(self):
         for value in ('', 'frame-reservation-experiment', 'frame-admission-v0,frame-reservation-experiment'):

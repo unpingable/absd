@@ -31,12 +31,15 @@ use absd_broker::{MAX_STARTUP, RequestError, encode_startup, role};
 use crate::{BLOCK, ERROR, INPUT, OUTPUT, RIGHT_READ, RIGHT_WRITE, cwd, syscall3};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use crate::observation::display_label;
+use crate::process_profile::{LaunchProfile, append_process_rights};
 
 const SYS_WAIT: u64 = 6;
 const SYS_CLOSE: u64 = 9;
 const SYS_DUPLICATE: u64 = 13;
 const SYS_PIPE_CREATE: u64 = 16;
 const SYS_INFO: u64 = 19;
+/// Kernel `INFO_STATE_TERMINAL`: exited or faulted, not yet reaped.
+const INFO_STATE_TERMINAL: u64 = 2;
 const SYS_KILL: u64 = 20;
 const SYS_SPAWN_IMAGE: u64 = 31;
 pub(crate) const COPY_CONSOLE: u64 = 1;
@@ -61,6 +64,9 @@ pub const SPAWN_INVALID: i64 = -2002;
 pub const SPAWN_NOT_A_FILE: i64 = -2012;
 pub const SPAWN_IMAGE_TOO_LARGE: i64 = -2013;
 pub const SPAWN_NOT_A_DIRECTORY: i64 = -2014;
+/// The kernel confirmed that an image spawn was refused because this process
+/// holds no spawn right.
+pub const SPAWN_NOT_PERMITTED: i64 = -2015;
 
 /// Standard stream sources, as `sys/process/absd.rs` passes them.
 pub const STDIO_NULL: u32 = 0;
@@ -213,6 +219,7 @@ fn image_error(code: i64) -> i64 {
 /// Whether the kernel takes display labels: 0 not yet asked, 1 yes, 2 no (an
 /// older kernel, which refuses the probe's nonzero third argument).
 static DISPLAY_LABELS: AtomicU8 = AtomicU8::new(0);
+static EXECUTE_MEMORY_SUPPORT: AtomicU8 = AtomicU8::new(0);
 // Standalone consumers include this module; the library test target does not.
 #[allow(dead_code)]
 pub(crate) fn reset_display_labels_for_test() {
@@ -220,6 +227,22 @@ pub(crate) fn reset_display_labels_for_test() {
 }
 fn display_labels_supported() -> bool {
     display_label::negotiate(&DISPLAY_LABELS, || unsafe { syscall3(SYS_SPAWN_CONSTRUCT, 0, 0, display_label::PROBE) })
+}
+
+fn profile_rights(profile: LaunchProfile) -> Result<u64, i64> {
+    if !profile.executable_memory {
+        return Ok(0);
+    }
+    match EXECUTE_MEMORY_SUPPORT.load(Ordering::Relaxed) {
+        1 => return Ok(profile.rights()),
+        2 => return Err(-38),
+        _ => {}
+    }
+    let rights = crate::process_profile::negotiate(profile, || unsafe {
+        syscall3(SYS_SPAWN_CONSTRUCT, 0, 0, crate::process_profile::PROBE)
+    });
+    EXECUTE_MEMORY_SUPPORT.store(if rights.is_ok() { 1 } else { 2 }, Ordering::Relaxed);
+    rights
 }
 
 struct KernelStaging<'a> {
@@ -234,12 +257,16 @@ struct KernelStaging<'a> {
 /// it; the ordinary stream takes abort custody only after successful attach.
 struct Created { token:Option<u64> }
 impl Created {
-    fn begin(header:&[u8],length:u64,count:usize,flags:u64,label:u64)->Result<Self,i64> {
+    fn begin(header:&[u8],length:u64,count:usize,flags:u64,label:u64,rights:u64)->Result<Self,i64> {
         match unsafe{syscall3(SYS_SPAWN_CONSTRUCT,0,0,0)} {
             0x535047330001=>{},error if error<0=>return Err(error),_=>return Err(-38),
         }
-        let request=[header.as_ptr() as u64,header.len() as u64,length,count as u64];
-        let token=result(unsafe{syscall3(SYS_SPAWN_CONSTRUCT,request.as_ptr() as u64,flags,label)})?;
+        let request=[header.as_ptr() as u64,header.len() as u64,length,count as u64,rights];
+        let flags = flags | crate::process_profile::construction_flags(rights);
+        let token = result(unsafe {
+            syscall3(SYS_SPAWN_CONSTRUCT, request.as_ptr() as u64, flags, label)
+        })
+        .map_err(|code| explain_capacity(begin_refusal(code, lacks_accounted_spawn_right), true, 0))?;
         if token==0{return Err(-5);}
         Ok(Self{token:Some(token)})
     }
@@ -247,13 +274,82 @@ impl Created {
 }
 impl Drop for Created {fn drop(&mut self){self.abort();}}
 
+/// COMMIT checks the spawn right before its second reserved word.
+/// A refused legacy BEGIN has already cleared the slot that COMMIT clears
+/// on refusal.
+fn lacks_spawn_right() -> bool {
+    let probe = unsafe { syscall3(SYS_SPAWN_COMMIT, 0, 1, 0) };
+    probe == -1
+}
+
+/// ATTACH checks the spawn right before the request and refuses a zero copy
+/// count before looking up the token. Its refusal preserves any live stage.
+fn lacks_accounted_spawn_right() -> bool {
+    let request = [0u64; 2];
+    let probe = unsafe { syscall3(SYS_SPAWN_ATTACH, 0, request.as_ptr() as u64, 0) };
+    probe == -1
+}
+
+/// Other permission refusals, such as those from account policy or copy
+/// rights, keep the original code.
+fn begin_refusal(code: i64, lacks_right: fn() -> bool) -> i64 {
+    if code == -1 && lacks_right() { SPAWN_NOT_PERMITTED } else { code }
+}
+
+/// An accounted start refused because this session is at one of its fixed
+/// ceilings, confirmed by the kernel's own-account occupancy read at the
+/// refusal (`construction::account_usage`). Each names the ceiling the
+/// kernel reported, and only when it equals the size the message states;
+/// any other refusal keeps the kernel's code.
+pub const SPAWN_SESSION_PROCESS_LIMIT: i64 = -2016;
+pub const SPAWN_SESSION_LEASE_LIMIT: i64 = -2017;
+pub const SPAWN_SESSION_PIPE_LIMIT: i64 = -2018;
+pub const SPAWN_SESSION_START_BUSY: i64 = -2019;
+/// The sizes the std messages for those codes state (kernel
+/// `PARENT_BOUND_V1_LIMIT`, `LEASES_PER_ACCOUNT`, and the Ordinary and
+/// Startup per-account pipe quotas).
+pub const SESSION_PROCESS_LIMIT: u64 = 8;
+pub const SESSION_LEASE_LIMIT: u64 = 8;
+pub const SESSION_PIPE_LIMIT: u64 = 24;
+pub const SESSION_START_LIMIT: u64 = 1;
+/// The bounded wait for the session's one start pipe (F3, DESIGN-B1.md):
+/// up to `START_RETRY_LIMIT` tries `START_RETRY_TICKS` apart (about 2 s).
+pub const START_RETRY_TICKS: u64 = 10;
+pub const START_RETRY_LIMIT: u32 = 200;
+
+/// Which ceiling a capacity refusal of an accounted start hit, from the
+/// occupancy read right after it, before this attempt releases anything.
+/// `construct` is the construction call (records, then leases, in the
+/// kernel's check order); otherwise the refused call was a construction pipe
+/// of `pipe_class` (0 Ordinary, 1 Startup).
+pub(crate) fn capacity_refusal(code: i64, usage: Option<crate::construction::AccountUsage>, construct: bool, pipe_class: u64) -> i64 {
+    let full = |(used, limit): (u64, u64), stated: u64| limit == stated && used >= limit;
+    let Some(usage) = usage else { return code };
+    match (code, construct, pipe_class) {
+        (-11, true, _) if full(usage.records, SESSION_PROCESS_LIMIT) => SPAWN_SESSION_PROCESS_LIMIT,
+        (-11, true, _) if full(usage.leases, SESSION_LEASE_LIMIT) => SPAWN_SESSION_LEASE_LIMIT,
+        (-12, false, 0) if full(usage.ordinary_pipes, SESSION_PIPE_LIMIT) => SPAWN_SESSION_PIPE_LIMIT,
+        (-12, false, 1) if full(usage.startup_pipes, SESSION_START_LIMIT) => SPAWN_SESSION_START_BUSY,
+        _ => code,
+    }
+}
+
+fn explain_capacity(code: i64, construct: bool, pipe_class: u64) -> i64 {
+    // Only the two capacity answers are explained: the construction's -11
+    // (record or lease ceiling) and a construction pipe's -12 (class quota).
+    if !(construct && code == -11 || !construct && code == -12) { return code; }
+    capacity_refusal(code, crate::construction::account_usage().ok().flatten(), construct, pipe_class)
+}
+
 impl crate::staged_image::Staging for KernelStaging<'_> {
     fn begin(&mut self, header: &[u8], length: u64) -> Result<u64, i64> {
         if let Some(created)=self.constructed.as_ref(){
             let token=created.token.ok_or(-116i64)?;
             let request=[self.copies.as_ptr() as u64,self.copies.len() as u64];
             match unsafe{syscall3(SYS_SPAWN_ATTACH,token,request.as_ptr() as u64,0)} {
-                0=>return Ok(token),error if error<0=>return Err(error),_=>return Err(-38),
+                0 => return Ok(token),
+                error if error < 0 => return Err(begin_refusal(error, lacks_accounted_spawn_right)),
+                _ => return Err(-38),
             }
         }
         let request = [
@@ -264,6 +360,7 @@ impl crate::staged_image::Staging for KernelStaging<'_> {
             self.copies.len() as u64,
         ];
         result(unsafe { syscall3(SYS_SPAWN_BEGIN, request.as_ptr() as u64, self.flags, self.label) })
+            .map_err(|code| begin_refusal(code, lacks_spawn_right))
     }
     fn load(&mut self, token: u64, offset: u64, bytes: &[u8]) -> Result<(), i64> {
         let request = [offset, bytes.as_ptr() as u64, bytes.len() as u64];
@@ -332,7 +429,10 @@ fn duplicate(handle: u64, rights: u64) -> Result<u64, i64> {
 /// A new pipe split into `(reader, writer)`.
 fn pipe(owned: &mut Owned,created:Option<&Created>,class:u64) -> Result<(u64, u64), i64> {
     let raw=match created {
-        Some(created)=>unsafe{syscall3(59,created.token.ok_or(-116i64)?,class,0)},
+        Some(created)=>match unsafe{syscall3(59,created.token.ok_or(-116i64)?,class,0)} {
+            raw if raw<0=>return Err(explain_capacity(raw,false,class)),
+            raw=>raw,
+        },
         None=>unsafe{syscall3(SYS_PIPE_CREATE,0,0,0)},
     };
     let both = owned.keep(result(raw)?);
@@ -472,9 +572,30 @@ pub unsafe extern "C" fn __absd_std_process_spawn_image(request: *const RawSpawn
     let mut net = crate::netchan::take_next();
     // #234: one construction per process; a resumable one (or its
     // retirement) refuses every synchronous spawn, spending its intents.
-    let spawned = match crate::construction::admit().and_then(|()| if resumable_outstanding() { Err(-11) } else { Ok(()) }) {
-        Ok(()) => unsafe { spawn(request, control.as_mut(), terminal.as_mut(), foreground.as_mut(), net.as_mut(), flags) },
-        Err(code) => Err(code),
+    // F3 (DESIGN-B1.md): another program of this session holding the one
+    // start pipe is gone shortly (its child takes its startup record). A
+    // start refused for that alone is retried after this attempt released
+    // everything it built, a bounded number of times; the refusal stays.
+    // The start pipe is the first thing built after the construction, so
+    // armed channel and terminal intents are still unspent then. An armed
+    // FSD next-child policy is spent by planning; each retry re-arms it.
+    let policy = crate::fsd::next_child_policy();
+    let mut tries = 0;
+    let spawned = loop {
+        let attempt = match crate::construction::admit().and_then(|()| if resumable_outstanding() { Err(-11) } else { Ok(()) }) {
+            Ok(()) => unsafe { spawn(request, control.as_mut(), terminal.as_mut(), foreground.as_mut(), net.as_mut(), flags) },
+            Err(code) => Err(code),
+        };
+        match attempt {
+            // Not `construction::refused()`: nothing was started, and a
+            // pipeline scope must not stop at a start that is retried.
+            Err(SPAWN_SESSION_START_BUSY) if tries < START_RETRY_LIMIT => {
+                tries += 1;
+                crate::sleep_ticks(START_RETRY_TICKS);
+                crate::fsd::restore_next_child(policy.clone());
+            }
+            other => break other,
+        }
     };
     // plan_child normally consumes this policy. Early argument/image errors
     // must spend it too, rather than donate it to a later unrelated spawn.
@@ -497,6 +618,8 @@ unsafe fn spawn(request: &RawSpawn, mut control: Option<&mut crate::session::Chi
     if !path.contains(&b'/') {
         return Err(SPAWN_NO_PATH_SEARCH);
     }
+    let launch_profile = LaunchProfile::for_path(path);
+    let rights = profile_rights(launch_profile)?;
     let args = unsafe { pairs(request.args, request.argc) };
     let env = unsafe { pairs(request.env, request.envc) };
     for entry in &env {
@@ -549,7 +672,7 @@ unsafe fn spawn(request: &RawSpawn, mut control: Option<&mut crate::session::Chi
 
     let prefix=if accounted{Some(crate::staged_image::ImagePrefix::read(&mut image).map_err(image_error)?)}else{None};
     let count=5+usize::from(terminal.is_some() || terminal_handle!=0)+usize::from(diagnostics!=0)+2*usize::from(control.is_some())+2*usize::from(foreground.is_some())+2*net.as_ref().map_or(0,|net|net.pairs().len());
-    let constructed=prefix.as_ref().map(|prefix|Created::begin(prefix.header(),prefix.length(),count,flags,label).map_err(image_error)).transpose()?;
+    let constructed=prefix.as_ref().map(|prefix|Created::begin(prefix.header(),prefix.length(),count,flags,label,rights).map_err(image_error)).transpose()?;
     let mut owned = Owned(Vec::new());
     let (startup_reader, startup_writer) = pipe(&mut owned,constructed.as_ref(),1)?;
     if accounted && let Some(control)=control.as_deref_mut(){
@@ -669,11 +792,16 @@ unsafe fn spawn(request: &RawSpawn, mut control: Option<&mut crate::session::Chi
         copies.push([diagnostics,RIGHT_READ,0]);
     }
     copies.push([child_ends[1], RIGHT_WRITE, COPY_CONSOLE]);
+    let ordinary_copies = copies.len();
+    if !accounted {
+        append_process_rights(&mut copies, launch_profile);
+    }
+    let process_records = copies.len() - ordinary_copies;
 
     // Construct reserves an escrow child's two FSD positions immediately
     // before the final console; ordinary copies never carry an FSD capability.
     let (roles, vector) = shape.roles();
-    let encoded = if vector == copies.len() + if escrow.is_some() { 2 } else { 0 } {
+    let encoded = if vector + process_records == copies.len() + if escrow.is_some() { 2 } else { 0 } {
         encode_startup(&roles, args.iter().copied(), env.iter().copied(), &child_cwd, path, vector, &mut record).map_err(startup_error)
     } else {
         Err(SPAWN_INVALID)
@@ -802,11 +930,12 @@ fn validate_child_cwd(accounted_plan: Option<&crate::fsd::Plan>, directory: &[u8
 /// `wait` for an image child: 1 with `*record` set to the kernel's outcome
 /// record (`absd_broker::outcome`) once it has ended (and is reaped: the
 /// kernel closes the process handle); 0 when `nonblocking` and it has not
-/// ended within one tick.
+/// ended within one tick, or at once under [`poll_nonblocking_waits`].
 pub(crate) fn wait(token: u64, nonblocking: bool, record: &mut [u64; 4]) -> i64 {
     let handle = token & !IMAGE_CHILD;
     *record = [0; 4];
     if crate::construction::intent_mode() { return -22; }
+    if nonblocking && still_running(handle) { return 0; }
     let timeout = u64::from(nonblocking);
     let result = unsafe { syscall3(SYS_WAIT, handle, record.as_mut_ptr() as u64, timeout) };
     match result {
@@ -830,6 +959,7 @@ pub(crate) fn wait_pc(token: u64, nonblocking: bool, record: &mut [u64; crate::o
     let handle = token & !IMAGE_CHILD;
     *record = [0; 5];
     if crate::construction::intent_mode() { return -22; }
+    if nonblocking && still_running(handle) { return 0; }
     let timeout = u64::from(nonblocking);
     if crate::crash_record::SUPPORT.known() {
         let mut full = [0u64; crate::crash_record::WORDS];
@@ -858,6 +988,27 @@ pub(crate) fn wait_pc(token: u64, nonblocking: bool, record: &mut [u64; crate::o
             if pc { 1 } else { 3 }
         }
     }
+}
+
+static POLLED_WAITS: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process's nonblocking child waits are polls (#263). Off (the
+/// default), each is the kernel's one-tick timed wait, which takes a tick or
+/// two when the child is still running; loops that only make that wait are
+/// paced by it. On, a child that `info` reports as not ended costs no wait:
+/// 0 comes back at once, and the caller paces itself. An ended child is
+/// reaped by the same wait as before, which then returns without waiting.
+pub fn poll_nonblocking_waits(on: bool) {
+    POLLED_WAITS.store(on, Ordering::Relaxed);
+}
+
+/// Under [`poll_nonblocking_waits`], whether `info` shows the child has not
+/// ended. An `info` error is not an answer: the wait is made and reports it.
+fn still_running(handle: u64) -> bool {
+    if !POLLED_WAITS.load(Ordering::Relaxed) { return false; }
+    let mut info = [0u64; 4];
+    let result = unsafe { syscall3(SYS_INFO, handle, info.as_mut_ptr() as u64, 0) };
+    result >= 0 && info[3] != INFO_STATE_TERMINAL
 }
 
 /// `Child::kill` for an image child: the kernel ends it at once.

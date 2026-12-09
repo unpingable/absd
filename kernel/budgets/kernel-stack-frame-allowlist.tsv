@@ -1,0 +1,45 @@
+# Raw mangled symbol[@0xADDRESS[,0xADDRESS...]]<TAB>maximum bytes<TAB>reason.
+# Ceilings are the larger observed x86-64 dev frame across the two
+# measured incremental settings. See docs/KERNEL-STACK-FRAMES.md.
+_RNvNtCs2QAjmDViTPL_11absd_kernel4acpi10parse_madt	8744	Boot ACPI MADT validation holds a topology snapshot on the 32 KiB BSP boot stack.
+_RNvNtCsdhSdrfNGusM_11absd_kernel4acpi10parse_madt	8744	Boot ACPI MADT validation holds a topology snapshot on the 32 KiB BSP boot stack.
+_RINvNtCs2QAjmDViTPL_11absd_kernel4acpi9read_rootNtNtCs40c1yw4tDlP_11absd_kernel9acpi_boot8PhysicalEBO_	4744	Boot ACPI root walk uses a table-sized buffer on the 32 KiB BSP boot stack.
+_RINvNtCsdhSdrfNGusM_11absd_kernel4acpi9read_rootNtNtCs3zWDyK3oTqE_11absd_kernel9acpi_boot8PhysicalEBO_	4744	Boot ACPI root walk uses a table-sized buffer on the 32 KiB BSP boot stack.
+_RNvNtCs40c1yw4tDlP_11absd_kernel9acpi_boot6report	11720	Boot ACPI scan holds table and report locals on the 32 KiB BSP boot stack.
+_RNvNtCs3zWDyK3oTqE_11absd_kernel9acpi_boot6report	11720	Boot ACPI scan holds table and report locals on the 32 KiB BSP boot stack.
+_RNvNtCs40c1yw4tDlP_11absd_kernel10ahci_check3run	9304	Explicit boot AHCI check carries test buffers on the 32 KiB BSP boot stack.
+_RNvNtCs3zWDyK3oTqE_11absd_kernel10ahci_check3run	9304	Explicit boot AHCI check carries test buffers on the 32 KiB BSP boot stack.
+_RNvNtCs40c1yw4tDlP_11absd_kernel10ahci_check11run_pattern	4632	Boot AHCI pattern check reads a sector buffer on the 32 KiB BSP boot stack.
+_RNvNtCs3zWDyK3oTqE_11absd_kernel10ahci_check11run_pattern	4632	Boot AHCI pattern check reads a sector buffer on the 32 KiB BSP boot stack.
+_RNvNtCs40c1yw4tDlP_11absd_kernel10ahci_check5write	9400	Boot AHCI write check retains comparison buffers on the 32 KiB BSP boot stack.
+_RNvNtCs3zWDyK3oTqE_11absd_kernel10ahci_check5write	9400	Boot AHCI write check retains comparison buffers on the 32 KiB BSP boot stack.
+_RINvNtCs2QAjmDViTPL_11absd_kernel3gpt14compare_backupNtNtCs40c1yw4tDlP_11absd_kernel5block10BlockErrorNCNvBR_10publish_ass_0EBT_	8312	Boot block publication compares the backup GPT on the 32 KiB BSP boot stack.
+_RINvNtCsdhSdrfNGusM_11absd_kernel3gpt14compare_backupNtNtCs3zWDyK3oTqE_11absd_kernel5block10BlockErrorNCNvBR_10publish_ass_0EBT_	8312	Boot block publication compares the backup GPT on the 32 KiB BSP boot stack.
+_RINvNtCs2QAjmDViTPL_11absd_kernel3gpt6surveyNtNtCs40c1yw4tDlP_11absd_kernel5block10BlockErrorNCNvBI_10publish_ass_0EBK_	9512	Boot block publication parses GPT sectors on the 32 KiB BSP boot stack.
+_RINvNtCsdhSdrfNGusM_11absd_kernel3gpt6surveyNtNtCs3zWDyK3oTqE_11absd_kernel5block10BlockErrorNCNvBI_10publish_ass_0EBK_	9512	Boot block publication parses GPT sectors on the 32 KiB BSP boot stack.
+_RNvNtCs2QAjmDViTPL_11absd_kernel4ivrs5parse	4712	Boot ACPI IVRS parsing holds a topology snapshot on the 32 KiB BSP boot stack.
+_RNvNtCsdhSdrfNGusM_11absd_kernel4ivrs5parse	4712	Boot ACPI IVRS parsing holds a topology snapshot on the 32 KiB BSP boot stack.
+_RINvNtCs2QAjmDViTPL_11absd_kernel16native_installer7installNtNtCs40c1yw4tDlP_11absd_kernel14native_install6TargetEBZ_	4312	Explicit bootstrap install uses I/O buffers on the 32 KiB BSP boot stack.
+_RINvNtCsdhSdrfNGusM_11absd_kernel16native_installer7installNtNtCs3zWDyK3oTqE_11absd_kernel14native_install6TargetEBZ_	4312	Explicit bootstrap install uses I/O buffers on the 32 KiB BSP boot stack.
+_RINvNtCs2QAjmDViTPL_11absd_kernel16native_installer5tokenNtNtCs40c1yw4tDlP_11absd_kernel14native_install6TargetEBX_	4280	Explicit bootstrap install reads the token on the 32 KiB BSP boot stack.
+_RINvNtCsdhSdrfNGusM_11absd_kernel16native_installer5tokenNtNtCs3zWDyK3oTqE_11absd_kernel14native_install6TargetEBX_	4280	Explicit bootstrap install reads the token on the 32 KiB BSP boot stack.
+_RNvNtCs40c1yw4tDlP_11absd_kernel15partition_check3run	5256	Explicit boot partition check uses sector buffers on the 32 KiB BSP boot stack.
+_RNvNtCs3zWDyK3oTqE_11absd_kernel15partition_check3run	5256	Explicit boot partition check uses sector buffers on the 32 KiB BSP boot stack.
+_RINvNtCs40c1yw4tDlP_11absd_kernel5sched10spawn_fromShEB4_	8392	Spawn image construction holds bounded region and image plans on boot or process kernel stacks.
+_RINvNtCs40c1yw4tDlP_11absd_kernel5sched10spawn_fromNtB2_9UserImageEB4_	8392	Spawn image construction holds bounded region and image plans on boot or process kernel stacks.
+_RINvNtCs40c1yw4tDlP_11absd_kernel5sched10spawn_fromINtNtCs2QAjmDViTPL_11absd_kernel12staged_spawn11PrefixImageNtB2_9UserImageEEB4_	8392	Spawn image construction holds bounded region and image plans on boot or process kernel stacks.
+_RINvNtCs3zWDyK3oTqE_11absd_kernel5sched10spawn_fromINtNtCsdhSdrfNGusM_11absd_kernel12staged_spawn11PrefixImageNtB2_9UserImageEEB4_	8392	Spawn image construction holds bounded region and image plans on boot or process kernel stacks.
+_RNvNtCs3zWDyK3oTqE_11absd_kernel5sched11spawn_image	8392	Non-incremental codegen inlines image construction on a process kernel stack.
+_RNvNtCs3zWDyK3oTqE_11absd_kernel5sched17spawn_transferred.llvm.5886683527974874841@0x173ee0	8408	Reviewed non-incremental spawn_transferred LLVM local alias on a process kernel stack.
+_RINvNtCs2QAjmDViTPL_11absd_kernel17staged_attachment21attach_with_receiversNCNvNtNtCs40c1yw4tDlP_11absd_kernel5sched6staged6attachs0_0NCB1d_s1_0EB1j_.llvm.3846800356000573613@0x108dc0	6312	Reviewed attach_with_receivers LLVM local aliases in the two linked configurations.
+_RINvNtCsdhSdrfNGusM_11absd_kernel17staged_attachment21attach_with_receiversNCNvNtNtCs3zWDyK3oTqE_11absd_kernel5sched6staged6attachs0_0NCB1d_s1_0EB1j_.llvm.5886683527974874841@0x16e3e0	6312	Reviewed attach_with_receivers LLVM local aliases in the two linked configurations.
+_RNvNtNtCs40c1yw4tDlP_11absd_kernel8syscalls12staged_spawn4call	9048	Staged spawn syscall holds its request and transfer batch on a process kernel stack.
+_RNvNtNtCs3zWDyK3oTqE_11absd_kernel8syscalls12staged_spawn4call	9048	Staged spawn syscall holds its request and transfer batch on a process kernel stack.
+_RNvNtNtCs40c1yw4tDlP_11absd_kernel8syscalls12staged_spawn14construct_call	6376	Staged construction syscall holds bounded input records on a process kernel stack; the 5-word construct request with the execute-memory rights word adds 16 bytes. Runs on the 32 KiB (8-page) default process kernel stack.
+_RNvNtNtCs3zWDyK3oTqE_11absd_kernel8syscalls12staged_spawn14construct_call	6360	Staged construction syscall holds bounded input records on a process kernel stack.
+_RNvNtCs40c1yw4tDlP_11absd_kernel8syscalls19syscall_spawn_image	6952	Spawn image syscall holds bounded validated inputs on a process kernel stack.
+_RNvNtCs3zWDyK3oTqE_11absd_kernel8syscalls19syscall_spawn_image	6952	Spawn image syscall holds bounded validated inputs on a process kernel stack.
+_RNvNtCs40c1yw4tDlP_11absd_kernel8syscalls23syscall_spawn_many_copy	6312	Spawn copy syscall holds its bounded transfer vector on a process kernel stack.
+_RNvNtCs3zWDyK3oTqE_11absd_kernel8syscalls23syscall_spawn_many_copy	6312	Spawn copy syscall holds its bounded transfer vector on a process kernel stack.
+_RNvNtNtCs40c1yw4tDlP_11absd_kernel4xhci8keyboard10initialize	8536	Initial hardware enumeration runs on the 32 KiB BSP boot stack.
+_RNvNtNtCs3zWDyK3oTqE_11absd_kernel4xhci8keyboard10initialize	8536	Initial hardware enumeration runs on the 32 KiB BSP boot stack.

@@ -2,16 +2,53 @@
 """Host checks of producer wiring; no image tools, builds or guests."""
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import media
 import media_operator
+
+
+class MediaKernelFeatures(unittest.TestCase):
+    def test_operator_builder_loads_its_platforms_kernel_policy(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules):
+            platform = Path(directory)
+            scripts = platform / "scripts"
+            scripts.mkdir()
+            (scripts / "operator_image.py").write_text("from served_kernel import kernel_make\n")
+            (scripts / "served_kernel.py").write_text('def kernel_make(release=False): return ["fixture-policy"]\n')
+            operator = media_operator.operator_module(platform)
+            self.assertEqual(operator.kernel_make(release=True), ["fixture-policy"])
+
+    def test_profile_refuses_option_syntax_in_feature_selection(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(media, "PROFILES", Path(directory)):
+            (media.PROFILES / "z2-usb.toml").write_text('[kernel]\nfeatures = ["block-read-only --fixture-option"]\n')
+            with self.assertRaisesRegex(media.Refused, "kernel features must be literal"):
+                media.load_profile("z2-usb")
+
+    def test_profile_selection_refuses_forbidden_names_and_preserves_allowed_names(self):
+        cases = (
+            (["block-read-only", "udev-experiment"], "udev-experiment"),
+            (["block-read-only e24-headroom"], "e24-headroom"),
+            (["absd-kernel/e24-init-census"], "e24-init-census"),
+            (["block-read-only", "frame-admission-v0"], None),
+        )
+        with tempfile.TemporaryDirectory() as directory, patch.object(media, "PROFILES", Path(directory)):
+            for features, forbidden in cases:
+                with self.subTest(features=features):
+                    (media.PROFILES / "z2-usb.toml").write_text(f"[kernel]\nfeatures = {json.dumps(features)}\n")
+                    if forbidden:
+                        with self.assertRaisesRegex(media.Refused, f"kernel features.*{forbidden}"):
+                            media.load_profile("z2-usb")
+                    else:
+                        self.assertEqual(media.load_profile("z2-usb")["kernel"]["features"], features)
 
 
 class ProducerValidation(unittest.TestCase):

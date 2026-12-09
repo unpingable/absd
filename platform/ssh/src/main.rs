@@ -31,6 +31,8 @@ mod capacity;
 #[cfg_attr(not(target_os = "absd"), allow(dead_code))]
 mod management;
 #[cfg(any(target_os = "absd", test))]
+mod owner_readiness;
+#[cfg(any(target_os = "absd", test))]
 mod start_owner;
 #[cfg(test)]
 extern crate alloc;
@@ -75,6 +77,9 @@ mod local_console;
 mod session_pool;
 mod local_auth;
 
+// absd-coord #288: a session child's spawn right and control role, decided once.
+#[cfg_attr(not(target_os = "absd"), allow(dead_code))]
+mod launch;
 #[cfg(target_os = "absd")]
 mod absd;
 #[cfg(any(target_os = "absd", test))]
@@ -275,9 +280,10 @@ impl Config {
 /// list, a quoted word, or the installed compiler script.
 fn shell_syntax(text: &str) -> bool {
     if text.contains(['|', '<', '>', '"', '\'', ';', '&', '$', '`', '\\', '*', '?', '[', ']', '~', '(', ')', '{', '}', '\n', '#']) { return true; }
-    let first = text.split_ascii_whitespace().next().unwrap_or("");
-    // cc sequences native stages; it needs the shell's existing spawn right.
-    if matches!(first, "cc" | "/bin/cc") { return true; }
+    let mut words = text.split_ascii_whitespace();
+    let first = words.next().unwrap_or("");
+    // cc and access run sequence native stages; they need the shell's spawn right.
+    if matches!(first, "cc" | "/bin/cc") || (first == "access" && words.next() == Some("run")) { return true; }
     first.contains('=') || matches!(first,
         "sh" | "/bin/sh" | "absd-sh" | "/bin/absd-sh" | "cd" | "exit" |
         "status" | "help" | "authpath" | "/bin/authpath" | "clock" | "config" | "svc" | "true" | "false" | ":" | "export" | "unset" |
@@ -297,6 +303,10 @@ fn main() {
     };
     #[cfg(unix)]
     linux::run(config);
+    // Every look at a child here is one step of a paced loop, so a wait on a
+    // running child must not hold the pass for its tick or two (#263).
+    #[cfg(target_os = "absd")]
+    absd_runtime::process::poll_nonblocking_waits(true);
     #[cfg(target_os = "absd")]
     absd::run(config);
 }
@@ -346,6 +356,28 @@ mod tests {
     }
 
     #[test]
+    fn bare_access_run_uses_the_shell_without_rerouting_other_programs() {
+        let mut config = Config::defaults();
+        config.exec_mode = ExecMode::Argv;
+        config.shell = "/bin/absd-sh".into();
+        let text = "  access run --ro /home/operator -- cat /home/operator/f";
+        let command = Command::Exec(text.into());
+        assert_eq!(config.argv(&command).unwrap(), ["/bin/absd-sh", "-c", text]);
+        assert!(config.runs_shell(&command));
+        for (text, expected) in [
+            ("/bin/access run --ro /home/operator -- cat /home/operator/f",
+             vec!["/bin/access", "run", "--ro", "/home/operator", "--", "cat", "/home/operator/f"]),
+            ("access show /home/operator", vec!["/bin/access", "show", "/home/operator"]),
+            ("accessory run -- cat", vec!["/bin/accessory", "run", "--", "cat"]),
+            ("cat /home/operator/f", vec!["/bin/cat", "/home/operator/f"]),
+        ] {
+            let command = Command::Exec(text.into());
+            assert_eq!(config.argv(&command).unwrap(), expected, "{text}");
+            assert!(!config.runs_shell(&command), "{text}");
+        }
+    }
+
+    #[test]
     fn shell_expansions_and_script_builtins_keep_the_shell_authority() {
         let mut config = Config::defaults(); config.exec_mode = ExecMode::Argv;
         config.shell = "/bin/absd-sh".into();
@@ -367,9 +399,6 @@ mod tests {
         assert_eq!(config.argv(&lookup).unwrap(), ["/bin/absd-sh", "-c", text]);
         let explicit = Command::Exec("/bin/net https-fetch".into());
         assert!(!config.runs_shell(&explicit));
-        let sample = Command::Exec("https-fetch --sample".into());
-        assert!(!config.runs_shell(&sample));
-        assert_eq!(config.argv(&sample).unwrap(), ["/bin/https-fetch", "--sample"]);
     }
 
     #[test]

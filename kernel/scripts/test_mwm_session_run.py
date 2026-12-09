@@ -3,6 +3,8 @@ import importlib.util
 import pathlib
 import re
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -519,6 +521,104 @@ class SessionObserverTests(unittest.TestCase):
             session.wait(b"MWM SESSION JOB session=17 job=2 event=outcome outcome=Faulted")
         with self.assertRaisesRegex(runner.OracleError, "distress marker"):
             runner.check_serial(record)
+
+
+# At a synthetic 1 MHz, 2,000 cycles is exactly 2 ms.
+LIMIT = 2000
+REPORT = ROOT / "scripts/mwm-irq-probe/timing-report.py"
+
+
+class ReporterTests(unittest.TestCase):
+    def test_complete_after_trace(self):
+        self.check("DISPLAY IRQ PASS", status=0)
+
+    def test_open_head_at_limit(self):
+        self.check("INDETERMINATE: 2 ms bound reached for open", entry=1700)
+
+    def test_open_tail_at_limit(self):
+        self.check("INDETERMINATE: 2 ms bound reached for open", exit_=1700)
+
+    def test_measured_open_middle_at_limit(self):
+        self.check("OVERRUN: measured IRQ-off window reached 2 ms for open",
+                   middle=2100, measured=LIMIT)
+
+    def test_conservative_middle_at_limit(self):
+        self.check("INDETERMINATE: 2 ms bound reached for open", middle=LIMIT)
+
+    def test_reordered_open_timestamps(self):
+        self.check("INDETERMINATE: open timestamps out of order", entry=-1)
+
+    def test_missing_open_pulses(self):
+        self.check("INDETERMINATE: open interrupt interval coverage",
+                   overrides={"open-head": (0, 0), "open-middle": (0, 0), "open-tail": (0, 0)})
+
+    def test_broken_open_middle_coverage(self):
+        self.check("INDETERMINATE: open interrupt interval coverage",
+                   overrides={"open-middle": (45, 100)})
+
+    def test_missing_measured_window(self):
+        self.check("INDETERMINATE: open measured IRQ-off interval coverage",
+                   overrides={"open-irq-off": (47, 250)})
+
+    def check(self, expected, *, status=1, **trace):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory)
+            write_trace(path, **trace)
+            result = subprocess.run(
+                [sys.executable, "-B", "-I", str(REPORT), str(path), "--variant", "after"],
+                capture_output=True, text=True, check=False,
+            )
+        output = (result.stdout + result.stderr).splitlines()
+        verdicts = [line for line in output if line.startswith((
+            "DISPLAY IRQ ", "INDETERMINATE:", "OVERRUN:",
+        ))]
+        self.assertEqual((result.returncode, verdicts), (status, [expected]), "\n".join(output))
+        print(f"reporter exit {result.returncode} | {verdicts[0]}", flush=True)
+
+
+def write_trace(path, *, entry=1200, exit_=1200, middle=100, measured=250, overrides=None):
+    rows = {"info": (1, 1), "present": (22, 20), "restore": (0, 0),
+            "clear": (3, 2500), "close": (0, 0)}
+    for op, count in (("open", 1), ("mask", 2), ("close", 0)):
+        rows[op] = rows.get(op, (count, 4000))
+        rows[f"{op}-head"] = (count, 300 if count else 0)
+        rows[f"{op}-middle"] = (46 * count, middle if op == "open" else 100 if count else 0)
+        rows[f"{op}-tail"] = (count, 300 if count else 0)
+        rows[f"{op}-min"] = (count, 4000 if count else 0)
+        rows[f"{op}-irq-off"] = (48 * count, measured if op == "open" else 250 if count else 0)
+    for label, stamp in (
+        ("body-start", 10000), ("first-before", 10250), ("first-after", 10300),
+        ("last-before", 13700), ("last-after", 13750), ("body-end", 14000),
+    ):
+        rows[f"open-{label}-tsc"] = (1, stamp)
+    rows.update(overrides or {})
+    closed = rows | {"clear": (4, 2500), "close": (1, 4000), "close-min": (1, 4000),
+                     "close-head": (1, 300), "close-middle": (46, 100), "close-tail": (1, 300),
+                     "close-irq-off": (48, 250)}
+    for name, binding, samples in (
+        ("timing-kernel.txt", "settled 7 25", rows),
+        ("timing-close.txt", "closed 7 25", closed),
+    ):
+        (path / name).write_text(binding + "\n" + "".join(
+            f"{op} {count} {cycles}\n" for op, (count, cycles) in samples.items()
+        ))
+
+    log = ["TIMER CALIBRATION source=fixture tsc_hz=1000000",
+           "MWM DISPLAY CACHE mode=write-combining",
+           f"MWM IRQ OPEN TSC {10000 - entry} {14000 + exit_}",
+           f"MWM IRQ CALL open {4000 + entry + exit_}",
+           "MWM IRQ CALL mask 4100", "MWM IRQ CALL mask 4100"]
+    for sequence, byte in enumerate(b"hello-b", 1):
+        log.extend((
+            f"MWM TIMING TX sequence={sequence} records=1 cycles=40"
+            " prepare_cycles=10 copy_cycles=10 space_waits=0",
+            f"MWM TIMING KEY sequence={sequence} byte={byte}",
+            f"MWM SESSION LEDGER client=0 mode=fixture last=Some({sequence})",
+        ))
+    log.extend(f"MWM TIMING PRESENT width={w} height={h} cycles=40"
+               for w, h in [(640, 24), (640, 16), (320, 40)] + [(640, 24)] * 19)
+    log.extend(("MWM DISPLAY END turn=7 calls=25", "MWM IRQ CALL close 4100"))
+    (path / "serial.log").write_text("\n".join(log) + "\n")
 
 
 if __name__ == "__main__":

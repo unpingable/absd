@@ -1,8 +1,10 @@
 //! Shared bounded paging for native `more` and `man`.
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 
 pub const WIDTH: usize = 80;
 pub const UNKNOWN_LINES: usize = 20;
+const HISTORY_PAGES: usize = 8;
 const TAB: usize = 8;
 
 pub trait Keys {
@@ -38,12 +40,29 @@ pub struct Pager<'a, K: Keys> {
     single: bool,
     known: bool,
     wrapped: bool,
+    history: Option<History>,
 }
 
 enum Action {
     Page,
     Line,
     Quit,
+    Back,
+}
+
+#[derive(Default)]
+struct History {
+    pages: VecDeque<Vec<u8>>,
+    current: Vec<u8>,
+}
+
+impl History {
+    fn save(&mut self) {
+        if self.pages.len() == HISTORY_PAGES {
+            self.pages.pop_front();
+        }
+        self.pages.push_back(std::mem::take(&mut self.current));
+    }
 }
 
 impl<'a, K: Keys> Pager<'a, K> {
@@ -59,6 +78,7 @@ impl<'a, K: Keys> Pager<'a, K> {
             single: false,
             known: true,
             wrapped: false,
+            history: None,
         }
     }
 
@@ -68,6 +88,11 @@ impl<'a, K: Keys> Pager<'a, K> {
             known: false,
             ..Self::new(keys, UNKNOWN_LINES)
         }
+    }
+
+    pub fn with_history(mut self) -> Self {
+        self.history = Some(History::default());
+        self
     }
 
     pub fn stopped(&self) -> bool {
@@ -122,10 +147,22 @@ impl<'a, K: Keys> Pager<'a, K> {
         if self.stopped {
             return output.flush().map_err(PagerError::Output);
         }
-        if self.used != 0 {
-            output
-                .write_all(&self.row[..self.used])
-                .map_err(PagerError::Output)?;
+        let unterminated = self.used != 0;
+        if unterminated {
+            self.finish_row(output, false, false)?;
+        }
+        // A short final screen needs a navigation point when there is an
+        // earlier screen to revisit. The default forward pager exits at EOF.
+        if let Some(history) = &mut self.history
+            && !history.pages.is_empty()
+            && !history.current.is_empty()
+        {
+            if unterminated {
+                output.write_all(b"\n").map_err(PagerError::Output)?;
+                history.current.push(b'\n');
+            }
+            history.save();
+            self.stopped = matches!(self.prompt(output)?, Action::Quit);
         }
         output.flush().map_err(PagerError::Output)
     }
@@ -146,36 +183,67 @@ impl<'a, K: Keys> Pager<'a, K> {
         newline: bool,
         prompt: bool,
     ) -> Result<(), PagerError<K::Error>> {
-        output
-            .write_all(&self.row[..self.used])
-            .map_err(PagerError::Output)?;
+        let bytes = &self.row[..self.used];
+        output.write_all(bytes).map_err(PagerError::Output)?;
         if newline {
             output.write_all(b"\n").map_err(PagerError::Output)?;
+        }
+        if let Some(history) = &mut self.history {
+            history.current.extend_from_slice(bytes);
+            if newline {
+                history.current.push(b'\n');
+            }
         }
         self.used = 0;
         self.rows += 1;
         if prompt && (self.rows == self.budget || self.single) {
             self.rows = 0;
-            output.flush().map_err(PagerError::Output)?;
-            if !self.known {
-                output
-                    .write_all(b"--More-- (unknown size; Space/Enter/q)\n")
-                    .map_err(PagerError::Output)?;
-            } else {
-                output
-                    .write_all(
-                        format!("--More-- ({} lines; Space/Enter/q)\n", self.budget).as_bytes(),
-                    )
-                    .map_err(PagerError::Output)?;
+            if let Some(history) = &mut self.history {
+                history.save();
             }
-            output.flush().map_err(PagerError::Output)?;
-            match self.next()? {
+            match self.prompt(output)? {
                 Action::Page => self.single = false,
                 Action::Line => self.single = true,
                 Action::Quit => self.stopped = true,
+                Action::Back => unreachable!("handled by prompt"),
             }
         }
         Ok(())
+    }
+
+    fn prompt(&mut self, output: &mut impl Write) -> Result<Action, PagerError<K::Error>> {
+        let keys = if self.history.is_some() {
+            "Space/Enter/b/q"
+        } else {
+            "Space/Enter/q"
+        };
+        let label = if self.known {
+            format!("{} lines", self.budget)
+        } else {
+            "unknown size".into()
+        };
+        let frontier = self
+            .history
+            .as_ref()
+            .map_or(0, |history| history.pages.len() - 1);
+        let mut shown = frontier;
+        loop {
+            writeln!(output, "--More-- ({label}; {keys})").map_err(PagerError::Output)?;
+            output.flush().map_err(PagerError::Output)?;
+            let action = self.next()?;
+            let next = match action {
+                Action::Back if shown > 0 => shown - 1,
+                Action::Back => {
+                    writeln!(output, "--Oldest retained page--").map_err(PagerError::Output)?;
+                    continue;
+                }
+                Action::Page | Action::Line if shown < frontier => shown + 1,
+                _ => return Ok(action),
+            };
+            let page = &self.history.as_ref().unwrap().pages[next];
+            output.write_all(page).map_err(PagerError::Output)?;
+            shown = next;
+        }
     }
 
     /// Waits for Space, Enter or q; any other key is ignored.
@@ -188,6 +256,7 @@ impl<'a, K: Keys> Pager<'a, K> {
                 match byte {
                     b' ' => return Ok(Action::Page),
                     b'\r' | b'\n' => return Ok(Action::Line),
+                    b'b' if self.history.is_some() => return Ok(Action::Back),
                     b'q' => return Ok(Action::Quit),
                     _ => {}
                 }

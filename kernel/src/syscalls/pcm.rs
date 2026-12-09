@@ -6,14 +6,14 @@ use crate::virtio_sound as driver;
 use absd_kernel::syscall::{ERROR_AGAIN, ERROR_RIGHTS};
 static mut OPENED: bool = false;
 static mut WRITERS: usize = 0;
-pub(super) unsafe fn retain(rights: u8) {
+pub(super) unsafe fn retain(rights: u32) {
     if rights & RIGHT_WRITE != 0 {
         unsafe {
             WRITERS += 1;
         }
     }
 }
-pub(super) unsafe fn release(rights: u8) {
+pub(super) unsafe fn release(rights: u32) {
     if rights & RIGHT_WRITE != 0 {
         unsafe {
             assert!(WRITERS > 0);

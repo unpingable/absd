@@ -36,6 +36,45 @@ pub fn account_mode() -> Result<bool, i64> {
     }
 }
 
+/// The kernel's `FSD_ACCOUNT_USAGE_V1` selector of `fsd_account_mode`.
+const ACCOUNT_USAGE_V1: u64 = 0x465341550001;
+
+/// This process's own account occupancy (kernel `fsd_account_mode(address,
+/// FSD_ACCOUNT_USAGE_V1, 0)`): each pair is `(used, limit)`. Read only to
+/// explain a refusal; it reserves nothing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AccountUsage {
+    pub records: (u64, u64),
+    pub leases: (u64, u64),
+    pub ordinary_pipes: (u64, u64),
+    pub fsd_pipes: (u64, u64),
+    pub startup_pipes: (u64, u64),
+}
+
+impl AccountUsage {
+    pub fn from_words(w: [u64; 10]) -> Self {
+        Self { records: (w[0], w[1]), leases: (w[2], w[3]), ordinary_pipes: (w[4], w[5]), fsd_pipes: (w[6], w[7]), startup_pipes: (w[8], w[9]) }
+    }
+}
+
+/// `Ok(None)` without an association; an older kernel refuses the selector
+/// (`-22`), and that error is returned, never a guessed count.
+pub fn account_usage() -> Result<Option<AccountUsage>, i64> {
+    let mut bytes = [0u8; 80];
+    match unsafe { crate::syscall3(58, bytes.as_mut_ptr() as u64, ACCOUNT_USAGE_V1, 0) } {
+        0 => Ok(None),
+        0x465344410001 => {
+            let mut words = [0u64; 10];
+            for (index, word) in words.iter_mut().enumerate() {
+                *word = u64::from_le_bytes(bytes[index * 8..index * 8 + 8].try_into().unwrap());
+            }
+            Ok(Some(AccountUsage::from_words(words)))
+        }
+        error if error < 0 => Err(error),
+        _ => Err(-38),
+    }
+}
+
 #[must_use]
 pub struct ConstructionScope {
     open: bool,

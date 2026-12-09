@@ -35,6 +35,9 @@ def utils_identity():
     if len(output) != 3:
         raise ValueError("utils identity is incomplete")
     commit, tree, source = output
+    if not source:
+        # git -C "" would read whatever checkout the caller happens to be in.
+        raise ValueError("no utils input is declared: set ABSD_UTILS_SOURCE")
     actual_commit = subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip()
     actual_tree = subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD^{tree}"], text=True).strip()
     if (commit, tree) != (actual_commit, actual_tree):

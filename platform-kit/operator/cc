@@ -1,0 +1,36 @@
+#!/bin/absd-sh
+# Three resident native tools; this shell retains authority to sequence them.
+if test "$#" -ne 3 || test "$2" != -o; then
+    echo 'usage: cc SOURCE.c -o PROGRAM' >&2
+    exit 2
+fi
+source=$1
+output=$3
+case "$source" in /*|./*|../*) ;; *) source=./$source ;; esac
+case "$output" in /*|./*|../*) ;; *) output=./$output ;; esac
+if test -d "$output"; then
+    echo 'cc: output must be a file' >&2
+    exit 2
+fi
+if test "$source" = "$output" || test "$source" -ef "$output"; then
+    echo 'cc: source and output must differ' >&2
+    exit 2
+fi
+C=${ABSD_CC_ROOT:-/share/absd-clang}
+work=$output.cc-$$
+if mkdir "$work"; then :; else exit 1; fi
+if "$C/bin/cc1-fe-o0" "@$C/cc1.rsp" -resource-dir "$C/lib/clang/18" -isystem "$C/include" -isystem "$C/lib/clang/18/include" -x c "$source" -o "$work/source.bc" &&
+   "$C/bin/llc" -O0 -filetype=obj -mtriple=x86_64-unknown-none-elf -code-model=large -relocation-model=static -mcpu=x86-64 -mattr=-avx -function-sections -data-sections "$work/source.bc" -o "$work/source.o" &&
+   "$C/bin/lld" -flavor ld.lld -static -no-pie --gc-sections -T "$C/absd-c.ld" -o "$work/program" "$C/lib/crt0.o" "$work/source.o" --start-group "$C/lib/libabs.a" "$C/lib/libc.a" "$C/lib/libm.a" "$C/lib/libabs_builtins.a" "$C/lib/libclang_rt.builtins-x86_64.a" --end-group; then
+    if mv "$work/program" "$output"; then
+        status=0
+    else
+        status=$?
+        echo "cc: could not install $output" >&2
+    fi
+else
+    status=$?
+fi
+rm -f "$work/source.bc" "$work/source.o" "$work/program"
+rmdir "$work"
+exit "$status"

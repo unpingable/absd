@@ -158,7 +158,7 @@ fn park(process: &mut Process) {
 }
 
 pub(super) fn outgoing(process: &mut Process, timer: bool) {
-    if process.state == ProcessState::Terminating {
+    if process.is_retiring() {
         return;
     }
     let Some(rt) = process.class.rt_mut() else {
@@ -215,9 +215,7 @@ pub(crate) fn complete(process: &mut Process) {
 
 /// Every ordinary wait completion uses this gate; waking never resets consumption.
 pub(crate) fn make_runnable(process: &mut Process) {
-    if process.stop != absd_kernel::process::StopState::Active
-        || process.state == ProcessState::Terminating
-    {
+    if process.stop != absd_kernel::process::StopState::Active || process.is_retiring() {
         return;
     }
     if let Some(rt) = process.class.rt_mut() {
@@ -244,7 +242,7 @@ pub(super) fn release_due(process: &mut Process, tick: u64) {
     assert_eq!(crate::cpu::id(), 0, "RT timer phases belong to CPU0");
     if !process.is_live()
         || process.stop != absd_kernel::process::StopState::Active
-        || process.state == ProcessState::Terminating
+        || process.is_retiring()
     {
         return;
     }
@@ -344,8 +342,8 @@ pub(super) fn remove(process: &mut Process) {
 
 /// The process transport state and explicit class state agree at every selection.
 pub(super) fn assert_bridge(process: &Process) {
-    if process.state == ProcessState::Terminating {
-        assert!(process.pending_end.is_some());
+    process.assert_pending_end_bridge();
+    if process.is_retiring() {
         return;
     }
     if let Some(rt) = process.class.rt() {

@@ -6,7 +6,7 @@
 .Nd copy file bytes and directory trees
 .Sh SYNOPSIS
 .Nm
-.Op Fl r
+.Op Fl R | Fl r
 .Ar source ... destination
 .Sh DESCRIPTION
 Copy one source to a destination path, or one or more sources into an
@@ -14,7 +14,9 @@ existing destination directory under their own names.
 Multiple sources require a destination directory.
 Each file is written to a fresh sibling, synced, then published by replacing rename.
 An existing destination stays complete until publication; open readers keep its old object.
-.Fl r
+.Fl R
+(or
+.Fl r )
 copies a directory and all its descendants, visiting sorted names;
 without it, directory sources are refused.
 Existing destination directories may be merged with the copied tree.

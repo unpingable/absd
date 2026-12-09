@@ -298,6 +298,20 @@ impl<T> Broker<T> {
         }
     }
 
+    /// The policy changed: fence, and leave every scope that began under the
+    /// old policy with none. A command still running keeps its channel but
+    /// can resolve and open nothing more (`NoPolicy`); the next command's
+    /// scope reads the new policy. Without this a revoked policy would serve
+    /// a running command until its scope's own end.
+    pub fn retire<E: Engine<Endpoint = T>>(&mut self, engine: &mut E) {
+        self.fence(engine);
+        for principal in self.principals.iter_mut().flatten() {
+            for scope in &mut principal.scopes {
+                scope.policy = Policy::deny_all();
+            }
+        }
+    }
+
     /// Revokes grants whose own lifetime, or whose scope's, is over.
     pub fn expire<E: Engine<Endpoint = T>>(&mut self, now: u64, engine: &mut E) {
         for principal in self.principals.iter_mut().flatten() {

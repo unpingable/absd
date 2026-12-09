@@ -16,7 +16,7 @@ pub const SYS_LOG_READ: u64 = 0x7fc0;
 pub const fn root_init_role(pid: u64, parent: u64, program: usize) -> bool {
     pid == 1 && parent == crate::process::KERNEL_PARENT && program == crate::program::INIT as usize
 }
-pub const fn reader_authorized(object: Object, rights: u8, allow_console: bool) -> bool {
+pub const fn reader_authorized(object: Object, rights: u32, allow_console: bool) -> bool {
     (matches!(object, Object::Diagnostics) && rights & RIGHT_READ != 0)
         || (allow_console && matches!(object, Object::Console) && rights & RIGHT_WRITE != 0)
 }

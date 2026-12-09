@@ -1,0 +1,24 @@
+.Dd December 2, 2026
+.Dt LESS 1
+.Os ABSD
+.Sh NAME
+.Nm less
+.Nd find the native pager and retained-screen navigation
+.Sh STATUS
+Upstream less is absent from the operator image.
+.Sh CURRENTLY AVAILABLE
+Use
+.Ic more Fl B Ar file
+to page a file or stream through the managed foreground input channel.
+Press b to go back through up to eight retained screens.
+Space or Enter moves forward and q exits.
+.Xr more 1
+describes the screen budget and input rules.
+.Sh LIMITS
+The pager replays screens in a line-oriented display.
+Full-screen terminal control, search and arbitrary backward seeking
+are outside this mode.
+.Sh SEE ALSO
+.Xr more 1 ,
+.Xr man 1 ,
+.Xr keyboard 2

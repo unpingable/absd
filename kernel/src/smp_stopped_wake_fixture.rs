@@ -3,19 +3,19 @@ use super::STOPPED_WAKE_REFUSED;
 use crate::{kernel_lock, sched, syscalls, vm};
 use absd_kernel::handle::{RIGHT_READ, RIGHT_WRITE};
 use absd_kernel::layout::USER_STACK_TOP;
-use absd_kernel::process::{KERNEL_PARENT, ProcessState, StopState, TransferWait, WaitKind};
+use absd_kernel::process::{ProcessState, StopState, TransferWait, WaitKind};
 use absd_kernel::syscall::FRAME_RAX;
 use core::sync::atomic::Ordering;
 
 /// An actual pipe waker sees a real stopped waiting address space. A queued
 /// byte and mapped user-memory sentinel would both change if it retried a
 /// transfer after Requested; the process must remain non-runnable instead.
-pub(crate) unsafe fn stopped_pipe_wake_control() {
+pub(crate) unsafe fn stopped_pipe_wake_control(creator: &absd_kernel::process::KernelCreator) {
     kernel_lock::assert_held(kernel_lock::BSP);
     let pid = unsafe {
         sched::spawn_with_arg(
             absd_kernel::program::SLEEPER as usize,
-            KERNEL_PARENT,
+            creator.child_right(),
             1000,
             absd_kernel::init_entry::RootGrants::Withheld,
         )

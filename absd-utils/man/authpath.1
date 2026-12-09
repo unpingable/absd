@@ -1,4 +1,4 @@
-.Dd November 12, 2026
+.Dd November 28, 2026
 .Dt AUTHPATH 1
 .Os ABSD
 .Sh NAME
@@ -18,8 +18,13 @@ claim, policy description, or success response.
 .Cm run
 starts an ordinary program with the shell's existing authority and collects
 its actual spawn delegation, handle incarnation, rights, enforcement decision,
-and component-reported outcome before the child is reaped. This is the useful
-operator path.
+and component-reported outcome before the child is reaped. The shell reaps
+the child only after a capture in which the kernel reports that the child has
+ended; that capture holds the child's whole answer and settles it. A child
+ended by an interrupt or by the end of the session may therefore report an
+interrupted exit together with a complete authority window, when its end was
+read before the reap; otherwise its observation is UNKNOWN. This is
+the useful operator path.
 .Cm inspect
 shows records for a currently authorized PID. It requires Diagnostics READ
 and, for another process, a live Process WAIT handle for exactly that PID.
@@ -30,8 +35,13 @@ is a Diagnostics validation fixture, not the destination of the tool. It
 exercises allowed READ, same-process attenuation to zero rights, refused
 READ, and a stale handle. With
 .Fl Fl loss ,
-it forces an incomplete result after observing a new ring overwrite; it does
-not exercise the normal capture completeness judgment.
+it is always incomplete and says whether the ring overwrote the fixture's own
+first event:
+.Ql fixture events overwritten
+or
+.Ql fixture overwrite not observed .
+Overwrite of events older than the fixture does not count.
+It does not exercise the normal capture completeness judgment.
 .Cm explain
 describes the command contract without collecting evidence.
 .Sh ACCEPTANCE LEVELS
@@ -54,12 +64,29 @@ path. A revocation whose issuing edge was overwritten prints
 .Ql observed-lineage-event=evicted ,
 never a sequence number. An explained operation refusal can be complete evidence.
 Complete means the whole selected event window was retained. For
+.Cm run
+and
 .Cm inspect ,
-that window starts at the target's spawn delegation event. If that spawn
-event was overwritten, inspection returns UNKNOWN after a ring wrap.
-Loss before that window does not force UNKNOWN. Overwritten windows and
-windows that would return more than 16 events are inconclusive rather than
-truncated.
+that window starts at the target's first event: the kernel reports an
+answer floor below which the target has no event, and the window is complete
+only when the ring has overwritten nothing at or above that floor. Loss
+below the floor does not force UNKNOWN; loss at or above it, even inside the
+child's first spawn transfers, does. A
+.Cm run
+observation is complete only when it is also settled by the kernel's report
+that the child has ended; otherwise it prints
+.Ql UNKNOWN: authority observation not settled .
+A window is read in pages
+of 16 events, newest page first, and printed oldest event first. At most 256
+events are read. A window of 256 events is complete only for
+.Cm check ,
+whose baseline is taken before its fixture runs; for
+.Cm run
+and
+.Cm inspect
+it is UNKNOWN, because earlier events may lie beyond the bound.
+Overwritten windows and pages that do not join into one ascending window
+are likewise inconclusive rather than truncated.
 Exit 0 means complete selected observations. Exit 2 means inconclusive
 required evidence. Exit 64 means invalid arguments and exit 74 means output
 failure. Consumers must use this exit status rather than matching retained

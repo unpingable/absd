@@ -19,6 +19,37 @@ pub fn installer_port_present(ssts: u32) -> bool {
     ssts & 0xf != 0
 }
 
+/// PxIS.PCS: the port saw a connect change (mirrors PxSERR.DIAG.X).
+pub const IS_PCS: u32 = 1 << 6;
+/// PxIS.PRCS: PhyRdy changed (mirrors PxSERR.DIAG.N).
+pub const IS_PRCS: u32 = 1 << 22;
+/// PxSERR.DIAG.N (PhyRdy change) and DIAG.X (exchanged: COMINIT seen).
+pub const SERR_DIAG_N: u32 = 1 << 16;
+pub const SERR_DIAG_X: u32 = 1 << 26;
+
+/// The native installer's write authority is one continuous link session
+/// (Igner install plan S2, review of S1): it ends when the port latched a
+/// connect or PhyRdy change, or when DET no longer reads "device present,
+/// communication established" (3). A disk swapped on the same port, or a
+/// COMRESET, breaks it; the bits are latched, so a change between two
+/// commands is still seen at the next one.
+pub fn link_changed(is: u32, serr: u32, ssts: u32) -> bool {
+    is & (IS_PCS | IS_PRCS) != 0 || serr & (SERR_DIAG_N | SERR_DIAG_X) != 0 || ssts & 0xf != 3
+}
+
+/// Recovery once an installer link session has been armed on the port: never
+/// a restart, so nothing re-arms the engine after the session ended (a failed
+/// command, a reset, or a latched change). A restart becomes a retirement
+/// whose buffers are not reused; a retirement stays as judged.
+pub fn installer_recovery(session_armed: bool, recovery: Recovery) -> Recovery {
+    match recovery {
+        Recovery::Restart if session_armed => Recovery::Retire {
+            buffers_reusable: false,
+        },
+        other => other,
+    }
+}
+
 pub const SECTOR_BYTES: u32 = 512;
 /// The bounce buffer is one page: at most eight sectors per command.
 pub const MAX_SECTORS: u32 = 8;
@@ -379,6 +410,42 @@ pub fn write_admitted(model: &[u8], contained: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_armed_session_never_restarts_the_engine() {
+        // A timeout with PxCI still set, then the link change: the recovery
+        // rule already retires; the session keeps it retired.
+        let timeout = recover(Completion::Timeout, Stop::Confirmed, 0);
+        assert!(matches!(timeout, Recovery::Retire { .. }));
+        assert_eq!(installer_recovery(true, timeout), timeout);
+        // Any restart the ordinary rule would allow becomes a retirement
+        // with no buffer reuse once a session was armed.
+        let restart = Recovery::Restart;
+        assert_eq!(
+            installer_recovery(true, restart),
+            Recovery::Retire {
+                buffers_reusable: false
+            }
+        );
+        assert_eq!(installer_recovery(false, restart), Recovery::Restart);
+    }
+
+    #[test]
+    fn a_link_session_ends_on_any_latched_change() {
+        assert!(!link_changed(0, 0, 0x123));
+        assert!(!link_changed(IS_TFES, 0, 0x113));
+        for (is, serr, ssts) in [
+            (IS_PCS, 0, 0x123),
+            (IS_PRCS, 0, 0x123),
+            (0, SERR_DIAG_N, 0x123),
+            (0, SERR_DIAG_X, 0x123),
+            (0, 0, 0x120),
+            (0, 0, 0x121),
+            (0, 0, 0x124),
+        ] {
+            assert!(link_changed(is, serr, ssts), "{is:x} {serr:x} {ssts:x}");
+        }
+    }
 
     #[test]
     fn selection_needs_a_serial_and_one_disk() {

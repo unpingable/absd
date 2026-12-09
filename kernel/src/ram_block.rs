@@ -23,6 +23,9 @@ use crate::syscall::BLOCK_SECTOR_BYTES;
 /// The module string the boot line's loader gives the image.
 pub const MODULE_NAME: &[u8] = b"absd-block";
 
+/// The module string for the dedicated release import input.
+pub const BATCH_INPUT_MODULE_NAME: &[u8] = b"absd-import-batches";
+
 /// The module as the loader reported it: physical `[start, end)`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Module {
@@ -138,8 +141,17 @@ fn tags(info: &[u8], f: &mut TagVisitor<'_>) -> Result<(), Refusal> {
 /// the memory map or highest tracked frame). The callback receives an aligned
 /// physical page base. Both mappings use physical == virtual addresses.
 /// Where it lies relative to everything else the boot owns is `admit`'s question.
-pub fn find(
+pub fn find(info: &[u8], direct_page_mapped: impl FnMut(u64) -> bool) -> Result<Module, Refusal> {
+    find_named(info, MODULE_NAME, true, direct_page_mapped)
+}
+
+/// [`find`] for another module string: the native installer's payload
+/// (`absd-install-payload`) is checked by the same rules, except that a byte
+/// stream (`sectors == false`) need not be a whole number of sectors.
+pub fn find_named(
     info: &[u8],
+    wanted: &[u8],
+    sectors: bool,
     mut direct_page_mapped: impl FnMut(u64) -> bool,
 ) -> Result<Module, Refusal> {
     let mut found = None;
@@ -157,7 +169,7 @@ pub fn find(
             .iter()
             .position(|&byte| byte == 0)
             .map_or(text, |nul| &text[..nul]);
-        if name == MODULE_NAME {
+        if name == wanted {
             if found.is_some() {
                 return Err(Refusal::Duplicate);
             }
@@ -166,10 +178,12 @@ pub fn find(
         Ok(())
     })?;
     let module = found.ok_or(Refusal::Missing)?;
-    if module.end <= module.start || module.end - module.start < BLOCK_SECTOR_BYTES as u64 {
+    if module.end <= module.start
+        || (sectors && module.end - module.start < BLOCK_SECTOR_BYTES as u64)
+    {
         return Err(Refusal::Empty);
     }
-    if !(module.end - module.start).is_multiple_of(BLOCK_SECTOR_BYTES as u64) {
+    if sectors && !(module.end - module.start).is_multiple_of(BLOCK_SECTOR_BYTES as u64) {
         return Err(Refusal::Unaligned);
     }
     let mut page = module.start.max(ONE_GIB) / TWO_MIB * TWO_MIB;
@@ -494,6 +508,49 @@ mod tests {
             })
         );
         assert_eq!(find(&block).unwrap().sectors(), 262_144);
+    }
+
+    #[test]
+    fn find_named_selects_only_its_own_module() {
+        let block = info(&[
+            module_tag(0x20_0000, 0x20_1000, b"absd-block"),
+            module_tag(0x30_0000, 0x30_0400, b"absd-install-payload"),
+        ]);
+        assert_eq!(
+            super::find_named(&block, b"absd-install-payload", false, |_| true),
+            Ok(Module {
+                start: 0x30_0000,
+                end: 0x30_0400
+            })
+        );
+        assert_eq!(
+            find(&block),
+            Ok(Module {
+                start: 0x20_0000,
+                end: 0x20_1000
+            })
+        );
+        // A byte stream need not be whole sectors; the block image must.
+        let odd = info(&[module_tag(0x30_0000, 0x30_0401, b"absd-install-payload")]);
+        assert!(super::find_named(&odd, b"absd-install-payload", false, |_| true).is_ok());
+        assert_eq!(
+            super::find_named(&odd, b"absd-install-payload", true, |_| true),
+            Err(Refusal::Unaligned)
+        );
+        assert_eq!(
+            super::find_named(&block, b"absd-install", false, |_| true),
+            Err(Refusal::Missing)
+        );
+    }
+
+    #[test]
+    fn a_short_batch_module_is_input_but_not_a_block_image() {
+        let block = info(&[module_tag(0x30_0000, 0x30_000c, b"absd-import-batches")]);
+        assert!(super::find_named(&block, b"absd-import-batches", false, |_| true).is_ok());
+        assert_eq!(
+            super::find_named(&block, b"absd-import-batches", true, |_| true),
+            Err(Refusal::Empty)
+        );
     }
 
     #[test]

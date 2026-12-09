@@ -133,11 +133,71 @@ pub const MAX_WAIT_MS: u64 = 10;
 /// nothing here bounds the sum over connections. On the e1000 an overrun
 /// is counted loss that TCP repairs. The opt-in RTL8125 backend ends the
 /// NIC for the boot when its ring runs out (kernel docs/RTL8125.md), so
-/// this setting is not qualified there.
-/// At 1 every peer was held to stop-and-wait: one segment, then this
-/// side's delayed ACK. The socket buffers still bound what is held; the
-/// window never exceeds the receive buffer's free space.
+/// a stack takes this burst only on a backend
+/// [`NicBackend::rx_burst_frames`] admits, and [`RX_BURST_HELD`] on any
+/// other. The socket buffers still bound what is held; the window never
+/// exceeds the receive buffer's free space.
 pub const RX_BURST_FRAMES: usize = 8;
+/// The burst on a NIC whose ring must not be invited to run out, or whose
+/// backend is not known. Every peer is held to stop-and-wait: one segment,
+/// then this side's delayed ACK (about 120 KiB/s into an ideal reader).
+pub const RX_BURST_HELD: usize = 1;
+
+/// Which kernel driver serves the NIC: byte 56 of the `nic_info` record
+/// (kernel abi/src/nic.rs `NIC_BACKEND_*`). The kernel reports the driver
+/// and nothing more; what follows from it is decided here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NicBackend {
+    /// Tag 0, which every kernel before the tag wrote, and any tag this
+    /// build does not know.
+    #[default]
+    Unknown,
+    E1000,
+    I219,
+    Rtl8125,
+    VirtioNet,
+}
+
+impl NicBackend {
+    pub const fn from_tag(tag: u8) -> Self {
+        match tag {
+            1 => Self::E1000,
+            2 => Self::I219,
+            3 => Self::Rtl8125,
+            4 => Self::VirtioNet,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// The backend's name in service log lines.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::E1000 => "e1000",
+            Self::I219 => "i219",
+            Self::Rtl8125 => "rtl8125",
+            Self::VirtioNet => "virtio-net",
+        }
+    }
+
+    /// The receive burst a stack over this backend advertises. A backend
+    /// is admitted to [`RX_BURST_FRAMES`] by name, once its driver is known
+    /// to keep the NIC through a receive overrun: the e1000 counts the
+    /// loss and TCP repairs it; the aarch64 virtio-net driver posts one
+    /// buffer at a time, so what the device cannot deliver is lost
+    /// uncounted and the NIC stays up. Every other backend is held to
+    /// [`RX_BURST_HELD`]. The RTL8125 loses the NIC for the boot. The I219
+    /// driver reads as the e1000's does, but no overrun has been produced
+    /// on an I219 (kernel docs/hardware/I219-NATIVE.md); it is admitted
+    /// when one has been measured. An unknown backend may be an older
+    /// kernel driving either.
+    pub const fn rx_burst_frames(self) -> usize {
+        match self {
+            Self::E1000 | Self::VirtioNet => RX_BURST_FRAMES,
+            Self::I219 | Self::Rtl8125 | Self::Unknown => RX_BURST_HELD,
+        }
+    }
+}
 /// Largest TCP receive buffer a socket is given. smoltcp selects a window
 /// shift for anything larger (one for 64 KiB) and then advertises twice
 /// what the burst clamp says to a peer that scales.
@@ -182,6 +242,18 @@ pub trait Link {
     fn link_up(&self) -> bool {
         true
     }
+    /// The driver behind the link, fixed while the link lives. A stack
+    /// reads it once, when it opens, to choose its receive burst
+    /// ([`NicBackend::rx_burst_frames`]). A link that cannot tell is
+    /// `Unknown` and held to one frame; a wrapping link forwards to the
+    /// link it wraps.
+    fn backend(&self) -> NicBackend {
+        NicBackend::Unknown
+    }
+    /// The kernel handle that can report receive readiness, when one exists.
+    fn readiness_handle(&self) -> Option<u64> {
+        None
+    }
     /// Whether the device has disabled itself for the rest of the boot
     /// (the kernel's fail-closed NIC: every call answers -5 from then on).
     /// Distinct from a link without carrier, which recovers by itself. A
@@ -223,6 +295,7 @@ pub const ENTROPY_UNAVAILABLE: i64 = -38;
 pub struct NicLink {
     handle: u64,
     mac: [u8; 6],
+    backend: NicBackend,
     policy: Option<PrivateFilter>,
 }
 
@@ -275,6 +348,7 @@ impl NicLink {
         Ok(Self {
             handle,
             mac,
+            backend: backend_from_info(&info),
             policy: None,
         })
     }
@@ -309,6 +383,14 @@ impl NicLink {
 impl Link for NicLink {
     fn mac(&self) -> [u8; 6] {
         self.mac
+    }
+
+    fn backend(&self) -> NicBackend {
+        self.backend
+    }
+
+    fn readiness_handle(&self) -> Option<u64> {
+        Some(self.handle)
     }
 
     fn send(&mut self, frame: &[u8]) -> Result<(), i64> {
@@ -478,6 +560,8 @@ struct Port<L: Link> {
     link: L,
     /// Immutable Ethernet capability; physical buffers remain FRAME_MAX bytes.
     frame_mtu: usize,
+    /// The link's backend's receive burst, read once when the stack opened.
+    rx_burst: usize,
     rx: Box<[u8; FRAME_MAX]>,
     rx_length: Option<usize>,
     tx: Box<[u8; FRAME_MAX]>,
@@ -882,7 +966,7 @@ impl<L: Link> phy::Device for Port<L> {
         let mut capabilities = DeviceCapabilities::default();
         capabilities.medium = Medium::Ethernet;
         capabilities.max_transmission_unit = self.frame_mtu;
-        capabilities.max_burst_size = Some(RX_BURST_FRAMES);
+        capabilities.max_burst_size = Some(self.rx_burst);
         capabilities
     }
 }
@@ -986,6 +1070,16 @@ pub(crate) fn predictable_test_entropy(bytes: &mut [u8]) -> Result<(), i64> {
 }
 
 #[cfg(feature = "smoltcp")]
+#[cfg_attr(not(target_os = "absd"), allow(dead_code))]
+fn wait_inputs_uses_legacy_wait(result: &Result<u64, i64>, receive_failed: bool) -> bool {
+    match result {
+        Ok(_) => receive_failed,
+        Err(-110) => false,
+        Err(_) => true,
+    }
+}
+
+#[cfg(feature = "smoltcp")]
 impl<L: Link> Stack<L> {
     pub fn open(link: L, config: Config) -> Result<Self, NetError> {
         Self::open_with_ip_mtu(link, config, 1500)
@@ -1014,9 +1108,11 @@ impl<L: Link> Stack<L> {
         }
         let mac = link.mac();
         let now = link.now_ms();
+        let rx_burst = link.backend().rx_burst_frames();
         let mut port = Port {
             link,
             frame_mtu: ip_mtu + 14,
+            rx_burst,
             rx: Box::new([0; FRAME_MAX]),
             rx_length: None,
             tx: Box::new([0; FRAME_MAX]),
@@ -1206,23 +1302,60 @@ impl<L: Link> Stack<L> {
     /// A link that fails instead of blocking still waits out the bound on
     /// the local clock: a dead link degrades the loop to the idle cadence,
     /// never to a spin, and the failure is counted in `stats().link_errors`.
-    pub fn wait(&mut self, max_ms: u64) {
-        if max_ms == 0 || self.port.rx_length.is_some() {
-            return;
-        }
+    fn wait_bound(&mut self, max_ms: u64) -> u64 {
         let now = self.now();
         let limit = max_ms.min(MAX_WAIT_MS);
         let delay = self
             .iface
             .poll_delay(now, &self.sockets)
             .map_or(limit, |delay| delay.total_millis());
-        let bound = delay.clamp(1, limit);
+        delay.clamp(1, limit)
+    }
+
+    pub fn wait(&mut self, max_ms: u64) {
+        if max_ms == 0 || self.port.rx_length.is_some() {
+            return;
+        }
+        let bound = self.wait_bound(max_ms);
         if self.port.fill(bound).is_err() {
             self.ipv6_fence();
             self.stream_server_fence();
             self.port.link.pause(bound);
         }
         self.ipv6_maintain();
+    }
+
+    #[cfg(target_os = "absd")]
+    pub fn wait_inputs(&mut self, inputs: &[u64], max_ms: u64) -> u64 {
+        if max_ms == 0 || self.port.rx_length.is_some() {
+            return 0;
+        }
+        let bound = self.wait_bound(max_ms);
+        let mut handles = Vec::with_capacity(11);
+        if let Some(nic) = self.port.link.readiness_handle() {
+            handles.push(nic);
+        }
+        handles.extend_from_slice(inputs);
+        handles.truncate(absd_runtime::WAIT_READABLE_MAX);
+        if handles.is_empty() {
+            self.wait(max_ms);
+            return 0;
+        }
+        let result = absd_runtime::wait_readable(&handles, bound);
+        let receive_failed = result.is_ok() && self.port.fill(0).is_err();
+        if wait_inputs_uses_legacy_wait(&result, receive_failed) {
+            self.wait(max_ms);
+        } else {
+            self.ipv6_maintain();
+        }
+        result.unwrap_or(0)
+    }
+
+    #[cfg(not(target_os = "absd"))]
+    pub fn wait_inputs(&mut self, inputs: &[u64], max_ms: u64) -> u64 {
+        let _ = inputs;
+        self.wait(max_ms);
+        0
     }
 
     /// Re-arms listeners and releases connections whose close finished.
@@ -1602,6 +1735,7 @@ impl<L: Link> Stack<L> {
 /// The `nic_info` record (kernel abi/src/nic.rs `NicInfo::to_bytes`).
 pub const INFO_BYTES: usize = 64;
 const INFO_RX_MISSED: usize = 24;
+const INFO_BACKEND: usize = 56;
 const INFO_FLAG_LINK_UP: u16 = 1;
 const INFO_FLAG_DISABLED: u16 = 1 << 1;
 /// [`NetWatch::sample`]'s period: five reads a second idle, not one per
@@ -1627,6 +1761,12 @@ pub fn reading_from_info(info: &[u8; INFO_BYTES]) -> LinkReading {
         disabled: flags & INFO_FLAG_DISABLED != 0,
         rx_missed: u64::from_le_bytes(missed),
     }
+}
+
+/// Decodes the backend tag of a `nic_info` record. A kernel from before the
+/// tag left the byte zero, which is `Unknown`.
+pub fn backend_from_info(info: &[u8; INFO_BYTES]) -> NicBackend {
+    NicBackend::from_tag(info[INFO_BACKEND])
 }
 
 /// Carrier as last observed; `Unknown` when the read was refused.

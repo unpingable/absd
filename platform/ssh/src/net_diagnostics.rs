@@ -1,6 +1,6 @@
 //! Retain the NIC owner's installed IPv4 and local listener observations.
 //! NetWatch supplies the distinct device observation.
-use absd_fsd::net_status::{Carrier, Ipv4Source, Listener, Origin, Record};
+use absd_fsd::net_status::{Appnet, Carrier, Ipv4Source, Listener, Origin, Record};
 use absd_net::{NetWatch, serve::Ipv4State};
 
 #[path = "../../src/net_status_file.rs"]
@@ -15,10 +15,19 @@ pub struct Sample {
     pub draining: bool,
 }
 
+/// A change of the live grant count alone is published at most this often
+/// (raw ticks). A change of policy, generation or capacity is not held back.
+pub const GRANT_COUNT_TICKS: u64 = 1000;
+
 pub struct Diagnostics {
     record: Record,
     file: file::SampleFile,
     failure_reported: bool,
+    /// The issuer's standing, as last told; `None` publishes version 2.
+    appnet: Option<Appnet>,
+    /// What the last write attempt carried, and its sample end. A failed
+    /// attempt counts: the file's own bounded retry repeats it, this does not.
+    attempted_appnet: Option<(Option<Appnet>, u64)>,
 }
 
 impl Diagnostics {
@@ -42,9 +51,34 @@ impl Diagnostics {
                 },
                 listener: Listener::Listening,
                 port,
+                appnet: None,
             },
             file: file::SampleFile::default(),
             failure_reported: false,
+            appnet: None,
+            attempted_appnet: None,
+        }
+    }
+
+    /// The application network issuer's standing now. The next fresh sample
+    /// carries it.
+    #[allow(dead_code)]
+    pub fn set_appnet(&mut self, appnet: Appnet) {
+        self.appnet = Some(appnet);
+    }
+
+    /// Whether the application fields alone call for a publication at a
+    /// sample ending at `end`.
+    fn appnet_due(&self, end: u64) -> bool {
+        let Some((attempted, at)) = self.attempted_appnet else {
+            return self.appnet.is_some();
+        };
+        match (attempted, self.appnet) {
+            (a, b) if a == b => false,
+            (Some(a), Some(b)) if (a.policy, a.generation, a.capacity) == (b.policy, b.generation, b.capacity) => {
+                end.checked_sub(at).is_none_or(|age| age >= GRANT_COUNT_TICKS)
+            }
+            _ => true,
         }
     }
 
@@ -92,11 +126,17 @@ impl Diagnostics {
         } else {
             Listener::Listening
         };
-        match self.file.publish_fresh_at(
+        let appnet_due = self.appnet_due(sample.end);
+        self.record.appnet = self.appnet;
+        let published = self.file.publish_fresh_at(
             path,
             &self.record,
-            sample.device_changed || ipv4 != previous_ipv4,
-        ) {
+            sample.device_changed || ipv4 != previous_ipv4 || appnet_due,
+        );
+        if appnet_due || matches!(published, Ok(true)) {
+            self.attempted_appnet = Some((self.appnet, sample.end));
+        }
+        match published {
             Ok(true) => self.failure_reported = false,
             Ok(false) => {}
             Err(error) if !self.failure_reported => {

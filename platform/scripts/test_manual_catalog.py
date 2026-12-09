@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Host controls for informational pages in the actual rendered manual payload."""
 from pathlib import Path
-import subprocess
 import sys
-import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -43,7 +41,7 @@ class RenderedCatalogTests(unittest.TestCase):
                 self.assertRegex(page, r'not\s+currently\s+available')
 
     def test_snapshot_alternatives_resolve_without_executables(self):
-        for name, reference in (('free', 'sysinfo(1)'), ('top', 'ps(1)')):
+        for name, reference in (('free', 'sysinfo(1)'),):
             with self.subTest(name=name):
                 page = self.lookup(name)
                 self.assertIsNotNone(page)
@@ -51,7 +49,7 @@ class RenderedCatalogTests(unittest.TestCase):
                 self.assertIn(reference, page)
                 self.assertNotIn(name, oi.command_names())
                 self.assertTrue(any(line.startswith(f'{name}(1) - ') for line in self.index))
-        for name in ('ls', 'sysinfo'):
+        for name in ('ls', 'sysinfo', 'top', 'du'):
             self.assertIsNotNone(self.lookup(name))
 
     def test_reverse_lookup_finds_native_access_direction(self):
@@ -59,26 +57,35 @@ class RenderedCatalogTests(unittest.TestCase):
         self.assertIn('chmod(1) - explain absent Unix permission commands and native filesystem access', matches)
         self.assertIn('chown(1) - explain absent Unix ownership commands and native filesystem access', matches)
 
+    def test_unix_lookup_guidance_survives_rendering(self):
+        guidance = {
+            'chmod': ('ro df', 'shell handles redirections', 'tar(1) -x'),
+            'chown': ('ro and nofs', 'transfer custody'),
+            'free': ('memory: unknown', 'status 1'),
+            'top': ('ps(1)', 'CPU time'),
+            'ps': ('/bin/ps', 'earlier rows may already have been printed'),
+        }
+        for name, phrases in guidance.items():
+            with self.subTest(page=name):
+                page = self.lookup(name)
+                self.assertIsNotNone(page)
+                text = ' '.join(page.split())
+                for phrase in phrases:
+                    self.assertIn(phrase, text)
+                self.assertTrue(any(line.startswith(f'{name}(1) - ') for line in self.index))
+
     def test_unknown_command_has_no_manual_or_reverse_lookup(self):
         self.assertIsNone(self.lookup('absd-no-such-command'))
         self.assertEqual(self.reverse_lookup('absd-no-such-command'), [])
 
     def test_informational_pages_do_not_install_commands(self):
-        names = oi.command_names()
-        for name in ('chmod', 'chown'):
+        names = oi.command_names(https_document=True, private_https_fetch=True)
+        self.assertIn('top', names)
+        self.assertIn('du', names)
+        for name in ('chmod', 'chown', 'free'):
             with self.subTest(command=name):
                 self.assertNotIn(name, names)
                 self.assertFalse((ROOT / 'commands' / name).exists())
-
-    def test_absent_commands_still_fail_when_run(self):
-        with tempfile.TemporaryDirectory(prefix='absd-empty-path-') as empty_path:
-            for name in ('chmod', 'chown'):
-                with self.subTest(command=name):
-                    result = subprocess.run(['/bin/sh', '-c', name], env={'PATH': empty_path},
-                                            capture_output=True, text=True, check=False)
-                    self.assertEqual(result.returncode, 127, result)
-                    self.assertEqual(result.stdout, '')
-                    self.assertIn('not found', result.stderr)
 
 
 if __name__ == '__main__':

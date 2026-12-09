@@ -132,6 +132,43 @@ pub unsafe fn copy_to_user(
     Ok(())
 }
 
+/// Copies `length` bytes from one address space's user range to another's,
+/// page by page through the identity mapping, with no kernel buffer. Both
+/// whole ranges are checked first (the source readable, the destination
+/// writable), so an error copies nothing.
+///
+/// # Safety
+///
+/// As for `copy_from_user` and `copy_to_user`, for both spaces; and the two
+/// spaces must not change between the checks and the copy.
+pub unsafe fn copy_between(
+    from: &AddressSpace,
+    from_address: u64,
+    to: &AddressSpace,
+    to_address: u64,
+    length: usize,
+) -> Result<(), UserMemoryError> {
+    unsafe {
+        check_user_range(from, from_address, length, false)?;
+        check_user_range(to, to_address, length, true)?;
+    }
+    let mut offset = 0usize;
+    while offset < length {
+        let source = from_address + offset as u64;
+        let destination = to_address + offset as u64;
+        let take = page_remainder(source)
+            .min(page_remainder(destination))
+            .min(length - offset);
+        unsafe {
+            let read = translated(from, source, false)?;
+            let write = translated(to, destination, true)?;
+            core::ptr::copy(read as *const u8, write as *mut u8, take);
+        }
+        offset += take;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

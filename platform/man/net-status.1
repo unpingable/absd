@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd October 17, 2026
+.Dd November 27, 2026
 .Dt NET-STATUS 1
 .Os ABSD
 .Sh NAME
@@ -12,6 +12,27 @@
 shows the SSH NIC owner's retained installed IPv4 address, connected subnet
 and default gateway at sample time. It also shows the SSH port and input
 origin, device carrier and disabled reading, and local listener state.
+A version 3 sample adds two lines for the application network: where the
+policy in force came from, and how many application grants were live at
+the sample against the most the issuer admits at once.
+The policy line says
+.Dq built-in interactive default (any name, ports 80 and 443)
+when the stored
+.Cm net-access
+component is that default unchanged,
+.Pa /etc/net-access.conf
+for any other policy, including an older installation's own unstored
+file, and that every request is refused when there is no policy or the
+stored one is invalid; with no policy it names
+.Ql config migrate ,
+which installs the default; it names the configuration generation
+the policy was read from.
+.Ql config show net-access
+prints the policy itself; see
+.Xr config 8 .
+A change of policy is published with the next device read.
+A change of the grant count alone is published at most once a second, so
+the count can lag by that much and by the sample's age.
 An older version 1 sample shows the requested IPv4 fields with installed
 state unknown. An unavailable engine binding leaves address and routes
 unknown.
@@ -46,7 +67,8 @@ The owner overwrites a fixed 512-byte file on transitions and periodically.
 It does not append periodic records to the SSH log or console.
 Every publication can change mtime and cause a full filesystem metadata
 commit. Stable state causes at most about 24 heartbeat publications per
-nominal day after readiness; transitions add writes. This is not a bound on
+nominal day after readiness; transitions add writes, and so do application
+grants opening and closing, at most one a second. This is not a bound on
 physical media writes or commits caused by other filesystem activity.
 The current recovery binding comes from the file server's fixed 128-byte
 .Pa /var/log/network-recovery
@@ -76,5 +98,7 @@ Status 2 is usage error.
 A successful sample does not establish reachability or general system health.
 .Sh SEE ALSO
 .Xr health 1 ,
+.Xr net-access.conf 5 ,
 .Xr network.conf 5 ,
-.Xr afterboot 8
+.Xr afterboot 8 ,
+.Xr config 8

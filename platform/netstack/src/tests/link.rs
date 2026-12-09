@@ -17,6 +17,9 @@ pub struct Wire {
     /// Every send from side 0 is copied here (a capture tap).
     pub captured: Vec<Vec<u8>>,
     pub pauses: u64,
+    /// What both ends report as their NIC backend (the e1000 unless a test
+    /// sets another).
+    pub backend: absd_net::NicBackend,
 }
 
 pub struct End {
@@ -35,12 +38,16 @@ pub fn wire() -> Rc<RefCell<Wire>> {
         refuse_send: false,
         captured: Vec::new(),
         pauses: 0,
+        backend: absd_net::NicBackend::E1000,
     }))
 }
 
 impl absd_net::Link for End {
     fn mac(&self) -> [u8; 6] {
         self.mac
+    }
+    fn backend(&self) -> absd_net::NicBackend {
+        self.wire.borrow().backend
     }
     /// The smoltcp reference stack refuses to open without entropy (its ISN
     /// key; patches/smoltcp-0.14-absd-isn.patch). A host link fills a fixed

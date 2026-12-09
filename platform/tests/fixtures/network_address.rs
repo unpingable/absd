@@ -26,6 +26,7 @@ fn sample() -> Record {
         origin: Origin::File,
         listener: Listener::Listening,
         port: 22,
+        appnet: None,
     }
 }
 fn ledger(seq: u64, id: [u8; 32]) -> Vec<u8> {

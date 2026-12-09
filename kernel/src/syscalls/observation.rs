@@ -75,8 +75,14 @@ pub(super) unsafe fn read(current: usize, handle: u64, address: u64, query: u64)
         unsafe { stats() }.pointer_refusals += 1;
         return ERROR_FAULT;
     }
-    let record = if let Some((target_pid, ordinal)) = authority {
-        match authority_trace::query_authorized(unsafe { table() }, current, target_pid, ordinal) {
+    let record = if let Some((target_pid, page, ordinal)) = authority {
+        match authority_trace::query_authorized(
+            unsafe { table() },
+            current,
+            target_pid,
+            page,
+            ordinal,
+        ) {
             Ok(record) => record,
             Err(error) => return unsafe { handle_error(error) },
         }

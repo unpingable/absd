@@ -33,9 +33,12 @@ The caller pins the receipts' actual SHA256 values before boot; merely finding a
 file with the expected name is insufficient. Build invokes the canonical
 operator producer, verifies the source before and after kernel construction,
 checks the actual ISO kernel/configuration and its unique complete program
-catalog, and compares disk commands to the produced platform outputs. The
-catalog check follows pointer/length pairs into file-backed ELF load segments,
-not arbitrary byte occurrences. Unexpected catalog layouts refuse.
+catalog, and compares disk commands to the produced platform outputs. The ISO
+kernel must be the exact GNU `objcopy --strip-debug` output of the full checkout
+ELF, as verified against the ISO's two kernel sidecars. The ISO's GRUB bytes
+must match the checkout's generated configuration. The catalog check follows
+pointer/length pairs in the bound full ELF's file-backed load segments.
+Unexpected catalog layouts refuse.
 
 Boot rechecks that chain. It copies the disk to a private occurrence path and
 copies the admitted ISO to a sealed Linux memfd. QEMU starts paused with explicit

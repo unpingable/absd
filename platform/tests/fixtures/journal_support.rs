@@ -12,8 +12,8 @@ use absd_fsd::{
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 #[allow(dead_code)]
 mod handle {
-    pub const RIGHT_READ: u8 = 1;
-    pub const RIGHT_WRITE: u8 = 2;
+    pub const RIGHT_READ: u32 = 1;
+    pub const RIGHT_WRITE: u32 = 2;
     #[derive(Clone, Copy)]
     pub enum Object {
         Diagnostics,
@@ -26,14 +26,14 @@ mod handle {
     }
     pub struct Handle {
         pub object: Object,
-        pub rights: u8,
+        pub rights: u32,
     }
     pub struct HandleTable;
     impl HandleTable {
         pub fn diagnostics_readable(&self) -> bool {
             false
         }
-        pub fn console_rights(&self) -> u8 {
+        pub fn console_rights(&self) -> u32 {
             0
         }
         pub fn lookup(&self, _: u64) -> Result<Handle, HandleError> {

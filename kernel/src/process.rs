@@ -12,22 +12,100 @@ use crate::handle::HandleTable;
 use crate::layout::{USER_STACK_BASE, USER_STACK_TOP};
 use crate::memory::PAGE_SIZE;
 use crate::object::{CellId, PipeId};
-use crate::syscall::{CRASH_RECORD_BYTES, CrashRegs, OUTCOME_BYTES, OUTCOME_PC_BYTES, Outcome};
+use crate::syscall::{
+    CRASH_RECORD_BYTES, CrashRegs, MAX_MAP_PAGES, OUTCOME_BYTES, OUTCOME_PC_BYTES, Outcome,
+};
 
 mod session;
 pub use session::{DrainPhase, EndCause, Identity, PendingEnd, SpawnAbort, SpawnBinding};
 
 pub const MAX_PROCESSES: usize = absd_abi::syscall::MAX_PROCESS_SLOTS;
 pub const SAVED_FRAME_WORDS: usize = 20;
-/// Page tables per user address space (2 MiB of address space each). This
-/// bounds what a process can touch at once, not its windows (the image, the
-/// stack reservation, and the 32 MiB heap could need 30 + 2 + 16): 32
-/// covers a 6 MiB image, its stack, and a heap holding a multi-megabyte
-/// file, which AG's pinned-file check reads whole. A page fault or `map`
-/// that needs one more table fails as it did at the old bound of 8.
+/// Leaf geometry ceiling. Tables are hierarchy-owned and physically charged;
+/// ordinary processes no longer share an artificial 32-leaf slot budget.
 pub const MAX_USER_PAGE_TABLES: usize = crate::frame_geometry::MAX_LEAF_TABLES;
 /// Parent identifier for processes started directly by the kernel.
 pub const KERNEL_PARENT: u64 = 0;
+
+/// Which decision issued a [`CreationRight`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CreationKind {
+    /// `fsd_enrollment::legacy_creation`: the legacy-spawn decision.
+    Legacy,
+    /// `fsd_enrollment::accounted_creation`: the construction decision.
+    Accounted,
+    /// [`KernelCreator::child_right`]: a child of the kernel itself.
+    Kernel,
+    /// Host tests and fixtures only (bare-parent claims).
+    #[cfg(any(test, feature = "host-fixture"))]
+    Fixture,
+}
+
+/// The authority to create one process (B2-F3). The only production claim,
+/// [`ProcessTable::claim_created`], consumes one and checks it against the
+/// live table: a user decision's right names its parent by PID and
+/// incarnation, so it cannot be spent for another parent or after that
+/// parent's slot is reused; a kernel right names only [`KERNEL_PARENT`].
+/// Outside this crate a right comes only from `fsd_enrollment::legacy_creation`,
+/// `fsd_enrollment::accounted_creation` or a held [`KernelCreator`]: every
+/// constructor is crate-private.
+#[derive(Debug, Eq, PartialEq)]
+#[must_use]
+pub struct CreationRight {
+    parent: u64,
+    incarnation: u64,
+    kind: CreationKind,
+}
+impl CreationRight {
+    /// A user decision's right for the live process in `slot`.
+    pub(crate) fn for_caller(table: &ProcessTable, slot: usize, kind: CreationKind) -> Self {
+        let caller = &table.entries[slot];
+        Self {
+            parent: caller.pid,
+            incarnation: caller.incarnation,
+            kind,
+        }
+    }
+    const fn kernel() -> Self {
+        Self {
+            parent: KERNEL_PARENT,
+            incarnation: 0,
+            kind: CreationKind::Kernel,
+        }
+    }
+    pub const fn parent(&self) -> u64 {
+        self.parent
+    }
+    pub const fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
+    pub const fn kind(&self) -> CreationKind {
+        self.kind
+    }
+}
+
+/// The kernel's authority to create its own children (init, the boot
+/// probes, the startup actors and boot fixtures). There is one per boot:
+/// [`KernelCreator::take`] hands it out once, the boot path holds it and
+/// lends it to exactly the code that creates kernel children, and nothing
+/// can obtain it again, so no syscall path can mint a kernel right.
+#[derive(Debug)]
+pub struct KernelCreator(());
+static KERNEL_CREATOR_TAKEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+impl KernelCreator {
+    /// `Some` exactly once per boot.
+    pub fn take() -> Option<Self> {
+        (!KERNEL_CREATOR_TAKEN.swap(true, core::sync::atomic::Ordering::AcqRel)).then_some(Self(()))
+    }
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self(())
+    }
+    pub fn child_right(&self) -> CreationRight {
+        CreationRight::kernel()
+    }
+}
 /// SysV permits leaf functions to use 128 bytes below RSP without moving it.
 pub const USER_STACK_RED_ZONE: u64 = crate::arch::USER_RED_ZONE;
 
@@ -98,6 +176,8 @@ pub enum ProcessState {
     Waiting,
     /// Kernel-owned subtree retirement, not a terminal outcome or CPU fence.
     Terminating,
+    /// Deferred memory-object teardown outside the bound-end continuation.
+    RuntimeExitPending,
     Exited,
     Faulted,
     /// Ended by its parent's `kill` while runnable or blocked.
@@ -118,6 +198,8 @@ pub struct Task {
     pub user_stack_bottom: u64,
     pub context: crate::arch::ExecutionContext,
     pub context_valid: bool,
+    pub thread_pointer: u64,
+    pub stack_growable: bool,
 }
 
 impl Task {
@@ -130,6 +212,8 @@ impl Task {
         user_stack_bottom: 0,
         context: crate::arch::EMPTY_CONTEXT,
         context_valid: false,
+        thread_pointer: 0,
+        stack_growable: false,
     };
 }
 
@@ -178,6 +262,11 @@ pub struct Process {
     /// back and claimed again; its incarnation never is). Zero only for an
     /// empty slot; zero is never issued.
     pub incarnation: u64,
+    /// The authority trace ring's next sequence when this entry was claimed:
+    /// no event of this incarnation has a lower sequence. Reported as the
+    /// summary's answer floor (`authority_trace::TargetState`); zero only for
+    /// an empty slot.
+    pub trace_floor: u64,
     /// Boot-unique account root PID, or zero for an unbound process.
     pub bound_account: u64,
     /// The account root's incarnation (its own for the root), fixed at claim
@@ -200,7 +289,21 @@ pub struct Process {
     /// Cleared with the slot (EMPTY on claim and release).
     pub display_label: absd_abi::syscall::DisplayLabel,
     pub handles: HandleTable,
+    /// Runtime-manager placement fixed by startup construction, not adoption.
+    pub operator_bsp_pin: bool,
     pub address_space: AddressSpace,
+    #[cfg(feature = "memory-object-experiment")]
+    pub runtime_return: Option<crate::runtime_memory::ReturnRegistration>,
+    #[cfg(feature = "memory-object-experiment")]
+    pub runtime_exit_pending: bool,
+    #[cfg(feature = "memory-object-experiment")]
+    pub runtime_exit_state: ProcessState,
+    #[cfg(feature = "memory-object-experiment")]
+    pub runtime_abort: Option<SpawnAbort>,
+    /// Inline declarations belong to this exact process incarnation. They are
+    /// not copied with AddressSpace or a temporary user-memory view.
+    pub region_owner: Option<Identity>,
+    pub region_plan: crate::regions::RegionPlan,
     pub task: Task,
     pub state: ProcessState,
     pub exit_status: i32,
@@ -247,6 +350,8 @@ pub struct Process {
     /// a sleep, ends.
     pub wake_at: Option<u64>,
     pub class: crate::rt::SchedulingClass,
+    /// Optional foreign ABI state; native processes carry no pending request.
+    pub foreign: crate::foreign::ForeignState,
     /// `None` is the only state eligible for a new CPU claim.
     pub cpu_owner: Option<CpuClaim>,
     pub claim_epoch: u64,
@@ -254,6 +359,14 @@ pub struct Process {
     /// Whether `spawn` and `spawn_many_copy` are permitted. The kernel grants
     /// it to init; a child keeps it only if spawned without `SPAWN_NO_SPAWN`.
     pub may_spawn: bool,
+    /// Fixed at spawn: this process may move its own runtime anonymous pages
+    /// between data and code. Never inherited without an explicit request.
+    pub execute_memory: bool,
+    /// The parent spawned this process with `SPAWN_ACCOUNTED_ONLY`: legacy
+    /// spawn and unaccounted construction are refused to it
+    /// (`fsd_enrollment`). Set only by [`Process::restrict_to_accounted_spawn`]
+    /// while `Created`, cleared only with the slot; it narrows, never grants.
+    pub accounted_spawn_only: bool,
     /// Private v0 comparison: only trusted root construction grants this;
     /// neither ordinary spawn permission nor copied handles confer it.
     #[cfg(feature = "frame-admission-v0")]
@@ -276,6 +389,12 @@ pub enum WaitKind {
     Nic,
     /// A remote stop is pending; wait for departed-then-drained completion.
     StopFence,
+    /// A userspace personality owns one bounded request and its exact reply.
+    ForeignCall,
+    /// A console write refused for serial queue room (B3) sleeps one tick;
+    /// its wake writes no result, and the task resumes at the same trap with
+    /// every register as it trapped, so the write is issued again.
+    ConsoleWrite,
 }
 
 /// A read or write that could not proceed and is retried by the kernel,
@@ -292,6 +411,7 @@ impl Process {
         pid: 0,
         parent: KERNEL_PARENT,
         incarnation: 0,
+        trace_floor: 0,
         bound_account: 0,
         bound_incarnation: 0,
         end_cause: None,
@@ -302,7 +422,18 @@ impl Process {
         program: 0,
         display_label: absd_abi::syscall::DisplayLabel::NONE,
         handles: HandleTable::new(0),
+        operator_bsp_pin: false,
         address_space: AddressSpace::EMPTY,
+        #[cfg(feature = "memory-object-experiment")]
+        runtime_return: None,
+        #[cfg(feature = "memory-object-experiment")]
+        runtime_exit_pending: false,
+        #[cfg(feature = "memory-object-experiment")]
+        runtime_exit_state: ProcessState::Empty,
+        #[cfg(feature = "memory-object-experiment")]
+        runtime_abort: None,
+        region_owner: None,
+        region_plan: crate::regions::RegionPlan::EMPTY,
         task: Task::EMPTY,
         state: ProcessState::Empty,
         exit_status: 0,
@@ -323,10 +454,13 @@ impl Process {
         wait_kind: WaitKind::None,
         wake_at: None,
         class: crate::rt::SchedulingClass::Normal,
+        foreign: crate::foreign::ForeignState::NATIVE,
         cpu_owner: None,
         claim_epoch: 0,
         stop: StopState::Active,
         may_spawn: false,
+        execute_memory: false,
+        accounted_spawn_only: false,
         #[cfg(feature = "frame-admission-v0")]
         may_admit_frames: false,
     };
@@ -367,6 +501,70 @@ impl Process {
     }
     /// An ending task may still execute its bounded kernel continuation.
     /// This is an ownership check, never evidence of hardware departure.
+    /// Installs immutable construction input once, before any publication.
+    /// Scheduler serialization supplies the surrounding resource transaction.
+    pub fn bind_regions(&mut self, identity: Identity, plan: crate::regions::RegionPlan) -> bool {
+        if self.state != ProcessState::Created
+            || self.pending_end.is_some()
+            || self.stop != StopState::Active
+            || identity.pid == 0
+            || identity.incarnation == 0
+            || identity.pid != self.pid
+            || identity.incarnation != self.incarnation
+            || self.region_owner.is_some()
+        {
+            return false;
+        }
+        self.region_owner = Some(identity);
+        self.region_plan = plan;
+        true
+    }
+    pub fn region_allows(
+        &self,
+        identity: Identity,
+        address: u64,
+        writable: bool,
+        executable: bool,
+    ) -> bool {
+        self.region_owner == Some(identity)
+            && identity.pid == self.pid
+            && identity.incarnation == self.incarnation
+            && matches!(
+                self.state,
+                ProcessState::Created
+                    | ProcessState::Runnable
+                    | ProcessState::Running
+                    | ProcessState::Waiting
+            )
+            && self.pending_end.is_none()
+            && self.stop == StopState::Active
+            && (self.region_plan.allows(address, writable, executable)
+                || ((self.execute_memory
+                    || cfg!(any(absd_mutant_exec_rights, absd_mutant_exec_late_refusal)))
+                    && executable
+                    && !writable
+                    && self.region_plan.allows_runtime_execute(address)))
+    }
+
+    /// Runtime W^X transitions are a separate authority-gated operation over
+    /// already-backed anonymous pages, not a widening of image/stack/guard
+    /// declarations or of the initial backing rules.
+    #[cfg(feature = "executable-memory-experiment")]
+    pub fn runtime_region_allows(
+        &self,
+        identity: Identity,
+        address: u64,
+        writable: bool,
+        executable: bool,
+    ) -> bool {
+        !(writable && executable)
+            && self.region_allows(identity, address, writable, false)
+            && self.region_plan.regions().iter().any(|region| {
+                region.kind() == crate::regions::Kind::Anonymous
+                    && (region.start()..region.end()).contains(&address)
+            })
+    }
+
     pub fn has_execution_claim(&self) -> bool {
         self.cpu_owner.is_some()
             && self.stop != StopState::Departed
@@ -379,6 +577,68 @@ impl Process {
         self.state == ProcessState::Waiting
             && self.cpu_owner.is_none()
             && self.stop == StopState::Active
+    }
+    /// `SPAWN_ACCOUNTED_ONLY`: the parent narrows its own child before the
+    /// child can run. Refused (false, nothing changed) unless `Created`, so a
+    /// published process, which may already have run, is never the target.
+    /// There is no inverse.
+    /// Validates a spawn rights word before any resource is charged. Only
+    /// bit 9 is defined, and a holder must explicitly request it for the child.
+    pub fn execute_memory_request(&self, rights: u64) -> Result<bool, i64> {
+        if rights & !crate::syscall::RIGHT_EXECUTE_MEMORY != 0 {
+            return Err(crate::syscall::ERROR_INVALID);
+        }
+        let requested = rights & crate::syscall::RIGHT_EXECUTE_MEMORY != 0;
+        if requested && !self.execute_memory {
+            return Err(crate::syscall::ERROR_RIGHTS);
+        }
+        Ok(requested)
+    }
+    /// A running caller has no blocked operation retained on its address space.
+    pub fn runtime_protection_allowed(&self) -> Result<(), i64> {
+        if !self.execute_memory
+            && !cfg!(any(absd_mutant_exec_rights, absd_mutant_exec_late_refusal))
+        {
+            return Err(crate::syscall::ERROR_RIGHTS);
+        }
+        if self.wait_kind != WaitKind::None || self.wait_transfer.is_some() {
+            return Err(crate::syscall::ERROR_AGAIN);
+        }
+        Ok(())
+    }
+    pub fn runtime_protection_request_allowed(
+        &self,
+        address: u64,
+        pages: u64,
+        _executable: bool,
+    ) -> Result<(), i64> {
+        self.runtime_protection_allowed()?;
+        if pages == 0 || pages > MAX_MAP_PAGES || !address.is_multiple_of(PAGE_SIZE) {
+            return Err(crate::syscall::ERROR_INVALID);
+        }
+        #[cfg(absd_mutant_exec_late_refusal)]
+        if _executable {
+            use core::sync::atomic::{AtomicUsize, Ordering};
+            static RX_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+            if RX_REQUESTS.fetch_add(1, Ordering::Relaxed) != 0 {
+                return Err(crate::syscall::ERROR_RIGHTS);
+            }
+        }
+        Ok(())
+    }
+    /// Installs the validated choice while the child cannot run. Slot reset is
+    /// the only operation that clears this authority after publication.
+    pub fn set_execute_memory(&mut self, granted: bool) {
+        assert_eq!(self.state, ProcessState::Created);
+        self.execute_memory = granted;
+    }
+    #[must_use]
+    pub fn restrict_to_accounted_spawn(&mut self) -> bool {
+        if self.state != ProcessState::Created {
+            return false;
+        }
+        self.accounted_spawn_only = true;
+        true
     }
     /// Claim this process once, while the process table is serialized.
     pub fn claim_cpu(&mut self, cpu: u8) -> CpuClaim {
@@ -405,6 +665,43 @@ impl Process {
             self.stop = StopState::Departed;
         }
     }
+    #[cfg(feature = "memory-object-experiment")]
+    pub fn defer_runtime_exit(&mut self) {
+        if !self.runtime_exit_pending {
+            self.runtime_exit_state = self.state;
+        }
+        self.runtime_exit_pending = true;
+        if self.pending_end.is_none() {
+            self.state = ProcessState::RuntimeExitPending;
+        }
+    }
+
+    #[cfg(feature = "memory-object-experiment")]
+    pub fn complete_runtime_exit(&mut self) {
+        if self.runtime_exit_pending {
+            self.state = if self.pending_end.is_some() {
+                ProcessState::Terminating
+            } else {
+                self.runtime_exit_state
+            };
+        }
+        self.runtime_exit_pending = false;
+        self.runtime_exit_state = ProcessState::Empty;
+    }
+
+    pub fn assert_pending_end_bridge(&self) {
+        if self.state == ProcessState::Terminating {
+            assert!(self.pending_end.is_some());
+        }
+    }
+
+    pub const fn is_retiring(&self) -> bool {
+        matches!(
+            self.state,
+            ProcessState::Terminating | ProcessState::RuntimeExitPending
+        )
+    }
+
     pub const fn is_terminal(&self) -> bool {
         matches!(
             self.state,
@@ -419,6 +716,7 @@ impl Process {
                 | ProcessState::Running
                 | ProcessState::Waiting
                 | ProcessState::Terminating
+                | ProcessState::RuntimeExitPending
         )
     }
     /// Record contract 1: the process's one end outcome, fixed by the first
@@ -515,6 +813,19 @@ impl Process {
         self.wait_transfer = None;
         self.wait_kind = WaitKind::None;
         self.wake_at = None;
+    }
+
+    /// The result a timed-out wait's wake writes: none for a console write
+    /// that resumes at its own trap (`ConsoleWrite`) or an RT release, 0 for
+    /// a `sleep`, `-110` otherwise.
+    pub fn timed_wake_result(&self) -> Option<i64> {
+        if matches!(self.wait_kind, WaitKind::ConsoleWrite | WaitKind::RtRelease) {
+            None
+        } else if self.wait_kind == WaitKind::Sleep {
+            Some(0)
+        } else {
+            Some(crate::syscall::ERROR_TIMEOUT)
+        }
     }
     /// Whether a `wait` from `parent` for `target` (zero = any) covers this entry.
     pub fn is_child_of(&self, parent: u64, target: u64) -> bool {
@@ -619,8 +930,27 @@ impl ProcessTable {
             .iter()
             .any(|entry| entry.state == ProcessState::Empty)
     }
+    /// Host tests and host fixtures only: claim with a bare parent PID. The
+    /// kernel binary cannot enable `host-fixture` (main.rs refuses it) and
+    /// claims only through [`ProcessTable::claim_created`].
+    #[cfg(any(test, feature = "host-fixture"))]
+    pub fn claim_with_binding(
+        &mut self,
+        parent: u64,
+        program: usize,
+        max_pid: u64,
+        binding: SpawnBinding,
+    ) -> Result<usize, ClaimError> {
+        let right = CreationRight {
+            parent,
+            incarnation: 0,
+            kind: CreationKind::Fixture,
+        };
+        self.claim_created(right, program, max_pid, binding)
+    }
     /// Claims the first empty slot for a new `Created` process with a fresh
     /// PID and returns its index; the caller fills the entry in place.
+    #[cfg(any(test, feature = "host-fixture"))]
     pub fn claim(&mut self, parent: u64, program: usize) -> Option<usize> {
         self.claim_with_max_pid(parent, program, u64::MAX - 1).ok()
     }
@@ -628,6 +958,7 @@ impl ProcessTable {
     /// A full table is reported before PID exhaustion because no PID would be
     /// consumed in that case. Either refusal leaves both table and PID state
     /// unchanged.
+    #[cfg(any(test, feature = "host-fixture"))]
     pub fn claim_with_max_pid(
         &mut self,
         parent: u64,
@@ -662,11 +993,20 @@ impl ProcessTable {
         *entry = Process::EMPTY;
         entry.pid = pid;
         entry.incarnation = incarnation;
+        if !cfg!(absd_mutant_trace_floor_unset) {
+            entry.trace_floor = crate::authority_trace::next_sequence();
+        }
         entry.parent = parent;
         entry.program = program;
         entry.handles.reset(pid);
         entry.state = ProcessState::Created;
         Ok(index)
+    }
+    /// The first process holds the grant from boot so every later holder has
+    /// an unbroken chain of explicit parent requests.
+    pub fn grant_bootstrap_execute_memory(&mut self, index: usize) {
+        assert_eq!(self.entries[index].parent, KERNEL_PARENT);
+        self.entries[index].set_execute_memory(true);
     }
     /// Trusted boot registration, never called by generic root construction.
     /// The owner is the exact successful root PID before its first activation.
@@ -697,9 +1037,8 @@ impl ProcessTable {
     }
     /// Releases a slot, discarding retained terminal metadata.
     pub fn release(&mut self, index: usize) {
-        assert_ne!(
-            self.entries[index].state,
-            ProcessState::Terminating,
+        assert!(
+            !self.entries[index].is_retiring(),
             "release of closing process"
         );
         self.assert_bound_release(index);
@@ -842,6 +1181,15 @@ impl ProcessTable {
             false
         }
     }
+    /// `SPAWN_ACCOUNTED_ONLY` at the spawn call's narrowing site: narrows the
+    /// child `pid` that call just created. False (nothing changed) when no
+    /// live slot holds `pid` or it is no longer `Created`; the caller then
+    /// discards the child unpublished.
+    #[must_use]
+    pub fn restrict_created_child(&mut self, pid: u64) -> bool {
+        self.slot_of(pid)
+            .is_some_and(|index| self.entries[index].restrict_to_accounted_spawn())
+    }
     pub fn slot_of(&self, pid: u64) -> Option<usize> {
         if pid == 0 {
             return None;
@@ -907,7 +1255,7 @@ impl ProcessTable {
             return None;
         }
         let init = self.slot_of(1)?;
-        if !self.entries[init].is_live() || self.entries[init].state == ProcessState::Terminating {
+        if !self.entries[init].is_live() || self.entries[init].is_retiring() {
             return None;
         }
         let mut adopted = 0;
@@ -960,6 +1308,8 @@ mod tests {
             WaitKind::RtRelease,
             WaitKind::Nic,
             WaitKind::StopFence,
+            WaitKind::ForeignCall,
+            WaitKind::ConsoleWrite,
         ];
         for kind in kinds {
             for direction in [false, true] {
@@ -999,6 +1349,36 @@ mod tests {
         table.entries[index] = Process { pid, ..process };
         Some(index)
     }
+    #[cfg(feature = "memory-object-experiment")]
+    #[test]
+    fn deferred_runtime_teardown_restores_the_exact_original_state() {
+        for state in [
+            ProcessState::Exited,
+            ProcessState::Faulted,
+            ProcessState::Killed,
+            ProcessState::Created,
+            ProcessState::Terminating,
+        ] {
+            let mut process = Process {
+                state,
+                exit_status: 42,
+                fault_vector: 14,
+                fault_address: 0x1234,
+                fault_error: 7,
+                ..Process::EMPTY
+            };
+            let original = process;
+            process.defer_runtime_exit();
+            assert_eq!(process.state, ProcessState::RuntimeExitPending);
+            assert!(process.runtime_exit_pending);
+            process.defer_runtime_exit();
+            process.complete_runtime_exit();
+            assert_eq!(process.state, original.state);
+            assert_eq!(process.outcome(), original.outcome());
+            assert!(!process.runtime_exit_pending);
+        }
+    }
+
     #[test]
     fn display_label_does_not_survive_slot_reuse() {
         let mut raw = [0u8; absd_abi::syscall::SPAWN_DISPLAY_LABEL_RECORD_BYTES];
@@ -1480,6 +1860,129 @@ mod tests {
         assert_eq!(table.entries[live].parent, exiting_pid);
     }
     #[test]
+    fn execute_memory_delegation_requires_a_holder_and_an_explicit_request() {
+        let mut parent = Process::EMPTY;
+        assert_eq!(parent.execute_memory_request(0), Ok(false));
+        assert_eq!(
+            parent.execute_memory_request(crate::syscall::RIGHT_EXECUTE_MEMORY),
+            Err(crate::syscall::ERROR_RIGHTS)
+        );
+        assert_eq!(
+            parent.execute_memory_request(crate::syscall::RIGHT_READ),
+            Err(crate::syscall::ERROR_INVALID)
+        );
+        parent.execute_memory = true;
+        assert_eq!(parent.execute_memory_request(0), Ok(false));
+        assert_eq!(
+            parent.execute_memory_request(crate::syscall::RIGHT_EXECUTE_MEMORY),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn valid_protection_requires_execute_memory_grant() {
+        let mut process = Process::EMPTY;
+        assert_eq!(
+            process.runtime_protection_allowed(),
+            Err(crate::syscall::ERROR_RIGHTS)
+        );
+        process.execute_memory = true;
+        assert_eq!(process.runtime_protection_allowed(), Ok(()));
+    }
+
+    #[test]
+    fn malformed_protection_checks_authority_before_shape() {
+        let mut process = Process::EMPTY;
+        let malformed = [(1, 1), (0, 0), (0, MAX_MAP_PAGES + 1)];
+        for (address, pages) in malformed {
+            assert_eq!(
+                process.runtime_protection_request_allowed(address, pages, true),
+                Err(crate::syscall::ERROR_RIGHTS)
+            );
+        }
+        process.execute_memory = true;
+        for (address, pages) in malformed {
+            assert_eq!(
+                process.runtime_protection_request_allowed(address, pages, true),
+                Err(crate::syscall::ERROR_INVALID)
+            );
+        }
+    }
+
+    #[test]
+    fn no_grant_control_rejects_a_successful_first_transition() {
+        let process = Process::EMPTY;
+        let address = 0x4000;
+        let first = process.runtime_protection_request_allowed(address, 1, true);
+        if first == Err(crate::syscall::ERROR_RIGHTS) {
+            return;
+        }
+        assert_eq!(first, Ok(()));
+        assert_eq!(
+            process.runtime_protection_request_allowed(address, 1, false),
+            Ok(())
+        );
+        for (bad_address, pages) in [(address + 1, 1), (address, 0), (address, MAX_MAP_PAGES + 1)] {
+            assert_eq!(
+                process.runtime_protection_request_allowed(bad_address, pages, true),
+                Err(crate::syscall::ERROR_INVALID)
+            );
+        }
+        assert_eq!(
+            process.runtime_protection_request_allowed(address, 1, true),
+            Err(crate::syscall::ERROR_RIGHTS)
+        );
+        panic!("a successful first transition must fail the no-grant control");
+    }
+
+    #[test]
+    fn protection_refuses_without_authority_or_with_a_retained_operation() {
+        let mut process = Process::EMPTY;
+        assert_eq!(
+            process.runtime_protection_allowed(),
+            Err(crate::syscall::ERROR_RIGHTS)
+        );
+        process.execute_memory = true;
+        process.wait_kind = WaitKind::Pipe;
+        process.wait_transfer = Some(TransferWait {
+            address: 0x4000,
+            length: 8,
+            write: true,
+        });
+        assert_eq!(
+            process.runtime_protection_allowed(),
+            Err(crate::syscall::ERROR_AGAIN)
+        );
+        process.clear_wait();
+        assert_eq!(process.runtime_protection_allowed(), Ok(()));
+    }
+
+    #[test]
+    fn execute_memory_survives_adoption_and_is_cleared_by_slot_reuse() {
+        let mut table = ProcessTable::new();
+        let init = table.claim(0, 0).unwrap();
+        table.grant_bootstrap_execute_memory(init);
+        assert!(table.entries[init].execute_memory);
+        let parent = table.claim(1, 0).unwrap();
+        let child = table.claim(2, 0).unwrap();
+        assert!(!table.entries[child].execute_memory);
+        table.entries[child].set_execute_memory(true);
+        assert!(table.entries[child].execute_memory);
+        table.entries[parent].state = ProcessState::Exited;
+        assert_eq!(
+            table.reparent_children_to_live_init(table.entries[parent].pid),
+            Some(1)
+        );
+        assert!(table.entries[child].execute_memory);
+        table.entries[child].state = ProcessState::Exited;
+        table.release(child);
+        assert!(!table.entries[child].execute_memory);
+        let reused = table.claim(42, 0).unwrap();
+        assert_eq!(reused, child);
+        assert!(!table.entries[reused].execute_memory);
+    }
+
+    #[test]
     fn initial_fpu_image_masks_exceptions() {
         let image = FpuState::INITIAL.0;
         assert_eq!(u16::from_le_bytes([image[0], image[1]]), 0x37f);
@@ -1767,5 +2270,51 @@ mod escrow_account_tests {
         };
         assert!(table.stamp_escrow_account(replacement, next));
         assert_eq!(table.entries[replacement].escrow_account, Some(next));
+    }
+}
+
+#[cfg(test)]
+mod timed_wake_tests {
+    use super::*;
+
+    #[test]
+    fn a_sleep_wakes_with_zero_and_other_timed_waits_with_timeout() {
+        let sleep = Process {
+            wait_kind: WaitKind::Sleep,
+            ..Process::EMPTY
+        };
+        assert_eq!(sleep.timed_wake_result(), Some(0));
+        let pipe = Process {
+            wait_kind: WaitKind::Pipe,
+            ..Process::EMPTY
+        };
+        assert_eq!(
+            pipe.timed_wake_result(),
+            Some(crate::syscall::ERROR_TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn a_console_write_retry_and_an_rt_release_wake_without_a_result() {
+        let mut retry = Process {
+            state: ProcessState::Waiting,
+            wait_kind: WaitKind::ConsoleWrite,
+            wake_at: Some(5),
+            ..Process::EMPTY
+        };
+        assert_eq!(retry.timed_wake_result(), None, "registers stay as trapped");
+        assert!(retry.can_wake());
+        retry.clear_wait();
+        assert_eq!(retry.wait_kind, WaitKind::None);
+        assert_eq!(
+            retry.timed_wake_result(),
+            Some(crate::syscall::ERROR_TIMEOUT),
+            "the next ordinary timed wait is not a retry"
+        );
+        let rt = Process {
+            wait_kind: WaitKind::RtRelease,
+            ..Process::EMPTY
+        };
+        assert_eq!(rt.timed_wake_result(), None);
     }
 }

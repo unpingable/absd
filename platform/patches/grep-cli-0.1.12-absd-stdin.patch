@@ -1,0 +1,31 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -240,7 +240,27 @@
+         is_readable
+     }
+ 
+-    #[cfg(not(any(unix, windows)))]
++    // The ABSD shell marks a pipeline or redirection it sets up for rg.
++    // For other input, ask the runtime for foreground stream provenance.
++    #[cfg(target_os = "absd")]
++    fn imp() -> bool {
++        if std::env::var_os("__ABSD_RG_STDIN").as_deref()
++            == Some(std::ffi::OsStr::new("stream"))
++        {
++            return true;
++        }
++        unsafe extern "C" {
++            fn __absd_stdin_is_stream() -> i32;
++        }
++        let is_readable = unsafe { __absd_stdin_is_stream() } == 1;
++        log::debug!(
++            "for heuristic stdin detection on ABSD, \
++             the runtime reported is_stdin_readable={is_readable}",
++        );
++        is_readable
++    }
++
++    #[cfg(not(any(unix, windows, target_os = "absd")))]
+     fn imp() -> bool {
+         log::debug!("on non-{{Unix,Windows}}, assuming stdin is not readable");
+         false

@@ -14,8 +14,8 @@
 
 use absd_abi::syscall::{RIGHT_READ, RIGHT_WRITE};
 
-const HANDLE_READ: u8 = RIGHT_READ as u8;
-const HANDLE_WRITE: u8 = RIGHT_WRITE as u8;
+const HANDLE_READ: u32 = RIGHT_READ as u32;
+const HANDLE_WRITE: u32 = RIGHT_WRITE as u32;
 
 pub const MAX_CELLS: usize = 32;
 
@@ -91,7 +91,7 @@ impl CellTable {
     }
     /// Creates a cell at version 0 holding `value`, counting the first
     /// handle issued with `rights` as its one reference.
-    pub fn create(&mut self, value: u64, _rights: u8) -> Result<CellId, CellError> {
+    pub fn create(&mut self, value: u64, _rights: u32) -> Result<CellId, CellError> {
         let index = self
             .cells
             .iter()
@@ -206,10 +206,24 @@ mod tests {
     }
 }
 
-// Admitted global ceiling. The served profile assigns only 412 objects;
-// its remaining 100 entries have no allocation class and are inaccessible.
+// Admitted global ceiling. The served profile assigns 414 objects.
+// Its remaining 98 entries have no allocation class and are inaccessible.
 pub const MAX_PIPES: usize = 512;
 pub const PIPE_CAPACITY: usize = 1024;
+pub const FSD_RING_BYTES: usize = 4 * 1024;
+pub const FSD_RING_POOL: usize = 128;
+#[cfg(not(test))]
+static mut FSD_RINGS: [[u8; FSD_RING_BYTES]; FSD_RING_POOL] = [[0; FSD_RING_BYTES]; FSD_RING_POOL];
+#[cfg(not(test))]
+static mut FSD_RING_USED: [bool; FSD_RING_POOL] = [false; FSD_RING_POOL];
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ACTIVE_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_RING_USED: std::cell::Cell<[bool; FSD_RING_POOL]> = const { std::cell::Cell::new([false; FSD_RING_POOL]) };
+    static TEST_FSD_RINGS: std::cell::RefCell<std::boxed::Box<[[u8; FSD_RING_BYTES]; FSD_RING_POOL]>> = std::cell::RefCell::new(unsafe { std::boxed::Box::new_zeroed().assume_init() });
+}
+/// Request and reply pipes for each of the primary and standby FSD channels.
+pub(crate) const FSD_CONTROL_PIPE_COUNT: usize = 4;
 
 /// Identifies one issue of a pipe slot: index plus generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -251,6 +265,19 @@ pub struct PipeCharge {
     pub account: Option<crate::fsd_escrow::AccountRef>,
     pub reservation: Option<crate::fsd_escrow::ReservationRef>,
 }
+impl PipeClass {
+    /// Each account's quota of this class (the envelope `class_limit`
+    /// multiplies by the account count). Observation reads it; nothing
+    /// else may size a charge from it.
+    pub fn account_quota(self) -> usize {
+        PipeCharge {
+            class: self,
+            account: None,
+            reservation: None,
+        }
+        .account_limit()
+    }
+}
 impl PipeCharge {
     fn valid(self) -> bool {
         match (self.class, self.reservation) {
@@ -273,7 +300,7 @@ impl PipeCharge {
     fn account_limit(self) -> usize {
         match self.class {
             PipeClass::Baseline => 32,
-            PipeClass::FsdControl => 2,
+            PipeClass::FsdControl => FSD_CONTROL_PIPE_COUNT,
             PipeClass::Fsd | PipeClass::Foreground => 16,
             PipeClass::Ordinary => 24,
             PipeClass::Session => 2,
@@ -304,6 +331,7 @@ struct Pipe {
     generation: u32,
     head: usize,
     len: usize,
+    fsd_ring: u16,
     ring: [u8; PIPE_CAPACITY],
 }
 
@@ -316,8 +344,17 @@ impl Pipe {
         generation: 0,
         head: 0,
         len: 0,
+        fsd_ring: 0,
         ring: [0; PIPE_CAPACITY],
     };
+
+    fn capacity(&self) -> usize {
+        if self.fsd_ring == 0 {
+            PIPE_CAPACITY
+        } else {
+            FSD_RING_BYTES
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -342,7 +379,18 @@ pub struct PipeTable {
 }
 
 impl PipeTable {
+    #[cfg(not(test))]
     pub const fn new() -> Self {
+        Self {
+            profile: false,
+            pipes: [Pipe::EMPTY; MAX_PIPES],
+            live: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new() -> Self {
+        TEST_ACTIVE_TABLES.with(|active| active.set(active.get() + 1));
         Self {
             profile: false,
             pipes: [Pipe::EMPTY; MAX_PIPES],
@@ -353,6 +401,7 @@ impl PipeTable {
     /// the heap, rather than moving several half-megabyte values on test stacks.
     #[cfg(test)]
     pub(crate) fn boxed_for_test() -> std::boxed::Box<Self> {
+        TEST_ACTIVE_TABLES.with(|active| active.set(active.get() + 1));
         let mut table = std::boxed::Box::<Self>::new_uninit();
         let pointer = table.as_mut_ptr();
         unsafe {
@@ -368,6 +417,38 @@ impl PipeTable {
     pub fn live(&self) -> usize {
         self.live
     }
+    fn take_fsd_ring(&mut self) -> Option<u16> {
+        #[cfg(not(test))]
+        let index = (0..FSD_RING_POOL).find(|&index| unsafe { !FSD_RING_USED[index] })?;
+        #[cfg(not(test))]
+        unsafe {
+            FSD_RING_USED[index] = true;
+        }
+        #[cfg(test)]
+        let index = TEST_RING_USED.with(|used| {
+            let mut state = used.get();
+            let index = state.iter().position(|used| !*used)?;
+            state[index] = true;
+            used.set(state);
+            Some(index)
+        })?;
+        Some(index as u16 + 1)
+    }
+    fn drop_fsd_ring(&mut self, index: u16) {
+        if index == 0 {
+            return;
+        }
+        #[cfg(not(test))]
+        unsafe {
+            FSD_RING_USED[usize::from(index - 1)] = false;
+        }
+        #[cfg(test)]
+        TEST_RING_USED.with(|used| {
+            let mut state = used.get();
+            state[usize::from(index - 1)] = false;
+            used.set(state);
+        });
+    }
     fn slot(&self, id: PipeId) -> Result<usize, PipeError> {
         let index = id.index as usize;
         if index >= MAX_PIPES
@@ -379,7 +460,7 @@ impl PipeTable {
         Ok(index)
     }
     /// Creates an empty pipe, counting the first handle and its rights.
-    pub fn create(&mut self, rights: u8) -> Result<PipeId, PipeError> {
+    pub fn create(&mut self, rights: u32) -> Result<PipeId, PipeError> {
         if self.profile {
             return Err(PipeError::Full);
         }
@@ -476,7 +557,7 @@ impl PipeTable {
     }
     /// Caller derives the class/account from actual issuer or staged process
     /// authority. This physical table checks bounds, not syscall authority.
-    pub fn create_charged(&mut self, rights: u8, charge: PipeCharge) -> Result<PipeId, PipeError> {
+    pub fn create_charged(&mut self, rights: u32, charge: PipeCharge) -> Result<PipeId, PipeError> {
         if !charge.valid()
             || self.charged(charge) >= charge.account_limit()
             || self
@@ -499,7 +580,7 @@ impl PipeTable {
     }
     fn create_inner(
         &mut self,
-        rights: u8,
+        rights: u32,
         charge: Option<PipeCharge>,
     ) -> Result<PipeId, PipeError> {
         let index = self
@@ -507,7 +588,15 @@ impl PipeTable {
             .iter()
             .position(|pipe| pipe.refs == 0)
             .ok_or(PipeError::Full)?;
+        let fsd_ring = if charge
+            .is_some_and(|charge| matches!(charge.class, PipeClass::Fsd | PipeClass::FsdControl))
+        {
+            self.take_fsd_ring().ok_or(PipeError::Full)?
+        } else {
+            0
+        };
         let pipe = &mut self.pipes[index];
+        pipe.fsd_ring = fsd_ring;
         pipe.charge = charge;
         pipe.refs = 1;
         pipe.readers = (rights & HANDLE_READ != 0) as u32;
@@ -549,6 +638,9 @@ impl PipeTable {
         pipe.generation = pipe.generation.wrapping_add(1);
         pipe.head = 0;
         pipe.len = 0;
+        let fsd_ring = pipe.fsd_ring;
+        pipe.fsd_ring = 0;
+        self.drop_fsd_ring(fsd_ring);
         self.live -= 1;
         Ok(None)
     }
@@ -557,7 +649,7 @@ impl PipeTable {
         let pipe = &self.pipes[index];
         Ok(PipeStatus {
             available: pipe.len,
-            space: PIPE_CAPACITY - pipe.len,
+            space: pipe.capacity() - pipe.len,
             readers: pipe.readers,
             writers: pipe.writers,
         })
@@ -565,25 +657,85 @@ impl PipeTable {
     /// Appends as much of `bytes` as fits; returns the count taken.
     pub fn write(&mut self, id: PipeId, bytes: &[u8]) -> Result<usize, PipeError> {
         let index = self.slot(id)?;
-        let pipe = &mut self.pipes[index];
-        let count = bytes.len().min(PIPE_CAPACITY - pipe.len);
-        for (offset, &byte) in bytes[..count].iter().enumerate() {
-            pipe.ring[(pipe.head + pipe.len + offset) % PIPE_CAPACITY] = byte;
+        let cap = self.pipes[index].capacity();
+        let (head, len, fsd_ring) = {
+            let pipe = &self.pipes[index];
+            (pipe.head, pipe.len, pipe.fsd_ring)
+        };
+        let count = bytes.len().min(cap - len);
+        if fsd_ring == 0 {
+            let pipe = &mut self.pipes[index];
+            for (offset, &byte) in bytes[..count].iter().enumerate() {
+                pipe.ring[(head + len + offset) % cap] = byte;
+            }
+        } else {
+            #[cfg(not(test))]
+            let ring = unsafe { &mut FSD_RINGS[usize::from(fsd_ring - 1)] };
+            #[cfg(not(test))]
+            for (offset, &byte) in bytes[..count].iter().enumerate() {
+                ring[(head + len + offset) % cap] = byte;
+            }
+            #[cfg(test)]
+            TEST_FSD_RINGS.with(|rings| {
+                let mut rings = rings.borrow_mut();
+                let ring = &mut rings[usize::from(fsd_ring - 1)];
+                for (offset, &byte) in bytes[..count].iter().enumerate() {
+                    ring[(head + len + offset) % cap] = byte;
+                }
+            });
         }
-        pipe.len += count;
+        self.pipes[index].len += count;
         Ok(count)
     }
     /// Removes up to `buffer.len()` bytes in order; returns the count.
     pub fn read(&mut self, id: PipeId, buffer: &mut [u8]) -> Result<usize, PipeError> {
         let index = self.slot(id)?;
-        let pipe = &mut self.pipes[index];
-        let count = buffer.len().min(pipe.len);
-        for slot in buffer[..count].iter_mut() {
-            *slot = pipe.ring[pipe.head];
-            pipe.head = (pipe.head + 1) % PIPE_CAPACITY;
+        let (cap, head, fsd_ring) = {
+            let pipe = &self.pipes[index];
+            (pipe.capacity(), pipe.head, pipe.fsd_ring)
+        };
+        let count = buffer.len().min(self.pipes[index].len);
+        let mut next_head = head;
+        if fsd_ring == 0 {
+            let pipe = &mut self.pipes[index];
+            for slot in buffer[..count].iter_mut() {
+                *slot = pipe.ring[next_head];
+                next_head = (next_head + 1) % cap;
+            }
+        } else {
+            #[cfg(not(test))]
+            let ring = unsafe { &FSD_RINGS[usize::from(fsd_ring - 1)] };
+            #[cfg(not(test))]
+            for slot in buffer[..count].iter_mut() {
+                *slot = ring[next_head];
+                next_head = (next_head + 1) % cap;
+            }
+            #[cfg(test)]
+            TEST_FSD_RINGS.with(|rings| {
+                let rings = rings.borrow();
+                let ring = &rings[usize::from(fsd_ring - 1)];
+                for slot in buffer[..count].iter_mut() {
+                    *slot = ring[next_head];
+                    next_head = (next_head + 1) % cap;
+                }
+            });
         }
-        pipe.len -= count;
+        self.pipes[index].head = next_head;
+        self.pipes[index].len -= count;
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+impl Drop for PipeTable {
+    fn drop(&mut self) {
+        TEST_ACTIVE_TABLES.with(|active| {
+            let remaining = active.get() - 1;
+            active.set(remaining);
+            if remaining == 0 {
+                TEST_RING_USED.with(|used| used.set([false; FSD_RING_POOL]));
+            }
+        });
     }
 }
 
@@ -657,12 +809,12 @@ mod pipe_tests {
     }
 
     #[test]
-    fn classified_envelope_leaves_one_hundred_entries_inaccessible() {
+    fn classified_envelope_reserves_both_control_pipe_pairs() {
         let mut table = PipeTable::boxed_for_test();
         assert!(table.enable_profile());
         assert_eq!(table.create(0), Err(PipeError::Full));
         let mut expected = 0;
-        for (class, limit) in [(PipeClass::Baseline, 32), (PipeClass::FsdControl, 2)] {
+        for (class, limit) in [(PipeClass::Baseline, 32), (PipeClass::FsdControl, 4)] {
             let charge = PipeCharge {
                 reservation: None,
                 class,
@@ -714,9 +866,9 @@ mod pipe_tests {
                 expected += limit;
             }
         }
-        assert_eq!(expected, 412);
+        assert_eq!(expected, 414);
         assert_eq!(table.live(), expected);
-        assert_eq!(MAX_PIPES - table.live(), 100);
+        assert_eq!(MAX_PIPES - table.live(), 98);
         assert_eq!(table.create(0), Err(PipeError::Full));
     }
 
@@ -987,6 +1139,95 @@ mod full_pipe_capacity_tests {
             assert_eq!(table.release(id, true, true), Ok(None));
         }
         assert_eq!(table.live(), 0);
+    }
+
+    #[test]
+    fn ring_pool_exhaustion_is_explicit() {
+        let mut table = PipeTable::boxed_for_test();
+        let mut rings = std::vec::Vec::new();
+        for _ in 0..FSD_RING_POOL {
+            rings.push(table.take_fsd_ring().unwrap());
+        }
+        assert_eq!(table.take_fsd_ring(), None);
+        for ring in rings {
+            table.drop_fsd_ring(ring);
+        }
+    }
+
+    #[test]
+    fn nested_tables_have_disjoint_live_rings() {
+        let charge = PipeCharge {
+            class: PipeClass::FsdControl,
+            account: None,
+            reservation: None,
+        };
+        let mut first = PipeTable::new();
+        let a = first
+            .create_charged(HANDLE_READ | HANDLE_WRITE, charge)
+            .unwrap();
+        let mut second = PipeTable::new();
+        let b = second
+            .create_charged(HANDLE_READ | HANDLE_WRITE, charge)
+            .unwrap();
+        assert_ne!(
+            first.pipes[a.index as usize].fsd_ring,
+            second.pipes[b.index as usize].fsd_ring
+        );
+        first.write(a, b"first").unwrap();
+        second.write(b, b"second").unwrap();
+        let mut a_bytes = [0; 5];
+        let mut b_bytes = [0; 6];
+        assert_eq!(first.read(a, &mut a_bytes), Ok(5));
+        assert_eq!(second.read(b, &mut b_bytes), Ok(6));
+        assert_eq!(&a_bytes, b"first");
+        assert_eq!(&b_bytes, b"second");
+    }
+
+    #[test]
+    fn parallel_tables_have_disjoint_ring_storage() {
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for byte in [0x11, 0x22] {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let charge = PipeCharge {
+                        class: PipeClass::FsdControl,
+                        account: None,
+                        reservation: None,
+                    };
+                    let mut table = PipeTable::boxed_for_test();
+                    let pipe = table
+                        .create_charged(HANDLE_READ | HANDLE_WRITE, charge)
+                        .unwrap();
+                    table.write(pipe, &vec![byte; FSD_RING_BYTES]).unwrap();
+                    barrier.wait();
+                    let mut actual = vec![0; FSD_RING_BYTES];
+                    table.read(pipe, &mut actual).unwrap();
+                    assert!(actual.iter().all(|actual| *actual == byte));
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn released_ring_is_reused_with_generation() {
+        let mut table = PipeTable::boxed_for_test();
+        let charge = PipeCharge {
+            class: PipeClass::FsdControl,
+            account: None,
+            reservation: None,
+        };
+        let first = table
+            .create_charged(HANDLE_READ | HANDLE_WRITE, charge)
+            .unwrap();
+        let first_generation = first.generation();
+        table.release(first, true, true).unwrap();
+        let second = table
+            .create_charged(HANDLE_READ | HANDLE_WRITE, charge)
+            .unwrap();
+        assert_ne!(second.generation(), first_generation);
+        assert_eq!(table.status(second).unwrap().space, FSD_RING_BYTES);
+        table.release(second, true, true).unwrap();
     }
 }
 

@@ -364,7 +364,14 @@ def recover_record(target, index, session_pid, expect_stop):
             raise RuntimeError("pre-reset process census is missing")
         matching = [record for record in records if int(record[0]) == session_pid]
         reaped = re.search(rf"(?m)^(?:SERVED RECOVERY REAP|INIT ORPHAN REAPED) pid={session_pid}(?: |$)", serial)
-        if not matching and not reaped:
+        # Accounted (the served default since 2026-11-29): the session is a
+        # bound account rooted at sshd's construction, and the kernel ends that
+        # tree with its constructor, so no orphan is left to reap. The evidence
+        # is then the pre-reset census: init alone, the session's record gone.
+        accounted_child = getattr(target, "fsd_accounted", lambda: False)() and re.search(rf"(?m)^SSH SESSION CHILD pid={session_pid} .* fs_mode=accounted ", worker)
+        tree_ended = bool(accounted_child) and re.search(
+            r"(?m)^SERVED RECOVERY CENSUS processes=1 ", serial) is not None and len(records) == 1
+        if not matching and not reaped and not tree_ended:
             raise RuntimeError("active session has neither pre-reset residue nor terminal reap evidence")
         print(f"RECOVERY RESIDUE component={target.component} boot={index + 1} "
               f"session_pid={session_pid} session_records={matching} all={records}", flush=True)
@@ -382,10 +389,17 @@ def active_session(client, key, target, index, runner_pid):
     # This disposable fixture has one active sleep request. Other completed
     # SSH requests can still have delayed projected child records: counting
     # any new child can mistake the preceding ledger cat for this request.
+    # Legacy: a direct exec child has no spawn right and an FSD slot. Accounted
+    # (the served default since 2026-11-29): it keeps the session's bounded
+    # spawn right and has an account instead of a slot (fs_mode=accounted).
+    # Only the shape of the profile this boot selected is accepted. The boot is
+    # served, so spawn_right is the kernel's own may_spawn (spawn_source=kernel, #288).
+    accounted = getattr(target, "fsd_accounted", lambda: False)()  # host fixtures model legacy
+    shape = ("spawn_right=true argv0=/bin/sshtest fs_mode=accounted" if accounted
+             else r"spawn_right=false argv0=/bin/sshtest fs_slot=\d+")
     def sleep_children(worker):
         return set(map(int, re.findall(
-            r"(?m)^SSH SESSION CHILD pid=(\d+) spawn_right=false argv0=/bin/sshtest "
-            r"fs_slot=\d+ spares=\[[0-9, ]*\] control=false$", worker)))
+            r"(?m)^SSH SESSION CHILD pid=(\d+) " + shape + r" spares=\[[0-9, ]*\] spawn_source=kernel control=false$", worker)))
 
     before = sleep_children(current_boot(target, index, runner_pid)[1])
     active = subprocess.Popen(active_argv + ["/bin/sshtest sleep 600000"],

@@ -172,6 +172,17 @@ fn reflect(console: Console, nic: Nic) -> Result<(), &'static str> {
         return Err("refusal counters");
     }
     let _ = console.write_str("NIC REFUSALS OK\n");
+    // Which driver the kernel says serves this NIC. A record without a
+    // known tag fails the probe; the harness checks the name against the
+    // device it booted with.
+    let backend = match info.backend {
+        absd_abi::nic::NIC_BACKEND_E1000 => "e1000",
+        absd_abi::nic::NIC_BACKEND_I219 => "i219",
+        absd_abi::nic::NIC_BACKEND_RTL8125 => "rtl8125",
+        absd_abi::nic::NIC_BACKEND_VIRTIO_NET => "virtio-net",
+        _ => return Err("backend tag"),
+    };
+    let _ = console.line(format_args!("NIC PROBE BACKEND {backend}\n"));
     mac_text(console, "NIC PROBE READY mac=", info.mac);
 
     nic.send(&hello_frame(info.mac)).map_err(|_| "hello send")?;

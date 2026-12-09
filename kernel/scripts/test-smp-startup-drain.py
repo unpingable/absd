@@ -82,6 +82,9 @@ def main():
         token = "// " + name
         assert template.count(token) == 1, name
         template = template.replace(token, body)
+    regions = ('#[path = '+json.dumps(str(SOURCE / "src/regions.rs"))+'] pub mod regions;'
+               if (SOURCE / "src/regions.rs").is_file() else '')
+    template = template.replace("// REGIONS_BINDING", regions)
     template = template.replace("SOURCE_ROOT", str(SOURCE))
     with tempfile.TemporaryDirectory(prefix="absd-startup-drain-") as temporary:
         work = args.work.resolve() if args.work else Path(temporary)
@@ -101,18 +104,19 @@ def main():
         subprocess.run(["rustc", "--edition=2024", "--crate-name=absd_abi",
                         "--crate-type=rlib", str(SOURCE / "abi/src/lib.rs"),
                         "-o", str(abi)], check=True, cwd=ROOT)
-        subprocess.run(["rustc", "--edition=2024", "-C", "opt-level=1",
+        subprocess.run(["rustc", "--edition=2024", "-C", "opt-level=1", "--cfg", 'feature="host-fixture"',
                         str(source), "--extern", "absd_abi=" + str(abi), "-o", str(binary)], check=True, cwd=ROOT)
         cases = ["due", "single", "not-due", "retired", "stop-requested",
                  "owned", "no-publish", "no-notify"]
         for case in cases:
             subprocess.run([str(binary), case], check=True, timeout=15)
         wake = (ROOT / "scripts/fixtures/readable-ap-purge.rs").read_text()
+        wake = wake.replace("// REGIONS_BINDING", regions)
         wake = wake.replace("PROCESS_BINDING", json.dumps(str(binding / "mod.rs"))).replace("SOURCE_ROOT", str(SOURCE)).replace(
             "// WAKE_READABLE", function("src/syscalls/readable.rs", "wake_readable_waiters").replace(
-                "keyboard::", "keyboard_io::"))
+                "keyboard::", "keyboard_io::").replace("nic::readiness", "|| false"))
         source.write_text(wake)
-        subprocess.run(["rustc", "--edition=2024", "-C", "opt-level=1",
+        subprocess.run(["rustc", "--edition=2024", "-C", "opt-level=1", "--cfg", 'feature="host-fixture"',
                         str(source), "--extern", "absd_abi=" + str(abi),
                         "-o", str(binary)], check=True, cwd=ROOT)
         subprocess.run([str(binary)], check=True, timeout=15)

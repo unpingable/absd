@@ -1,0 +1,51 @@
+ABSD host SDK (local engineering candidate)
+
+NOT FOR PUBLICATION. Picolibc distribution remains on HOLD under #121. This
+notice describes what the SDK carries; it does not discharge the hold or
+establish distribution approval. Items marked OPEN are not resolved. Paths
+below are under licenses/. The licence record of every part is the platform
+source's provenance/config.toml, artifact host-sdk, and its inventory
+provenance/inventory/host-sdk.tsv.
+
+Picolibc 1.8.12, c/lib/libc.a, c/lib/libm.a and the Picolibc headers in
+c/include: upstream terms are the label set of COPYING.picolibc (BSD-2-Clause
+and BSD-3-Clause variants, ISC, MIT, Apache-2.0, SunPro-family, public-domain
+and other permissive texts). Every shipped label is mapped or accepted by the
+owner for this SDK, each with its conditions
+(provenance/picolibc-labels-sdk-native.tsv, decisions 2026-10-29 and
+2026-11-12). Notices: notices/picolibc/COPYING.picolibc (the upstream
+aggregate; it also describes unbuilt files, not a claim they are included),
+notices/picolibc/LABELS.txt (each label text, verbatim) and
+notices/picolibc/SOURCE-NOTICES.txt (each shipped input's own copyright and
+licence comments, verbatim; a licence text many inputs share is quoted once). The rand48 family is not shipped (owner decision 2026-11-12):
+libc.a lacks its ten objects and c/include/stdlib.h, modified for this, does
+not declare them. OPEN: no member table binds this archive member by member.
+
+Acknowledgements required by the Picolibc licences:
+This product includes software developed at Cygnus Support, Inc.
+This product includes software developed by the University of California, Berkeley.
+This product includes software developed by the University of California, Berkeley and its contributors
+Naming an organisation acknowledges its work; it does not imply that it
+endorses ABSD.
+
+Patents: the Qualcomm BSD-3-Clause-Clear text (label BSD3-9) grants no patent
+rights. ABSD's own Apache-2.0 patent grant covers only ABSD's first-party
+contributions; it grants nothing for third-party code in this SDK.
+
+Rust code in c/lib/libabs.a and c/lib/libabs_builtins.a: sha2, digest,
+block-buffer, crypto-common, cpufeatures, cfg-if and typenum (MIT OR
+Apache-2.0), generic-array (MIT), compiler_builtins 0.1.160 (MIT AND
+Apache-2.0 WITH LLVM-exception AND (MIT OR Apache-2.0)) with libm 0.2.16
+(MIT): notices/rust/, mapped by notices/rust/INDEX.txt. Rust core and alloc (rust-src 1.95.0, MIT OR
+Apache-2.0): notices/rust/COPYRIGHT-library.html, the Rust standard
+library's notice, copied from the pinned 1.95.0 toolchain at packaging time.
+
+libc++ and libc++abi (only when packaged with the optional C++0 runtime):
+LLVM project 18.1.8, Apache-2.0 WITH LLVM-exception; notices/libcxx and
+notices/libcxxabi.
+
+The SDK expects clang 18 resource headers and libclang-rt-18-dev's builtins
+from the host; it does not ship them.
+
+ABSD's own parts (absd-cc, absd-c.ld, crt0.o, include/absd, the first-party
+code in libabs.a, wrappers and metadata scripts): Apache-2.0, LICENSE.

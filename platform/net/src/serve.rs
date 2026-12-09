@@ -27,6 +27,13 @@ pub trait Service {
     /// Blocks for a frame or the next timer, at most `max_ms` (and the
     /// engine's own ceiling), at least one tick unless `max_ms` is 0.
     fn wait(&mut self, max_ms: u64);
+    /// The same bounded wait, advanced by any supplied pipe that is readable.
+    /// The returned mask reports readiness; bit zero is the NIC when present.
+    fn wait_inputs(&mut self, inputs: &[u64], max_ms: u64) -> u64 {
+        let _ = inputs;
+        self.wait(max_ms);
+        0
+    }
 
     fn listen(&mut self, port: u16, backlog: usize) -> Result<Self::Listener, NetError>;
     fn unlisten(&mut self, listener: Self::Listener) -> Result<(), NetError>;
@@ -71,6 +78,9 @@ impl<L: crate::Link> Service for crate::Stack<L> {
     }
     fn wait(&mut self, max_ms: u64) {
         crate::Stack::wait(self, max_ms)
+    }
+    fn wait_inputs(&mut self, inputs: &[u64], max_ms: u64) -> u64 {
+        crate::Stack::wait_inputs(self, inputs, max_ms)
     }
     fn listen(&mut self, port: u16, backlog: usize) -> Result<Self::Listener, NetError> {
         crate::Stack::listen(self, port, backlog)
@@ -157,6 +167,12 @@ pub trait Host {
     fn effective_ipv4(&self) -> Option<Ipv4State> {
         None
     }
+    /// The NIC's backend and how many full-size segments one connection's
+    /// receive window invites on it, both fixed when the stack opened. A
+    /// host that cannot tell reports an unknown backend, held to one.
+    fn receive_burst(&self) -> (crate::NicBackend, usize) {
+        (crate::NicBackend::Unknown, crate::RX_BURST_HELD)
+    }
     /// Sockets held: listeners, connections, closes in progress.
     fn socket_count(&self) -> usize;
     /// An application endpoint, or other custody, is active.
@@ -190,6 +206,9 @@ impl<L: crate::Link> Host for crate::Stack<L> {
     #[inline(always)]
     fn config(&self) -> Config {
         crate::Stack::config(self)
+    }
+    fn receive_burst(&self) -> (crate::NicBackend, usize) {
+        (self.link().backend(), self.port.rx_burst)
     }
     fn effective_ipv4(&self) -> Option<Ipv4State> {
         use smoltcp::wire::{IpAddress, IpCidr};

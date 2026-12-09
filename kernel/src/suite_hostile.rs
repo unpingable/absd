@@ -58,7 +58,7 @@ pub(super) unsafe fn finish(stats: &RuntimeStats, allocated: usize, table: &Proc
             || stats.preempts < 2
             || stats.unknown_refusals < 100_004
             || stats.pointer_refusals != 19
-            || stats.handle_refusals != 34
+            || stats.handle_refusals != 58
             || stats.wait_refusals != 2
             || stats.spawn_refusals != 1
             || stats.map_refusals != 12

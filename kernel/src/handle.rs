@@ -46,13 +46,69 @@ pub const MAX_FSD_ISSUER_HANDLES: usize = 112;
 const _: () = assert!(MAX_FSD_ISSUER_HANDLES <= MAX_HANDLES);
 const INDEX_BITS: u32 = 8;
 const INDEX_MASK: u64 = (1 << INDEX_BITS) - 1;
+const NONCOPYABLE: u64 = 1 << 54;
 const _: () = assert!(MAX_HANDLES <= 1 << INDEX_BITS);
 
-pub const RIGHT_WRITE: u8 = crate::syscall::RIGHT_WRITE as u8;
-pub const RIGHT_WAIT: u8 = crate::syscall::RIGHT_WAIT as u8;
-pub const RIGHT_READ: u8 = crate::syscall::RIGHT_READ as u8;
-pub const RIGHT_KILL: u8 = crate::syscall::RIGHT_KILL as u8;
-pub const ALL_RIGHTS: u8 = RIGHT_WRITE | RIGHT_WAIT | RIGHT_READ | RIGHT_KILL;
+/// A handle's rights. The wire carries a rights word as `u64`; the only
+/// conversion into this type is [`rights_from_wire`], which refuses every
+/// undefined bit, so no narrowing cast of a wire word exists.
+pub type Rights = u32;
+
+/// A wire constant as [`Rights`]; a constant that does not fit fails the build.
+const fn defined(wire: u64) -> Rights {
+    assert!(wire <= Rights::MAX as u64);
+    wire as Rights
+}
+
+pub const RIGHT_WRITE: Rights = defined(crate::syscall::RIGHT_WRITE);
+pub const RIGHT_WAIT: Rights = defined(crate::syscall::RIGHT_WAIT);
+pub const RIGHT_READ: Rights = defined(crate::syscall::RIGHT_READ);
+pub const RIGHT_KILL: Rights = defined(crate::syscall::RIGHT_KILL);
+pub const RIGHT_FOREIGN: Rights = defined(crate::syscall::RIGHT_FOREIGN);
+pub const RIGHT_SUPERVISE_MEMORY: Rights =
+    defined(absd_abi::declared_image::RIGHT_SUPERVISE_MEMORY);
+pub const RIGHT_SUPERVISE_REGIONS: Rights =
+    defined(absd_abi::declared_image::RIGHT_SUPERVISE_REGIONS);
+pub const RIGHT_SUPERVISE_TP: Rights = defined(absd_abi::declared_image::RIGHT_SUPERVISE_TP);
+/// Allocated for memory-object delegation; other kinds do not admit it.
+pub const RIGHT_GRANT: Rights = defined(crate::syscall::RIGHT_GRANT);
+/// Allocated, without semantics: no object's `valid_rights` admits it.
+pub const RIGHT_EXECUTE_MEMORY: Rights = defined(crate::syscall::RIGHT_EXECUTE_MEMORY);
+pub const ALL_RIGHTS: Rights = RIGHT_WRITE
+    | RIGHT_WAIT
+    | RIGHT_READ
+    | RIGHT_KILL
+    | RIGHT_FOREIGN
+    | RIGHT_SUPERVISE_MEMORY
+    | RIGHT_SUPERVISE_REGIONS
+    | RIGHT_SUPERVISE_TP
+    | RIGHT_GRANT
+    | RIGHT_EXECUTE_MEMORY;
+/// Rights that `duplicate` never issues and spawn never carries, except
+/// GRANT for memory handles only. A holder keeps the others where the kernel
+/// put them. A lane that gives one a propagation rule removes it here.
+pub const NONPROPAGATING_RIGHTS: Rights = RIGHT_SUPERVISE_MEMORY
+    | RIGHT_SUPERVISE_REGIONS
+    | RIGHT_SUPERVISE_TP
+    | RIGHT_GRANT
+    | RIGHT_EXECUTE_MEMORY;
+// The authority trace stores and frames each rights field in 16 bits
+// (`authority_trace::traced`, `pack_rights`). Allocating bit 16 needs a
+// new entry and frame layout first.
+const _: () = assert!(ALL_RIGHTS <= 0xffff);
+
+/// The single entry for a rights word from user memory or a syscall
+/// register: any bit outside [`ALL_RIGHTS`] is refused, never dropped.
+pub const fn rights_from_wire(word: u64) -> Result<Rights, HandleError> {
+    if word & !(ALL_RIGHTS as u64) != 0 {
+        return Err(HandleError::Rights);
+    }
+    Ok(word as Rights)
+}
+
+/// Map for reading, map for writing (with read), manage, grant.
+#[cfg(feature = "memory-object-experiment")]
+pub const MEMORY_RIGHTS: Rights = RIGHT_READ | RIGHT_WRITE | RIGHT_KILL | RIGHT_GRANT;
 
 /// The kernel object a handle refers to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,6 +143,14 @@ pub enum Object {
     Playback,
     #[cfg(feature = "mwm-experiment")]
     Display(u64),
+    /// The #218 user-space device owner's function and its generation.
+    #[cfg(feature = "udev-experiment")]
+    Udev(u32),
+    /// One issue of a memory object (docs/MEMORY-OBJECTS.md). The handle is
+    /// authority to map, manage and grant; it is not the mapping and holds
+    /// no frame.
+    #[cfg(feature = "memory-object-experiment")]
+    Memory(crate::memory_object::MemoryId),
 }
 
 impl Object {
@@ -99,11 +163,18 @@ impl Object {
                 | Self::KeyboardControl(_)
                 | Self::KeyboardRead(_)
                 | Self::FsdEscrowIssuer(_)
-        )
+        ) && !self.is_udev()
+    }
+    const fn is_udev(self) -> bool {
+        #[cfg(feature = "udev-experiment")]
+        if matches!(self, Self::Udev(_)) {
+            return true;
+        }
+        false
     }
     /// Rights have object-local meaning. Reject impossible combinations at
     /// the single handle-issue boundary rather than trusting every caller.
-    pub const fn valid_rights(self) -> u8 {
+    pub const fn valid_rights(self) -> Rights {
         match self {
             Self::None => 0,
             Self::Diagnostics => RIGHT_READ,
@@ -115,10 +186,21 @@ impl Object {
             Self::Playback => RIGHT_READ | RIGHT_WRITE,
             #[cfg(feature = "mwm-experiment")]
             Self::Display(_) => RIGHT_READ | RIGHT_WRITE,
+            #[cfg(feature = "udev-experiment")]
+            Self::Udev(_) => RIGHT_READ | RIGHT_WRITE,
+            #[cfg(feature = "memory-object-experiment")]
+            Self::Memory(_) => MEMORY_RIGHTS,
             Self::Console | Self::Cell(_) | Self::Pipe(_) | Self::Block(_) | Self::Nic => {
                 RIGHT_READ | RIGHT_WRITE
             }
-            Self::Process(_) => RIGHT_WAIT | RIGHT_KILL,
+            Self::Process(_) => {
+                RIGHT_WAIT
+                    | RIGHT_KILL
+                    | RIGHT_FOREIGN
+                    | RIGHT_SUPERVISE_MEMORY
+                    | RIGHT_SUPERVISE_REGIONS
+                    | RIGHT_SUPERVISE_TP
+            }
             // Stop now (the kill bit), restart at the end of the boot (the
             // write bit), and reset now without accounting (the wait bit):
             // `MACHINE_RIGHT_STOP`, `MACHINE_RIGHT_RESTART`,
@@ -134,7 +216,7 @@ impl Object {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Transfer {
     pub object: Object,
-    pub rights: u8,
+    pub rights: Rights,
     pub as_console: bool,
     pub source_handle: u64,
 }
@@ -148,10 +230,17 @@ impl Transfer {
     };
 }
 
+/// The non-handle result of validating one spawn copy vector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpawnCopy {
+    pub handle_count: usize,
+    pub execute_memory: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Handle {
     pub object: Object,
-    pub rights: u8,
+    pub rights: Rights,
     tag: u64,
     /// The authority trace recorded a delegation or attenuation issuing
     /// this handle, so its end must be recorded even after that event is
@@ -170,9 +259,12 @@ impl Handle {
     pub const fn traced(&self) -> bool {
         self.traced
     }
+    pub const fn noncopyable(&self) -> bool {
+        self.tag & NONCOPYABLE != 0
+    }
     /// Every bit of `rights` must be held; a handle of the right kind that
     /// lacks a right is a distinct failure from a handle of the wrong kind.
-    pub const fn require(&self, rights: u8) -> Result<(), HandleError> {
+    pub const fn require(&self, rights: Rights) -> Result<(), HandleError> {
         #[cfg(absd_mutant_no_rights_check)]
         {
             let _ = rights;
@@ -372,7 +464,24 @@ impl HandleTable {
             .count()
     }
     /// Issues a handle for `object`; the value is never zero.
-    pub fn insert(&mut self, object: Object, rights: u8) -> Result<u64, HandleError> {
+    pub fn insert(&mut self, object: Object, rights: Rights) -> Result<u64, HandleError> {
+        self.insert_with_foreign_legacy(object, rights, false)
+    }
+
+    pub fn insert_legacy_foreign(
+        &mut self,
+        object: Object,
+        rights: Rights,
+    ) -> Result<u64, HandleError> {
+        self.insert_with_foreign_legacy(object, rights, true)
+    }
+
+    fn insert_with_foreign_legacy(
+        &mut self,
+        object: Object,
+        rights: Rights,
+        foreign_legacy: bool,
+    ) -> Result<u64, HandleError> {
         if object == Object::None {
             return Err(HandleError::Invalid);
         }
@@ -399,7 +508,12 @@ impl HandleTable {
         let index = (0..ceiling)
             .find(|&index| self.free_index(index))
             .ok_or(HandleError::Full)?;
-        let tag = self.next_tag;
+        let tag = self.next_tag
+            | if rights & RIGHT_FOREIGN != 0 && !foreign_legacy {
+                NONCOPYABLE
+            } else {
+                0
+            };
         self.next_tag += 1;
         // Closing the issuer fences authority, but cannot raise its handle
         // budget again. Only retiring this whole process table resets policy.
@@ -418,18 +532,24 @@ impl HandleTable {
     /// them only after the complete batch has been installed.
     pub fn insert_batch(
         &mut self,
-        requested: &[(Object, u8)],
+        requested: &[(Object, Rights)],
+        issued: &mut [u64],
+    ) -> Result<(), HandleError> {
+        self.insert_batch_from(requested.iter().copied(), issued)
+    }
+
+    fn insert_batch_from(
+        &mut self,
+        requested: impl ExactSizeIterator<Item = (Object, Rights)>,
         issued: &mut [u64],
     ) -> Result<(), HandleError> {
         if issued.len() < requested.len() {
             return Err(HandleError::Full);
         }
-        let mut installed = 0;
-        for &(object, rights) in requested {
+        for (installed, (object, rights)) in requested.enumerate() {
             match self.insert(object, rights) {
                 Ok(handle) => {
                     issued[installed] = handle;
-                    installed += 1;
                 }
                 Err(error) => {
                     for &handle in &issued[..installed] {
@@ -457,7 +577,7 @@ impl HandleTable {
         self.slot(value).map(|index| self.slots[index])
     }
     /// Resolves a handle that must refer to a console with `rights`.
-    pub fn console(&self, value: u64, rights: u8) -> Result<(), HandleError> {
+    pub fn console(&self, value: u64, rights: Rights) -> Result<(), HandleError> {
         let handle = self.lookup(value)?;
         if handle.object != Object::Console {
             return Err(HandleError::Invalid);
@@ -466,7 +586,7 @@ impl HandleTable {
     }
     /// The complete console authority this process may derive into a child.
     /// Multiple narrowed handles may contribute disjoint rights.
-    pub fn console_rights(&self) -> u8 {
+    pub fn console_rights(&self) -> Rights {
         self.slots
             .iter()
             .filter(|handle| handle.object == Object::Console)
@@ -483,16 +603,27 @@ impl HandleTable {
     pub fn install_spawn_transfers(
         &mut self,
         default_console: Option<u64>,
-        requested: &[(Object, u8)],
+        requested: &[(Object, Rights)],
         issued: &mut [u64],
     ) -> Result<(), HandleError> {
-        if requested.iter().any(|(object, _)| !object.transferable()) {
+        self.install_spawn_transfers_from(default_console, requested.iter().copied(), issued)
+    }
+
+    /// Validates the whole batch before replacing the console, then issues
+    /// directly from the caller's records without collecting a second batch.
+    pub(crate) fn install_spawn_transfers_from(
+        &mut self,
+        default_console: Option<u64>,
+        requested: impl ExactSizeIterator<Item = (Object, Rights)> + Clone,
+        issued: &mut [u64],
+    ) -> Result<(), HandleError> {
+        if requested.clone().any(|(object, _)| !object.transferable()) {
             return Err(HandleError::Invalid);
         }
         if let Some(handle) = default_console {
             let _ = self.close(handle);
         }
-        self.insert_batch(requested, issued)
+        self.insert_batch_from(requested, issued)
     }
     /// Attach unpublished-child transfers and write their startup vector.
     /// Failure closes this batch and restores the original console, without
@@ -501,7 +632,7 @@ impl HandleTable {
     pub fn attach_spawn_transfers(
         &mut self,
         default_console: u64,
-        requested: &[(Object, u8)],
+        requested: &[(Object, Rights)],
         issued: &mut [u64],
         write: impl FnOnce(&[u64]) -> Result<(), ()>,
     ) -> Result<(), SpawnAttachError> {
@@ -565,6 +696,15 @@ impl HandleTable {
         if !found.object.transferable() {
             return Err(ERROR_BAD_HANDLE);
         }
+        // A memory handle travels only by `spawn_many_copy`, where the
+        // child's rights are stated; this route would copy all of them.
+        #[cfg(feature = "memory-object-experiment")]
+        if matches!(found.object, Object::Memory(_)) {
+            return Err(ERROR_BAD_HANDLE);
+        }
+        if found.rights & NONPROPAGATING_RIGHTS != 0 {
+            return Err(ERROR_RIGHTS);
+        }
         if as_console {
             if !matches!(found.object, Object::Console | Object::Pipe(_)) {
                 return Err(ERROR_BAD_HANDLE);
@@ -584,14 +724,16 @@ impl HandleTable {
 
     /// Actual descriptor-validation phase shared by spawn_many_copy and
     /// spawn_image, after checked user-memory copy and before any child exists.
+    /// Process-rights records produce no handle and compact the transfer vector.
     pub fn spawn_copy_transfers(
         &self,
         bytes: &[u8],
         transfers: &mut [Transfer],
-    ) -> Result<(), i64> {
+    ) -> Result<SpawnCopy, i64> {
         use crate::syscall::{
-            ERROR_BAD_HANDLE, ERROR_INVALID, ERROR_RIGHTS, MAX_SPAWN_HANDLES,
-            SPAWN_HANDLE_COPY_BYTES, SPAWN_HANDLE_COPY_CONSOLE, SpawnHandleCopy,
+            ERROR_BAD_HANDLE, ERROR_INVALID, ERROR_RIGHTS, MAX_SPAWN_HANDLES, RIGHT_EXECUTE_MEMORY,
+            SPAWN_HANDLE_COPY_BYTES, SPAWN_HANDLE_COPY_CONSOLE, SPAWN_HANDLE_COPY_PROCESS_RIGHTS,
+            SpawnHandleCopy,
         };
         if transfers.len() > MAX_SPAWN_HANDLES
             || bytes.len() != transfers.len() * SPAWN_HANDLE_COPY_BYTES
@@ -599,29 +741,54 @@ impl HandleTable {
             return Err(ERROR_INVALID);
         }
         let mut console_seen = false;
-        for (raw, transfer) in bytes
-            .as_chunks::<SPAWN_HANDLE_COPY_BYTES>()
-            .0
-            .iter()
-            .zip(transfers)
-        {
+        let mut execute_memory = false;
+        let mut handle_count = 0;
+        for raw in bytes.as_chunks::<SPAWN_HANDLE_COPY_BYTES>().0 {
             let mut words = [0; 3];
             for (word, chunk) in words.iter_mut().zip(raw.as_chunks::<8>().0) {
                 *word = u64::from_le_bytes(*chunk);
             }
             let request = SpawnHandleCopy::from_words(words);
+            if request.flags == SPAWN_HANDLE_COPY_PROCESS_RIGHTS {
+                if execute_memory || request.source != 0 || request.rights != RIGHT_EXECUTE_MEMORY {
+                    return Err(ERROR_INVALID);
+                }
+                execute_memory = true;
+                continue;
+            }
             if request.flags & !SPAWN_HANDLE_COPY_CONSOLE != 0 {
                 return Err(ERROR_INVALID);
             }
-            if request.rights & !(ALL_RIGHTS as u64) != 0 {
+            let rights = rights_from_wire(request.rights).map_err(|_| ERROR_RIGHTS)?;
+            #[cfg(feature = "memory-object-experiment")]
+            let nonpropagating = NONPROPAGATING_RIGHTS & !RIGHT_GRANT;
+            #[cfg(not(feature = "memory-object-experiment"))]
+            let nonpropagating = NONPROPAGATING_RIGHTS;
+            if rights & nonpropagating != 0 {
                 return Err(ERROR_RIGHTS);
             }
             let source = self.lookup(request.source).map_err(|_| ERROR_BAD_HANDLE)?;
+            #[cfg(feature = "memory-object-experiment")]
+            if rights & RIGHT_GRANT != 0 && !matches!(source.object, Object::Memory(_)) {
+                return Err(ERROR_RIGHTS);
+            }
             if !source.object.transferable() {
                 return Err(ERROR_BAD_HANDLE);
             }
-            let rights = request.rights as u8;
             source.require(rights).map_err(|_| ERROR_RIGHTS)?;
+            #[cfg(feature = "memory-object-experiment")]
+            if let Object::Memory(id) = source.object {
+                // Only a holder with grant may pass the object on, and a
+                // revoked holder passes nothing. The child's rights are a
+                // subset of the source's (checked above), so a read-only
+                // handle can only ever produce read-only handles.
+                if source.rights & RIGHT_GRANT == 0 && !cfg!(absd_mutant_memobj_grant_unchecked) {
+                    return Err(ERROR_RIGHTS);
+                }
+                if id.is_revoked() {
+                    return Err(crate::syscall::ERROR_STALE);
+                }
+            }
             let as_console = request.flags & SPAWN_HANDLE_COPY_CONSOLE != 0;
             if as_console {
                 if console_seen || !matches!(source.object, Object::Console | Object::Pipe(_)) {
@@ -634,14 +801,18 @@ impl HandleTable {
                 }
                 console_seen = true;
             }
-            *transfer = Transfer {
+            transfers[handle_count] = Transfer {
                 object: source.object,
                 rights,
                 as_console,
                 source_handle: request.source,
             };
+            handle_count += 1;
         }
-        Ok(())
+        Ok(SpawnCopy {
+            handle_count,
+            execute_memory,
+        })
     }
     /// Move only the two outbound child ends from an issuer into escrow.
     /// All tags, rights and matching server ends are validated before either
@@ -701,7 +872,7 @@ impl HandleTable {
     }
 
     /// Resolves a handle that must refer to a pipe with `rights`.
-    pub fn pipe(&self, value: u64, rights: u8) -> Result<PipeId, HandleError> {
+    pub fn pipe(&self, value: u64, rights: Rights) -> Result<PipeId, HandleError> {
         let handle = self.lookup(value)?;
         let Object::Pipe(id) = handle.object else {
             return Err(HandleError::Invalid);
@@ -710,7 +881,7 @@ impl HandleTable {
         Ok(id)
     }
     /// Resolves a handle that must refer to a cell with `rights`.
-    pub fn cell(&self, value: u64, rights: u8) -> Result<CellId, HandleError> {
+    pub fn cell(&self, value: u64, rights: Rights) -> Result<CellId, HandleError> {
         let handle = self.lookup(value)?;
         let Object::Cell(id) = handle.object else {
             return Err(HandleError::Invalid);
@@ -721,15 +892,22 @@ impl HandleTable {
     /// Issues a second handle to `value`'s object holding only `rights`,
     /// which must be a subset of the original's. The caller owns the
     /// object reference the new handle implies.
-    pub fn duplicate(&mut self, value: u64, rights: u8) -> Result<(u64, Object), HandleError> {
+    pub fn duplicate(&mut self, value: u64, rights: Rights) -> Result<(u64, Object), HandleError> {
         let handle = self.lookup(value)?;
-        if matches!(handle.object, Object::FsdEscrowIssuer(_)) {
+        let lifecycle_only = rights & !(RIGHT_WAIT | RIGHT_KILL) == 0;
+        #[cfg(feature = "memory-object-experiment")]
+        let memory = matches!(handle.object, Object::Memory(_));
+        #[cfg(not(feature = "memory-object-experiment"))]
+        let memory = false;
+        if matches!(handle.object, Object::FsdEscrowIssuer(_))
+            || (handle.noncopyable() && !lifecycle_only)
+            || handle.rights & NONPROPAGATING_RIGHTS != 0 && !lifecycle_only && !memory
+            || rights & NONPROPAGATING_RIGHTS != 0
+        {
             return Err(HandleError::Rights);
         }
-        if (rights & !handle.rights != 0
-            && !(cfg!(absd_mutant_cell_duplicate_widen)
-                && matches!(handle.object, Object::Cell(_))))
-            || rights & !ALL_RIGHTS != 0
+        if rights & !handle.rights != 0
+            && !(cfg!(absd_mutant_cell_duplicate_widen) && matches!(handle.object, Object::Cell(_)))
         {
             return Err(HandleError::Rights);
         }
@@ -773,7 +951,7 @@ impl HandleTable {
         Some((Self::encode(index, handle.tag), handle))
     }
     /// Resolves a handle that must refer to a process with `rights`.
-    pub fn process(&self, value: u64, rights: u8) -> Result<u64, HandleError> {
+    pub fn process(&self, value: u64, rights: Rights) -> Result<u64, HandleError> {
         let handle = self.lookup(value)?;
         let Object::Process(pid) = handle.object else {
             return Err(HandleError::Invalid);
@@ -822,6 +1000,15 @@ impl HandleTable {
             Object::Playback => true,
             #[cfg(feature = "mwm-experiment")]
             Object::Display(_) => true,
+            // The device and its MSI vector are BSP-owned.
+            #[cfg(feature = "udev-experiment")]
+            Object::Udev(_) => true,
+            // Stage 1 pins every memory holder to the bootstrap CPU. The
+            // acknowledged SMP feature uses the operator's fixed AP placement.
+            #[cfg(feature = "memory-object-experiment")]
+            Object::Memory(_) => {
+                !cfg!(feature = "runtime-memory-smp") && !cfg!(absd_mutant_memobj_no_bsp_pin)
+            }
             Object::None
             | Object::Diagnostics
             | Object::Clock
@@ -830,11 +1017,43 @@ impl HandleTable {
             | Object::Pipe(_) => false,
         })
     }
+    /// Whether any slot names this issue of a memory object, revoked or not.
+    #[cfg(feature = "memory-object-experiment")]
+    pub fn holds_memory(&self, id: crate::memory_object::MemoryId) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| matches!(slot.object, Object::Memory(held) if held.same_issue(id)))
+    }
+    /// Handles here that name any issue of object slot `index`, for audits.
+    #[cfg(feature = "memory-object-experiment")]
+    pub fn memory_handles_to(&self, index: usize) -> u32 {
+        self.slots
+            .iter()
+            .filter(|slot| matches!(slot.object, Object::Memory(held) if held.index() == index))
+            .count() as u32
+    }
+    /// Ends future use of every handle to this issue held here: each keeps
+    /// its slot, value, rights and reference, and names the revoked form,
+    /// which no call accepts. Returns how many changed.
+    #[cfg(feature = "memory-object-experiment")]
+    pub fn revoke_memory(&mut self, id: crate::memory_object::MemoryId) -> usize {
+        let mut revoked = 0;
+        for slot in &mut self.slots {
+            if let Object::Memory(held) = slot.object
+                && held.same_issue(id)
+                && !held.is_revoked()
+            {
+                slot.object = Object::Memory(held.revoked());
+                revoked += 1;
+            }
+        }
+        revoked
+    }
     /// Whether any slot refers to exactly `object`.
     pub fn holds(&self, object: Object) -> bool {
         self.slots.iter().any(|slot| slot.object == object)
     }
-    pub fn may_observe_process(&self, pid: u64, right: u8) -> bool {
+    pub fn may_observe_process(&self, pid: u64, right: Rights) -> bool {
         self.slots
             .iter()
             .any(|slot| slot.object == Object::Process(pid) && slot.rights & right == right)
@@ -851,6 +1070,35 @@ impl HandleTable {
         self.slots
             .iter()
             .any(|slot| slot.object == Object::Process(pid))
+    }
+}
+
+#[cfg(all(test, feature = "memory-object-experiment"))]
+#[path = "handle_memory_tests.rs"]
+mod memory_tests;
+
+#[cfg(test)]
+mod foreign_tests {
+    use super::*;
+
+    #[test]
+    fn foreign_supervision_is_a_distinct_attenuable_process_right() {
+        let mut table = HandleTable::new(42);
+        let child = table
+            .insert_legacy_foreign(Object::Process(9), RIGHT_WAIT | RIGHT_KILL | RIGHT_FOREIGN)
+            .unwrap();
+        let (wait_only, _) = table.duplicate(child, RIGHT_WAIT).unwrap();
+        assert_eq!(
+            table.process(wait_only, RIGHT_FOREIGN),
+            Err(HandleError::Rights)
+        );
+        let (foreign_only, _) = table.duplicate(child, RIGHT_FOREIGN).unwrap();
+        assert_eq!(table.process(foreign_only, RIGHT_FOREIGN), Ok(9));
+        assert_eq!(
+            table.process(foreign_only, RIGHT_WAIT),
+            Err(HandleError::Rights)
+        );
+        assert!(table.duplicate(child, RIGHT_WRITE).is_err());
     }
 }
 
@@ -875,6 +1123,10 @@ mod pcm_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::syscall::{
+        SPAWN_HANDLE_COPY_BYTES, SPAWN_HANDLE_COPY_CONSOLE, SPAWN_HANDLE_COPY_PROCESS_RIGHTS,
+        SpawnHandleCopy,
+    };
 
     #[test]
     fn reset_in_place_equals_a_new_table() {
@@ -1009,7 +1261,7 @@ mod tests {
             assert_eq!(
                 child.install_spawn_transfers(
                     Some(console),
-                    &[(object, rights as u8)],
+                    &[(object, rights as u32)],
                     &mut issued
                 ),
                 Err(HandleError::Invalid)
@@ -1018,7 +1270,7 @@ mod tests {
             assert_eq!(
                 child.attach_spawn_transfers(
                     console,
-                    &[(object, rights as u8)],
+                    &[(object, rights as u32)],
                     &mut issued,
                     |_| panic!("issuer must not reach vector writer")
                 ),
@@ -1085,6 +1337,17 @@ mod tests {
                 Object::Display(_) => Some(13),
                 #[cfg(all(not(feature = "native-pcm-experiment"), feature = "mwm-experiment"))]
                 Object::Display(_) => Some(12),
+                #[cfg(feature = "udev-experiment")]
+                Object::Udev(_) => Some(
+                    12 + usize::from(cfg!(feature = "native-pcm-experiment"))
+                        + usize::from(cfg!(feature = "mwm-experiment")),
+                ),
+                #[cfg(feature = "memory-object-experiment")]
+                Object::Memory(_) => Some(
+                    12 + usize::from(cfg!(feature = "native-pcm-experiment"))
+                        + usize::from(cfg!(feature = "mwm-experiment"))
+                        + usize::from(cfg!(feature = "udev-experiment")),
+                ),
             }
         }
 
@@ -1119,6 +1382,10 @@ mod tests {
             Object::Playback,
             #[cfg(feature = "mwm-experiment")]
             Object::Display(1),
+            #[cfg(feature = "udev-experiment")]
+            Object::Udev(1),
+            #[cfg(feature = "memory-object-experiment")]
+            Object::Memory(crate::memory_object::MemoryId::for_tests(1)),
         ];
         let kinds = witnesses.len();
         assert_eq!(kind(Object::None), None);
@@ -1152,6 +1419,327 @@ mod tests {
         assert_eq!(table.lookup(0), Err(HandleError::Invalid));
         assert_eq!(table.lookup(1), Err(HandleError::Invalid));
         assert_eq!(table.live_count(), 2);
+    }
+
+    #[test]
+    fn supervision_rights_cannot_be_duplicated_or_transferred() {
+        let mut table = HandleTable::new(4);
+        for right in [
+            RIGHT_SUPERVISE_MEMORY,
+            RIGHT_SUPERVISE_REGIONS,
+            RIGHT_SUPERVISE_TP,
+        ] {
+            let value = table
+                .insert(Object::Process(7), RIGHT_FOREIGN | right)
+                .unwrap();
+            assert_eq!(table.duplicate(value, right), Err(HandleError::Rights));
+            assert_eq!(
+                table.legacy_spawn_transfer(value, false),
+                Err(crate::syscall::ERROR_BAD_HANDLE)
+            );
+            let mut record = [0; 24];
+            for (chunk, word) in
+                record
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip([value, right as u64, 0])
+            {
+                chunk.copy_from_slice(&word.to_le_bytes());
+            }
+            assert_eq!(
+                table.spawn_copy_transfers(&record, &mut [Transfer::EMPTY]),
+                Err(crate::syscall::ERROR_RIGHTS)
+            );
+            table.close(value).unwrap();
+        }
+    }
+
+    fn copy_record(source: u64, rights: u64) -> [u8; 24] {
+        let mut record = [0; 24];
+        for (chunk, word) in record
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip([source, rights, 0])
+        {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        record
+    }
+
+    #[test]
+    fn wire_rights_refuse_every_undefined_bit_instead_of_dropping_it() {
+        assert_eq!(ALL_RIGHTS, 0x3ff);
+        assert_eq!(RIGHT_GRANT, 1 << 8);
+        assert_eq!(RIGHT_EXECUTE_MEMORY, 1 << 9);
+        assert_eq!(rights_from_wire(0), Ok(0));
+        assert_eq!(rights_from_wire(ALL_RIGHTS as u64), Ok(ALL_RIGHTS));
+        for bit in 0..64 {
+            let word = 1u64 << bit;
+            let defined = word & ALL_RIGHTS as u64 != 0;
+            assert_eq!(bit < 10, defined);
+            // Alone, and beside a right the old byte cast would have kept.
+            for word in [word, word | RIGHT_WRITE as u64] {
+                assert_eq!(
+                    rights_from_wire(word),
+                    if defined {
+                        Ok(word as Rights)
+                    } else {
+                        Err(HandleError::Rights)
+                    },
+                    "bit {bit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spawn_copy_refuses_undefined_and_nonpropagating_rights_words() {
+        let mut table = HandleTable::new(4);
+        let pipe = table
+            .insert(Object::Pipe(PipeId::for_tests(3)), RIGHT_READ | RIGHT_WRITE)
+            .unwrap();
+        let mut out = [Transfer::EMPTY];
+        assert_eq!(
+            table.spawn_copy_transfers(&copy_record(pipe, RIGHT_WRITE as u64), &mut out),
+            Ok(SpawnCopy {
+                handle_count: 1,
+                execute_memory: false,
+            })
+        );
+        assert_eq!(out[0].rights, RIGHT_WRITE);
+        // A forbidden process right retains the landed refusal precedence
+        // when the requested source handle is also invalid.
+        assert_eq!(
+            table.spawn_copy_transfers(
+                &copy_record(0, u64::from(RIGHT_EXECUTE_MEMORY)),
+                &mut [Transfer::EMPTY],
+            ),
+            Err(crate::syscall::ERROR_RIGHTS),
+        );
+        // Bits 5-63, alone and beside a held right: 5-9 are defined but
+        // never copied, 10-63 are undefined. A cast to the old byte, or to
+        // the new word, would have turned several of these into a plain
+        // WRITE copy.
+        for bit in 5..64 {
+            for word in [1u64 << bit, 1u64 << bit | RIGHT_WRITE as u64] {
+                let mut out = [Transfer::EMPTY];
+                assert_eq!(
+                    table.spawn_copy_transfers(&copy_record(pipe, word), &mut out),
+                    Err(crate::syscall::ERROR_RIGHTS),
+                    "bit {bit}"
+                );
+                assert_eq!(out[0], Transfer::EMPTY);
+            }
+        }
+    }
+
+    #[test]
+    fn process_execute_memory_record_is_not_a_handle_and_preserves_vector_order() {
+        let mut table = HandleTable::new(4);
+        let pipe = table
+            .insert(Object::Pipe(PipeId::for_tests(3)), RIGHT_READ | RIGHT_WRITE)
+            .unwrap();
+        let console = table.insert(Object::Console, RIGHT_WRITE).unwrap();
+        let mut records = [0u8; 3 * SPAWN_HANDLE_COPY_BYTES];
+        for (record, request) in records
+            .as_chunks_mut::<SPAWN_HANDLE_COPY_BYTES>()
+            .0
+            .iter_mut()
+            .zip([
+                SpawnHandleCopy::new(pipe, RIGHT_READ as u64),
+                SpawnHandleCopy::execute_memory(),
+                SpawnHandleCopy::console(console, RIGHT_WRITE as u64),
+            ])
+        {
+            for (chunk, word) in record.as_chunks_mut::<8>().0.iter_mut().zip([
+                request.source,
+                request.rights,
+                request.flags,
+            ]) {
+                chunk.copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        let mut transfers = [Transfer::EMPTY; 3];
+        assert_eq!(
+            table.spawn_copy_transfers(&records, &mut transfers),
+            Ok(SpawnCopy {
+                handle_count: 2,
+                execute_memory: true,
+            })
+        );
+        assert_eq!(transfers[0].source_handle, pipe);
+        assert_eq!(transfers[0].rights, RIGHT_READ);
+        assert_eq!(transfers[1].source_handle, console);
+        assert!(transfers[1].as_console);
+        assert_eq!(transfers[2], Transfer::EMPTY);
+    }
+
+    #[test]
+    fn process_execute_memory_record_is_single_and_exact() {
+        let table = HandleTable::new(4);
+        let grant = SpawnHandleCopy::execute_memory();
+        for (source, rights, flags) in [
+            (1, grant.rights, grant.flags),
+            (0, 0, grant.flags),
+            (0, grant.rights | RIGHT_READ as u64, grant.flags),
+            (
+                0,
+                grant.rights,
+                SPAWN_HANDLE_COPY_CONSOLE | SPAWN_HANDLE_COPY_PROCESS_RIGHTS,
+            ),
+        ] {
+            let request = SpawnHandleCopy {
+                source,
+                rights,
+                flags,
+            };
+            let mut record = [0u8; SPAWN_HANDLE_COPY_BYTES];
+            for (chunk, word) in record.as_chunks_mut::<8>().0.iter_mut().zip([
+                request.source,
+                request.rights,
+                request.flags,
+            ]) {
+                chunk.copy_from_slice(&word.to_le_bytes());
+            }
+            assert_eq!(
+                table.spawn_copy_transfers(&record, &mut [Transfer::EMPTY]),
+                Err(crate::syscall::ERROR_INVALID)
+            );
+        }
+        let mut duplicate = [0u8; 2 * SPAWN_HANDLE_COPY_BYTES];
+        for record in duplicate.as_chunks_mut::<SPAWN_HANDLE_COPY_BYTES>().0 {
+            for (chunk, word) in record.as_chunks_mut::<8>().0.iter_mut().zip([
+                0,
+                RIGHT_EXECUTE_MEMORY as u64,
+                SPAWN_HANDLE_COPY_PROCESS_RIGHTS,
+            ]) {
+                chunk.copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        assert_eq!(
+            table.spawn_copy_transfers(&duplicate, &mut [Transfer::EMPTY; 2]),
+            Err(crate::syscall::ERROR_INVALID)
+        );
+    }
+
+    #[test]
+    fn allocated_rights_have_no_holder_and_do_not_propagate() {
+        let mut table = HandleTable::new(4);
+        let objects = [
+            Object::Console,
+            Object::Process(7),
+            Object::Cell(CellId::for_tests(2)),
+            Object::Pipe(PipeId::for_tests(3)),
+            Object::Block(BlockId::RAM),
+            Object::Nic,
+            Object::Machine,
+            Object::Diagnostics,
+            Object::Clock,
+        ];
+        for right in [RIGHT_GRANT, RIGHT_EXECUTE_MEMORY] {
+            assert_ne!(NONPROPAGATING_RIGHTS & right, 0);
+            for object in objects {
+                assert_eq!(object.valid_rights() & right, 0);
+                assert_eq!(table.insert(object, right), Err(HandleError::Rights));
+                assert_eq!(
+                    table.insert(object, object.valid_rights() | right),
+                    Err(HandleError::Rights)
+                );
+            }
+            // Requested of a handle that does not hold it.
+            let pipe = table
+                .insert(Object::Pipe(PipeId::for_tests(3)), RIGHT_READ | RIGHT_WRITE)
+                .unwrap();
+            assert_eq!(table.duplicate(pipe, right), Err(HandleError::Rights));
+            assert_eq!(
+                table.duplicate(pipe, RIGHT_READ | right),
+                Err(HandleError::Rights)
+            );
+            // No issue path can produce a holder yet, so make one in place:
+            // the propagation policy must already be decided when a lane
+            // admits the right for an object.
+            let index = table.slot(pipe).unwrap();
+            table.slots[index].rights |= right;
+            assert_eq!(table.lookup(pipe).unwrap().require(right), Ok(()));
+            for requested in [right, RIGHT_READ, RIGHT_READ | right] {
+                assert_eq!(
+                    table.duplicate(pipe, requested),
+                    Err(HandleError::Rights),
+                    "{requested:#x}"
+                );
+            }
+            // As for the supervision rights, only a copy with no right the
+            // object admits (here none at all) may leave such a holder.
+            let (inert, _) = table.duplicate(pipe, 0).unwrap();
+            assert_eq!(table.lookup(inert).unwrap().rights, 0);
+            table.close(inert).unwrap();
+            assert_eq!(
+                table.legacy_spawn_transfer(pipe, false),
+                Err(crate::syscall::ERROR_RIGHTS)
+            );
+            for word in [right, RIGHT_WRITE | right] {
+                assert_eq!(
+                    table.spawn_copy_transfers(
+                        &copy_record(pipe, word as u64),
+                        &mut [Transfer::EMPTY]
+                    ),
+                    Err(crate::syscall::ERROR_RIGHTS)
+                );
+            }
+            table.slots[index].rights &= !right;
+            table.close(pipe).unwrap();
+        }
+        assert_eq!(table.live_count(), 0);
+    }
+
+    #[test]
+    fn declared_capability_allows_only_lifecycle_attenuation() {
+        let mut table = HandleTable::new(4);
+        let value = table
+            .insert(
+                Object::Process(7),
+                RIGHT_WAIT
+                    | RIGHT_KILL
+                    | RIGHT_FOREIGN
+                    | RIGHT_SUPERVISE_MEMORY
+                    | RIGHT_SUPERVISE_REGIONS
+                    | RIGHT_SUPERVISE_TP,
+            )
+            .unwrap();
+        let (lifecycle, _) = table.duplicate(value, RIGHT_WAIT | RIGHT_KILL).unwrap();
+        assert_eq!(
+            table.lookup(lifecycle).unwrap().rights,
+            RIGHT_WAIT | RIGHT_KILL
+        );
+        assert_eq!(
+            table.duplicate(lifecycle, RIGHT_FOREIGN),
+            Err(HandleError::Rights)
+        );
+        assert_eq!(
+            table.duplicate(value, RIGHT_SUPERVISE_MEMORY),
+            Err(HandleError::Rights)
+        );
+    }
+
+    #[test]
+    fn foreign_only_declared_capability_is_not_duplicable() {
+        let mut table = HandleTable::new(4);
+        let value = table.insert(Object::Process(7), RIGHT_FOREIGN).unwrap();
+        assert!(value as i64 > 0);
+        assert_eq!(
+            table.duplicate(value, RIGHT_FOREIGN),
+            Err(HandleError::Rights)
+        );
+        assert_eq!(table.lookup(value).unwrap().rights, RIGHT_FOREIGN);
+        let legacy = table
+            .insert_legacy_foreign(Object::Process(8), RIGHT_FOREIGN)
+            .unwrap();
+        assert_eq!(
+            table.duplicate(legacy, RIGHT_FOREIGN).unwrap().1,
+            Object::Process(8)
+        );
     }
 
     #[test]
@@ -1210,7 +1798,7 @@ mod tests {
             crate::syscall::MACHINE_RIGHT_RECOVER,
         ] {
             let handle = table
-                .insert(Object::Machine, right as u8)
+                .insert(Object::Machine, right as u32)
                 .expect("machine right within its kind");
             table.close(handle).expect("close machine handle");
         }

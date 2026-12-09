@@ -39,7 +39,16 @@ constants = "\n".join(re.findall(r"^const [A-Z_]+: [^\n]+", source, re.M))
 harness = r'''
 extern crate alloc;
 use std::io;
-mod observation { pub fn read_with_handle(_:u64,_:u64)->Result<[u8;256],i64>{Err(-1001)} }
+// A traced child's answer (authpath-child-settlement): no events, floor 1,
+// and the kernel's end word from round `trace_end` on. Untraced: refused.
+mod observation { pub fn read_with_handle(_:u64,word:u64)->Result<[u8;256],i64>{
+    let mut s=crate::STATE.lock().unwrap();if !s.trace {return Err(-1001)}
+    if ((word&((1<<48)-1))-768)%32!=0 {return Err(-9)}
+    let ended=s.round>=s.trace_end;let round=s.round;s.summaries.push((round,ended));
+    let mut frame=[0u8;256];
+    for (at,value) in [(0,1u64),(1,2),(2,1),(3,0),(4,0),(5,1),(6,ended as u64),(7,1)] {frame[at*8..at*8+8].copy_from_slice(&value.to_le_bytes());}
+    Ok(frame)
+} }
 fn strict_end_children(_: &mut [Option<Child>], _: &mut [Ran], _: &mut Option<()>, _: bool, _: &mut Option<Vec<absd_runtime::authority_trace::Capture>>) -> bool {
     false
 }
@@ -59,12 +68,14 @@ struct State {
     info_error: bool, read_error: bool, after_empty: bool,
     reads: Vec<(usize,u64)>, infos: usize, polls: Vec<usize>,
     kills: usize, reaps: usize, finishes: Vec<bool>, finish_error: bool,
+    trace: bool, trace_end: usize, summaries: Vec<(usize,bool)>,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     round:0,end_round:0,child_end:0,child_polls_end:0,stall:Vec::new(),input:Vec::new(),
     arrivals:Vec::new(),closed_at:0,info_error:false,read_error:false,
     after_empty:false,reads:Vec::new(),infos:0,polls:Vec::new(),kills:0,
     reaps:0,finishes:Vec::new(),finish_error:false,
+    trace:false,trace_end:0,summaries:Vec::new(),
 });
 fn reset() {
     *STATE.lock().unwrap_or_else(|p|p.into_inner()) = State {end_round:28, child_end:28, ..State::default()};
@@ -77,6 +88,7 @@ mod absd_runtime {
         pub fn give_next_child()->Result<(u64,u64),i64> {panic!("this cadence fixture never arms an endpoint")}
     }
     pub fn ticks()->u64 { super::STATE.lock().unwrap().round as u64 }
+    pub fn sleep_ticks(_:u64) {panic!("this cadence fixture always has a control channel")}
     pub fn write_within(_:u64,b:&[u8],_:u64)->Result<usize,i64>{Ok(b.len())}
     pub fn read_within(_:u64,out:&mut[u8],ticks:u64)->Result<usize,i64> {
         let mut s=super::STATE.lock().unwrap(); let round=s.round;
@@ -247,6 +259,24 @@ fn run_with(c:Control,n:usize)->(bool,Vec<Ran>,Control) {
     reset();{let mut s=STATE.lock().unwrap();s.input=control::interrupt();s.finish_error=true;}
     let (ended,r,_)=run_with(channel(),1);assert!(!ended);assert!(r[0].redirect.is_some());
 }
+// authpath-child-settlement (review F2): the child's own status says it ended
+// at round 9, but the kernel's answer reports the end only from round 18;
+// supervise must not reap before a capture read that end.
+#[test] fn supervise_reaps_a_traced_child_only_after_its_end() {
+    reset();{let mut s=STATE.lock().unwrap();s.trace=true;s.trace_end=18;s.child_end=9;}
+    let mut c=Some(channel());let mut children=vec![Some(Child)];
+    let mut results=vec![Ran{exit:Ok(Exit::Other),redirect:None}];
+    let mut leases=sh_keyboard::Counter::new();let mut requests=sh_keyboard::Counter::new();
+    let mut foreground=without_endpoints(1,&mut leases,&mut requests);
+    let mut captures=Some(vec![absd_runtime::authority_trace::Capture::new(1)]);
+    assert!(!supervise(&mut c,&mut children,vec![],vec![Drain{stage:0}],&mut results,&mut foreground,&mut captures));
+    assert!(children[0].is_none());
+    let s=STATE.lock().unwrap();
+    assert_eq!(s.polls,vec![18],"reaped before the kernel's end was read");
+    assert_eq!(s.summaries,vec![(9,false),(18,true)]);
+    drop(s);
+    assert!(captures.unwrap().remove(0).finish().complete,"an ended, whole answer was not settled");
+}
 #[test] fn supervised_cleanup_failure_marks_history_incomplete() {
     reset();STATE.lock().unwrap().input=control::interrupt();
     let mut c=Some(channel());let mut children=vec![Some(Child)];
@@ -262,7 +292,14 @@ fn run_with(c:Control,n:usize)->(bool,Vec<Ran>,Control) {
     "KEY_WIRE_PATH", str(ROOT / "runtime/src/keyboard_wire.rs")).replace(
     "KEYBOARD_PATH", str(ROOT / "src/sh_keyboard.rs")).replace(
     "FOREGROUND_SOURCE", foreground).replace("CONSTANTS", constants).replace("CONTROL_SOURCE", control).replace("SUPERVISION_SOURCE", supervision).replace("EXIT_ENUM", exit_enum).replace("FAULT_STRUCT", fault_struct).replace("@AUTHORITY_BODY@", (ROOT / "runtime/src/authority_trace.rs").read_text().replace("../../target/absd-utils-source/src/authpath.rs", str(ROOT / "target/absd-utils-source/src/authpath.rs")))
-for name, content, expected in [("production", harness, 0), ("default-complete", harness.replace("self.observation.complete = self.settled && self.observed_complete;", "self.observation.complete = true;", 1), 101)]:
+reap_guard = "if awaiting_end(captures, index) {\n                running = true;"
+assert harness.count(reap_guard) == 1
+for name, content, expected, named in [
+        ("production", harness, 0, None),
+        ("default-complete", harness.replace("self.observation.complete = self.settled && self.observed_complete;", "self.observation.complete = true;", 1), 101,
+         "supervised_cleanup_failure_marks_history_incomplete"),
+        ("supervise-reap-before-end", harness.replace(reap_guard, "if false && awaiting_end(captures, index) {\n                running = true;", 1), 101,
+         "supervise_reaps_a_traced_child_only_after_its_end")]:
     with tempfile.TemporaryDirectory(prefix="absd-control-poll-") as temp:
         src = Path(temp) / "test.rs"
         binary = Path(temp) / "test"
@@ -271,7 +308,7 @@ for name, content, expected in [("production", harness, 0), ("default-complete",
         result = subprocess.run([str(binary), "--test-threads=1"], capture_output=True, text=True)
         if result.returncode != expected:
             raise RuntimeError(f"{name}: unexpected exit {result.returncode}\n{result.stdout}{result.stderr}")
-        if expected and "supervised_cleanup_failure_marks_history_incomplete" not in result.stdout + result.stderr:
-            raise RuntimeError(f"{name}: production Capture control was not exercised")
+        if expected and f"test {named} ... FAILED" not in result.stdout:
+            raise RuntimeError(f"{name}: {named} did not fail")
         print(("RED " if expected else "GREEN ") + name)
 print("SHELL CONTROL POLL: actual control/decoder/supervision and production Capture regression checks passed")

@@ -18,6 +18,19 @@ pub fn overlaps(start: u64, end: u64) -> bool {
     start < END.load(Ordering::Acquire) && START.load(Ordering::Acquire) < end
 }
 
+static INFO_START: AtomicU64 = AtomicU64::new(0);
+static INFO_END: AtomicU64 = AtomicU64::new(0);
+
+/// The 4 KiB pages holding the boot information block itself, `[start,
+/// end)`; empty before `map_info`. Narrower than `overlaps`, whose 2 MiB
+/// pages also cover ordinary RAM around the block.
+pub fn info_pages() -> (u64, u64) {
+    (
+        INFO_START.load(Ordering::Acquire),
+        INFO_END.load(Ordering::Acquire),
+    )
+}
+
 /// boot.S has mapped the aligned header page; validate the extent before
 /// mapping or reading the rest. Keep these pages even for non-usable rows.
 /// An error carries the size if the header was safely read, otherwise None.
@@ -50,5 +63,13 @@ pub fn map_info(info: *const u8) -> Result<u32, Option<u32>> {
     }
     START.store(pages.start, Ordering::Release);
     END.store(pages.end, Ordering::Release);
+    {
+        let start = info as u64;
+        INFO_START.store(start & !4095, Ordering::Release);
+        INFO_END.store(
+            (start + u64::from(total)).next_multiple_of(4096),
+            Ordering::Release,
+        );
+    }
     Ok(total)
 }

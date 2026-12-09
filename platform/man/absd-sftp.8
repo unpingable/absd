@@ -14,6 +14,16 @@ for an authenticated
 .Li sftp
 subsystem request without a terminal.
 It uses the session's filesystem access and ends when the connection ends.
+Started for the
+.Li sftp
+subsystem, it has no spawn right in either profile: it cannot start
+programs, and neither the session's profile nor a terminal request gives it
+one.
+The subsystem request is what decides this, not the program: running
+.Pa /bin/absd-sftp
+as an ordinary command, for example with
+.Ql sftp -s /bin/absd-sftp ,
+is an exec, with the spawn right an exec has in the session's profile.
 It has no separate listener or configuration file.
 Relative paths and the empty path start at
 .Pa /home/operator .

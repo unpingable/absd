@@ -1,0 +1,419 @@
+#!/usr/bin/python3 -I
+"""Run the scoped native C workflow within the one admitted stock route."""
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import time
+
+CONTROL = Path("/build-root/absd-accounted-noboot-control-p5f-01/native-c-mode0-01/native-workflow-m0-r4-reuse-02")
+JOB = Path("/build-root/absd-accounted-native-c-p5f-m0-01")
+WORK = JOB / "native-workflow-m0-r4-reuse-02-runtime"
+MEDIA = JOB / "edit-image"
+KEY = JOB / "identity/operator-key"
+PLATFORM = JOB / "platform"
+BACKING = MEDIA / "absd-operator.img"
+AUTHORIZED_GATE = CONTROL / "boot-gate.py"
+GATE_SHA256 = "46a3a979d2b7c1fb0ce02daec58c5345a0fbd668bb34603de0aeb2fb299fd214"
+# The FSD profile this packet must boot; the receipt records the profile each boot actually had.
+MODE = "0"
+OPS = ("-l", "operator", "-o", "IdentityAgent=none")
+OLD = b"PROMOTION OLD\n"
+NEW = b"PROMOTION NEW\n"
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import acquisition
+import adjudicate
+import claim
+import evidence
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def retain(path, raw):
+    with path.open("xb") as output:
+        output.write(raw)
+        output.flush()
+        os.fsync(output.fileno())
+
+
+def record(path, obj):
+    retain(path, (json.dumps(obj, sort_keys=True, indent=2)+"\n").encode())
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def seal_raw(work):
+    members = []
+    for path in sorted(work.rglob("*")):
+        require(not path.is_symlink(), "Linked raw evidence")
+        if not path.is_file():
+            continue
+        members.append(f"{digest(path)}  {path.relative_to(work)}\n")
+    retain(work / "WORKFLOW-RAW.sha256", "".join(members).encode())
+    return digest(work / "WORKFLOW-RAW.sha256")
+
+
+def fixture_source(message):
+    return b'#include <stdio.h>\nint main(void) { puts("' + message.strip() + b'"); return 0; }\n'
+
+
+def ready_identity(serial, worker):
+    """Use the stock operator listener and fresh FSD serial identity."""
+    fsd_capacity = importlib.import_module("fsd_capacity")
+    if b"FSD READY " not in serial:
+        return None
+    complete = worker[:worker.rfind(b"\n") + 1]
+    listeners = re.findall(rb"(?m)^SSH LISTENING port=[0-9]+ authorized_keys=[0-9]+ preauth_per_source=2$", complete)
+    if not listeners:
+        return None
+    require(len(listeners) == 1, "Ambiguous stock SSH listener")
+    require(serial.count(b"ABSD KERNEL BOOT\n") == 1, "Wrong boot generation count")
+    try:
+        fsd = fsd_capacity.boot_identity(serial.decode(errors="replace"))
+    except ValueError as error:
+        if str(error) == "no complete FSD boot record":
+            return None
+        raise
+    return fsd
+
+
+def persistent_generation(raw, expected):
+    """Confirm only the latest stock FSD start against the observed serial."""
+    prefix = rb"[^ \t\r\n]+ fsd: started: boot"
+    rows = raw.split(b"\n")
+    starts = [(index, row) for index, row in enumerate(rows) if re.match(prefix + rb"(?: |$)", row)]
+    require(starts, "Absent persistent FSD start")
+    index, current = starts[-1]
+    pattern = prefix + rb" ([0-9a-f]{32}), uptime [0-9]+ ms"
+    match = re.fullmatch(pattern, current) if index < len(rows) - 1 else None
+    require(match is not None, "Incomplete current stock FSD start")
+    require(match[1].decode("ascii") == expected, "Persistent FSD generation does not match fresh serial")
+    # Detect duplicate complete evidence of the current boot without imposing
+    # any additional schema on historical rows.
+    matching = [row for index, row in starts if index < len(rows) - 1
+                and (record := re.fullmatch(pattern, row)) is not None and record[1] == match[1]]
+    require(len(matching) == 1, "Duplicate persistent evidence of current FSD start")
+    return expected
+
+
+class RaisingJudge:
+    @staticmethod
+    def check(what, ok, detail):
+        require(ok, f"{what}: {detail}")
+
+
+class Route:
+    def __init__(self, work, gate, approval, port, stock, backend):
+        self.work, self.gate, self.approval, self.port = work, gate, approval, port
+        self.stock, self.backend = stock, backend
+        self.proc = None
+        self.client = None
+
+    def boot(self, phase):
+        self.client = None
+        directory = self.work / phase
+        directory.mkdir(mode=0o700)
+        original = MEDIA / "console.log"
+        old = original.stat() if original.exists() else None
+        record(directory / "launch.json", dict(phase=phase, monotonic_ns=time.monotonic_ns()))
+        self.proc = subprocess.Popen([str(self.gate), phase, self.approval], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + 600
+        while time.monotonic() < deadline:
+            require(self.proc.poll() is None, f"{phase} boot gate ended before readiness")
+            if original.is_file() and not original.is_symlink():
+                result = original.stat()
+                if old is None or (old.st_dev, old.st_ino) != (result.st_dev, result.st_ino):
+                    raw = original.read_bytes()
+                    worker = self.backend.captured(raw).encode()
+                    expected_boot = ready_identity(raw, worker)
+                    if expected_boot is not None:
+                        serial_key = (result.st_dev, result.st_ino)
+                        def same_console():
+                            now = original.stat()
+                            require((now.st_dev, now.st_ino) == serial_key and not original.is_symlink(),
+                                    "Console changed during stock receive setup")
+                            return original.read_bytes()
+
+                        rx = importlib.import_module("e1000_rx")
+                        setup = rx.wait_rx_setup(same_console, lambda: self.proc.poll() is None, deadline)
+                        raw = same_console()
+                        worker = self.backend.captured(raw).encode()
+                        require(ready_identity(raw, worker) == expected_boot,
+                                "Stock readiness changed during receive setup")
+                        retain(directory / "ready.serial", raw)
+                        retain(directory / "ready.worker", worker)
+                        record(directory / "ready.json", dict(boot=expected_boot, rx_setup_seconds=setup))
+                        break
+            time.sleep(0.2)
+        else:
+            raise ValueError("Stock boot readiness deadline expired")
+        scan = subprocess.run(["/usr/bin/ssh-keyscan", "-p", str(self.port), "-t", "ed25519", "127.0.0.1"],
+                              capture_output=True, timeout=30)
+        retain(directory / "keyscan.stdout", scan.stdout)
+        retain(directory / "keyscan.stderr", scan.stderr)
+        require(scan.returncode == 0, "In-route loopback keyscan failed")
+        public, fingerprint = evidence.host_identity(raw, scan.stdout, self.port)
+        self.client = self.stock.Client(directory, self.port)
+        self.client.trust(public)
+        self.client.known_hosts.chmod(0o600)
+        self.raw = acquisition.RawEvidence(directory, self.client, KEY, self.stock.SFTP)
+        identity = persistent_generation(self.command("boot-identity", "/bin/cat /var/log/fsd"), expected_boot)
+        record(directory / "identity.json", dict(boot=identity, host_fingerprint=fingerprint))
+        self.boot_id = identity
+        return identity, fingerprint
+
+    def command(self, label, command, *, compiler=False):
+        return acquisition.checked(self.raw, label, command, compiler=compiler)
+
+    def put(self, local, remote, label):
+        args = self.client.transfer_argv(self.stock.SFTP, KEY, "-o", "IdentityAgent=none",
+                                         "-b", "-", "operator@127.0.0.1")
+        result = subprocess.run(args, input=f"put {local} {remote}\n".encode(), capture_output=True, timeout=120)
+        self.raw.retain(label + ".stdout", result.stdout)
+        self.raw.retain(label + ".stderr", result.stderr)
+        require(result.returncode == 0, f"SFTP upload failed: {label}")
+
+    def edit(self, source):
+        script = b"2s/PROMOTION OLD/PROMOTION NEW/\nw\nq\n"
+        argv = self.client.base(KEY, OPS) + [f"ed {source}"]
+        result = subprocess.run(argv, input=script, capture_output=True, timeout=60)
+        self.raw.retain("ed.input", script)
+        self.raw.retain("ed.stdout", result.stdout)
+        self.raw.retain("ed.stderr", result.stderr)
+        require(result.returncode == 0, "Stock ed failed")
+
+    def stop(self, phase):
+        self.command("shutdown", "shutdown")
+        require(self.proc.wait(timeout=180) == 0, f"{phase} boot gate did not close cleanly")
+        closed = self.work / f"{phase}.closed.json"
+        result = adjudicate.load_receipt(closed.read_bytes())
+        require(result["phase"] == phase and result["rc"] == 0 and result["admission_sha256"] == self.approval
+                and result["backing"] == str(BACKING) and result["profile"] == MODE
+                and result.get("ended_boot") == self.boot_id,
+                "Wrong stopped backing/boot closure")
+        self.proc, self.client = None, None
+        return result["stopped_sha256"]
+
+    def cleanup(self):
+        # The host route owns all processes. Prefer normal stock shutdown
+        # when the independent console key succeeded; retain any refusal.
+        if self.proc is not None and self.proc.poll() is None and self.client is not None:
+            try:
+                self.command("cleanup-shutdown", "shutdown")
+                self.proc.wait(timeout=90)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                record(self.work / "cleanup-failure.json", dict(reason=str(error)))
+
+    def terminal(self):
+        return self.client.terminal(KEY, extra=OPS)
+
+
+def pty_command(term, command, prompt, tag, *, raw, label, compiler=False):
+    line = f"{command}; echo {tag} $?".encode()
+    require(len(line) <= 1024, "Stock PTY command exceeds bounded line")
+    timeout = acquisition.command_timeout(label, compiler)
+    begin = time.monotonic_ns()
+    deadline = begin + timeout * 10**9
+    offset = len(term.shown)
+    phase, status, rc = "echo", "incomplete", None
+    try:
+        term.type(line + b"\r")
+        remaining = (deadline - time.monotonic_ns()) / 1e9
+        if remaining <= 0 or not term.expect(line + b"\r\n\x1b[?2004l", timeout=min(10, remaining)):
+            raise acquisition.CommandTimeout(f"{label}: no exact stock PTY echo within bound")
+        require(not term.between, "Stock PTY echo differs")
+        phase = "prompt"
+        remaining = (deadline - time.monotonic_ns()) / 1e9
+        if remaining <= 0 or not term.expect(prompt, timeout=remaining):
+            raise acquisition.CommandTimeout(f"{label}: no exact stock PTY prompt within bound")
+        require(not term.rest(), "Unexpected bytes after stock PTY prompt")
+        observed = term.between
+        matches = re.findall(rb"(?m)^" + tag.encode() + rb" ([0-9]+)\r?$", observed)
+        require(len(matches) == 1, "Missing unique tagged foreground status")
+        rc = int(matches[0])
+        status = "completed"
+        require(rc == 0 and matches[0] == b"0", "Tagged foreground status is not zero")
+    finally:
+        end = time.monotonic_ns()
+        if end >= deadline:
+            status, rc = "timeout", None
+        raw.retain(label + ".pty.bin", term.shown[offset:])
+        raw.retain(label + ".json", (json.dumps(dict(
+            command=command, begin_ns=begin, end_ns=end, timeout_seconds=timeout,
+            status=status, phase=phase, rc=rc), sort_keys=True) + "\n").encode())
+    if status == "timeout":
+        raise acquisition.CommandTimeout(f"{label}: stock PTY evidence arrived after the deadline")
+    return observed
+
+
+def event(events, kind, **fields):
+    events.append(dict(kind=kind, ns=time.monotonic_ns(), **fields))
+
+
+def readback(route, target, label):
+    return route.raw.readback(target, label)["elf_sha256"]
+
+
+def build_cmd(target, inputs):
+    return "cc " + " ".join(inputs) + " -o " + target
+
+
+def workflow(route, nonce):
+    root = "/home/operator/c-proof-" + nonce
+    local = route.work / "sources"
+    local.mkdir(mode=0o700)
+    hello, main = root+"/hello.c", local/"hello.c"
+    edited, target = root+"/hello", root+"/program"
+    retain(main, fixture_source(OLD))
+    invalid = local / "invalid.c"
+    retain(invalid, b"int main(void) { return invalid syntax; }\n")
+    boot, fingerprint = route.boot("first")
+    require(boot != "c5a49d8aeaa1e94197c999c9207dba39", "Prior boot identity reused before workflow writes")
+    route.command("workspace", "mkdir " + root)
+    route.put(main, hello, "source-initial")
+    require(readback(route, hello, "roundtrip.c") == digest(main), "Exact SFTP source roundtrip failed")
+    route.command("compile-old", build_cmd(edited,[hello]), compiler=True)
+    require(route.command("execute-old",edited) == OLD, "Old output differs")
+    route.edit(hello)
+    require(readback(route,hello,"edited.c") == hashlib.sha256(fixture_source(NEW)).hexdigest(),
+            "ed did not produce exact source")
+    route.command("compile-new",build_cmd(edited,[hello]), compiler=True)
+    require(route.command("execute-new",edited) == NEW,"Edited output differs")
+    completed = readback(route, edited, "compiled-new")
+    route.put(invalid,hello,"source-invalid")
+    invalid_rc, _, invalid_stderr = route.raw.command("compile-invalid",build_cmd(edited,[hello]), compiler=True)
+    require(0 < invalid_rc < 126 and invalid_stderr and readback(route,edited,"preserved-new") == completed
+            and route.command("execute-preserved",edited) == NEW, "Invalid-source preservation failed")
+    route.put(main,hello,"source-restore")
+    route.command("prior-compile",build_cmd(target,[hello]), compiler=True)
+    require(route.command("prior-execute",target) == OLD,"Prior interruption fixture differs")
+    prior = readback(route,target,"prior-elf")
+    names = ["replacement.c", *[f"unit{i}.c" for i in range(1,13)]]
+    source_digests = {}
+    for index, name in enumerate(names):
+        source = local / name
+        value = (b'#include <stdio.h>\nunsigned control_0(unsigned);\n'
+                 b'int main(void) { if (control_0(7) != 3803459655u) return 13;'
+                 b' puts("PROMOTION NEW"); return 0; }\n') if index == 0 else (
+            (Path(__file__).resolve().parent / "loaded-unit.c").read_bytes() if index == 1 else
+            "".join(f"int unit{index}_{n}(int x) {{ return x + {n}; }}\n" for n in range(96)).encode())
+        retain(source,value)
+        route.put(source,root+"/"+name,f"source-{index}")
+        source_digests[root+"/"+name] = digest(source)
+    compile_replacement = build_cmd(target,[root+"/"+name for name in names])
+    route.command("calibrate-compile",compile_replacement, compiler=True)
+    require(route.command("calibrate-execute",target) == NEW,"Calibration returned wrong value")
+    replacement = readback(route,target,"calibrated-elf")
+    require(prior != replacement,"Replacement must have independent ELF bytes")
+    route.command("restore-prior",build_cmd(target,[hello]), compiler=True)
+    require(readback(route,target,"restored-elf") == prior,"Prior ELF could not be restored")
+    prompt = route.backend.AbsdTarget.pty_prompt
+    term = route.terminal()
+    try:
+        require(term.wait_raw(timeout=30) and term.expect(prompt,timeout=60),"Primary stock PTY did not start")
+        identity = pty_command(term, "echo ABSD_C_SHELL $$", prompt, "ABSD_C_STATUS_"+nonce,
+                               raw=route.raw, label="primary-shell")
+        pids = re.findall(rb"(?m)^ABSD_C_SHELL ([1-9][0-9]*)\r?$",identity)
+        require(len(pids) == 1,"Primary stock shell PID missing")
+        shell = int(pids[0])
+        events = acquisition.acquire(route.raw, term, route.backend, RaisingJudge(), root=root, inputs=names,
+                                     shell=shell, nonce=nonce, prior=prior,
+                                     window_seconds=acquisition.INTERRUPT_WINDOW_SECONDS)
+        require(readback(route,target,"interrupted-elf") == prior and route.command("interrupted-old",target) == OLD,
+                "Interrupted compile did not preserve old artifact")
+        event(events,"old_after",elf_sha256=prior,old_behavior=True)
+        pty_command(term,compile_replacement,prompt,"ABSD_C_REBUILT_"+nonce,
+                    raw=route.raw, label="same-shell-build", compiler=True)
+        require(route.command("same-execute",target) == NEW and readback(route,target,"same-elf") == replacement,
+                "Same-shell replacement failed")
+        event(events,"same_shell_build",rc=0,elf_sha256=replacement,new_behavior=True,shell_pid=shell)
+        # Keep the original PTY alive while measuring the fresh shell.
+        fresh = route.command("fresh-shell", f"echo ABSD_C_SHELL $$; {compile_replacement} && {target}", compiler=True)
+        match = re.fullmatch(rb"ABSD_C_SHELL ([1-9][0-9]*)\n" + re.escape(NEW),fresh)
+        require(match is not None and int(match[1]) != shell and readback(route,target,"fresh-elf") == replacement,
+                "Fresh-shell replacement was not independently observed")
+        event(events,"fresh_shell_build",rc=0,elf_sha256=replacement,new_behavior=True,shell_pid=int(match[1]))
+    finally:
+        route.raw.retain("primary-complete.pty.bin",term.shown)
+        term.close()
+    tools = ("/bin/cc", "/share/absd-clang/bin/cc1-fe-o0", "/share/absd-clang/bin/llc",
+             "/share/absd-clang/bin/lld", "/share/absd-clang/BUILT-FROM")
+    before_tool = [readback(route,path,f"compiler-{index}") for index,path in enumerate(tools)]
+    stopped = route.stop("first")
+    event(events,"powered_off",orderly=True,disk_sha256=stopped)
+    reboot, reopened_key = route.boot("reboot")
+    start = adjudicate.load_receipt((route.work/"reboot.started.json").read_bytes())
+    require(start["stopped_sha256"] == stopped and reboot != boot and reopened_key == fingerprint,
+            "Reboot does not match stopped media or expected host identity")
+    for index, (source, expected) in enumerate(source_digests.items()):
+        require(readback(route,source,f"reboot-source-{index}") == expected,"Replacement source did not persist")
+    observed_tool = [readback(route,path,f"reboot-compiler-{index}") for index,path in enumerate(tools)]
+    require(readback(route,hello,"reboot-original.c") == digest(main)
+            and observed_tool == before_tool
+            and readback(route,target,"reboot-elf") == replacement,"C workflow state did not persist")
+    require(route.command("reboot-prior-output",target) == NEW,"Persisted output differs")
+    event(events,"reboot_state",preboot_disk_sha256=stopped,distinct_boot=True,
+          source_and_toolchain_match=True,elf_sha256=replacement)
+    route.command("reboot-rebuild",compile_replacement, compiler=True)
+    require(route.command("reboot-new",target) == NEW and readback(route,target,"reboot-rebuilt") == replacement,
+            "Actual reboot rebuild failed")
+    event(events,"reboot_build",rc=0,elf_sha256=replacement,new_behavior=True)
+    route.stop("reboot")
+    receipt = dict(events=events, prior_elf_sha256=prior, interrupted_fixture_elf_sha256=replacement,shell_pid=shell,
+                   credited_claim=claim.CREDITED, not_credited=claim.NOT_CREDITED,
+                   interrupt_phase_bound=claim.PHASE_BOUND, mode=MODE, invocation=list(sys.argv),
+                   booted_profiles={phase: adjudicate.load_receipt((route.work/f"{phase}.closed.json").read_text())
+                                    ["profile"] for phase in ("first", "reboot")})
+    record(route.work/"r2-receipt.json",receipt)
+    verdict, reason = adjudicate.judge_workflow(receipt)
+    require(verdict == "WORKFLOW_OK", f"R2 {verdict} {reason}")
+    # Not final: run-native-host.sh adjudicates PASS from this receipt and absd-run's own receipt.
+    record(route.work/"workflow-adjudication.json",dict(disposition=verdict,reason=reason,final=False,
+           credited_claim=claim.CREDITED, not_credited=claim.NOT_CREDITED, interrupt_phase_bound=claim.PHASE_BOUND,
+           receipt_sha256=digest(route.work/"r2-receipt.json"), raw_manifest_sha256=seal_raw(route.work),
+           first_boot=boot, second_boot=reboot))
+
+
+def main():
+    require(len(sys.argv)==4 and os.environ.get("ABSD_JOB_ROOT")==str(JOB) and os.getuid()!=0,"Wrong stock route")
+    gate, work, approval = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+    require(work==WORK and work.resolve()==work and work.stat().st_uid==os.getuid()
+            and work.stat().st_mode & 0o777 == 0o700,"Wrong immutable work custody")
+    nonce=secrets.token_hex(8)
+    start_ns = time.monotonic_ns()
+    record(work/"workflow-start.json",dict(admission=approval,nonce=nonce,ns=start_ns))
+    route=None
+    try:
+        require(gate==AUTHORIZED_GATE and gate.resolve()==gate and digest(gate)==GATE_SHA256, "Wrong pinned gate")
+        admission=CONTROL/"WORKFLOW-ADMITTED.json"
+        require(digest(admission)==approval,"Wrong workflow approval")
+        port=adjudicate.load_receipt(admission.read_bytes())["loopback_port"]
+        require(type(port) is int and port==22288,"Wrong approved loopback port")
+        sys.path.insert(0,str(PLATFORM/"scripts"))
+        route=Route(work,gate,approval,port,importlib.import_module("ssh-matrix"),importlib.import_module("ssh_absd"))
+        workflow(route,nonce)
+    except (Exception, KeyboardInterrupt, SystemExit) as error:
+        record(work/"workflow-failure.json",dict(reason=str(error),kind=type(error).__name__,
+               ns=time.monotonic_ns(),disposition="INCONCLUSIVE" if isinstance(error,acquisition.Inconclusive) else "FAIL"))
+        if route is not None:
+            route.cleanup()
+        seal_raw(work)
+        return 3 if isinstance(error,acquisition.Inconclusive) else 1
+    return 0
+
+
+if __name__=="__main__":
+    sys.exit(main())

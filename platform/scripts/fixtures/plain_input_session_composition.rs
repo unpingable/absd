@@ -9,7 +9,21 @@ use std::{cell::RefCell,collections::VecDeque,fs::{File,OpenOptions},io::{self,R
 mod config_owner{@CONFIG_ORIGIN@}
 #[path="@SOURCE@/ssh/src/local_console.rs"]mod local_console;
 mod oplog{pub fn line(_:String){}}
-mod conn{use std::{io,time::Instant};use crate::tty::Terminal;@CONN_TRAITS@}
+#[path="@SOURCE@/ssh/src/capacity.rs"]mod capacity;
+mod conn{
+ use std::{io,time::Instant};
+ use crate::tty::Terminal;
+ #[path="@SOURCE@/ssh/src/conn/session_context.rs"]pub(crate) mod session_context;
+ pub use session_context::RemoteSession;
+ @CONN_TRAITS@
+}
+#[cfg(probe_session_context_visibility)]
+fn mint_from_outside_conn() {
+    use conn::session_context::ConnectionIncarnation;
+    let _ = ConnectionIncarnation::new();
+    let _ = ConnectionIncarnation(());
+    let _ = conn::RemoteSession::new(None, Some(capacity::Class::Ordinary), &conn::Command::Shell);
+}
 mod posix{
  use super::*;
  #[repr(C)]struct Poll{fd:i32,events:i16,revents:i16}

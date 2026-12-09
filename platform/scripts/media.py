@@ -56,6 +56,7 @@ import lzma
 import os
 import pathlib
 import re
+import runpy
 import shutil
 import stat
 import struct
@@ -65,6 +66,11 @@ import tempfile
 import tomllib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+# The operator builder imports served_kernel from its pinned platform tree.
+# Read the local media policy without registering that module name.
+validate_kernel_features = runpy.run_path(str(pathlib.Path(__file__).with_name("served_kernel.py")))[
+    "validate_kernel_features"]
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PROFILES = ROOT / "media"
@@ -99,7 +105,17 @@ def git(repo, *args):
 def load_profile(name):
     if name not in IMPLEMENTED:
         raise Refused(f"profile_not_implemented {name} (implemented: {', '.join(IMPLEMENTED)})")
-    return tomllib.loads((PROFILES / f"{name}.toml").read_text())
+    profile = tomllib.loads((PROFILES / f"{name}.toml").read_text())
+    kernel = profile.get("kernel", {})
+    if "features" in kernel:
+        features = kernel["features"]
+        if not isinstance(features, list) or not all(isinstance(feature, str) for feature in features):
+            raise Refused(f"profile {name} kernel features must be a list of strings")
+        try:
+            validate_kernel_features(",".join(features), release=True)
+        except ValueError as error:
+            raise Refused(f"profile {name}: {error}") from None
+    return profile
 
 
 def profile_sha(name):

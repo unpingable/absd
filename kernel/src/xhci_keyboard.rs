@@ -722,15 +722,15 @@ pub(super) fn progress() {
         serial::write("USB KEYBOARD RECOVERY REFUSED budget=32 statics=reserved\n");
         r.recover = false;
     }
-    if storage.as_ref().is_some_and(|r| {
-        r.phase == Phase::Clean
-            && r.recover
-            && !r.shutdown
-            && r.successors < recovery::MAX_SUCCESSORS
-    }) {
+    if let Some(r) = storage.as_mut()
+        && r.phase == Phase::Clean
+        && r.recover
+        && !r.shutdown
+        && r.successors < recovery::MAX_SUCCESSORS
+    {
         // Supervisor constructs a successor from a terminal generation. The
         // old report translator and outstanding TD never become live again.
-        *storage = Some(recovery::successor(storage.take().unwrap()));
+        recovery::start_successor(r);
     }
     let Some(runtime) = storage.as_mut() else {
         crate::syscalls::keyboard::source_live(false);

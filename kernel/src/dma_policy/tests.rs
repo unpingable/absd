@@ -77,8 +77,8 @@ fn declarations_are_distinct_and_never_contained() {
 const PCI: &str = "src/pci.rs";
 const DMA: &str = "src/dma.rs";
 /// Files with port-output code today (fixed ports: serial, debug exit,
-/// ATA, ACPI PM1, the 0xcf9 reset, PCI). A new one must be added here by
-/// hand, so it is seen in review.
+/// ATA, ACPI PM1, the 0xcf9 reset, PCI; and one computed port, below). A
+/// new one must be added here by hand, so it is seen in review.
 const PORT_OUTPUT_FILES: &[&str] = &[
     "src/acpi_boot.rs",
     "src/ap.rs",
@@ -88,6 +88,11 @@ const PORT_OUTPUT_FILES: &[&str] = &[
     "src/main.rs",
     "src/pci.rs",
     "src/serial.rs",
+    // The udev experiment's trusted quiesce helper drives the function's
+    // own I/O BAR (`Ports`). Its port is computed, not fixed: bounded by
+    // `udev_policy::helper_ports` (a 256-port window at 0x1000 or above,
+    // so never a configuration port) and by `Ports::port`.
+    "src/syscalls/udev.rs",
 ];
 
 /// Integer literals in a line of code, in every radix Rust accepts (hex,
@@ -276,6 +281,7 @@ fn every_former_enable_routes_through_arm_with_its_declaration() {
         ("src/i219_device.rs", "I219", "i219-spt"),
         ("src/rtl8125_device.rs", "RTL8125", "rtl8125"),
         ("src/virtio_blk_pci.rs", "VIRTIO_BLK", "virtio-blk"),
+        ("src/syscalls/udev.rs", "UDEV", "udev"),
     ] {
         let source = text(file);
         assert!(
@@ -306,9 +312,10 @@ fn every_former_enable_routes_through_arm_with_its_declaration() {
                 + text.matches("dma::arm_in_vm(").count()
         })
         .sum();
-    // One per declared driver, RTL8125's contained path, and the fixture's
-    // re-arm probe (which the gate must refuse).
-    assert_eq!(arms, 12, "one arm per declared driver");
+    // One per declared driver, RTL8125's contained path, the fixture's
+    // re-arm probe (which the gate must refuse), and the #218 udev
+    // experiment's single arm.
+    assert_eq!(arms, 13, "one arm per declared driver");
 }
 
 fn file(path: &str, text: &str) -> (String, String) {

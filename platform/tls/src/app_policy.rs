@@ -158,6 +158,91 @@ pub fn pinned_roots(issuer: &[u8], pin: &[u8; 32]) -> Result<RootCertStore, &'st
     Ok(roots)
 }
 
+const MAX_CERTIFICATE_BYTES: usize = 16 * 1024;
+const MAX_INTERMEDIATES: usize = 8;
+
+/// Standard WebPKI validation of a presented chain against a root store,
+/// over a time interval: one path from the leaf to a store anchor (signatures,
+/// CA constraints, server-authentication usage, name constraints) whose every
+/// certificate is valid at both ends of `bounds`, and a leaf issued for `name`.
+///
+/// The verifier builds a path at the lower bound; that path alone, with its
+/// own anchor, must verify again at the upper bound. Certificates are valid
+/// over one contiguous interval, so the accepted path is valid throughout.
+/// Two different paths, one per end, would not establish that.
+pub fn verify_chain(
+    roots: &RootCertStore,
+    leaf: &[u8],
+    intermediates: &[CertificateDer<'_>],
+    name: &str,
+    bounds: (u64, u64),
+) -> Result<(), &'static str> {
+    use webpki::{EndEntityCert, Error, KeyUsage};
+
+    let (lower, upper) = bounds;
+    if lower == 0 || upper < lower || upper - lower > MAX_AGE_MS {
+        return Err("invalid certificate time interval");
+    }
+    if roots.is_empty() {
+        return Err("empty root store");
+    }
+    if leaf.is_empty()
+        || leaf.len() > MAX_CERTIFICATE_BYTES
+        || intermediates.len() > MAX_INTERMEDIATES
+        || intermediates
+            .iter()
+            .any(|der| der.is_empty() || der.len() > MAX_CERTIFICATE_BYTES)
+    {
+        return Err("presented certificate chain exceeds its bounds");
+    }
+    let ceiling = upper.checked_add(999).ok_or("certificate time overflow")? / 1000;
+    let floor = UnixTime::since_unix_epoch(Duration::from_secs(lower / 1000));
+    let ceiling = UnixTime::since_unix_epoch(Duration::from_secs(ceiling));
+    let server_name = ServerName::try_from(name).map_err(|_| "invalid server name")?;
+    let der = CertificateDer::from(leaf);
+    let end_entity = EndEntityCert::try_from(&der).map_err(|_| "malformed leaf certificate")?;
+    let provider = rustls::crypto::ring::default_provider();
+    let algorithms = provider.signature_verification_algorithms.all;
+    let whole_interval = |path: &webpki::VerifiedPath<'_>| {
+        let anchor = [path.anchor().clone()];
+        let used: Vec<CertificateDer<'_>> = path
+            .intermediate_certificates()
+            .map(|certificate| certificate.der())
+            .collect();
+        end_entity
+            .verify_for_usage(
+                algorithms,
+                &anchor,
+                &used,
+                ceiling,
+                KeyUsage::server_auth(),
+                None,
+                None,
+            )
+            .map(|_| ())
+    };
+    end_entity
+        .verify_for_usage(
+            algorithms,
+            &roots.roots,
+            intermediates,
+            floor,
+            KeyUsage::server_auth(),
+            None,
+            Some(&whole_interval),
+        )
+        .map_err(|error| match error {
+            Error::CertExpired { .. } => "certificate chain expired",
+            Error::CertNotValidYet { .. } => "certificate chain not yet valid",
+            Error::UnknownIssuer => "no chain to a trusted root",
+            _ => "certificate chain verification failed",
+        })?;
+    end_entity
+        .verify_is_valid_for_subject_name(&server_name)
+        .map_err(|_| "certificate is not valid for this name")?;
+    Ok(())
+}
+
 pub fn verify_direct(
     issuer: &[u8],
     pin: &[u8; 32],

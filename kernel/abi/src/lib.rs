@@ -5,8 +5,14 @@
 //! embedded program catalog order, and the `wait` outcome record encoding.
 #![no_std]
 
+pub mod declared_image;
+#[cfg(feature = "executable-memory-experiment")]
+pub mod executable;
+pub mod foreign;
 pub mod keyboard;
 pub mod layout;
+#[cfg(feature = "memory-object-experiment")]
+pub mod memory;
 pub mod nic;
 pub mod program;
 pub mod syscall;

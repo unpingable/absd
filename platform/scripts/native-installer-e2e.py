@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """Prepare/run one serial #143 OVMF sequence, regular-file disks only.
 
+A pilot artifact (policy whole-disk-blank-only) runs the eight-boot blank-disk
+sequence. A served artifact (policy consent-bound-overwrite, Igner install plan
+S5) runs the Igner sequence: the containment boot word set, inspect with an
+independently recomputed token, stale and wrong tokens, the overwrite of a disk
+holding the old Igner install's layout, then two served cold boots of the
+installed disk that reach sshd and round-trip files over SSH across an orderly
+shutdown.
+
 Default is offline preparation, with exact QEMU argv saved to COMMANDS.json.
 --execute requires the steward's independent apparatus review and host admission.
 This tool never runs QEMU on crow. A fresh --work is required for each attempt.
@@ -26,6 +34,7 @@ import media
 import absd_image
 import absd_fs
 from served_ram import served_qemu
+import native_installer_igner as igner
 
 
 def exit_status(code):
@@ -93,8 +102,12 @@ def verify_artifact(root, expected_plan_sha256):
     if media.sha(root/'PLAN.json') != expected_plan_sha256:
         raise layout.Refused('expected plan sha256 mismatch')
     plan = json.loads((root/'PLAN.json').read_text())
-    if plan['schema'] != 'absd-native-install-plan/1' or plan['model'] != builder.MODEL:
+    if plan['schema'] != 'absd-native-install-plan/1' or not builder.MODEL_SHAPE.fullmatch(plan.get('model', '')):
         raise layout.Refused('unsupported artifact plan')
+    if plan.get('policy', 'whole-disk-blank-only') not in ('whole-disk-blank-only', 'consent-bound-overwrite'):
+        raise layout.Refused('unsupported artifact policy')
+    if plan.get('policy') == 'consent-bound-overwrite' and plan.get('boot_line') != 'rehearsal':
+        raise layout.Refused('only a rehearsal-variant served artifact can run under QEMU')
     for name, digest in plan['artifacts'].items():
         if name not in ('payload.bin','installed.elf','installer.elf','installer.iso'):
             raise layout.Refused('unexpected artifact name')
@@ -246,11 +259,13 @@ def prepare(args):
     serial, sectors = plan['serial'], plan['sectors']
     if not layout.SERIAL.fullmatch(serial) or not layout.MIN_SECTORS <= sectors <= (512<<30)//512:
         raise layout.Refused('invalid disk identity')
+    if plan.get('policy') == 'consent-bound-overwrite':
+        return igner.run(args, artifact, plan, work, code, vars_source, version)
     blank = work/'target.img'; wrong = work/'wrong.img'; other = work/'other.img'; nonempty = work/'nonempty.img'
     for image in (blank, wrong, other, nonempty):
         with image.open('xb') as f: f.truncate(sectors*512)
     with nonempty.open('r+b') as f: f.seek(layout.ABSD_FIRST*512+7); f.write(b'PREEXISTING')
-    builder.iso(artifact/'installer.elf', work/'commit.iso', builder.config(serial, int(plan['payload_crc32'],16), True, plan), work/'commit-media', plan)
+    builder.iso(artifact/'installer.elf', work/'commit.iso', builder.config(serial, int(plan['payload_crc32'],16), True, plan), work/'commit-media', plan, artifact/'payload.bin')
     cases = install_cases(artifact, work, serial)
     commands = []
     for name, image, selected, iso, extra, expected, status in cases:
@@ -338,6 +353,7 @@ def main():
     p.add_argument('--qemu', default='qemu-system-x86_64')
     p.add_argument('--ovmf-code', default='/usr/share/OVMF/OVMF_CODE_4M.fd')
     p.add_argument('--ovmf-vars', default='/usr/share/OVMF/OVMF_VARS_4M.fd')
+    p.add_argument('--operator-key', help='served artifacts: private key matching the operator image authorized_keys')
     args = p.parse_args()
     try: prepare(args)
     except (layout.Refused, subprocess.TimeoutExpired) as error: p.exit(2, f'E2E STOP: {error}\n')

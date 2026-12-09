@@ -16,9 +16,10 @@ def fail(message: str) -> None:
 
 def main() -> None:
     printing = len(sys.argv) == 3 and sys.argv[1] == "--print"
-    if len(sys.argv) != 3:
-        fail("usage: check-external-output.py SERIAL EXPECTED | --print SERIAL")
-    lines = Path(sys.argv[2 if printing else 1]).read_bytes().splitlines()
+    regex = len(sys.argv) == 4 and sys.argv[1] == "--regex"
+    if len(sys.argv) != (4 if regex else 3):
+        fail("usage: check-external-output.py SERIAL EXPECTED | --print SERIAL | --regex SERIAL EXPECTED")
+    lines = Path(sys.argv[2 if printing or regex else 1]).read_bytes().splitlines()
     begins = [index for index, line in enumerate(lines) if line == BEGIN]
     ends = [(index, END.fullmatch(line)) for index, line in enumerate(lines)]
     ends = [(index, match) for index, match in ends if match is not None]
@@ -48,8 +49,11 @@ def main() -> None:
     if printing:
         sys.stdout.buffer.write(bytes(data))
         return
-    expected = Path(sys.argv[2]).read_bytes()
-    if data != expected:
+    expected = Path(sys.argv[3 if regex else 2]).read_bytes()
+    if regex:
+        if re.fullmatch(expected, data) is None:
+            fail(f"decoded {len(data)} bytes do not match expected regex")
+    elif data != expected:
         fail(f"decoded {len(data)} bytes do not match {len(expected)} expected bytes")
 
 

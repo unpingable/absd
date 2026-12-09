@@ -68,10 +68,10 @@ ELF64 image held in the caller's own memory instead of a catalog entry
 narrowable wait and kill rights but cannot be transferred; genealogy and
 reaping remain parent-local. `duplicate` narrows rights; the last handle frees
 the object.
-Each process also has a 32 MiB anonymous `map`/`unmap` window (it was
-4 MiB, and a process had at most 8 page tables, 16 MiB of mapped address
-space; AG's pinned-file check reads a multi-megabyte resolver image whole,
-so the bounds are now 32 MiB and 32 tables). The PIT is
+Each process also has a 768 MiB anonymous `map`/`unmap` demand window (it was
+4 MiB, then 32 MiB). Reserved services retain their explicitly charged 32 MiB
+heap prefix. Page tables are allocated through the address-space hierarchy and
+charged on demand rather than limited to the old 32-leaf budget. The PIT is
 the clock: `time`, `sleep`, timeouts on `wait` and `cell_wait`, and an idle
 loop that halts until an interrupt.
 
@@ -709,8 +709,8 @@ convenient bring-up convention.
 | 28 | — | — | Retired (`stop(code)`, gated on the boot mode, not a handle); returns `-38`. See 37. |
 | 29 | `boot_id` | `RDI=user address of 16 bytes` | Writes this boot's 16-byte identity, drawn once from RDRAND and the same for every process of the boot; `-38` without RDRAND, `-14` for a bad address. |
 | 30 | `wall_clock` | none | Returns seconds since the Unix epoch read from the CMOS RTC (whole seconds, declared UTC); `-5` when no stable, valid reading can be taken. The kernel never substitutes a value. |
-| 31 | `spawn_image` | `RDI=user pointer to a 32-byte {image, image_bytes, handles, handle_count} record`, `RSI=flags (SPAWN_NO_SPAWN only)`, `RDX=0` | `spawn_many_copy` for a static ELF64 image (at most 32 MiB) in the caller's memory: requires the spawn right, validates the record, the image range, and every descriptor before claiming a slot, loads through the catalog's loader straight from the caller's page tables, and rolls every failure back. The child is multi-start and `info` reports program index `0xffff_ffff`. `-8` for an image the loader refuses; see docs/PROCESS-STARTUP.md for the complete order of refusals. |
-| 32 | `nic_info` | `RDI=nic handle`, `RSI=user address of a 64-byte record` | Read right; `{mac, flags, rx_frames, rx_refused, rx_missed, tx_frames, tx_refused, tx_errors}` (docs/NETWORK.md). |
+| 31 | `spawn_image` | `RDI=user pointer to a 32-byte {image, image_bytes, handles, handle_count} record`, `RSI=flags (SPAWN_NO_SPAWN; optional SPAWN_LINUX)`, `RDX=0` | `spawn_many_copy` for a static ELF64 image (at most 32 MiB) in the caller's memory: requires the spawn right, validates the record, the image range, and every descriptor before claiming a slot, loads through the catalog's loader straight from the caller's page tables, and rolls every failure back. The child is multi-start and `info` reports program index `0xffff_ffff`. `-8` for an image the loader refuses; see docs/PROCESS-STARTUP.md for the complete order of refusals. |
+| 32 | `nic_info` | `RDI=nic handle`, `RSI=user address of a 64-byte record` | Read right; `{mac, flags, rx_frames, rx_refused, rx_missed, tx_frames, tx_refused, tx_errors, backend}` (docs/NETWORK.md); `backend` is the driver tag at byte 56, 0 from kernels before it. |
 | 33 | `nic_send` | `RDI=nic handle`, `RSI=frame`, `RDX=length 14..=1514` | Write right; returns 0 once the device reports the frame sent. `-22` bad length (nothing reaches the device), `-5` once the NIC is disabled. |
 | 34 | `nic_receive` | `RDI=nic handle`, `RSI=1514-byte buffer`, `RDX=timeout ticks` | Read right; the next whole, error-free frame's length. Timeout 0 polls (`-11` when empty); otherwise blocks (`WaitKind::Nic`) at most that long (`-110`). `-5` once disabled. |
 | 35 | `frame_stats` | `RDI=address of a 32-byte record` | No handle, no rights: stores the physical frame allocator's counts (free, allocated, limit, frame bytes) as one consistent state taken with interrupts disabled. `-14` for an unwritable record. Whole-machine counts visible to any process (audit finding B3, documented ambient observation). |
@@ -723,6 +723,8 @@ convenient bring-up convention.
 | 42 | `abi_version` | none (ignored) | Returns `absd_abi::KERNEL_ABI` (2), the syscall ABI generation. No handle, no rights, no state: a constant compiled into the kernel. A kernel older than the syscall answers `-38`. This is the one generation number the platform's hand-copied syscall table must equal: its runtime compiles in the same value and refuses to start with status 103 and `ABI REFUSED kernel=<n> required=<m>` when the kernel answers anything else (including `-38`). `KERNEL_ABI` increments when a change would make a program built against the previous `absd-abi` misbehave; adding a syscall old programs never call does not. Init asserts it at boot (`ABI VERSION OK n=2`, required by `make smoke`). |
 | 43 | `block_read_many` | `RDI=block handle`, `RSI=first sector`, `RDX=count 1..=8`, `R10=buffer` | Read right; one command for the whole run, validated before the device is touched. Zero means every sector completed; on an error nothing is copied out. `-22` for zero sectors, more than the bound, or a span past the device; otherwise `block_read`'s errors; `-38` from an older kernel. |
 | 44 | `block_write_many` | as 43 | Write right; a failed write has put an indeterminate subset of its sectors on the device (a leading run with ATA PIO and QEMU's NVMe model; the NVMe specification does not promise one), so only a read or a fresh scan resolves it. Completion is acceptance, not durability: `block_flush` remains the only barrier. |
+| 68 | `foreign_read` | `RDI=child process handle with FOREIGN right`, `RSI=user address of a 360-byte request`, `RDX=0` | Optional `linux-l1` only: copies the child's one outstanding Linux request, or returns `-11` when none exists. Requires the exact current process/right; no Linux number is forwarded to a native handler. |
+| 69 | `foreign_reply` | `RDI=child process handle with FOREIGN right`, `RSI=user address of a 48-byte reply`, `RDX=0` | Optional `linux-l1` only: exact personality, pid, incarnation, request id and outstanding state are required. A correct reply sets only RAX and resumes once; wrong-ABI/stale/duplicate replies leave the request and RAX unchanged. |
 
 Errors currently include `-1` (missing right), `-2`, `-5` (block device error), `-8` (`spawn_image`: not an image the loader accepts), `-9` (unknown, stale,
 or wrong-kind handle), `-10` (no such child), `-11` (no process slot), `-12`,
@@ -806,6 +808,13 @@ enters on the current process's TSS `RSP0` kernel stack. Ordinary exception and
 timer gates remain DPL 0. These are interrupt gates, so interrupt delivery is
 disabled during the entry path until restored by `iretq`.
 
+With `linux-l1`, EFER.SCE and the SYSCALL MSRs are also configured on the BSP.
+`linux_syscall_stub` explicitly switches from user RSP to that TSS stack,
+synthesizes the same frame from Linux RCX/R11, and uses the same `iretq` resume
+path. Linux R10 is argument 4; RCX/R11 become return RIP/sanitized RFLAGS.
+Unselected processes receive `-ENOSYS`, never an ABSD-native syscall. See
+`docs/LINUX-L1.md` for the userspace request/reply and authority boundary.
+
 ## Current virtual-memory layout
 
 | Virtual range/address | Current use | Properties |
@@ -815,7 +824,7 @@ disabled during the entry path until restored by `iretq`.
 | `0x0000_0080_0000_0000` + 1 GiB (PML4 entry 1) | the user region; one process-owned PDPT and page directory | everything a process maps lives here |
 | `0x0000_0080_0040_0000..0x0000_0080_0400_0000` | accepted ELF `PT_LOAD` image window | per-process 4 KiB user pages; writable and NX follow segment flags |
 | `0x0000_0080_0800_0000..+0x400000` | reserved grow-down user stack | 1024 pages (4 MiB) maximum; top two initially mapped user/writable/NX; permanent guard immediately below the base |
-| `0x0000_0080_1000_0000..+32 MiB` | anonymous heap window | `map`/`unmap` pages; at most sixteen page tables |
+| `0x0000_0080_1000_0000..0x0000_0080_4000_0000` | anonymous demand heap window (768 MiB) | `map`/`unmap` pages; page tables allocated and charged through the hierarchy on demand |
 | `0x2000_0000` | boot page-map roundtrip | temporary kernel test mapping, removed and original huge mapping restored |
 | `0x2020_0000` | temporary heap page | temporary kernel mapping, removed and original huge mapping restored |
 | `0x0000_8000_0000_0000` | user-pointer upper bound | addresses at or above this value are rejected by copy helpers |

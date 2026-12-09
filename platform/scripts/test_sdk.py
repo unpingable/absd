@@ -21,6 +21,51 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+sys.path.insert(0, str(ROOT / 'scripts'))
+import native_c_rand48 as r48
+
+_LIBC = {}
+
+
+def fixture_libc():
+    """A real archive (clang-18, llvm-ar-18): one ordinary member and the ten
+    rand48-family members Picolibc builds, each defining its functions."""
+    if 'bytes' not in _LIBC:
+        with tempfile.TemporaryDirectory(prefix='sdk-libc-') as directory:
+            work, members = Path(directory), []
+            sources = {'libc_stdlib_abs.c.o': 'int abs(int x) { return x < 0 ? -x : x; }\n',
+                       'libc_stdlib_rand48.c.o': 'void __dorand48(void) {}\n'}
+            for name in r48.FAMILY:
+                sources[f'libc_stdlib_{name}.c.o'] = f'long {name}(void) {{ return 0; }}\nlong _{name}_r(void) {{ return 0; }}\n'
+            for member, text in sources.items():
+                (work / 'm.c').write_text(text)
+                subprocess.run(['clang-18', '-c', '-O0', '--target=x86_64-unknown-linux-gnu', '-o', str(work / member),
+                                str(work / 'm.c')], check=True)
+                members.append(str(work / member))
+            subprocess.run(['llvm-ar-18', 'rc', str(work / 'libc.a'), *members], check=True)
+            _LIBC['bytes'] = (work / 'libc.a').read_bytes()
+    return _LIBC['bytes']
+
+
+def fixture_archive(name, text='int fixture_cxx(void) { return 0; }\n'):
+    """A real one-member archive standing in for a C++ runtime library."""
+    key = (name, text)
+    if key not in _LIBC:
+        with tempfile.TemporaryDirectory(prefix='sdk-cxx-') as directory:
+            work = Path(directory)
+            (work / 'm.c').write_text(text)
+            subprocess.run(['clang-18', '-c', '--target=x86_64-unknown-linux-gnu', '-o', str(work / (name + '.o')),
+                            str(work / 'm.c')], check=True)
+            subprocess.run(['llvm-ar-18', 'rc', str(work / name), str(work / (name + '.o'))], check=True)
+            _LIBC[key] = (work / name).read_bytes()
+    return _LIBC[key]
+
+
+STDLIB = ('/* fixture stdlib.h */\nint abs(int);\nstruct _rand48;\n' +
+          ''.join(f'long {n}(void) __picolibc_export;\nlong _{n}_r(struct _rand48 *) __picolibc_export;\n'
+                  for n in r48.FAMILY))
+
+
 class SDKTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='sdk-test-')
@@ -39,7 +84,7 @@ class SDKTest(unittest.TestCase):
         (self.kit / 'include/absd/a.h').write_text('int a(void);\n')
         shutil.copyfile(ROOT / 'c/include/absd/syscall.h', self.kit / 'include/absd/syscall.h')
         for name in LIBS:
-            (self.kit / 'lib' / name).write_bytes(name.encode())
+            (self.kit / 'lib' / name).write_bytes(fixture_libc() if name == 'libc.a' else name.encode())
         self.pico = self.base / 'pico'
         (self.pico / 'lib').mkdir(parents=True)
         for name in ('libc.a', 'libm.a'):
@@ -47,6 +92,8 @@ class SDKTest(unittest.TestCase):
         (self.pico / 'include').mkdir()
         (self.pico / 'include/picolibc.h').write_text('// pinned header\n')
         shutil.copyfile(self.pico / 'include/picolibc.h', self.kit / 'include/picolibc.h')
+        (self.pico / 'include/stdlib.h').write_text(STDLIB)
+        shutil.copyfile(self.pico / 'include/stdlib.h', self.kit / 'include/stdlib.h')
         for source_name, target in [('bin/absd-cc', 'c/bin/absd-cc'),
                                     ('absd-c.ld', 'c/absd-c.ld'),
                                     ('include/absd/a.h', 'c/include/absd/a.h'),
@@ -119,6 +166,51 @@ class SDKTest(unittest.TestCase):
         self.assertEqual(before, {str(p): sha(p) for p in self.kit.rglob('*') if p.is_file()})
         (sdk / 'c/include/absd/a.h').write_text('changed')
         self.assertIn('inventory', self.check(sdk, '--inventory-only', ok=False).stderr)
+
+    def sdk_tree(self):
+        with tarfile.open(self.out / 'absd-sdk-test-1.tar.gz') as archive:
+            archive.extractall(self.base / 'unpacked', filter='data')
+        return self.base / 'unpacked/absd-sdk-test-1'
+
+    def test_sdk_ships_no_rand48_member_or_declaration(self):
+        # Negative control: the kit's own archive and headers are refused.
+        kit_headers = {str(p): p.read_text() for p in (self.kit / 'include').rglob('*.h')}
+        original_archive = (self.kit / 'lib/libc.a').read_bytes()
+        self.assertEqual(len(r48.archive_problems((self.kit / 'lib/libc.a').read_bytes(), kit_headers, 'kit')), 10)
+        self.package()
+        sdk = self.sdk_tree()
+        libc = (sdk / 'c/lib/libc.a').read_bytes()
+        headers = {str(p.relative_to(sdk)): p.read_text() for p in (sdk / 'c/include').rglob('*.h')}
+        self.assertEqual(r48.archive_problems(libc, headers, 'c/lib/libc.a'), [])
+        self.assertIn('int abs(int);', headers['c/include/stdlib.h'])
+        self.assertNotIn('rand48', headers['c/include/stdlib.h'])
+        self.assertEqual(r48.defined(libc)[1], {'libc_stdlib_abs.c.o'})
+        built = (sdk / 'c/BUILT-FROM').read_text()
+        self.assertIn(f'shipped-without-rand48 lib/libc.a {sha(sdk / "c/lib/libc.a")}', built)
+        self.assertEqual((self.kit / 'lib/libc.a').read_bytes(), original_archive)
+        self.assertEqual((self.kit / 'include/stdlib.h').read_text(), STDLIB)
+        # A kit archive that lacks the family is not what the pins describe: refused.
+        (self.kit / 'lib/libc.a').write_bytes(libc)
+        (self.kit / 'BUILT-FROM').write_text(self.stamp.replace(
+            hashlib.sha256(original_archive).hexdigest(), sha(self.kit / 'lib/libc.a')))
+        self.assertIn('rand48 members missing', self.package(ok=False, out=self.base / 'again').stderr)
+
+    def test_sdk_installs_its_own_notices(self):
+        self.package()
+        sdk = self.sdk_tree()
+        notices = sdk / 'licenses'
+        self.assertIn(b'BSD3-9', (notices / 'NOTICE').read_bytes())
+        aggregate, = (ROOT / 'provenance/linked-notices').glob('picolibc-*/COPYING.*')
+        self.assertEqual((notices / 'notices/picolibc' / aggregate.name).read_bytes(), aggregate.read_bytes())
+        self.assertEqual((notices / 'LICENSE').read_bytes(), (ROOT / 'LICENSE').read_bytes())
+        for name in ('picolibc/LABELS.txt', 'picolibc/SOURCE-NOTICES.txt', 'rust/INDEX.txt',
+                     'rust/typenum-1.20.1/LICENSE', 'rust/sha2-0.10.9/LICENSE-MIT',
+                     'rust/compiler_builtins-0.1.160/LICENSE.txt'):
+            self.assertEqual((notices / 'notices' / name).read_bytes(),
+                             (ROOT / 'provenance/linked-notices/native-c-197' / name).read_bytes(), name)
+        self.assertEqual(hashlib.sha256((notices / 'notices/rust/COPYRIGHT-library.html').read_bytes()).hexdigest(),
+                         '90567e2718bf7fd65a71a3a43c5596488e80e5f51ed02bfea6fec54458b5f3d1')
+        self.assertFalse((notices / 'notices/libcxx').exists(), 'C++ notices without --cxx')
 
     def test_c_receipt_refuses_experimental_and_unknown_fields(self):
         for marker in ('native-pcm-experiment 1', 'profile unsupported', 'future-runtime-mode 1'):
@@ -294,7 +386,7 @@ class SDKTest(unittest.TestCase):
         for name in ('__config_site', 'vector', 'cxxabi.h'):
             (include / name).write_text('// fixture header\n')
         for name in ('libc++.a', 'libc++abi.a'):
-            (cxx / 'lib' / name).write_bytes(name.encode())
+            (cxx / 'lib' / name).write_bytes(fixture_archive(name))
         shutil.copyfile(ROOT / 'cxx/bin/absd-c++', cxx / 'bin/absd-c++')
         (cxx / 'bin/absd-c++').chmod(0o755)
         headers = ''.join(f'{sha(p)}  ./{p.name}\n' for p in sorted(include.iterdir()))
@@ -307,6 +399,24 @@ class SDKTest(unittest.TestCase):
         (cxx / 'BUILT-FROM').write_text('\n'.join(rows) + '\n')
         (cxx / 'private.log').write_text('not shipped')
         return cxx
+
+    def test_cxx_binding_names_the_shipped_libc_and_refuses_a_rand48_user(self):
+        cxx = self.make_cxx()
+        original = sha(self.kit / 'lib/libc.a')
+        self.package('--cxx', str(cxx))
+        rows = (self.out / 'absd-sdk-test-1/cxx/BUILT-FROM').read_text()
+        self.assertIn(f'kit-lib/libc.a {sha(self.out / "absd-sdk-test-1/c/lib/libc.a")}\n', rows)
+        self.assertIn(f'kit-lib/libc.a-before-rand48-removal {original}\n', rows)
+        for name in ('libcxx', 'libcxxabi'):
+            path = f'{name}/LICENSE.TXT'
+            self.assertEqual((self.out / 'absd-sdk-test-1/licenses/notices' / path).read_bytes(),
+                             (ROOT / 'provenance/linked-notices/native-c-197' / path).read_bytes())
+        (cxx / 'lib/libc++.a').write_bytes(fixture_archive('libc++.a', 'long drand48(void);\nlong f(void) { return drand48(); }\n'))
+        built = (cxx / 'BUILT-FROM').read_text().splitlines()
+        (cxx / 'BUILT-FROM').write_text('\n'.join(
+            f'lib/libc++.a {sha(cxx / "lib/libc++.a")} bytes={(cxx / "lib/libc++.a").stat().st_size}'
+            if r.startswith('lib/libc++.a ') else r for r in built) + '\n')
+        self.assertIn('refers to the removed rand48 family: drand48', self.package('--cxx', str(cxx), ok=False, out=self.base / 'again').stderr)
 
     def test_cxx_relocated_unsupported_option_and_libc_mismatch(self):
         cxx = self.make_cxx()

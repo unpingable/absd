@@ -67,6 +67,11 @@ Pending keyboard enrollment drains at most 256 Console bytes per service turn
 and retries immediately. Pending and enrolled idle waits both block on real
 readiness; there is no periodic claim retry or periodic idle poll.
 
+Display open, mask and last-writer close finish clearing before returning.
+The kernel keeps exclusive drawing ownership and services pending interrupts
+between groups of 16 framebuffer rows. Builds with display progress counters
+require matching counters at a stopped capture before judging the frame.
+
 ## Verification
 
 ```sh

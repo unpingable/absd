@@ -81,6 +81,7 @@ RUNTIME = {
     'NETCHAN': 'runtime/src/netchan.rs', 'TERMINAL': 'runtime/src/terminal.rs',
     'DISPLAY_LABEL': 'runtime/src/display_label_wire.rs', 'OUTCOME_PC': 'runtime/src/outcome_pc.rs',
     'CRASH_RECORD': 'runtime/src/crash_record.rs',
+    'PROCESS_PROFILE': 'runtime/src/process_profile.rs',
 }
 CPP = ["-D_GNU_SOURCE", "-D_DEFAULT_SOURCE", "-D_XOPEN_SOURCE=700", "-D_FILE_OFFSET_BITS=64"]
 SHELL = "/bin/absd-sh"

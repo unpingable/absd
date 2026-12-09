@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('qualify_operator_binding', HERE / 'qualify-operator-binding.py')
 q = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(q)
-REAL_VERIFY_ISO = q.ob.verify_iso
+from test_p2_boot_binding import iso as structured_iso
 # Structural ELF fixture used by the catalog's own negative controls.
 spec2 = importlib.util.spec_from_file_location('catalog_fixture', HERE / 'test_operator_boot_binding.py')
 cf = importlib.util.module_from_spec(spec2)
@@ -107,7 +107,7 @@ class AdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(q.ba.Refused, 'receipt identity changed'):
             q.platform_build(self.args)
 
-    def media(self):
+    def media(self, *, real_iso=False):
         self.out = self.base / 'media'
         self.out.mkdir()
         self.kernel = self.base / 'kernel'
@@ -131,7 +131,8 @@ class AdmissionTests(unittest.TestCase):
         patch.object(q.op, 'tree', side_effect=lambda _: dict(self.files)).start()
         # ISO validation is independently tested against retained real ISO below;
         # these cases exercise disk/catalog composition with it held successful.
-        patch.object(q.ob, 'verify_iso', return_value={'fixture': 'iso verified'}).start()
+        if not real_iso:
+            patch.object(q, 'verify_operator_iso', return_value={'fixture': 'iso verified'}).start()
 
     def manifest(self):
         lines = ['file ' + sha(data) + ' ' + name for name, data in self.files.items()]
@@ -159,18 +160,58 @@ class AdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(q.ob.BindingError, 'catalog image differs'):
             q.inspect_media(self.out, self.kernel, self.record)
 
-    def test_inspect_media_rejects_iso_kernel_mismatch_before_disk_checks(self):
-        self.media()
-        if not os.environ.get('ABSD_TEST_OPERATOR_ISO'):
-            self.skipTest('set ABSD_TEST_OPERATOR_ISO for retained-media checks')
-        retained = Path(os.environ['ABSD_TEST_OPERATOR_ISO'])
-        if not retained.exists():
-            self.skipTest('retained operator ISO unavailable')
-        (self.out / q.op.ISO).write_bytes(retained.read_bytes())
-        # The fixture kernel is a valid catalog, but is not this ISO's kernel.
-        with patch.object(q.ob, 'verify_iso', side_effect=REAL_VERIFY_ISO):
-            with self.assertRaisesRegex(q.ob.BindingError, "ISO"):
-                q.inspect_media(self.out, self.kernel, self.record)
+    def shipped_kernel(self):
+        self.media(real_iso=True)
+        vectors = HERE.parent / 'tests/boot-artifacts-v1'
+        self.full = (vectors / 'kernel.debug').read_bytes()
+        self.stripped = (vectors / 'kernel.boot').read_bytes()
+        self.binary.write_bytes(self.full)
+        self.grub = (self.kernel / 'build/durable/iso-0/boot/grub/grub.cfg').read_bytes()
+        self.iso = self.out / q.op.ISO
+        self.debug = Path(str(self.iso) + '.kernel.debug')
+        self.correspondence = Path(str(self.iso) + '.kernel.json')
+        self.debug.write_bytes(self.full)
+        self.correspondence.write_bytes((vectors / 'kernel.json').read_bytes())
+        self.iso.write_bytes(structured_iso(self.stripped, self.grub))
+        self.manifest()
+
+    def test_media_accepts_exact_stripped_iso_and_keeps_full_catalog_input(self):
+        self.shipped_kernel()
+        with patch.object(q.ob, 'verify_kernel_catalog', return_value={'fixture': True}) as catalog:
+            result = q.inspect_media(self.out, self.kernel, self.record)
+        self.assertEqual(result['iso_structure'],
+                         {'kernel': q.ob.digest(self.stripped), 'grub_config': q.ob.digest(self.grub)})
+        self.assertEqual(result['catalog'], {'fixture': True})
+        self.assertEqual(catalog.call_args.args[0], self.full)
+        self.assertEqual(set(catalog.call_args.args[1]), {'external-workload', 'file-server', 'logd'})
+
+    def test_media_refuses_stripped_kernel_substitutions_before_disk_or_catalog(self):
+        self.shipped_kernel()
+        changed = self.stripped[:-1] + bytes([self.stripped[-1] ^ 1])
+        record = json.loads(self.correspondence.read_text())
+        for name, grub, boot, original, fields in (
+            ('GRUB bytes', b'# changed\n' + self.grub, self.stripped, self.full, record),
+            ('checkout ELF', self.grub, self.stripped, self.full + b'!', record),
+            ('boot bytes', self.grub, changed, self.full, record),
+            ('repinned boot bytes', self.grub, changed, self.full, {**record, 'boot': q.ob.digest(changed)}),
+        ):
+            with self.subTest(name=name), patch.object(q.ob, 'verify_kernel_catalog') as catalog:
+                self.binary.write_bytes(original)
+                self.iso.write_bytes(structured_iso(boot, grub))
+                self.manifest()
+                self.correspondence.write_text(json.dumps(fields))
+                with self.assertRaises((ValueError, q.ba.Refused)):
+                    q.inspect_media(self.out, self.kernel, self.record)
+                catalog.assert_not_called()
+
+    def test_media_refuses_missing_or_symlinked_debug_sidecar(self):
+        self.shipped_kernel()
+        self.debug.unlink()
+        with self.assertRaises((ValueError, q.ba.Refused)):
+            q.inspect_media(self.out, self.kernel, self.record)
+        self.debug.symlink_to(self.binary)
+        with self.assertRaises((ValueError, q.ba.Refused)):
+            q.inspect_media(self.out, self.kernel, self.record)
 
     def test_media_manifest_cannot_hide_extra_disk_file(self):
         self.media()

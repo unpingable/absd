@@ -99,6 +99,49 @@ fn main() {
                 Err(error) => fail(format!("read: {error}")),
             }
         }
+        // Sequential reads of `chunk` bytes each, as a program with a small
+        // buffer makes them: "read-chunks <path> <chunk>".
+        "read-chunks" => {
+            let chunk: usize = arg(2).parse().unwrap_or(4096);
+            let mut file = std::fs::File::open(arg(1)).unwrap_or_else(|error| fail(format!("read-chunks: {error}")));
+            let mut buffer = vec![0u8; chunk.max(1)];
+            let (mut total, mut sum) = (0usize, 0u64);
+            let start = Instant::now();
+            loop {
+                match file.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        total += count;
+                        sum = buffer[..count].iter().fold(sum, |sum, byte| sum.wrapping_mul(31).wrapping_add(u64::from(*byte)));
+                    }
+                    Err(error) => fail(format!("read-chunks: {error}")),
+                }
+            }
+            println!("read-chunks: {total} bytes {} ms sum {sum:016x}", millis(start));
+        }
+        // `count` reads of `chunk` bytes at scattered offsets of a file of
+        // `size` bytes: "read-random <path> <chunk> <count> <size>".
+        "read-random" => {
+            use std::io::{Seek, SeekFrom};
+            let chunk: usize = arg(2).parse().unwrap_or(4096);
+            let count: u64 = arg(3).parse().unwrap_or(100);
+            let size: u64 = arg(4).parse().unwrap_or(0);
+            let mut file = std::fs::File::open(arg(1)).unwrap_or_else(|error| fail(format!("read-random: {error}")));
+            let mut buffer = vec![0u8; chunk.max(1)];
+            let span = size.saturating_sub(chunk as u64).max(1);
+            let mut state = 0x9e37_79b9_7f4a_7c15u64;
+            let mut total = 0usize;
+            let start = Instant::now();
+            for _ in 0..count {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let offset = (state >> 20) % span;
+                if let Err(error) = file.seek(SeekFrom::Start(offset)).and_then(|_| file.read_exact(&mut buffer)) {
+                    fail(format!("read-random: {error}"));
+                }
+                total += buffer.len();
+            }
+            println!("read-random: {count} reads {total} bytes {} ms", millis(start));
+        }
         "write" => {
             let size: usize = arg(2).parse().unwrap_or(0);
             let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();

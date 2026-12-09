@@ -286,6 +286,9 @@ impl Link for Recording {
     fn mac(&self) -> [u8; 6] {
         MAC
     }
+    fn backend(&self) -> crate::NicBackend {
+        crate::NicBackend::E1000
+    }
     fn now_ms(&self) -> u64 {
         self.now.get()
     }
@@ -478,6 +481,20 @@ impl Link for NoEntropy {
     }
 }
 
+/// The guard wraps the NIC for the life of the lease, so the stack reads
+/// the backend through it: a guard that did not forward it would hold an
+/// e1000 to one frame.
+#[test]
+fn the_guarded_link_reports_its_nics_backend() {
+    let (owner, _, _) = owner();
+    let stack = owner.stack.as_ref().unwrap();
+    assert_eq!(stack.link().backend(), crate::NicBackend::E1000);
+    assert_eq!(
+        smoltcp::phy::Device::capabilities(&stack.port).max_burst_size,
+        Some(crate::RX_BURST_FRAMES)
+    );
+}
+
 #[test]
 fn acquisition_refuses_without_entropy_and_sends_nothing() {
     let frames = Rc::new(RefCell::new(Vec::new()));
@@ -490,4 +507,178 @@ fn acquisition_refuses_without_entropy_and_sends_nothing() {
         Err(Error::Entropy)
     ));
     assert!(frames.borrow().is_empty());
+}
+
+#[derive(Clone, Copy)]
+enum MaintenanceReply {
+    Valid,
+    Replacement,
+    Silent,
+}
+
+/// A direct packet peer driven by the real Owner's Link, not the Guard API.
+struct LeasePeer {
+    now: Rc<Cell<u64>>,
+    incoming: VecDeque<Vec<u8>>,
+    renew: Rc<Cell<MaintenanceReply>>,
+    link_up: Rc<Cell<bool>>,
+    requests: Rc<RefCell<Vec<([u8; 4], [u8; 4])>>>,
+    entropy: u8,
+}
+impl Link for LeasePeer {
+    fn mac(&self) -> [u8; 6] {
+        MAC
+    }
+    fn now_ms(&self) -> u64 {
+        self.now.get()
+    }
+    fn pause(&self, ms: u64) {
+        self.now.set(self.now.get() + ms);
+    }
+    fn read(&self) -> Option<LinkReading> {
+        Some(LinkReading {
+            link_up: self.link_up.get(),
+            disabled: false,
+            rx_missed: 0,
+        })
+    }
+    fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
+        self.entropy += 1;
+        bytes.fill(self.entropy);
+        Ok(())
+    }
+    fn send(&mut self, frame: &[u8]) -> Result<(), i64> {
+        let p = Policy::fixture();
+        if frame[12..14] == [8, 6] && frame[38..42] == p.server {
+            let mut answer = arp(p.server_mac, p.server, true);
+            answer[..6].copy_from_slice(&MAC);
+            answer[20..22].copy_from_slice(&[0, 2]);
+            answer[32..38].copy_from_slice(&MAC);
+            answer[38..42].copy_from_slice(&p.address);
+            self.incoming.push_back(answer.to_vec());
+        }
+        if dhcp_traffic(frame) {
+            let packet = DhcpPacket::new_checked(&frame[42..]).unwrap();
+            let kind = packet
+                .options()
+                .find(|option| option.kind == 53)
+                .unwrap()
+                .data[0];
+            let source = frame[26..30].try_into().unwrap();
+            let destination = frame[30..34].try_into().unwrap();
+            if kind == 3 {
+                self.requests.borrow_mut().push((source, destination));
+            }
+            if kind == 1
+                || (kind == 3
+                    && (source == [0; 4] || !matches!(self.renew.get(), MaintenanceReply::Silent)))
+            {
+                let mut answer = reply(if kind == 1 { 2 } else { 5 });
+                answer[46..50].copy_from_slice(&frame[46..50]);
+                if source != [0; 4] && matches!(self.renew.get(), MaintenanceReply::Replacement) {
+                    answer[61] += 1;
+                }
+                self.incoming.push_back(answer);
+            }
+        }
+        Ok(())
+    }
+    fn receive(&mut self, out: &mut [u8; FRAME_MAX], _: u64) -> Result<Option<usize>, i64> {
+        Ok(self.incoming.pop_front().map(|frame| {
+            out[..frame.len()].copy_from_slice(&frame);
+            frame.len()
+        }))
+    }
+}
+
+#[test]
+fn actual_owner_renews_then_rebinds_and_expires_without_reviving_old_channels() {
+    let now = Rc::new(Cell::new(100));
+    let renew = Rc::new(Cell::new(MaintenanceReply::Valid));
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let link_up = Rc::new(Cell::new(true));
+    let mut owner = Owner::acquire(
+        LeasePeer {
+            now: now.clone(),
+            incoming: VecDeque::new(),
+            renew: renew.clone(),
+            link_up,
+            requests: requests.clone(),
+            entropy: 0,
+        },
+        Policy::direct_lifecycle(),
+    )
+    .unwrap();
+    let original = owner.lease();
+    let _channel = owner.dns_channel().unwrap();
+    assert_eq!(
+        owner.effective_config().unwrap().0.address.octets(),
+        original.address
+    );
+    now.set(original.renew_ms - 1);
+    owner.maintain().unwrap();
+    assert_eq!(owner.lease(), original);
+    let mut buffered = false;
+    for _ in 0..16 {
+        now.set(now.get() + 100);
+        owner.maintain().unwrap();
+        if owner.lease() != original {
+            break;
+        }
+        owner.wait().unwrap();
+        assert_eq!(owner.lease(), original);
+        buffered |= owner.guard.borrow().pending_refresh.is_some();
+    }
+    assert!(buffered, "the ACK must pass through wait before poll");
+    let renewed = owner.lease();
+    assert!(renewed.expires_ms > original.expires_ms);
+    assert_ne!(renewed.xid, original.xid);
+    assert!(
+        requests
+            .borrow()
+            .contains(&(original.address, Policy::fixture().server))
+    );
+    assert!(matches!(owner.dns_channel(), Err(Error::Denied)));
+
+    renew.set(MaintenanceReply::Replacement);
+    for when in [renewed.renew_ms + 100, renewed.rebind_ms + 100] {
+        now.set(when);
+        for _ in 0..4 {
+            owner.maintain().unwrap();
+            now.set(now.get() + 100);
+        }
+    }
+    assert!(requests.borrow().contains(&(original.address, [255; 4])));
+    assert!(owner.refused_frames() >= 2);
+    assert_eq!(owner.lease(), renewed);
+    now.set(renewed.expires_ms);
+    assert_eq!(owner.maintain(), Err(Error::Timeout));
+    assert!(matches!(owner.effective_config(), Err(Error::Retired)));
+    assert!(matches!(owner.dns_channel(), Err(Error::Retired)));
+}
+
+#[test]
+fn actual_owner_link_loss_requires_fresh_acquisition() {
+    let now = Rc::new(Cell::new(100));
+    let link_up = Rc::new(Cell::new(true));
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let link = |entropy| LeasePeer {
+        now: now.clone(),
+        incoming: VecDeque::new(),
+        renew: Rc::new(Cell::new(MaintenanceReply::Silent)),
+        link_up: link_up.clone(),
+        requests: requests.clone(),
+        entropy,
+    };
+    let mut old = Owner::acquire(link(0), Policy::direct_lifecycle()).unwrap();
+    let spent = old.dns_channel().unwrap();
+    link_up.set(false);
+    assert_eq!(old.maintain(), Err(Error::Link));
+    link_up.set(true);
+    assert_eq!(old.maintain(), Err(Error::Retired));
+    assert!(matches!(old.dns_channel(), Err(Error::Retired)));
+    drop(spent);
+    let mut fresh = Owner::acquire(link(7), Policy::direct_lifecycle()).unwrap();
+    assert_ne!(fresh.lease().xid, old.lease().xid);
+    assert!(fresh.dns_channel().is_ok());
 }

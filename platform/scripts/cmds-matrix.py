@@ -3,7 +3,8 @@
 
 One `net fsd` boot (scripts/ssh_absd.py) whose image carries every command
 the platform installs under /bin: its own small `std` programs
-(src/bin/*.rs) and the unmodified uutils programs and ripgrep
+(src/bin/*.rs) and the unmodified uutils programs and ripgrep (its grep-cli
+carries one patch, PATCH_AUDIT.md)
 scripts/build-ports.sh builds, plus a few fixture files under /etc. The host's /usr/bin/ssh
 drives an interactive shell on a PTY (one ordered stream of output and
 errors per command), types each command, and compares everything shown
@@ -85,7 +86,7 @@ NATIVE = oi.NATIVE
 PORTS = oi.RUST_PORTS
 SBASE = [name for name in oi.PORTS if name not in oi.RUST_PORTS]
 # Deliberately not provided (README "Commands", "Not provided").
-ABSENT = ["kill", "chmod", "chown", "touch", "ln", "top", "mount"]
+ABSENT = ["kill", "chmod", "chown", "touch", "ln", "mount"]
 
 LINES = "".join(f"line {i}\n" for i in range(1, 31)).encode()
 WORDS = b"b\na\na\nc\nc\nc\n"
@@ -369,7 +370,7 @@ class CmdsMatrix(sm.Matrix):
         encoded = base64.b64encode(ALPHA) + b"\n"
         self.expect(sh, "base64 /etc/alpha.txt", encoded)
         self.expect(sh, "base64 /etc/alpha.txt | base64 -d", ALPHA)
-        # ripgrep 15.2.0, unmodified (rg(1)): one file, several files (in
+        # ripgrep 15.2.0, grep-cli patched for stdin (rg(1)): one file, several files (in
         # the order given), a directory tree, and standard input named as
         # `-`. No terminal, so the output is the one-line-per-match form.
         self.expect(sh, 'rg -n "line 1[0-9]" /etc/lines.txt', b"".join(f"{i}:line {i}\n".encode() for i in range(10, 20)))
@@ -382,6 +383,16 @@ class CmdsMatrix(sm.Matrix):
         self.expect(sh, "rg -i -o B /etc/words.txt", b"b\n")
         self.expect(sh, "cat /etc/words.txt | rg -c c -", b"3\n", "rg: standard input, named as -")
         self.expect(sh, "cat /etc/big.txt | rg -c row -", b"15000\n")
+        # No path (rg(1)): explicit shell streams win even when rg has no
+        # terminal stream. Interactive inherited input still defaults to ./.
+        self.expect(sh, "cat /etc/words.txt | rg -c c", b"3\n", "rg: piped stdin, no path")
+        self.expect(sh, "echo rg-stream-only | rg '^rg-stream-only$' | cat", b"rg-stream-only\n",
+                    "rg: piped stdin in a middle stage, no path")
+        self.expect(sh, "rg -c c < /etc/words.txt | cat", b"3\n",
+                    "rg: redirected stdin in a pipeline, no path")
+        self.expect(sh, "cd /etc", b"")
+        self.expect(sh, "rg -l --sort path row", b"big.txt\n", "rg: no path at the terminal searches ./")
+        self.expect(sh, "cd /", b"")
         self.expect(sh, 'rg -o "row 000[0-9][0-9]" /etc/big.txt | wc -l', b"99\n", "rg in a pipeline")
         self.expect(sh, "rg row /etc/blob.bin", b'binary file matches (found "\\0" byte around offset 8)\n',
                     "rg: a binary file given by name stops at its first NUL")
@@ -415,9 +426,9 @@ class CmdsMatrix(sm.Matrix):
         self.expect(sh, "ls -l /bin /etc /share/man/cat1 /share/man/cat7 /share/man/cat8 | head -n 1", b"/bin:\n",
                     "ls | head: no error when head is done")
         # An option a command does not have is a usage error, never a path.
-        for line, message in [("cat -n /etc/words.txt", b"cat: unknown option -n (cat takes no options)"),
+        for line, message in [("cat -z /etc/words.txt", b"cat: unknown option -z (only -n, -b, -nb, -bn)"),
                               ("mv -f /etc/motd /home/operator/motd", b"mv: unknown option -f (mv takes no options)"),
-                              ("cp -a /etc/motd /home/operator/motd", b"cp: unknown option -a (only -r)"),
+                              ("cp -a /etc/motd /home/operator/motd", b"cp: unknown option -a (only -r, -R)"),
                               ("rm -z /etc/motd", b"rm: unknown option -z (only -r, -f)"),
                               ("mkdir -m 755 /home/operator/d", b"mkdir: unknown option -m (only -p)")]:
             self.expect(sh, line, message + f"\nabsd-sh: {line.split()[0]}: exit status 2\n".encode())

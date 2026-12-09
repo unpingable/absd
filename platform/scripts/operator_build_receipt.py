@@ -14,7 +14,7 @@ import sys
 import uuid
 from datetime import datetime, timezone
 
-COMMANDS = 'echo pwd ls cat printenv uname mkdir rm mv cp head tail wc sha256sum stat df sync man more date uptime release sysinfo health net-status terminal-size ps interfaces ifconfig netstat dmesg effects logs owe hinv alibi why absd-sh sh sh-probe absd-sftp'.split()
+COMMANDS = 'echo pwd ls cat printenv uname mkdir rm mv cp head tail wc sha256sum stat df access du realpath sync man more date uptime release sysinfo health net-status fetch terminal-size ps top interfaces ifconfig netstat dmesg effects logs owe hinv alibi why absd-sh sh sh-probe absd-sftp'.split()
 OUTPUTS = ['absd-logd.elf', 'sshd.elf', 'absd-sftp.elf', 'absd-fsd.elf', 'fixture-import.elf', 'exec-probe.elf', 'fsd-probe.elf', 'sshtest.elf', 'absd-enroll.elf'] + ['commands/' + name for name in COMMANDS]
 
 

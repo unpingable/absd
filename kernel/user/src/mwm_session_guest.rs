@@ -20,6 +20,7 @@ use absd_user::{
 use core::fmt::Write;
 
 const WAIT: u64 = 100;
+const SESSIONS: [u64; 2] = [17, 29];
 static mut CONSUMERS: [Consumer; 2] = [Consumer::new_const(), Consumer::new_const()];
 static mut TITLE: absd_user::mwm_canvas::Canvas = absd_user::mwm_canvas::Canvas::new_const();
 
@@ -381,14 +382,14 @@ pub fn run(console: Console) -> Result<(), &'static str> {
             }
         };
         let mut peers = [Source(Some(terminal)), Source(Some(operator))];
-        let mut input = FocusRouter::new([17, 29]).map_err(|_| "input sessions")?;
+        let mut input = FocusRouter::new(SESSIONS).map_err(|_| "input sessions")?;
         let mut pump = Pump::new();
         let mut last_presented = [None, None];
         let mut ready = false;
-        let sessions = [17, 29];
+        let sessions = SESSIONS;
         let scenario = (|| {
             loop {
-                service_keyboard(console, &mut keyboard, &mut input, &mut trace)?;
+                service_keyboard(console, &mut keyboard, &mut input, &mut trace, &mut peers)?;
                 pump.turn(clients, &mut peers, &mut display)
                     .map_err(|_| "session pump")?;
                 for index in 0..2 {
@@ -418,15 +419,8 @@ pub fn run(console: Console) -> Result<(), &'static str> {
                                 ),
                             )?;
                         }
-                    } else if let Some(peer) = peers[index].0.as_mut()
-                        && let Some(pipe) = peer.input
-                        && input.flush(index, &mut Output(pipe)) == Flush::Retired
-                    {
-                        peer.input = None;
-                        line(
-                            console,
-                            format_args!("MWM INPUT RETIRED session={}\n", sessions[index]),
-                        )?;
+                    } else if let Some(peer) = peers[index].0.as_mut() {
+                        flush_input(console, &mut input, index, peer)?;
                     }
                     if last_presented[index] != clients[index].last_presented() {
                         ledger(console, index, &clients[index])?;
@@ -485,11 +479,37 @@ pub fn run(console: Console) -> Result<(), &'static str> {
     closed.map_err(|_| "display close")
 }
 
+/// Writes every input message this peer's pipe has room for. The router
+/// holds at most a reset, a sync and one edge per client, so that is at most
+/// three records.
+fn flush_input(
+    console: Console,
+    input: &mut FocusRouter,
+    index: usize,
+    peer: &mut Peer,
+) -> Result<(), &'static str> {
+    while let Some(pipe) = peer.input {
+        match input.flush(index, &mut Output(pipe)) {
+            Flush::Sent => {}
+            Flush::Idle => break,
+            Flush::Retired => {
+                peer.input = None;
+                line(
+                    console,
+                    format_args!("MWM INPUT RETIRED session={}\n", SESSIONS[index]),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn service_keyboard(
     console: Console,
     keyboard: &mut Option<KeyboardSession>,
     input: &mut FocusRouter,
     trace: &mut TraceBudget,
+    peers: &mut [Source; 2],
 ) -> Result<(), &'static str> {
     let Some(session) = keyboard.as_mut() else {
         return Ok(());
@@ -532,6 +552,15 @@ fn service_keyboard(
             Ok(count) => {
                 for record in &records[..count] {
                     input.accept(*record).map_err(|_| Error::Invalid)?;
+                    // The router replaces an edge it has not sent when the
+                    // next arrives. Send each record's messages before
+                    // accepting the next, so only a full pipe leaves one
+                    // unsent (absd-coord#164).
+                    for (index, source) in peers.iter_mut().enumerate() {
+                        if let Some(peer) = source.0.as_mut() {
+                            flush_input(console, input, index, peer).map_err(|_| Error::Io)?;
+                        }
+                    }
                     let decoded = absd_abi::keyboard::Record::from_bytes(*record)
                         .map_err(|_| Error::Invalid)?;
                     trace_line(console, trace, format_args!("{}\n", PhysicalTrace(decoded)))

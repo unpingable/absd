@@ -1,0 +1,82 @@
+.Dd November 5, 2026
+.Dt HINV 1
+.Os ABSD
+.Sh NAME
+.Nm hinv
+.Nd show a partial hardware inventory from existing observations
+.Sh SYNOPSIS
+.Nm
+.Op Fl v
+.Op Fl c Ar class
+.Nm
+.Fl h | Fl Fl help
+.Sh DESCRIPTION
+.Nm
+prints a short plain text inventory headed
+.Dq partial inventory, normal boot .
+.Fl v
+adds numeric CPU identities, feature bits, evidence sources, sample ticks
+and limitations.
+.Fl c
+selects exactly one of cpu, memory, bus, controller, disk or display.
+Options may appear in either order; repeated options are usage errors.
+.Pp
+CPU identity comes from CPUID on the executing CPU.
+It is not the OS online or admitted CPU count.
+Hardware feature bits do not establish that an application can use a feature.
+Memory is the allocator-managed total from frame_stats, with its free portion;
+installed capacity is unknown.
+An allocation limit is a separate allocator setting, not installed RAM.
+.Pp
+For network observations, use
+.Xr interfaces 1 .
+.Pp
+Controller, selected disk backend and framebuffer facts come only from matching,
+complete retained kernel boot records, when present.
+Their sequence and ticks appear with
+.Fl v .
+These are historical boot observations: current state and operability are unknown.
+The command recognizes normal-boot NVME/AHCI controller identities,
+BLOCK BACKEND selections and FRAMEBUFFER CONSOLE geometry records.
+It does not enumerate every disk, measure disk capacity, identify a GPU or
+monitor, or borrow a Display handle.
+Bus topology and full PCI enumeration remain unavailable in a normal boot.
+Bus-only requests report this limitation without reading the kernel log.
+The kernel log retains only 128 records and wraps.
+On a long-running system the boot controller, disk and display records will
+usually have been overwritten, so those classes usually report unknown.
+An absent record does not establish absent hardware.
+.Pp
+The retained boot-record snapshot fixes its end at the first successful read.
+It stops at that end, 256 records, 320 read attempts or 250 milliseconds,
+whichever comes first.
+Busy reads consume the attempt and time budgets; the command never follows
+new records or retries indefinitely.
+Time budgets are checked between read calls.
+The command adds no caller-controlled device-write, hardware-probe or fault-reset
+operation, and no new syscall or authority grant.
+.Pp
+Overwritten history, producer drops, busy reads, exhausted budgets,
+unsupported queries and refusals are printed.
+Damaged, truncated, partial and emergency records cannot supply positive facts.
+Model strings and CPU text escape nonprintable bytes.
+.Pp
+Unknown reasons are distinct:
+.Dq installed capacity unknown
+means the measurement is unavailable;
+.Dq partial inventory, normal boot
+means enumeration is incomplete;
+.Dq unavailable: inspection not authorized
+means the read-only inspection grant was refused.
+An unsupported kernel or executing CPU is reported separately.
+.Sh EXIT STATUS
+Zero means the requested partial report (or help) was written.
+Missing, denied, busy or unsupported optional sources remain visible in the
+report and do not make it fail or suppress other useful classes.
+One means standard output could not be written.
+Two means invalid command syntax.
+Zero never means a complete inventory or current device operability.
+.Sh SEE ALSO
+.Xr sysinfo 1 ,
+.Xr interfaces 1 ,
+.Xr dmesg 1

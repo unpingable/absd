@@ -75,6 +75,9 @@ impl<L: Link> Link for ObservedLink<L> {
     fn mac(&self) -> [u8; 6] {
         self.inner.mac()
     }
+    fn backend(&self) -> absd_net::NicBackend {
+        self.inner.backend()
+    }
     fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
         self.inner.fill_entropy(bytes)
     }

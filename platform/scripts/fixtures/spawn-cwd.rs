@@ -9,6 +9,7 @@ mod wire_kind;
 #[path = "@ROOT@/runtime/src/fsd_escrow.rs"]
 mod fsd_escrow;
 fn sim_enter() {}
+fn sleep_ticks(_: u64) {}
 fn sim_exit() {}
 use absd_fs::Fs;
 use absd_fsd::log as logfile;
@@ -324,7 +325,135 @@ fn underives() -> usize {
             .count()
     })
 }
+mod absd_runtime {
+    pub mod fsd {
+        pub enum ChildFs {
+            SpareOnly,
+            Inherit,
+            ReadOnly,
+            None,
+            Mounts(Vec<absd_fsd::proto::Mount>),
+        }
+        pub fn set_next_child(_: ChildFs) {}
+    }
+}
+use absd_runtime::fsd::ChildFs;
+enum Authority {
+    Shell,
+    ReadOnly,
+    None,
+    Mounts(Vec<(String, bool)>),
+}
+struct Stage {
+    program: String,
+    args: Vec<String>,
+    cwd: String,
+    env: Vec<(String, String)>,
+    authority: Authority,
+}
+struct Command {
+    cwd: Option<String>,
+}
+impl Command {
+    fn new(_: &String) -> Self {
+        Self { cwd: None }
+    }
+    fn args(&mut self, _: &Vec<String>) -> &mut Self {
+        self
+    }
+    fn current_dir(&mut self, path: &String) -> &mut Self {
+        self.cwd = Some(path.clone());
+        self
+    }
+    fn env_clear(&mut self) -> &mut Self {
+        self
+    }
+    fn envs(&mut self, _: Vec<(String, String)>) -> &mut Self {
+        self
+    }
+}
+fn access_stage(mounts: Vec<Mount>, cwd: &str) -> Stage {
+    Stage {
+        program: "/bin/access".into(),
+        args: vec!["show".into()],
+        cwd: cwd.into(),
+        env: Vec::new(),
+        authority: Authority::Mounts(
+            mounts
+                .into_iter()
+                .map(|mount| (String::from_utf8(mount.path).unwrap(), mount.writable))
+                .collect(),
+        ),
+    }
+}
+fn shell_command_cwd(stage: Stage) -> Option<String> {
+    let copying = false;
+    @SH_COMMAND@
+    command.cwd
+}
+fn accounted_cwd(mounts: Vec<Mount>, cwd: Option<&[u8]>) -> Option<Vec<u8>> {
+    fsd::install(&[(101, 102)]);
+    fsd::enable_private_channel().unwrap();
+    fsd::set_next_child(fsd::ChildFs::Mounts(mounts.clone()));
+    let plan = fsd::plan_accounted_child(false, cwd).unwrap();
+    let fsd::Plan::Escrow(selection) = &plan else {
+        panic!("accounted access run did not select escrow")
+    };
+    let frame = fsd::reserve_frame(99, selection).unwrap().finish();
+    assert!(proto::verify(&frame));
+    let (request, _) = absd_fsd::lease_request::ReserveRequest::decode(
+        &frame[proto::HEADER..frame.len() - proto::TRAILER],
+    )
+    .unwrap();
+    assert_eq!(request.policy, absd_fsd::lease_request::Policy::Mounts(mounts));
+    request.cwd
+}
+fn access_cwd_cases() -> [(&'static str, Vec<Mount>, &'static [u8], Option<Vec<u8>>); 3] {
+    let cases = [
+        ("hide root", Vec::new(), b"/".as_slice(), None),
+        ("hide current cwd", vec![Mount::new(b"/bin", false)], b"/home/operator".as_slice(), None),
+        ("visible cwd", vec![Mount::new(b"/home/operator", false)], b"/home/operator".as_slice(), Some(b"/home/operator".as_slice())),
+    ];
+    cases.map(|(name, mounts, cwd, expected)| {
+        let decision = shell_command_cwd(access_stage(mounts.clone(), std::str::from_utf8(cwd).unwrap())).map(String::into_bytes);
+        assert_eq!(decision.as_deref(), expected, "{name}: incorrect access run cwd selection");
+        (name, mounts, cwd, decision)
+    })
+}
 fn main() {
+    if std::env::args().any(|arg| arg == "--accounted-access-cwd") {
+        for (name, mounts, _cwd, decision) in access_cwd_cases() {
+            assert_eq!(accounted_cwd(mounts, decision.as_deref()), decision, "{name} accounted cwd");
+        }
+        println!("accounted access run hidden and visible cwd controls pass");
+        return;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--accounted-access-cwd")
+        .status()
+        .unwrap();
+    assert!(status.success(), "accounted access cwd fixture failed");
+    let [root, current, visible] = access_cwd_cases();
+    for (name, mounts, cwd, decision) in [root, current] {
+        setup(true, true);
+        fsd::set_default_child(fsd::ChildFs::SpareOnly);
+        fsd::set_next_child(fsd::ChildFs::Mounts(mounts.clone()));
+        let plan = prepare(cwd, decision.is_some()).unwrap_or_else(|error| panic!("{name} legacy spawn: {error}"));
+        assert!(matches!(plan, fsd::Plan::Spare(_)), "{name} legacy spawn did not derive the narrowed view");
+        fsd::child_failed(&plan);
+        setup(true, true);
+        fsd::set_default_child(fsd::ChildFs::SpareOnly);
+        fsd::set_next_child(fsd::ChildFs::Mounts(mounts));
+        assert_eq!(prepare(cwd, true).err(), Some(-2), "{name} explicit cwd validation was omitted");
+    }
+    let (_, visible_mounts, visible_cwd, visible_decision) = visible;
+    setup(true, true);
+    fsd::set_default_child(fsd::ChildFs::SpareOnly);
+    fsd::set_next_child(fsd::ChildFs::Mounts(visible_mounts));
+    let plan = prepare(visible_cwd, visible_decision.is_some()).unwrap();
+    assert!(matches!(plan, fsd::Plan::Spare(_)));
+    fsd::child_failed(&plan);
+    println!("legacy access run hidden and visible cwd controls pass; explicit hidden cwd still refuses");
     setup(false, true);
     assert_eq!(
         fsd::stat(b"/home/operator"),

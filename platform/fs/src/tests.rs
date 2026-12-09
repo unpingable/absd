@@ -17,6 +17,8 @@ use std::boxed::Box;
 use super::*;
 
 type SectorLog = Vec<(u64, [u8; SECTOR])>;
+/// Each device read the cache made: (hit, first sector, sectors).
+type ReadRuns = Rc<RefCell<Vec<(bool, u64, usize)>>>;
 
 #[derive(Clone)]
 struct Disk {
@@ -2094,15 +2096,26 @@ fn a_read_only_mount_changes_no_mtime() {
 /// device, the partial effect the kernel's multi-sector write documents.
 struct RunDisk {
     disk: Disk,
-    runs: Rc<RefCell<Vec<(bool, u64, usize)>>>,
+    runs: ReadRuns,
     /// (first data sector, sectors that land before the error): the first
     /// write run into the data area fails after that many sectors.
     fail_run: Option<(u64, usize)>,
+    fail_read: Option<u64>,
+    /// Whether the device takes extent reads; they are logged like runs.
+    extents: bool,
+    /// How many extent requests were refused with `Ok(false)`.
+    refused: usize,
+    /// Where the last extent request's buffer was.
+    extent_buffer: Option<*const u8>,
 }
 
 impl RunDisk {
     fn over(disk: Disk) -> Self {
-        Self { disk, runs: Rc::default(), fail_run: None }
+        Self { disk, runs: Rc::default(), fail_run: None, fail_read: None, extents: false, refused: 0, extent_buffer: None }
+    }
+
+    fn with_extents(disk: Disk) -> Self {
+        Self { extents: true, ..Self::over(disk) }
     }
 }
 
@@ -2122,10 +2135,30 @@ impl Device for RunDisk {
     fn read_run(&mut self, sector: u64, buffer: &mut [u8]) -> Result<(), Error> {
         assert!(!buffer.is_empty() && buffer.len() <= MAX_RUN_BYTES);
         self.runs.borrow_mut().push((false, sector, buffer.len() / SECTOR));
+        if self.fail_read == Some(sector) {
+            return Err(Error::Device(-5));
+        }
         for (index, chunk) in buffer.chunks_exact_mut(SECTOR).enumerate() {
             self.disk.read(sector + index as u64, chunk.try_into().unwrap())?;
         }
         Ok(())
+    }
+    fn read_extent(&mut self, sector: u64, buffer: &mut [u8]) -> Result<bool, Error> {
+        assert!(buffer.len().is_multiple_of(SECTOR));
+        assert!(buffer.len() > MAX_RUN_BYTES && buffer.len() <= MAX_EXTENT_BYTES);
+        self.extent_buffer = Some(buffer.as_ptr());
+        if !self.extents {
+            self.refused += 1;
+            return Ok(false);
+        }
+        self.runs.borrow_mut().push((false, sector, buffer.len() / SECTOR));
+        for (index, chunk) in buffer.chunks_exact_mut(SECTOR).enumerate() {
+            if self.fail_read == Some(sector + index as u64) {
+                return Err(Error::Device(-5));
+            }
+            self.disk.read(sector + index as u64, chunk.try_into().unwrap())?;
+        }
+        Ok(true)
     }
     fn write_run(&mut self, sector: u64, buffer: &[u8]) -> Result<(), Error> {
         assert!(!buffer.is_empty() && buffer.len() <= MAX_RUN_BYTES);
@@ -2664,4 +2697,930 @@ fn split_cycles_recover_a_serial_prefix_under_unflushed_loss() {
         }
         assert!(outcomes > 100, "unit={unit}: {outcomes} outcomes");
     }
+}
+
+fn cache_random(state: &mut u64) -> u64 {
+    *state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+    *state
+}
+
+fn cache_data_reads(runs: &ReadRuns) -> usize {
+    let data_first = Geometry::for_region(REGION).unwrap().data_first;
+    runs.borrow().iter().filter(|(write, sector, _)| !*write && *sector >= data_first).count()
+}
+
+#[test]
+fn read_cache_disabled_preserves_the_exact_device_trace() {
+    fn workload(fs: &mut Fs<RunDisk>) {
+        let handle = fs.open(b"/file", create_new()).unwrap();
+        fs.write_at(handle, 0, &pattern(3, BLOCK + 517)).unwrap();
+        fs.write_at(handle, 37, &pattern(8, 900)).unwrap();
+        fs.sync().unwrap();
+        let mut bytes = vec![0u8; BLOCK + 700];
+        fs.read_at(handle, 13, &mut bytes).unwrap();
+        fs.read_at(handle, 13, &mut bytes).unwrap();
+        fs.set_len(handle, BLOCK as u64).unwrap();
+        fs.set_len(handle, 2 * BLOCK as u64).unwrap();
+        fs.read_at(handle, BLOCK as u64 - 11, &mut bytes[..100]).unwrap();
+        fs.close(handle).unwrap();
+    }
+    fn trace(enable_then_disable: bool) -> (Vec<(bool, u64, usize)>, ReadCacheStats) {
+        let device = RunDisk::over(fresh());
+        let runs = device.runs.clone();
+        let mut fs = Fs::mount(device, true).unwrap();
+        runs.borrow_mut().clear();
+        if enable_then_disable {
+            fs.set_read_cache(8);
+            fs.set_read_cache(0);
+        }
+        workload(&mut fs);
+        (runs.borrow().clone(), fs.read_cache_stats())
+    }
+    let (plain, plain_stats) = trace(false);
+    let (disabled, disabled_stats) = trace(true);
+    assert_eq!(plain_stats, ReadCacheStats::default());
+    assert_eq!(disabled_stats, ReadCacheStats::default());
+    assert_eq!(disabled, plain);
+}
+
+#[test]
+fn read_cache_second_read_hits_without_a_device_request() {
+    let mut base = Fs::mount(fresh(), true).unwrap();
+    put(&mut base, b"/file", &pattern(5, BLOCK));
+    let device = RunDisk::over(base.into_device().settle());
+    let runs = device.runs.clone();
+    let mut fs = Fs::mount(device, false).unwrap();
+    fs.set_read_cache(2);
+    let handle = fs.open(b"/file", OpenFlags { read: true, ..OpenFlags::default() }).unwrap();
+    runs.borrow_mut().clear();
+    let mut first = [0u8; BLOCK];
+    assert_eq!(fs.read_at(handle, 0, &mut first).unwrap(), BLOCK);
+    assert_eq!(first.as_slice(), pattern(5, BLOCK));
+    assert_eq!(*runs.borrow(), vec![(false, fs.geometry().block_sector(0), 8)]);
+    let after_first = runs.borrow().len();
+    let mut second = [0u8; BLOCK];
+    assert_eq!(fs.read_at(handle, 0, &mut second).unwrap(), BLOCK);
+    assert_eq!(second, first);
+    assert_eq!(runs.borrow().len(), after_first);
+    let stats = fs.read_cache_stats();
+    assert_eq!((stats.capacity, stats.blocks, stats.hits, stats.misses), (2, 1, 1, 1));
+}
+
+#[test]
+fn read_cache_unaligned_reads_match_the_uncached_mount() {
+    let length = 3 * BLOCK + 137;
+    let mut base = Fs::mount(fresh(), true).unwrap();
+    put(&mut base, b"/file", &pattern(19, length));
+    let settled = base.into_device().settle();
+    let mut plain = Fs::mount(RunDisk::over(settled.clone()), false).unwrap();
+    let mut cached = Fs::mount(RunDisk::over(settled), false).unwrap();
+    cached.set_read_cache(2);
+    let flags = OpenFlags { read: true, ..OpenFlags::default() };
+    let plain_handle = plain.open(b"/file", flags).unwrap();
+    let cached_handle = cached.open(b"/file", flags).unwrap();
+    let mut seed = 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..160 {
+        let offset = cache_random(&mut seed) % (length + BLOCK) as u64;
+        let requested = (cache_random(&mut seed) % (2 * BLOCK + 73) as u64) as usize;
+        let mut expected = vec![0xa5; requested];
+        let mut actual = vec![0xa5; requested];
+        let plain_count = plain.read_at(plain_handle, offset, &mut expected).unwrap();
+        let cached_count = cached.read_at(cached_handle, offset, &mut actual).unwrap();
+        assert_eq!(cached_count, plain_count, "offset={offset} requested={requested}");
+        assert_eq!(actual, expected, "offset={offset} requested={requested}");
+        assert!(cached.read_cache_stats().blocks <= 2);
+    }
+}
+
+#[test]
+fn read_cache_tracks_overwrites_resizes_truncates_and_rename_replacement() {
+    let mut fs = Fs::mount(RunDisk::over(fresh()), true).unwrap();
+    fs.set_read_cache(4);
+    let mut expected = pattern(7, 2 * BLOCK + 200);
+    let handle = fs.open(b"/file", create_new()).unwrap();
+    fs.write_at(handle, 0, &expected).unwrap();
+    let mut actual = vec![0u8; expected.len()];
+    fs.read_at(handle, 0, &mut actual).unwrap();
+    assert_eq!(actual, expected);
+
+    fs.write_at(handle, 17, &pattern(22, 900)).unwrap();
+    expected[17..917].copy_from_slice(&pattern(22, 900));
+    actual.fill(0);
+    fs.read_at(handle, 0, &mut actual).unwrap();
+    assert_eq!(actual, expected);
+
+    fs.set_len(handle, BLOCK as u64 + 10).unwrap();
+    fs.set_len(handle, 2 * BLOCK as u64 + 100).unwrap();
+    expected.truncate(BLOCK + 10);
+    expected.resize(2 * BLOCK + 100, 0);
+    actual = vec![0u8; expected.len()];
+    fs.read_at(handle, 0, &mut actual).unwrap();
+    assert_eq!(actual, expected);
+    fs.close(handle).unwrap();
+
+    let handle = fs.open(b"/file", OpenFlags { truncate: true, ..rw() }).unwrap();
+    assert_eq!(fs.fstat(handle).unwrap().size, 0);
+    let truncated = pattern(31, 600);
+    fs.write_at(handle, 0, &truncated).unwrap();
+    let mut actual = vec![0u8; truncated.len()];
+    fs.read_at(handle, 0, &mut actual).unwrap();
+    assert_eq!(actual, truncated);
+    fs.close(handle).unwrap();
+
+    put(&mut fs, b"/replacement", &pattern(44, BLOCK + 33));
+    assert_eq!(read_all(&mut fs, b"/replacement"), Some(pattern(44, BLOCK + 33)));
+    fs.rename(b"/replacement", b"/file", false).unwrap();
+    assert_eq!(read_all(&mut fs, b"/file"), Some(pattern(44, BLOCK + 33)));
+}
+
+#[test]
+fn read_cache_random_writes_resizes_and_reads_match_device_for_device() {
+    let mut plain = Fs::mount(RunDisk::over(fresh()), true).unwrap();
+    let mut cached = Fs::mount(RunDisk::over(fresh()), true).unwrap();
+    cached.set_read_cache(3);
+    let plain_handle = plain.open(b"/file", create_new()).unwrap();
+    let cached_handle = cached.open(b"/file", create_new()).unwrap();
+    let mut seed = 0xd1b5_4a32_d192_ed03;
+    for step in 0..120 {
+        match cache_random(&mut seed) % 3 {
+            0 => {
+                let offset = cache_random(&mut seed) % (4 * BLOCK) as u64;
+                let length = (cache_random(&mut seed) % 1500 + 1) as usize;
+                let bytes = pattern((step + 61) as u8, length);
+                assert_eq!(plain.write_at(plain_handle, offset, &bytes), Ok(length));
+                assert_eq!(cached.write_at(cached_handle, offset, &bytes), Ok(length));
+            }
+            1 => {
+                let size = cache_random(&mut seed) % (4 * BLOCK + 257) as u64;
+                assert_eq!(plain.set_len(plain_handle, size), Ok(()));
+                assert_eq!(cached.set_len(cached_handle, size), Ok(()));
+            }
+            _ => {}
+        }
+        assert_eq!(cached.fstat(cached_handle).unwrap().size, plain.fstat(plain_handle).unwrap().size);
+        let offset = cache_random(&mut seed) % (5 * BLOCK) as u64;
+        let requested = (cache_random(&mut seed) % (2 * BLOCK + 1) as u64) as usize;
+        let mut expected = vec![0x6c; requested];
+        let mut actual = vec![0x6c; requested];
+        let plain_count = plain.read_at(plain_handle, offset, &mut expected).unwrap();
+        let cached_count = cached.read_at(cached_handle, offset, &mut actual).unwrap();
+        assert_eq!(cached_count, plain_count, "step={step}");
+        assert_eq!(actual, expected, "step={step}");
+    }
+    plain.sync().unwrap();
+    cached.sync().unwrap();
+    plain.close(plain_handle).unwrap();
+    cached.close(cached_handle).unwrap();
+    let plain_disk = plain.into_device().disk.settle();
+    let cached_disk = cached.into_device().disk.settle();
+    assert_eq!(*cached_disk.base.borrow(), *plain_disk.base.borrow());
+}
+
+#[test]
+fn read_cache_whole_block_write_populates_it() {
+    let device = RunDisk::over(fresh());
+    let runs = device.runs.clone();
+    let mut fs = Fs::mount(device, true).unwrap();
+    fs.set_read_cache(1);
+    let handle = fs.open(b"/file", create_new()).unwrap();
+    fs.write_at(handle, 0, &pattern(52, BLOCK)).unwrap();
+    runs.borrow_mut().clear();
+    let mut bytes = [0u8; BLOCK];
+    assert_eq!(fs.read_at(handle, 0, &mut bytes).unwrap(), BLOCK);
+    assert_eq!(bytes.as_slice(), pattern(52, BLOCK));
+    assert_eq!(cache_data_reads(&runs), 0);
+    assert_eq!(fs.read_cache_stats().hits, 1);
+}
+
+#[test]
+fn read_cache_evicts_least_recently_used_and_shrinks() {
+    let mut base = Fs::mount(fresh(), true).unwrap();
+    put(&mut base, b"/file", &pattern(66, 3 * BLOCK));
+    let mut fs = Fs::mount(RunDisk::over(base.into_device().settle()), false).unwrap();
+    fs.set_read_cache(2);
+    let handle = fs.open(b"/file", OpenFlags { read: true, ..OpenFlags::default() }).unwrap();
+    let mut byte = [0u8; BLOCK];
+    for offset in [0, BLOCK as u64, 0, 2 * BLOCK as u64] {
+        fs.read_at(handle, offset, &mut byte).unwrap();
+    }
+    let stats = fs.read_cache_stats();
+    assert_eq!((stats.blocks, stats.hits, stats.misses, stats.evictions), (2, 1, 3, 1));
+    fs.read_at(handle, 0, &mut byte).unwrap();
+    assert_eq!(fs.read_cache_stats().hits, 2);
+    fs.read_at(handle, BLOCK as u64, &mut byte).unwrap();
+    let stats = fs.read_cache_stats();
+    assert_eq!((stats.blocks, stats.misses, stats.evictions), (2, 4, 2));
+
+    fs.set_read_cache(1);
+    assert_eq!(fs.read_cache_stats().blocks, 1);
+    assert_eq!(fs.read_cache_stats().evictions, 3);
+    fs.set_read_cache(0);
+    let stats = fs.read_cache_stats();
+    assert_eq!((stats.capacity, stats.blocks, stats.evictions), (0, 0, 4));
+    fs.set_read_cache(2);
+    assert_eq!(fs.read_cache_stats().blocks, 0);
+    let misses = fs.read_cache_stats().misses;
+    fs.read_at(handle, 0, &mut byte).unwrap();
+    assert_eq!(fs.read_cache_stats().misses, misses + 1);
+}
+
+#[test]
+fn read_cache_failed_read_inserts_nothing_and_failed_write_drops_entries() {
+    let mut base = Fs::mount(fresh(), true).unwrap();
+    put(&mut base, b"/file", &pattern(72, 2 * BLOCK));
+    let settled = base.into_device().settle();
+    let geometry = Geometry::for_region(REGION).unwrap();
+
+    let mut fs = Fs::mount(RunDisk::over(settled.clone()), true).unwrap();
+    fs.set_read_cache(4);
+    let handle = fs.open(b"/file", rw()).unwrap();
+    fs.read_at(handle, 0, &mut [0u8; BLOCK]).unwrap();
+    assert_eq!(fs.read_cache_stats().blocks, 1);
+    fs.device.fail_read = Some(geometry.block_sector(1));
+    // A whole-block read, the only kind a miss would keep.
+    assert_eq!(fs.read_at(handle, BLOCK as u64, &mut [0u8; BLOCK]), Err(Error::Device(-5)));
+    assert!(fs.poisoned());
+    assert_eq!(fs.read_cache_stats().blocks, 0);
+
+    let mut fs = Fs::mount(RunDisk::over(settled), true).unwrap();
+    fs.set_read_cache(4);
+    let handle = fs.open(b"/file", rw()).unwrap();
+    fs.read_at(handle, 0, &mut [0u8; BLOCK]).unwrap();
+    assert_eq!(fs.read_cache_stats().blocks, 1);
+    fs.device.fail_run = Some((geometry.data_first, 2));
+    assert_eq!(fs.write_at(handle, 0, &pattern(88, BLOCK)), Err(Error::Device(-5)));
+    assert!(fs.poisoned());
+    assert_eq!(fs.read_cache_stats().blocks, 0);
+    assert_eq!(fs.read_at(handle, 0, &mut [0u8; 1]), Err(Error::Poisoned));
+}
+
+#[test]
+fn read_cache_raw_device_access_drops_entries() {
+    let mut base = Fs::mount(fresh(), true).unwrap();
+    put(&mut base, b"/file", &pattern(93, BLOCK));
+    let mut fs = Fs::mount(RunDisk::over(base.into_device().settle()), false).unwrap();
+    fs.set_read_cache(2);
+    let handle = fs.open(b"/file", OpenFlags { read: true, ..OpenFlags::default() }).unwrap();
+    fs.read_at(handle, 0, &mut [0u8; BLOCK]).unwrap();
+    assert_eq!(fs.read_cache_stats().blocks, 1);
+    assert_eq!(fs.device().sectors(), REGION);
+    let stats = fs.read_cache_stats();
+    assert_eq!((stats.capacity, stats.blocks, stats.evictions), (2, 0, 0));
+    let misses = stats.misses;
+    fs.read_at(handle, 0, &mut [0u8; 1]).unwrap();
+    assert_eq!(fs.read_cache_stats().misses, misses + 1);
+}
+
+#[test]
+fn read_cache_free_then_reallocate_reads_the_new_contents() {
+    let mut fs = Fs::mount(RunDisk::over(fresh()), true).unwrap();
+    put(&mut fs, b"/old", &pattern(101, BLOCK));
+    let free = fs.free_blocks() as usize;
+    put(&mut fs, b"/filler", &pattern(102, free * BLOCK));
+    assert_eq!(fs.free_blocks(), 0);
+    fs.set_read_cache(2);
+    let old_serial = fs.stat(b"/old").unwrap().serial;
+    let old_block = fs.objects[&old_serial].blocks[0];
+    assert_eq!(read_all(&mut fs, b"/old"), Some(pattern(101, BLOCK)));
+    fs.unlink(b"/old").unwrap();
+    assert_eq!(fs.free_blocks(), 1);
+    let handle = fs.open(b"/new", create_new()).unwrap();
+    fs.write_at(handle, 0, &pattern(103, BLOCK)).unwrap();
+    let new_serial = fs.fstat(handle).unwrap().serial;
+    assert_eq!(fs.objects[&new_serial].blocks, vec![old_block]);
+    fs.sync().unwrap();
+    fs.close(handle).unwrap();
+    assert_eq!(read_all(&mut fs, b"/new"), Some(pattern(103, BLOCK)));
+    let mut later = Fs::mount(fs.into_device().disk.settle(), false).unwrap();
+    assert_eq!(read_all(&mut later, b"/new"), Some(pattern(103, BLOCK)));
+}
+
+#[test]
+fn read_cache_sector_marker_write_patches_a_present_entry() {
+    let mut fs = Fs::mount(RunDisk::over(fresh()), true).unwrap();
+    let old = pattern(111, SECTOR);
+    let next = pattern(112, SECTOR);
+    put(&mut fs, b"/owner", &old);
+    fs.set_read_cache(1);
+    // A one-sector read never fills the cache; a marker's block is present
+    // only if it was read whole earlier (a file since truncated). Seed that.
+    let block = fs.objects[&fs.stat(b"/owner").unwrap().serial].blocks[0];
+    let mut whole = [0u8; BLOCK];
+    whole[..SECTOR].copy_from_slice(&old);
+    fs.read_cache.insert(block, &whole);
+    assert_eq!(fs.read_cache_stats().blocks, 1);
+    let hits = fs.read_cache_stats().hits;
+    assert_eq!(read_all(&mut fs, b"/owner"), Some(old.clone()));
+    assert_eq!(fs.read_cache_stats().hits, hits + 1);
+    fs.transition_sector_marker(b"/owner", &old.clone().try_into().unwrap(), &next.clone().try_into().unwrap()).unwrap();
+    assert_eq!(fs.read_cache_stats().blocks, 1);
+    assert_eq!(read_all(&mut fs, b"/owner"), Some(next));
+    assert_eq!(fs.read_cache_stats().hits, hits + 2, "the new marker came from the patched entry");
+}
+
+/// A miss issues exactly the uncached mount's device request, so a fault in
+/// a sector outside the request is never this request's error, and a
+/// block is kept only when the request covered all of it.
+#[test]
+fn read_cache_miss_reads_only_the_requested_sectors() {
+    let mut base = Fs::mount(fresh(), true).unwrap();
+    let data = pattern(57, 2 * BLOCK);
+    put(&mut base, b"/file", &data);
+    let settled = base.into_device().settle();
+    let geometry = Geometry::for_region(REGION).unwrap();
+
+    let mut fs = Fs::mount(RunDisk::over(settled), true).unwrap();
+    fs.set_read_cache(4);
+    let handle = fs.open(b"/file", rw()).unwrap();
+    let block = fs.objects.values().find(|object| object.blocks.len() == 2).unwrap().blocks[0];
+    // The run that starts at the block's first sector fails; sector 1 is fine.
+    fs.device.fail_read = Some(geometry.block_sector(block));
+    let mut byte = [0u8; 1];
+    let before = fs.device.runs.borrow().len();
+    assert_eq!(fs.read_at(handle, SECTOR as u64, &mut byte), Ok(1));
+    assert_eq!(byte[0], data[SECTOR]);
+    assert!(!fs.poisoned());
+    assert_eq!(fs.read_cache_stats().blocks, 0, "a partly read block is not kept");
+    let reads: Vec<_> = fs.device.runs.borrow()[before..].iter().filter(|run| !run.0).map(|run| (run.1, run.2)).collect();
+    assert_eq!(reads, vec![(geometry.block_sector(block) + 1, 1)], "one read: the sector asked for");
+    // The fault inside the request is still this request's error.
+    assert_eq!(fs.read_at(handle, 0, &mut byte), Err(Error::Device(-5)));
+    assert!(fs.poisoned());
+}
+
+// ---------------------------------------------------------------------
+// Extent reads: one device request for the contiguous, uncached blocks a
+// read asks for, where the device takes requests longer than a run.
+// ---------------------------------------------------------------------
+
+/// A settled image holding `/file` of `length` bytes, and the file's
+/// block numbers.
+fn extent_image(length: usize) -> (Disk, Vec<u32>, Vec<u8>) {
+    let mut base = Fs::mount(fresh(), true).unwrap();
+    let data = pattern(91, length);
+    put(&mut base, b"/file", &data);
+    let blocks = base.objects[&base.stat(b"/file").unwrap().serial].blocks.clone();
+    (base.into_device().settle(), blocks, data)
+}
+
+fn extent_reads(fs: &Fs<RunDisk>, from: usize) -> Vec<(u64, usize)> {
+    fs.device.runs.borrow()[from..].iter().filter(|run| !run.0).map(|run| (run.1, run.2)).collect()
+}
+
+fn read_only() -> OpenFlags {
+    OpenFlags { read: true, ..OpenFlags::default() }
+}
+
+#[test]
+fn extent_read_is_one_request_per_sixteen_contiguous_blocks() {
+    let (image, blocks, data) = extent_image(40 * BLOCK);
+    assert!(blocks.windows(2).all(|pair| pair[1] == pair[0] + 1), "a fresh file is contiguous");
+    let geometry = Geometry::for_region(REGION).unwrap();
+    let mut fs = Fs::mount(RunDisk::with_extents(image), false).unwrap();
+    let handle = fs.open(b"/file", read_only()).unwrap();
+    let before = fs.device.runs.borrow().len();
+    let mut buffer = vec![0x33u8; 40 * BLOCK];
+    assert_eq!(fs.read_at(handle, 0, &mut buffer[..16 * BLOCK]), Ok(16 * BLOCK));
+    assert_eq!(buffer[..16 * BLOCK], data[..16 * BLOCK]);
+    assert_eq!(extent_reads(&fs, before), vec![(geometry.block_sector(blocks[0]), 128)]);
+    // A longer read is cut at the extent bound; its last eight blocks are
+    // one more extent.
+    let before = fs.device.runs.borrow().len();
+    assert_eq!(fs.read_at(handle, 0, &mut buffer), Ok(40 * BLOCK));
+    assert_eq!(buffer, data);
+    assert_eq!(
+        extent_reads(&fs, before),
+        vec![
+            (geometry.block_sector(blocks[0]), 128),
+            (geometry.block_sector(blocks[16]), 128),
+            (geometry.block_sector(blocks[32]), 64),
+        ]
+    );
+    assert_eq!(fs.device.refused, 0);
+    assert!(!fs.poisoned());
+}
+
+#[test]
+fn extent_refusal_falls_back_to_the_same_runs_as_before() {
+    let (image, blocks, data) = extent_image(5 * BLOCK + 700);
+    let geometry = Geometry::for_region(REGION).unwrap();
+    // `RunDisk::over` refuses every extent, as the trait's default does.
+    let mut fs = Fs::mount(RunDisk::over(image), false).unwrap();
+    let handle = fs.open(b"/file", read_only()).unwrap();
+    let before = fs.device.runs.borrow().len();
+    let mut buffer = vec![0x33u8; data.len()];
+    assert_eq!(fs.read_at(handle, 0, &mut buffer), Ok(data.len()));
+    assert_eq!(buffer, data);
+    let mut expected: Vec<_> = blocks[..5].iter().map(|block| (geometry.block_sector(*block), 8)).collect();
+    expected.push((geometry.block_sector(blocks[5]), 2));
+    assert_eq!(extent_reads(&fs, before), expected, "one run per block, as without extents");
+    // One refusal for the whole read is not required; one per attempt is
+    // allowed. What matters is that every attempt was refused and nothing
+    // was read twice.
+    assert!(fs.device.refused >= 1);
+}
+
+#[test]
+fn extent_covers_only_whole_sectors_the_read_asked_for() {
+    let (image, blocks, data) = extent_image(40 * BLOCK);
+    let geometry = Geometry::for_region(REGION).unwrap();
+    let first = geometry.block_sector(blocks[0]);
+    let mut fs = Fs::mount(RunDisk::with_extents(image), false).unwrap();
+    let handle = fs.open(b"/file", read_only()).unwrap();
+    let mut seed = 0x2545_f491_4f6c_dd1d;
+    let mut long = 0usize;
+    for _ in 0..300 {
+        let offset = (cache_random(&mut seed) >> 20) as usize % (41 * BLOCK);
+        let requested = (cache_random(&mut seed) >> 20) as usize % (20 * BLOCK);
+        let mut buffer = vec![0x33u8; requested];
+        let before = fs.device.runs.borrow().len();
+        let count = fs.read_at(handle, offset as u64, &mut buffer).unwrap();
+        let expected = data.len().saturating_sub(offset).min(requested);
+        assert_eq!(count, expected, "offset={offset} requested={requested}");
+        assert!(buffer[count..].iter().all(|byte| *byte == 0x33));
+        let reads = extent_reads(&fs, before);
+        if count == 0 {
+            assert!(reads.is_empty());
+            continue;
+        }
+        assert_eq!(buffer[..count], data[offset..offset + count], "offset={offset} requested={requested}");
+        // Every sector asked for is read exactly once, in order, and no
+        // other: the requests tile the read's sector span.
+        let mut next = first + (offset / SECTOR) as u64;
+        for (sector, sectors) in &reads {
+            assert_eq!(*sector, next, "offset={offset} requested={requested} reads={reads:?}");
+            assert!(*sectors <= MAX_EXTENT_SECTORS as usize);
+            long += usize::from(*sectors > MAX_RUN_SECTORS as usize);
+            next += *sectors as u64;
+        }
+        assert_eq!(next, first + (offset + count).div_ceil(SECTOR) as u64, "offset={offset} requested={requested}");
+    }
+    assert!(long > 100, "the sample exercised extents ({long})");
+}
+
+#[test]
+fn extent_stops_at_a_cached_block_and_fills_the_cache() {
+    let (image, blocks, data) = extent_image(8 * BLOCK);
+    let geometry = Geometry::for_region(REGION).unwrap();
+    let mut fs = Fs::mount(RunDisk::with_extents(image), false).unwrap();
+    fs.set_read_cache(16);
+    let handle = fs.open(b"/file", read_only()).unwrap();
+    let mut one = vec![0u8; BLOCK];
+    assert_eq!(fs.read_at(handle, 3 * BLOCK as u64, &mut one), Ok(BLOCK));
+    let before = fs.device.runs.borrow().len();
+    let mut buffer = vec![0x33u8; 8 * BLOCK];
+    assert_eq!(fs.read_at(handle, 0, &mut buffer), Ok(8 * BLOCK));
+    assert_eq!(buffer, data);
+    assert_eq!(
+        extent_reads(&fs, before),
+        vec![(geometry.block_sector(blocks[0]), 24), (geometry.block_sector(blocks[4]), 32)],
+        "the cached block is served from memory, not read again"
+    );
+    let stats = fs.read_cache_stats();
+    assert_eq!((stats.blocks, stats.hits, stats.misses), (8, 1, 8), "one miss per block read from the device");
+    // Everything is cached now: a second read issues nothing.
+    let before = fs.device.runs.borrow().len();
+    buffer.fill(0x33);
+    assert_eq!(fs.read_at(handle, 0, &mut buffer), Ok(8 * BLOCK));
+    assert_eq!(buffer, data);
+    assert!(extent_reads(&fs, before).is_empty());
+    assert_eq!(fs.read_cache_stats().hits, 9);
+}
+
+#[test]
+fn extent_keeps_only_blocks_it_covered_whole() {
+    let (image, blocks, data) = extent_image(8 * BLOCK);
+    let geometry = Geometry::for_region(REGION).unwrap();
+    let mut fs = Fs::mount(RunDisk::with_extents(image), false).unwrap();
+    fs.set_read_cache(16);
+    let handle = fs.open(b"/file", read_only()).unwrap();
+    // From sector 1 of block 0 to sector 5 of block 3 (exclusive).
+    let offset = SECTOR;
+    let length = 3 * BLOCK + 4 * SECTOR;
+    let mut buffer = vec![0x33u8; length];
+    let before = fs.device.runs.borrow().len();
+    assert_eq!(fs.read_at(handle, offset as u64, &mut buffer), Ok(length));
+    assert_eq!(buffer, data[offset..offset + length]);
+    assert_eq!(extent_reads(&fs, before), vec![(geometry.block_sector(blocks[0]) + 1, 28)]);
+    let stats = fs.read_cache_stats();
+    assert_eq!((stats.blocks, stats.misses), (2, 3), "blocks 1 and 2 are whole; 0 and 3 are not kept");
+    assert!(fs.read_cache.holds(blocks[1]) && fs.read_cache.holds(blocks[2]));
+    assert!(!fs.read_cache.holds(blocks[0]) && !fs.read_cache.holds(blocks[3]));
+}
+
+#[test]
+fn extent_does_not_cross_blocks_that_are_apart_on_the_device() {
+    // Two files grown a block at a time in turn: each one's blocks alternate.
+    let mut base = Fs::mount(fresh(), true).unwrap();
+    let a = base.open(b"/a", create_new()).unwrap();
+    let b = base.open(b"/b", create_new()).unwrap();
+    let data = pattern(77, 6 * BLOCK);
+    for index in 0..6 {
+        base.write_at(a, (index * BLOCK) as u64, &data[index * BLOCK..(index + 1) * BLOCK]).unwrap();
+        base.write_at(b, (index * BLOCK) as u64, &pattern(3, BLOCK)).unwrap();
+    }
+    base.sync().unwrap();
+    let blocks = base.objects[&base.stat(b"/a").unwrap().serial].blocks.clone();
+    assert!(blocks.windows(2).all(|pair| pair[1] != pair[0] + 1), "the fixture is scattered: {blocks:?}");
+    let geometry = Geometry::for_region(REGION).unwrap();
+    let mut fs = Fs::mount(RunDisk::with_extents(base.into_device().settle()), false).unwrap();
+    let handle = fs.open(b"/a", read_only()).unwrap();
+    let before = fs.device.runs.borrow().len();
+    let mut buffer = vec![0x33u8; 6 * BLOCK];
+    assert_eq!(fs.read_at(handle, 0, &mut buffer), Ok(6 * BLOCK));
+    assert_eq!(buffer, data);
+    let expected: Vec<_> = blocks.iter().map(|block| (geometry.block_sector(*block), 8)).collect();
+    assert_eq!(extent_reads(&fs, before), expected, "one run per block: nothing between them is read");
+}
+
+#[test]
+fn extent_fault_fails_the_read_and_poisons_the_mount() {
+    let (image, blocks, _) = extent_image(8 * BLOCK);
+    let geometry = Geometry::for_region(REGION).unwrap();
+    let mut fs = Fs::mount(RunDisk::with_extents(image), false).unwrap();
+    fs.set_read_cache(16);
+    let handle = fs.open(b"/file", read_only()).unwrap();
+    // A sector in the middle of the extent fails.
+    fs.device.fail_read = Some(geometry.block_sector(blocks[5]) + 3);
+    let mut buffer = vec![0x33u8; 8 * BLOCK];
+    assert_eq!(fs.read_at(handle, 0, &mut buffer), Err(Error::Device(-5)));
+    assert!(fs.poisoned());
+    assert_eq!(fs.read_cache_stats().blocks, 0, "nothing of a failed extent is kept");
+    // A read that does not ask for the bad sector is not this fault's.
+    let (image, blocks, data) = extent_image(8 * BLOCK);
+    let mut fs = Fs::mount(RunDisk::with_extents(image), false).unwrap();
+    let handle = fs.open(b"/file", read_only()).unwrap();
+    fs.device.fail_read = Some(geometry.block_sector(blocks[5]) + 3);
+    assert_eq!(fs.read_at(handle, 0, &mut buffer[..5 * BLOCK + 3 * SECTOR]), Ok(5 * BLOCK + 3 * SECTOR));
+    assert_eq!(buffer[..5 * BLOCK + 3 * SECTOR], data[..5 * BLOCK + 3 * SECTOR]);
+    assert!(!fs.poisoned());
+}
+
+#[test]
+fn extent_reads_equal_run_reads_with_and_without_the_cache() {
+    let (image, _, data) = extent_image(40 * BLOCK + 300);
+    for capacity in [0usize, 5, 64] {
+        let mut plain = Fs::mount(RunDisk::over(image.clone()), false).unwrap();
+        let mut extent = Fs::mount(RunDisk::with_extents(image.clone()), false).unwrap();
+        plain.set_read_cache(capacity);
+        extent.set_read_cache(capacity);
+        let plain_handle = plain.open(b"/file", read_only()).unwrap();
+        let extent_handle = extent.open(b"/file", read_only()).unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15 ^ capacity as u64;
+        for _ in 0..200 {
+            let offset = (cache_random(&mut seed) >> 20) % (41 * BLOCK) as u64;
+            let requested = (cache_random(&mut seed) >> 20) as usize % (18 * BLOCK);
+            let mut expected = vec![0xa5; requested];
+            let mut actual = vec![0xa5; requested];
+            let plain_count = plain.read_at(plain_handle, offset, &mut expected).unwrap();
+            let extent_count = extent.read_at(extent_handle, offset, &mut actual).unwrap();
+            assert_eq!(extent_count, plain_count, "offset={offset} requested={requested}");
+            assert_eq!(actual, expected, "offset={offset} requested={requested}");
+            if extent_count != 0 {
+                assert_eq!(actual[..extent_count], data[offset as usize..offset as usize + extent_count]);
+            }
+            assert!(extent.read_cache_stats().blocks <= capacity);
+        }
+        // Fewer requests, never more.
+        let reads = |fs: &Fs<RunDisk>| fs.device.runs.borrow().iter().filter(|run| !run.0).count();
+        assert!(reads(&extent) < reads(&plain), "capacity={capacity}");
+    }
+}
+
+/// Counts this thread's heap allocations, for the test below; every other
+/// test only pays the increment.
+struct CountingAllocator;
+
+std::thread_local! {
+    static ALLOCATIONS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+unsafe impl core::alloc::GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: core::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(pointer, layout) }
+    }
+    unsafe fn realloc(&self, pointer: *mut u8, layout: core::alloc::Layout, size: usize) -> *mut u8 {
+        let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+        unsafe { std::alloc::System.realloc(pointer, layout, size) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: CountingAllocator = CountingAllocator;
+
+fn allocations() -> u64 {
+    ALLOCATIONS.with(|count| count.get())
+}
+
+/// The extent goes straight into the caller's buffer: the file server's
+/// heap pays nothing for it. (With the cache on, the cache's own bounded
+/// blocks are the only allocations, as before.)
+#[test]
+fn extent_read_allocates_nothing_and_reads_into_the_callers_buffer() {
+    let (image, _, data) = extent_image(40 * BLOCK);
+    for extents in [true, false] {
+        let device = if extents { RunDisk::with_extents(image.clone()) } else { RunDisk::over(image.clone()) };
+        let mut fs = Fs::mount(device, false).unwrap();
+        let handle = fs.open(b"/file", read_only()).unwrap();
+        // The request log is a `Vec`: give it room first, so that its own
+        // growth is not counted.
+        fs.device.runs.borrow_mut().reserve(64);
+        let mut buffer = vec![0x33u8; 16 * BLOCK + 3 * SECTOR];
+        let before = allocations();
+        let result = fs.read_at(handle, (2 * BLOCK + SECTOR) as u64, &mut buffer);
+        let allocated = allocations() - before;
+        assert_eq!(result, Ok(buffer.len()));
+        assert_eq!(allocated, 0, "extents={extents}");
+        assert_eq!(buffer, data[2 * BLOCK + SECTOR..2 * BLOCK + SECTOR + buffer.len()]);
+        // The read is 131 sectors: one full extent from the buffer's start,
+        // then the last three sectors by the block path.
+        if extents {
+            assert_eq!(fs.device.extent_buffer, Some(buffer.as_ptr()));
+        }
+        assert_eq!(fs.device.refused != 0, !extents);
+    }
+}
+
+// ---------------------------------------------------------------------
+// Sequential read-ahead: one extent of the blocks after a small read that
+// continued the previous one, into the cache.
+// ---------------------------------------------------------------------
+
+fn read_ahead_mount(image: Disk, extents: bool, cache: usize, window: usize) -> Fs<RunDisk> {
+    let device = if extents { RunDisk::with_extents(image) } else { RunDisk::over(image) };
+    let mut fs = Fs::mount(device, true).unwrap();
+    fs.set_read_cache(cache);
+    fs.set_read_ahead(window);
+    fs
+}
+
+#[test]
+fn read_ahead_serves_small_sequential_reads_from_one_extent() {
+    let (image, blocks, data) = extent_image(40 * BLOCK);
+    let geometry = Geometry::for_region(REGION).unwrap();
+    let sector = |index: usize| geometry.block_sector(blocks[index]);
+    let mut fs = read_ahead_mount(image, true, 64, 16);
+    let handle = fs.open(b"/file", read_only()).unwrap();
+    let before = fs.device.runs.borrow().len();
+    let mut chunk = vec![0u8; BLOCK];
+    for index in 0..40 {
+        chunk.fill(0x33);
+        assert_eq!(fs.read_at(handle, (index * BLOCK) as u64, &mut chunk), Ok(BLOCK));
+        assert_eq!(chunk, data[index * BLOCK..(index + 1) * BLOCK], "block {index}");
+    }
+    assert_eq!(
+        extent_reads(&fs, before),
+        vec![
+            // The first read is not yet a sequence; the second is, and the
+            // window after it is read ahead. Blocks 2..18 then hit.
+            (sector(0), 8),
+            (sector(1), 8),
+            (sector(2), 128),
+            // The read of block 17 ends the cached window: 18..34 ahead.
+            (sector(18), 128),
+            // And after block 33: 34..40, up to the file's end.
+            (sector(34), 48),
+        ],
+        "5 requests for 40 blocks"
+    );
+    let ahead = fs.read_ahead_stats();
+    assert_eq!((ahead.window, ahead.requests, ahead.blocks, ahead.failures), (16, 3, 38, 0));
+    let cache = fs.read_cache_stats();
+    assert_eq!((cache.hits, cache.misses), (38, 2));
+    assert!(!fs.poisoned());
+}
+
+#[test]
+fn read_ahead_leaves_first_random_and_large_reads_alone() {
+    let (image, _, data) = extent_image(40 * BLOCK + 900);
+    // The same reads on a mount with read-ahead and on one without issue
+    // the same device requests.
+    let mut plain = read_ahead_mount(image.clone(), true, 64, 0);
+    let mut ahead = read_ahead_mount(image, true, 64, 16);
+    let plain_handle = plain.open(b"/file", read_only()).unwrap();
+    let ahead_handle = ahead.open(b"/file", read_only()).unwrap();
+    let mut reads: Vec<(usize, usize)> = Vec::new();
+    // A first read, however small, and reads that do not continue one another.
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    for _ in 0..120 {
+        let offset = (cache_random(&mut seed) >> 20) as usize % (40 * BLOCK);
+        reads.push((offset, 1 + (cache_random(&mut seed) >> 20) as usize % (2 * BLOCK)));
+    }
+    // Sequential reads of a window or more: the extent path already reads
+    // them in one request each. They start cold (`usize::MAX` below).
+    reads.push((usize::MAX, 0));
+    for index in 0..5 {
+        reads.push((index * 16 * BLOCK, 16 * BLOCK));
+    }
+    let mut previous_end = usize::MAX;
+    for (offset, length) in reads {
+        if offset == usize::MAX {
+            for fs in [&mut plain, &mut ahead] {
+                fs.set_read_cache(0);
+                fs.set_read_cache(64);
+            }
+            continue;
+        }
+        if offset == previous_end && length < 16 * BLOCK {
+            continue; // a small continuation by chance: not this test's subject
+        }
+        let mut expected = vec![0x33u8; length];
+        let mut actual = vec![0x33u8; length];
+        let count = plain.read_at(plain_handle, offset as u64, &mut expected).unwrap();
+        assert_eq!(ahead.read_at(ahead_handle, offset as u64, &mut actual), Ok(count));
+        assert_eq!(actual, expected);
+        if count != 0 {
+            assert_eq!(actual[..count], data[offset..offset + count]);
+        }
+        previous_end = offset + count;
+    }
+    assert_eq!(*ahead.device.runs.borrow(), *plain.device.runs.borrow());
+    assert_eq!(ahead.read_ahead_stats().requests, 0);
+    assert_eq!(ahead.read_cache_stats(), plain.read_cache_stats());
+}
+
+#[test]
+fn read_ahead_stops_at_the_end_cached_blocks_and_gaps() {
+    // The file's end, with a partial last block: 5 blocks and 100 bytes.
+    let (image, blocks, data) = extent_image(5 * BLOCK + 100);
+    let geometry = Geometry::for_region(REGION).unwrap();
+    let mut fs = read_ahead_mount(image.clone(), true, 64, 16);
+    let handle = fs.open(b"/file", read_only()).unwrap();
+    let mut chunk = vec![0u8; SECTOR];
+    assert_eq!(fs.read_at(handle, 0, &mut chunk), Ok(SECTOR));
+    let before = fs.device.runs.borrow().len();
+    assert_eq!(fs.read_at(handle, SECTOR as u64, &mut chunk), Ok(SECTOR));
+    // The read's own sector, then blocks 0..6 ahead (block 0 is not cached:
+    // one sector of it was read): the last block whole, nothing past it.
+    assert_eq!(
+        extent_reads(&fs, before),
+        vec![(geometry.block_sector(blocks[0]) + 1, 1), (geometry.block_sector(blocks[0]), 48)]
+    );
+    assert_eq!(read_all(&mut fs, b"/file"), Some(data.clone()));
+    assert_eq!(fs.read_ahead_stats().blocks, 6);
+
+    // A cached block ahead ends the window before it.
+    let mut fs = read_ahead_mount(image, true, 64, 16);
+    let handle = fs.open(b"/file", read_only()).unwrap();
+    let mut block = vec![0u8; BLOCK];
+    assert_eq!(fs.read_at(handle, 3 * BLOCK as u64, &mut block), Ok(BLOCK));
+    assert_eq!(fs.read_at(handle, 0, &mut chunk), Ok(SECTOR));
+    let before = fs.device.runs.borrow().len();
+    assert_eq!(fs.read_at(handle, SECTOR as u64, &mut chunk), Ok(SECTOR));
+    assert_eq!(
+        extent_reads(&fs, before),
+        vec![(geometry.block_sector(blocks[0]) + 1, 1), (geometry.block_sector(blocks[0]), 24)]
+    );
+
+    // Blocks apart on the device: no window of two, so nothing is read ahead.
+    let mut base = Fs::mount(fresh(), true).unwrap();
+    let a = base.open(b"/a", create_new()).unwrap();
+    let b = base.open(b"/b", create_new()).unwrap();
+    for index in 0..6 {
+        base.write_at(a, (index * BLOCK) as u64, &pattern(77, BLOCK)).unwrap();
+        base.write_at(b, (index * BLOCK) as u64, &pattern(3, BLOCK)).unwrap();
+    }
+    base.sync().unwrap();
+    let mut fs = read_ahead_mount(base.into_device().settle(), true, 64, 16);
+    let handle = fs.open(b"/a", read_only()).unwrap();
+    for index in 0..6 {
+        assert_eq!(fs.read_at(handle, (index * BLOCK) as u64, &mut block), Ok(BLOCK));
+    }
+    assert_eq!(fs.read_ahead_stats().requests, 0);
+}
+
+#[test]
+fn read_ahead_failure_is_not_the_readers_and_is_met_by_the_real_read() {
+    let (image, blocks, data) = extent_image(20 * BLOCK);
+    let geometry = Geometry::for_region(REGION).unwrap();
+    let mut fs = read_ahead_mount(image, true, 64, 16);
+    let handle = fs.open(b"/file", read_only()).unwrap();
+    // Block 9's first sector fails: inside the window read ahead after block 1.
+    fs.device.fail_read = Some(geometry.block_sector(blocks[9]));
+    let mut chunk = vec![0u8; BLOCK];
+    assert_eq!(fs.read_at(handle, 0, &mut chunk), Ok(BLOCK));
+    assert_eq!(fs.read_at(handle, BLOCK as u64, &mut chunk), Ok(BLOCK));
+    assert_eq!(chunk, data[BLOCK..2 * BLOCK]);
+    assert!(!fs.poisoned(), "a failed read-ahead poisons nothing");
+    let ahead = fs.read_ahead_stats();
+    assert_eq!((ahead.window, ahead.requests, ahead.blocks, ahead.failures), (0, 1, 0, 1), "and it is off now");
+    assert_eq!(fs.read_cache_stats().blocks, 2, "nothing of the failed window is kept");
+    // The reader goes on: blocks before the bad one read normally, one
+    // request each and no more read-ahead, and the read that asks for the
+    // bad sector gets the device's error.
+    let before = fs.device.runs.borrow().len();
+    for index in 2..9 {
+        assert_eq!(fs.read_at(handle, (index * BLOCK) as u64, &mut chunk), Ok(BLOCK), "block {index}");
+        assert_eq!(chunk, data[index * BLOCK..(index + 1) * BLOCK]);
+        assert!(!fs.poisoned());
+    }
+    assert_eq!(extent_reads(&fs, before).len(), 7);
+    assert_eq!(fs.read_ahead_stats().requests, 1);
+    assert_eq!(fs.read_at(handle, 9 * BLOCK as u64, &mut chunk), Err(Error::Device(-5)));
+    assert!(fs.poisoned());
+}
+
+#[test]
+fn read_ahead_is_off_where_the_device_takes_no_extents() {
+    let (image, _, data) = extent_image(40 * BLOCK);
+    let mut plain = read_ahead_mount(image.clone(), false, 64, 0);
+    let mut ahead = read_ahead_mount(image, false, 64, 16);
+    assert_eq!(ahead.read_ahead_stats().window, 16);
+    let plain_handle = plain.open(b"/file", read_only()).unwrap();
+    let ahead_handle = ahead.open(b"/file", read_only()).unwrap();
+    let mut chunk = vec![0u8; BLOCK];
+    for index in 0..40 {
+        assert_eq!(plain.read_at(plain_handle, (index * BLOCK) as u64, &mut chunk), Ok(BLOCK));
+        assert_eq!(ahead.read_at(ahead_handle, (index * BLOCK) as u64, &mut chunk), Ok(BLOCK));
+        assert_eq!(chunk, data[index * BLOCK..(index + 1) * BLOCK]);
+    }
+    assert_eq!(*ahead.device.runs.borrow(), *plain.device.runs.borrow(), "the same runs as without read-ahead");
+    let stats = ahead.read_ahead_stats();
+    assert_eq!((stats.window, stats.requests, stats.blocks), (0, 0, 0), "one refusal turns it off");
+    assert_eq!(ahead.device.refused, 1);
+}
+
+#[test]
+fn read_ahead_needs_a_cache_of_two_windows() {
+    let (image, _, _) = extent_image(40 * BLOCK);
+    for (cache, expected) in [(0usize, 0u64), (31, 0), (32, 1)] {
+        let mut fs = read_ahead_mount(image.clone(), true, cache, 16);
+        let handle = fs.open(b"/file", read_only()).unwrap();
+        let mut chunk = vec![0u8; BLOCK];
+        for index in 0..3 {
+            assert_eq!(fs.read_at(handle, (index * BLOCK) as u64, &mut chunk), Ok(BLOCK));
+        }
+        assert_eq!(fs.read_ahead_stats().requests, expected, "cache={cache}");
+    }
+    // The window is bounded by one extent.
+    let mut fs = read_ahead_mount(image, true, 64, 1000);
+    assert_eq!(fs.read_ahead_stats().window, MAX_READ_AHEAD_BLOCKS);
+    fs.set_read_ahead(0);
+    assert_eq!(fs.read_ahead_stats().window, 0);
+}
+
+/// Reads, writes, resizes and renames on a mount with read-ahead return
+/// what the same operations return on a mount without it.
+#[test]
+fn read_ahead_mount_equals_plain_mount_under_writes_and_resizes() {
+    let mut plain = read_ahead_mount(fresh(), true, 0, 0);
+    let mut ahead = read_ahead_mount(fresh(), true, 40, 16);
+    let mut seed = 0x0dd_ba11_5eed_f00du64;
+    let mut ahead_requests = 0;
+    for round in 0..40 {
+        let length = BLOCK + (cache_random(&mut seed) >> 20) as usize % (30 * BLOCK);
+        let content = pattern(round as u8, length);
+        let path: &[u8] = if round % 2 == 0 { b"/even" } else { b"/odd" };
+        for fs in [&mut plain, &mut ahead] {
+            put(fs, path, &content);
+        }
+        // Writing the file cached it; start each round's reads cold.
+        ahead.set_read_cache(0);
+        ahead.set_read_cache(40);
+        let plain_handle = plain.open(path, rw()).unwrap();
+        let ahead_handle = ahead.open(path, rw()).unwrap();
+        let mut position = 0usize;
+        for step in 0..60 {
+            let choice = cache_random(&mut seed) >> 20;
+            match choice % 10 {
+                // Mostly small sequential reads, sometimes from a new place.
+                0 => position = (cache_random(&mut seed) >> 20) as usize % (length + BLOCK),
+                1 => {
+                    let at = (cache_random(&mut seed) >> 20) as usize % (length + 2 * BLOCK);
+                    let bytes = pattern((round * 7 + step) as u8, 1 + (choice >> 8) as usize % (3 * BLOCK));
+                    assert_eq!(ahead.write_at(ahead_handle, at as u64, &bytes), plain.write_at(plain_handle, at as u64, &bytes));
+                }
+                2 => {
+                    let size = (cache_random(&mut seed) >> 20) % (length + 4 * BLOCK) as u64;
+                    assert_eq!(ahead.set_len(ahead_handle, size), plain.set_len(plain_handle, size));
+                }
+                _ => {
+                    let requested = 1 + (choice >> 8) as usize % (2 * BLOCK);
+                    let mut expected = vec![0x33u8; requested];
+                    let mut actual = vec![0x33u8; requested];
+                    let count = plain.read_at(plain_handle, position as u64, &mut expected).unwrap();
+                    assert_eq!(ahead.read_at(ahead_handle, position as u64, &mut actual), Ok(count), "round={round} step={step}");
+                    assert_eq!(actual, expected, "round={round} step={step} position={position}");
+                    position += count;
+                }
+            }
+        }
+        plain.close(plain_handle).unwrap();
+        ahead.close(ahead_handle).unwrap();
+        if round % 5 == 4 {
+            for fs in [&mut plain, &mut ahead] {
+                fs.rename(b"/even", b"/odd", false).unwrap();
+            }
+        }
+        assert_eq!(read_all(&mut ahead, b"/odd"), read_all(&mut plain, b"/odd"), "round={round}");
+        assert_eq!(read_all(&mut ahead, b"/even"), read_all(&mut plain, b"/even"), "round={round}");
+        ahead_requests = ahead.read_ahead_stats().requests;
+        assert!(ahead.read_cache_stats().blocks <= 40);
+    }
+    assert!(ahead_requests > 30, "the workload exercised read-ahead ({ahead_requests})");
+    assert!(!ahead.poisoned() && !plain.poisoned());
 }

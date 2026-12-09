@@ -39,9 +39,9 @@ staged_bytes=$(awk '{total += $1} END {print total}' < "$producer_work/bytes")
 find "$stage/lib/rustlib/src/rust/library" -type l > "$producer_work/symlinks" || exit 1
 staged_symlinks=$(wc -l < "$producer_work/symlinks")
 test "$staged_hash" = \
-    97a1d995639ac6c51b8163d3251f161768f6c239962285eef0930106c28e085d
+    c63c72b0c98b56b534f331bacb76cfc84ce0c351042aa34dc70066f5923e4285
 test "$staged_files" -eq 2252
-test "$staged_bytes" -eq 45935602
+test "$staged_bytes" -eq 45936315
 test "$staged_symlinks" -eq 0
 rejected=$(find "$stage" \( -name '*.rej' -o -name '*.orig' \) -print -quit) || exit 1
 test -z "$rejected"

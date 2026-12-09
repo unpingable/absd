@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the frozen-harness source boundary of ACCEPTANCE-v5 (coordination record #63).
+"""Check the frozen-harness source boundary of ACCEPTANCE-v5 (absd-coord #63).
 
 The guest helper, the reviewed #94/#119 files and the SSH helper have exact
 whole-file Git blob pins. Their old base versions are not current admissible sources.
@@ -68,7 +68,14 @@ REVIEWED_BLOBS = {
     # refusal is fail-closed. docs/STORAGE-FENCE-FROZEN-CAPACITY-READER.md.
     # Live-observer PID binding successor; historical fixtures unchanged.
     # See docs/STORAGE-FENCE-FROZEN-ACTIVE-SESSION.md.
-    "scripts/survival-recovery.py": "fdf8064b9ba69a1b9805985d5eda7fdcfe285f35",
+    # Re-pin 2026-11-29 (opus-accounted-default-20261129): the active-session oracle accepts the accounted
+    # exec child (spawn_right=true fs_mode=accounted) beside the legacy one, and the accounted tree ending with
+    # its constructor (census: init alone) as settlement evidence, each accepted only when the boot selected
+    # the accounted profile (review R1, re-pinned again). Review pending with that lane.
+    # Re-pin 2026-11-29 (opus-accounted-288-20261129, review F1): the sleep-child record must carry
+    # spawn_source=kernel, so spawn_right is the kernel's own may_spawn on this served boot; that
+    # narrows what passes. No other change.
+    "scripts/survival-recovery.py": "0306d7045af78e49d034a5b34c495b281640e334",
     "scripts/storage-fence-ghost.py": "068e9d3e34a6bcb252c4f741596ce8ecdf1b9575",
     # Served-only prompt-context repair: steward Claude git-0a, 2026-11-06 01:53Z.
     # outbox/20261106T0153Z-steward-oracle02-accept-01a1aa59.md
@@ -79,7 +86,7 @@ REVIEWED_BLOBS = {
     # Re-pin 2026-11-12 (served-ram-probe): the 128M ram_below_minimum probe image uses the
     # release feature set (sshd_iso(release=True)); 128M, marker and checks unchanged.
     # Independent review: archived-runs/served-ram-probe-20261112/REPIN-REVIEW.md
-    "scripts/served-matrix.py": "0f040f36e4bb306a1ae47e71336a491cfa4e6a4f",
+    "scripts/served-matrix.py": "446c2a8bbb5afc4d91eb643e8b38d908e6ccd766",
     # Same PTY oracle review; the earlier SFTP disposition stays historical.
     # Exact eight-mount oracle accepted by steward Claude git-0a, 2026-11-06 03:06Z.
     # outbox/20261106T0306Z-steward-mount-oracle-accept-01a1aa64.md
@@ -132,7 +139,25 @@ REVIEWED_BLOBS = {
     # The unquoted-Tab echo step expects an empty line: Tab only separates words.
     # The continuation prompt step expects sshd's paste-on sequence before "> ".
     # The ^C step under cat expects the foreground-cancel handshake of interrupt().
-    "scripts/ssh_absd.py": "bf13386a8b037e196117ab9529c5103bef21103c",
+    # net-slice2a-20261127: the PTY oracle's managed /etc listing gains
+    # net-access.conf, the stored interactive default of a machine whose image
+    # brings no policy. Only that pty_shell_steps entry and its comment change,
+    # composed onto the post-Preview 3 batch (blob bf13386a plus that entry).
+    # Independent review: ACCEPT. The entry: archived slice 2a review
+    # (VERDICT.md item 5, VERDICT-R3.md). The composed pin:
+    # archived REVIEW-DELTA-ede084b1.md section 2.
+    # Re-pin 2026-11-29 (opus-accounted-default-20261129, owner GO accounted default): served-matrix.py
+    # follows the policy-selected FSD profile (file-server start record; accounted session end is the
+    # kernel end intent, sent=0); ssh_absd.py derives the storage slots= expectation from the boot's
+    # profile. Whole-file pins; independent review pending with that lane.
+    # access-261 (W4 compose 2026-12-04): EXTRA_COMMANDS also installs /bin/access,
+    # added to the blob above; nothing else changes. Review with the W4 composition.
+    # #250 boot recovery projection (628066c8): OWNER_SAMPLES adds only
+    # /var/log/fsd-recovery as a 160-byte writable file. Snapshot comparisons
+    # retain its presence and shape while allowing its boot-specific bytes and serial.
+    # W4 rebase 2026-12-05: the blob is access-261 (4e787796) plus that one
+    # OWNER_SAMPLES entry (host-fix 1f6cf4e1 plus access); review with the rebase.
+    "scripts/ssh_absd.py": "d8ada4b0a5f18efa964b645b57b9bd031148f5ea",
 }
 UNSUPPORTED = 'AUTOMATIC WRITABLE RECOVERY UNSUPPORTED (owner 2026-10-19; #63: operator act only)'
 
@@ -185,7 +210,7 @@ FROZEN = {
     "scripts/health-json-native.py": [
         r"^-follow-on cases\) are observed; WRITABLE RECOVERY UNSUPPORTED is inherited\.$",
         r"^\+follow-on cases\) are observed; AUTOMATIC WRITABLE RECOVERY UNSUPPORTED \(the$",
-        r"^\+operator act of coordination record #63 is the only writable recovery\) is inherited\.$",
+        r"^\+operator act of absd-coord #63 is the only writable recovery\) is inherited\.$",
     ],
     "scripts/test_survival_fence.py": [
         r"^[-+]\s+self\.assertTrue\(line\.startswith\(\".*WRITABLE RECOVERY UNSUPPORTED.* case=sshd:fault-loop\"\)\)$",

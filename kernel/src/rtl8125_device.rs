@@ -6,8 +6,8 @@
 //!
 //! Every path follows the same stages. Before the chip is identified as a
 //! supported 8125B only the PCI-side fence is touched (Codex 4). Bus
-//! mastering is set only inside the declared externally contained envelope
-//! (`rtl8125_pci::containment`: a KVM guest on q35; #111, re-review 2) and
+//! mastering is set only through `arm_contained` in a `dma-contain` boot, or
+//! in the envelope (`rtl8125_pci::containment`: KVM on q35; #111) and
 //! with PCIe Relaxed Ordering and No Snoop disabled (`rtl8125_pci::
 //! ordering`, re-review 3). Once armed, DMA memory never goes back to the
 //! kernel: every release leaves it quarantined for the boot
@@ -430,8 +430,8 @@ impl Device {
         }
     }
 
-    /// Bus mastering on, recorded for `shutdown` first; true if it reads
-    /// back set. Refused (bus mastering never set) outside the envelope.
+    /// Bus mastering on; true if it reads back set. A `dma-contain` boot
+    /// arms through `arm_contained`; otherwise refused outside the envelope.
     fn arm(&mut self) -> bool {
         if crate::contain::active() {
             return self.arm_contained();

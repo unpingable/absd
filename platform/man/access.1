@@ -1,0 +1,166 @@
+.\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
+.Dd November 22, 2026
+.Dt ACCESS 1
+.Os ABSD
+.Sh NAME
+.Nm access
+.Nd inspect or narrow program filesystem authority (chmod and chown explanations)
+.Sh SYNOPSIS
+.Nm
+.Cm show
+.Op Ar path
+.Nm
+.Cm run
+.Fl Fl ro
+.Ar path
+.Op Fl Fl ro Ar path ...
+.Op Fl Fl hide Ar path ...
+.Fl Fl
+.Ar command
+.Op Ar argument ...
+.Sh DESCRIPTION
+.Nm
+uses the calling program's own file-server binding.
+It cannot inspect another process, enumerate sessions, or acquire more
+filesystem authority.
+There is no global access database or daemon.
+.Ss Show the current view
+.Nm Cm show
+prints the normalized mount list supplied by this process's own FSD channel.
+The longest mount path covering a path takes precedence.
+Each mount is marked
+.Ql rw
+or
+.Ql ro .
+Paths outside the mounts are hidden, except that directories leading to a
+mount are visible only as read-only traversal directories.
+The output names this source and scope; it does not describe other processes.
+.Pp
+.Nm Cm show Ar path
+resolves
+.Ar path
+against the current working directory and reports its effective session
+access as
+.Ql read-write ,
+.Ql read-only ,
+.Ql traverse-only ,
+or
+.Ql hidden .
+It separately reports the object's read-only flag as observed through this
+process's channel.
+A writable mount and an object whose read-only flag is set are different
+facts: the flag still prevents writes to that object.
+For a hidden path no object lookup is attempted and the flag is unknown.
+.Pp
+The mount list shows no individual object flags.
+After the mounts,
+.Ql visible-ancestor
+lines name the directories FSD makes visible only as paths to those mounts.
+Every other unlisted path is hidden.
+Use the path form, or
+.Xr ls 1
+and
+.Xr stat 1 ,
+when inspecting object flags.
+.Ss Run with narrower authority
+.Nm Cm run
+is resolved by
+.Xr absd-sh 1
+as one ordinary native stage with a reduced mount list before the child starts.
+The shell retains its spawn right and existing FSD channel, so no standalone
+helper needs to acquire either one.
+The parent and its other children keep their existing bindings.
+Direct execution of
+.Pa /bin/access Cm run
+outside that shell path refuses without starting a child; use the same words
+from
+.Xr absd-sh 1 .
+This refusal is not an inherited-authority fallback.
+A bare command name means
+.Pa /bin/ Ns Ar command ,
+as in the shell; a name containing
+.Ql /
+is used as given.
+Everything after the command name is passed as its arguments unchanged.
+Standard input, standard output and standard error use the shell's ordinary
+pipeline and redirection behavior, and the child's ordinary exit status is returned.
+.Pp
+.Fl Fl ro Ar path
+makes the selected region read-only, including any nested writable mounts,
+while preserving visibility and unselected siblings.
+The path may be new; it need not name an existing object.
+.Fl Fl ro Ar /
+makes every current mount read-only.
+.Pp
+.Fl Fl hide Ar path
+removes a top-level mounted region and its nested mounts from the child.
+The current positive-mount representation cannot hide a subdirectory while
+retaining a visible writable ancestor.
+Such a request is refused rather than hiding unselected siblings or leaving
+the requested path accessible.
+.Fl Fl hide Ar /
+gives the child an empty filesystem view.
+.Pp
+The child retains the shell's logical working directory. A visible working
+directory is validated before launch. If the narrowed view hides it, relative
+path operations fail as hidden; the working directory does not restore access.
+.Pp
+At least one selection is required.
+There is deliberately no
+.Fl Fl rw
+option and no way to upgrade a read-only mount, expose a hidden path, or
+bypass a file-server refusal.
+Unsupported path shapes, too many mounts, an absent channel, and setup
+failures refuse the launch; there is no retry with inherited authority.
+.Sh EXAMPLES
+Inspect only this program's view and one object's separate flag:
+.Bd -literal -offset indent
+access show
+access show /home/operator/notes
+.Ed
+.Pp
+Read a file through a child that cannot overwrite or rename it:
+.Bd -literal -offset indent
+access run --ro /home/operator -- cat /home/operator/notes
+.Ed
+.Pp
+Hide a complete top-level mount region while retaining another mount:
+.Bd -literal -offset indent
+access run --hide /home/operator -- access show
+.Ed
+.Sh EXIT STATUS
+.Nm Cm show
+returns 0 after a report, 1 for a channel or object lookup failure, and 2
+for invalid arguments.
+.Nm Cm run
+returns the child's exit status after a successful shell launch, 1 when setup
+or the launch fails (including direct standalone launch), and 2 for invalid
+arguments or an unsupported narrowing.
+.Sh UNIX LOOKUPS: CHMOD AND CHOWN
+ABSD has no Unix uid, gid, owner, group, mode bits, ACL, or per-file
+permissions model.
+.Nm
+is not an alias for
+.Nm chmod
+or
+.Nm chown ,
+does not emulate them, and installs neither command.
+.Pp
+To stop one program writing where the caller can write, use
+.Nm Cm run Fl Fl ro .
+To make a mounted region unavailable to one program, use
+.Nm Cm run Fl Fl hide .
+To inspect the separate filesystem object read-only flag, use
+.Nm Cm show Ar path
+or
+.Xr stat 1 .
+Changing grants between human principals, revoking a running process, and
+transferring custody are separate, currently unprovided operations.
+.Sh SEE ALSO
+.Xr absd-sh 1 ,
+.Xr df 1 ,
+.Xr ls 1 ,
+.Xr stat 1 ,
+.Xr filesystem 7 ,
+.Xr handles 7 ,
+.Xr process 7

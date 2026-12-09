@@ -15,7 +15,8 @@ p.add_argument('--mutants', action='store_true')
 a = p.parse_args()
 a.work.mkdir(parents=True, exist_ok=True)
 source = (ROOT / 'ssh/src/fsd_server.rs').read_text()
-start = source.index('        let mut progress = false;')
+# The turn starts where the pass's progress flag is set (#124 seeds it with expired routes).
+start = source.index('        let mut progress = ')
 end = source.index('        if let Some(since)=stopping {', start)
 turn = source[start:end]
 io = source[source.index('struct Io {'):source.index('/// Longest run of ticks')]
@@ -71,10 +72,23 @@ if a.mutants:
     parked = '            if server.parked(channel){'
     assert turn.count(parked) == 1
     variants.append(('dispatch-parked', turn.replace(parked, '            if false && server.parked(channel){', 1), 'a_parked_channel_is_not_served_again'))
-    # lane fsd-release-20261120: CONTROL transport custody.
     def mutant(name, old, new, test):
         assert turn.count(old) == 1, name
         variants.append((name, turn.replace(old, new, 1), test))
+    # Routing (#124): expiry is progress even when every channel is otherwise idle.
+    mutant('route-expiry-seed-false',
+           'let mut progress = server.routed_pending() != 0\n'
+           '            && server.expire_routes(absd_runtime::ticks()) > 0;',
+           'let mut progress = false;', 'a_route_expiry_counts_as_progress_and_releases_the_asker')
+    # A helper can exit after queuing a complete answer, or without one.
+    helper_check = 'if helper && server.check_helper(channel, state(&io[channel])) {'
+    mutant('helper-exit-not-observed', helper_check,
+           'if false && helper && server.check_helper(channel, state(&io[channel])) {',
+           'a_helper_exit_with_empty_pipes_answers_pending_and_later_requests')
+    mutant('helper-exit-ignores-unread-bytes', helper_check,
+           'if helper && server.check_helper(channel, state(&io[channel]).map(|mut pipes| { pipes.request_available = 0; pipes })) {',
+           'a_queued_helper_answer_is_delivered_after_the_helper_exits')
+    # lane fsd-release-20261120: CONTROL transport custody.
     mutant('admission-skipped', 'let admitted=match transport.as_mut() {Some(t) if channel==CONTROL=>t.admit(seq),_=>Ok(())};',
            'let admitted:Result<(),i64>=Ok(());', 'control_admission_refuses_a_wrong_pid_or_stale_seq_without_executing_it')
     mutant('record-skipped', 'if channel==CONTROL && admitted.is_ok() {record_control(&mut transport,&mut server.events,body.first().copied().unwrap_or(0),&reply);}', '',
@@ -161,7 +175,7 @@ for name, body, *expect in variants:
     if name == 'production':
         if run.returncode:
             raise RuntimeError('actual production serving turn failed: ' + str(case / 'run.log'))
-        print('PASS actual production serving turn: full reply, independent reserve, rotating lease management, slow-request timing and the idle wait of a draining reply', flush=True)
+        print('PASS actual production serving turn: full reply, independent reserve, rotating lease management, slow-request timing, routed request expiry, helper lifecycle and the idle wait of a draining reply', flush=True)
     else:
         if run.returncode != 101 or 'panicked at' not in run.stdout + run.stderr:
             raise RuntimeError(name + ' was not assertion rejected')

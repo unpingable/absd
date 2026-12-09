@@ -42,7 +42,7 @@ path was added since the spike base.
 | `info` 19 | `{pid, parent, program, state}` | self (handle 0) or a child named by a process handle the caller holds | intended; process handles cannot be inherited (`read_transfers`, legacy `spawn`), so this is parent-scoped (probed) |
 | `block_info` 24 | `{sector_count, 512}` | zeroed local | intended (see refusal note) |
 | `block_read` 25 | one sector | zeroed local filled by the device; range checked first | intended (device data) |
-| `block_read_many` 43 | up to eight sectors | static kernel staging page; only the `sectors * 512` bytes the device just filled are copied, and only after the whole command completed; record, span, and buffer range checked first | intended (device data) |
+| `block_read_many` 43 | up to eight sectors (up to 128 where the device's backend takes a longer read) | static kernel staging buffer (64 KiB); only the `sectors * 512` bytes the device just filled are copied, and only after the whole command completed; record, span, and buffer range checked first | intended (device data) |
 | `boot_id` 29 | 16 RDRAND bytes, the same for every process in one boot | `BOOT_ID` | intended (ABI says so) |
 | `wall_clock` 30 | RAX seconds | CMOS | intended |
 | `nic_info` 32 | MAC, flags, six counters | `NicInfo::to_bytes`, explicit | intended; no BAR or DMA address (see refusal note) |

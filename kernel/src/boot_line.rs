@@ -84,6 +84,14 @@ pub fn find(info: &[u8]) -> BootLine<'_> {
     BootLine::Malformed
 }
 
+/// Whether an exact word appears after the command line's startup mode.
+pub fn has_option(line: &[u8], name: &[u8]) -> bool {
+    line.split(|byte| *byte == b' ')
+        .filter(|word| !word.is_empty())
+        .skip(1)
+        .any(|word| word == name)
+}
+
 /// What a boot with no recognized startup-mode word starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DefaultStart {
@@ -275,6 +283,17 @@ mod tests {
     fn duplicate_command_line_tags_are_malformed() {
         let mbi = info(&[tag(1, b"\0"), tag(1, b"shell\0"), end()]);
         assert_eq!(find(&mbi), BootLine::Malformed);
+    }
+
+    #[test]
+    fn full_external_line_arms_an_option_but_not_a_mode_only_word() {
+        let line = b"external durable=0 net fsd served smp-operator=2 runtime-memory-missing-ack";
+        assert!(has_option(line, b"runtime-memory-missing-ack"));
+        assert!(!has_option(
+            b"runtime-memory-missing-ack durable=0",
+            b"runtime-memory-missing-ack"
+        ));
+        assert!(!has_option(line, b"runtime-memory-missing"));
     }
 
     #[test]

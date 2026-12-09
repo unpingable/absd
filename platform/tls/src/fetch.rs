@@ -1,4 +1,5 @@
-//! Provisioned HTTPS fetch over one ordinary application network grant.
+//! HTTPS fetch over one ordinary application network grant, trusting the
+//! built-in root store or, where one is provisioned, a pinned direct issuer.
 use crate::{
     DocumentSettings, Hooks, Report, Settings,
     app_policy::{Anchor, AppTime, Sample, pinned_roots},
@@ -8,6 +9,7 @@ use absd_net::{
     appnet::{self, Client, http::Url},
     datagram::{Address, channel::Pipe},
 };
+use rustls::RootCertStore;
 use std::{fmt, io::Write, sync::Arc};
 
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
@@ -98,30 +100,186 @@ impl Profile {
     }
 }
 
-pub fn anchor(text: &str) -> Result<Anchor, &'static str> {
-    if text.len() > 512 {
-        return Err("time anchor exceeds its size limit");
-    }
-    let mut rows = text.lines();
-    let anchor = Anchor {
-        boot: unhex(value(rows.next(), "boot=")?)?,
-        pit_ms: decimal(value(rows.next(), "pit-ms=")?)?,
-        rtc_s: decimal(value(rows.next(), "rtc=")?)?,
-        utc_ms: decimal(value(rows.next(), "utc-ms=")?)?,
-        uncertainty_ms: decimal(value(rows.next(), "uncertainty-ms=")?)?,
-    };
-    if rows.next().is_some() {
-        return Err("extra time anchor field");
-    }
-    Ok(anchor)
+pub const TRUST_HIDDEN: &str = "TRUST_MISMATCH: this machine pins an issuer for https-fetch, \
+     but its profile is not visible to this command";
+pub const TRUST_UNKNOWN_PROFILE: &str =
+    "TRUST_MISMATCH: this command sees a pinned profile that the machine does not have";
+pub const TRUST_OTHER_PROFILE: &str =
+    "TRUST_MISMATCH: the pinned profile this command sees is not the machine's";
+pub const TRUST_NOT_STATED: &str = "TRUST_NOT_STATED: the network issuer does not state which trust \
+     this machine uses, so none is assumed";
+
+/// Asks the issuer on this command's request channel and compares.
+pub fn confirm<P: Pipe>(client: &mut Client<P>, trust: &Trust<'_>) -> Result<(), Error> {
+    let stated = client.trust().map_err(|error| match error {
+        // An issuer older than the question, or one that cannot decide.
+        appnet::Error::Refused(appnet::Refusal::Malformed | appnet::Refusal::Unavailable, _) => {
+            Error::Profile(TRUST_NOT_STATED)
+        }
+        error => Error::Admission("trust", error),
+    })?;
+    trust.agrees(stated).map_err(Error::Profile)
 }
 
-pub fn sample_text(sample: Sample) -> String {
-    format!(
-        "boot={}\npit-ms={}\nrtc={}\n",
-        hex(&sample.boot),
-        sample.pit_ms,
-        sample.rtc_s
+/// What decides whether a server's certificate is accepted.
+#[derive(Clone)]
+pub enum Trust<'a> {
+    /// The optional restriction: listed servers, each with a certificate
+    /// issued directly by one pinned issuer.
+    Pinned {
+        profile: &'a Profile,
+        /// The profile file's bytes, as read.
+        profile_file: &'a [u8],
+        issuer: &'a [u8],
+    },
+    /// The default: any name, with a chain to an anchor of this store.
+    Roots(Arc<RootCertStore>),
+}
+
+impl Trust<'_> {
+    pub fn check(&self, target: &Url, time: &AppTime) -> Result<(), &'static str> {
+        match self {
+            Self::Pinned { profile, issuer, .. } => profile.check(target, issuer, time),
+            Self::Roots(roots) => {
+                if roots.is_empty() {
+                    return Err("empty root store");
+                }
+                time.bounds().ok_or("application time unavailable")?;
+                Ok(())
+            }
+        }
+    }
+
+    /// What this command would trust, in the issuer's terms: the root store,
+    /// or the SHA-256 of the profile and issuer files it read.
+    pub fn claim(&self) -> appnet::Trust {
+        let sha256 = |bytes: &[u8]| -> [u8; 32] {
+            let mut out = [0; 32];
+            out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+            out
+        };
+        match self {
+            Self::Roots(_) => appnet::Trust::RootStore,
+            Self::Pinned {
+                profile_file,
+                issuer,
+                ..
+            } => appnet::Trust::Pinned {
+                profile: sha256(profile_file),
+                issuer: sha256(issuer),
+            },
+        }
+    }
+
+    /// The trust mode is the issuer's to state, not this command's to infer.
+    /// The issuer reads the machine's own `/etc`. This command's view of
+    /// `/etc` may be narrower, and a profile hidden from it reads exactly
+    /// like no profile; so what it found is only a claim, and it proceeds
+    /// only when the issuer's statement is the same.
+    pub fn agrees(&self, stated: appnet::Trust) -> Result<(), &'static str> {
+        match (self.claim(), stated) {
+            (claim, stated) if claim == stated => Ok(()),
+            (appnet::Trust::RootStore, appnet::Trust::Pinned { .. }) => Err(TRUST_HIDDEN),
+            (appnet::Trust::Pinned { .. }, appnet::Trust::RootStore) => Err(TRUST_UNKNOWN_PROFILE),
+            _ => Err(TRUST_OTHER_PROFILE),
+        }
+    }
+
+    /// The post-handshake check, again, over `bounds`.
+    pub fn verify(
+        &self,
+        leaf: &[u8],
+        intermediates: &[Vec<u8>],
+        name: &str,
+        bounds: (u64, u64),
+    ) -> Result<(), &'static str> {
+        match self {
+            Self::Pinned { profile, issuer, .. } => crate::app_policy::verify_direct(
+                issuer,
+                &profile.issuer_spki,
+                leaf,
+                name,
+                bounds,
+            ),
+            Self::Roots(roots) => {
+                let intermediates: Vec<_> = intermediates
+                    .iter()
+                    .map(|der| rustls::pki_types::CertificateDer::from(der.as_slice()))
+                    .collect();
+                crate::app_policy::verify_chain(roots, leaf, &intermediates, name, bounds)
+            }
+        }
+    }
+}
+
+/// What this command finds in its own view of `/etc`: a profile means the
+/// pinned issuer, nothing means the root store, and an issuer without a
+/// profile is a broken provisioning and means neither. This is the command's
+/// claim only; [`Trust::agrees`] holds it against the issuer's statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Pinned,
+    RootStore,
+}
+
+pub fn mode(profile_present: bool, issuer_present: bool) -> Result<Mode, &'static str> {
+    match (profile_present, issuer_present) {
+        (true, _) => Ok(Mode::Pinned),
+        (false, false) => Ok(Mode::RootStore),
+        (false, true) => Err(
+            "/etc/https-issuer.der is present without /etc/https-fetch.conf; \
+             provision both for a pinned issuer or neither for the root store",
+        ),
+    }
+}
+
+/// Kernel civil-clock source codes and the RTC bootstrap floor, as in
+/// `runtime/src/civil_clock.rs`. The native client asserts the equality when
+/// it is compiled.
+pub const CLOCK_RTC: u32 = 1;
+pub const CLOCK_MANUAL: u32 = 2;
+pub const CLOCK_SNTP_UNAUTHENTICATED: u32 = 3;
+pub const MIN_RTC_UNIX_SECONDS: u64 = 1_767_225_600;
+/// The RTC counts whole seconds and nothing attests either clock more finely.
+const CLOCK_UNCERTAINTY_MS: u64 = 1000;
+
+/// One reading of the kernel civil clock: its source and its value, if any.
+#[derive(Clone, Copy, Debug)]
+pub struct Civil {
+    pub source: u32,
+    pub unix_ns: Option<u64>,
+}
+
+/// Certificate validity time comes from the system clock, read once here.
+/// Only the operator's `clock set` and the machine's RTC move it; no file or
+/// argument does. An unauthenticated SNTP estimate is not used: while it is
+/// the civil source, the hardware RTC stands in. The sample then only paces
+/// the reading through the transaction.
+pub fn system_time(civil: Civil, sample: fn() -> Option<Sample>) -> Result<AppTime, &'static str> {
+    let now = sample().ok_or("hardware clock unavailable")?;
+    let utc_ms = match (civil.source, civil.unix_ns) {
+        (CLOCK_RTC | CLOCK_MANUAL, Some(ns)) => ns / 1_000_000,
+        (CLOCK_SNTP_UNAUTHENTICATED, _) if now.rtc_s >= MIN_RTC_UNIX_SECONDS => now
+            .rtc_s
+            .checked_mul(1000)
+            .ok_or("hardware clock overflow")?,
+        (CLOCK_SNTP_UNAUTHENTICATED, _) => {
+            return Err(
+                "network time is unauthenticated and the hardware clock is before 2026; \
+                 disable the time provider and set the time with clock set",
+            );
+        }
+        _ => return Err("the system clock is not set; set the time with clock set"),
+    };
+    AppTime::new(
+        Anchor {
+            boot: now.boot,
+            pit_ms: now.pit_ms,
+            rtc_s: now.rtc_s,
+            utc_ms,
+            uncertainty_ms: CLOCK_UNCERTAINTY_MS,
+        },
+        sample,
     )
 }
 
@@ -132,16 +290,6 @@ pub fn hex(bytes: &[u8]) -> String {
 fn value<'a>(row: Option<&'a str>, prefix: &str) -> Result<&'a str, &'static str> {
     row.and_then(|text| text.strip_prefix(prefix))
         .ok_or("invalid provisioned field order or name")
-}
-
-fn decimal(text: &str) -> Result<u64, &'static str> {
-    if text.is_empty()
-        || (text.len() > 1 && text.starts_with('0'))
-        || !text.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Err("invalid decimal field");
-    }
-    text.parse().map_err(|_| "decimal field overflow")
 }
 
 fn unhex<const N: usize>(text: &str) -> Result<[u8; N], &'static str> {
@@ -234,8 +382,7 @@ impl<P: Pipe> Pipe for Budget<P> {
 
 pub struct Fetch<'a> {
     pub target: &'a Url,
-    pub profile: &'a Profile,
-    pub issuer: &'a [u8],
+    pub trust: Trust<'a>,
     pub time: Arc<AppTime>,
 }
 
@@ -258,8 +405,8 @@ impl Fetch<'_> {
         hooks: Hooks,
         sink: &mut dyn Write,
     ) -> Result<Report, Error> {
-        self.profile
-            .check(self.target, self.issuer, &self.time)
+        self.trust
+            .check(self.target, &self.time)
             .map_err(Error::Profile)?;
         let deadline = deadline(start, timeout_ms).map_err(Error::Profile)?;
         let now = pipe.now_ms();
@@ -277,6 +424,7 @@ impl Fetch<'_> {
         };
         let mut client = Client::attach(guarded, hooks.pause_ms, available.min(5000))
             .map_err(|e| Error::Admission("network scope", e))?;
+        confirm(&mut client, &self.trust)?;
         let addresses = client
             .resolve(&self.target.host)
             .map_err(|e| Error::Admission("resolve", e))?;
@@ -285,11 +433,18 @@ impl Fetch<'_> {
             ip: addresses[0],
             port: self.target.port,
         };
+        let (issuer, issuer_spki, roots): (&[u8], _, _) = match &self.trust {
+            Trust::Pinned {
+                profile, issuer, ..
+            } => (issuer, profile.issuer_spki, None),
+            Trust::Roots(roots) => (&[], [0; 32], Some(roots.clone())),
+        };
         let document = DocumentSettings {
             peer,
             name: &self.target.host,
             path: &self.target.path,
-            issuer_spki: self.profile.issuer_spki,
+            issuer_spki,
+            roots,
             time: self.time.clone(),
         };
         document_request(&document)
@@ -300,7 +455,7 @@ impl Fetch<'_> {
         Ok(run_application(
             client,
             connection,
-            self.issuer,
+            issuer,
             Settings {
                 unix_seconds: None,
                 child_start_ms: start,

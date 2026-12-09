@@ -1,7 +1,8 @@
-//! One opt-in direct-server DHCP lease, followed by bounded delegated DNS.
+//! Opt-in direct-server DHCP bootstrap and same-binding lease maintenance.
 //! The leased Stack is private. Static Stack::open and SSH are unchanged.
 //! RFC 2131/2132 supply DHCP; RFC 5227 supplies the bounded ARP probe shape.
-//! No renew/rebind, remembered lease, relay, or address replacement is offered.
+//! The original short fixture still retires before renewal. Both policies
+//! refuse relay and address replacement and start without a remembered lease.
 use super::*;
 use alloc::rc::Rc;
 use core::cell::RefCell;
@@ -38,6 +39,7 @@ pub struct Policy {
     address: [u8; 4],
     mask: [u8; 4],
     prefix: u8,
+    lifecycle: bool,
 }
 impl Policy {
     pub const fn fixture() -> Self {
@@ -47,6 +49,16 @@ impl Policy {
             address: [192, 0, 2, 100],
             mask: [255, 255, 255, 0],
             prefix: 24,
+            lifecycle: false,
+        }
+    }
+
+    /// Keep the DHCP socket for the same explicitly authorized direct-server
+    /// binding. Server, address, route and resolver replacement stay refused.
+    pub const fn direct_lifecycle() -> Self {
+        Self {
+            lifecycle: true,
+            ..Self::fixture()
         }
     }
 }
@@ -78,6 +90,7 @@ struct Guard {
     offer: Option<[u8; 4]>,
     request_ms: Option<u64>,
     lease: Option<Lease>,
+    pending_refresh: Option<Lease>,
     last_ms: u64,
     deadline: u64,
     error: Option<Error>,
@@ -99,6 +112,7 @@ impl Guard {
             offer: None,
             request_ms: None,
             lease: None,
+            pending_refresh: None,
             last_ms: now,
             deadline: now.checked_add(ACQUIRE_MS).ok_or(Error::Clock)?,
             error: None,
@@ -117,9 +131,11 @@ impl Guard {
         let error = if now < self.last_ms {
             Some(Error::Clock)
         } else if now >= self.deadline
-            || self
-                .lease
-                .is_some_and(|l| now >= l.renew_ms || now >= l.expires_ms)
+            || self.lease.is_some_and(|l| {
+                now >= l.expires_ms
+                    || ((!self.policy.lifecycle || self.phase != Phase::Active)
+                        && now >= l.renew_ms)
+            })
         {
             Some(Error::Timeout)
         } else if link.is_none_or(|r| !r.link_up || r.disabled) {
@@ -149,10 +165,29 @@ impl Guard {
             self.request_ms.get_or_insert(now);
             return Ok(());
         }
+        if self.policy.lifecycle
+            && self.phase == Phase::Active
+            && let (Some(lease), Some(renewal)) = (self.lease, message.renewal)
+            && message.kind == 3
+            && message.address == [0; 4]
+            && message.requested.is_none()
+            && message.server.is_none()
+            && message.xid != lease.xid
+            && now >= lease.renew_ms
+            && (renewal == Renewal::Unicast || now >= lease.rebind_ms)
+        {
+            self.xid = Some(message.xid);
+            self.request_ms.get_or_insert(now);
+            return Ok(());
+        }
         Err(self.retire(Error::Denied))
     }
     fn incoming(&mut self, message: Message) -> bool {
-        if Some(message.xid) != self.xid || message.server != Some(self.policy.server) {
+        let active_lifecycle = self.policy.lifecycle && self.phase == Phase::Active;
+        if Some(message.xid) != self.xid
+            || message.server != Some(self.policy.server)
+            || (message.client != [0; 4] && !active_lifecycle)
+        {
             self.refused += 1;
             return false;
         }
@@ -168,14 +203,21 @@ impl Guard {
             self.phase = Phase::Requesting;
             return true;
         }
-        if self.phase == Phase::Requesting && message.kind == 5 {
-            if let Ok(lease) = message.lease(self) {
+        if (self.phase == Phase::Requesting || active_lifecycle)
+            && message.kind == 5
+            && let Ok(lease) = message.lease(self)
+            && lease.expires_ms > self.last_ms
+        {
+            if active_lifecycle {
+                self.pending_refresh = Some(lease);
+                self.request_ms = None;
+            } else {
                 self.lease = Some(lease);
                 self.phase = Phase::Candidate;
-                return true;
             }
+            return true;
         }
-        // Duplicate ACKs, including unchanged renewals, never refresh timers.
+        // An ACK without an outstanding authorized REQUEST never refreshes.
         self.refused += 1;
         false
     }
@@ -198,11 +240,19 @@ impl Guard {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Renewal {
+    Unicast,
+    Broadcast,
+}
+
 #[derive(Clone, Copy)]
 struct Message {
     kind: u8,
     xid: u32,
     address: [u8; 4],
+    client: [u8; 4],
+    renewal: Option<Renewal>,
     server: Option<[u8; 4]>,
     requested: Option<[u8; 4]>,
     mask: Option<[u8; 4]>,
@@ -232,7 +282,12 @@ impl Message {
             return Err(Error::Denied);
         }
         let request = guard.request_ms.ok_or(Error::Denied)?;
-        let stamp = |seconds: u64| request.checked_add(seconds * 1000).ok_or(Error::Clock);
+        let stamp = |seconds: u64| {
+            request
+                .checked_add(seconds * 1000)
+                .filter(|time| *time <= i64::MAX as u64)
+                .ok_or(Error::Clock)
+        };
         Ok(Lease {
             address: p.address,
             resolver: p.server,
@@ -295,10 +350,14 @@ fn message(frame: &[u8], inbound: bool, p: Policy, mac: [u8; 6]) -> Result<Messa
         || packet[24..28] != [0; 4]
         || word(packet, 10) & 0x7fff != 0
         || packet[28..34] != mac
-        || packet[12..16] != [0; 4]
     {
         return Err(Error::Denied);
     }
+    let client: [u8; 4] = packet[12..16].try_into().unwrap();
+    if client != [0; 4] && !(p.lifecycle && client == p.address) {
+        return Err(Error::Denied);
+    }
+    let mut renewal = None;
     if inbound {
         if frame[6..12] != p.server_mac
             || (frame[..6] != mac && frame[..6] != [255; 6])
@@ -310,15 +369,25 @@ fn message(frame: &[u8], inbound: bool, p: Policy, mac: [u8; 6]) -> Result<Messa
         {
             return Err(Error::Denied);
         }
-    } else if frame[6..12] != mac
-        || frame[..6] != [255; 6]
-        || ip[12..16] != [0; 4]
-        || ip[16..20] != [255; 4]
-        || word(udp, 0) != 68
-        || word(udp, 2) != 67
-        || packet[0] != 1
-    {
-        return Err(Error::Denied);
+    } else {
+        if frame[6..12] != mac || word(udp, 0) != 68 || word(udp, 2) != 67 || packet[0] != 1 {
+            return Err(Error::Denied);
+        }
+        if frame[..6] == [255; 6] && ip[16..20] == [255; 4] {
+            if client == p.address && ip[12..16] == p.address {
+                renewal = Some(Renewal::Broadcast);
+            } else if client != [0; 4] || ip[12..16] != [0; 4] {
+                return Err(Error::Denied);
+            }
+        } else if client == p.address
+            && ip[12..16] == p.address
+            && frame[..6] == p.server_mac
+            && ip[16..20] == p.server
+        {
+            renewal = Some(Renewal::Unicast);
+        } else {
+            return Err(Error::Denied);
+        }
     }
     let mut seen = [false; 256];
     let mut at = 240;
@@ -373,6 +442,8 @@ fn message(frame: &[u8], inbound: bool, p: Policy, mac: [u8; 6]) -> Result<Messa
         kind,
         xid: repr.transaction_id,
         address: repr.your_ip.octets(),
+        client,
+        renewal,
         server: repr.server_identifier.map(|a| a.octets()),
         requested: repr.requested_ip.map(|a| a.octets()),
         mask: repr.subnet_mask.map(|a| a.octets()),
@@ -398,6 +469,9 @@ impl<L: Link> Guarded<L> {
 impl<L: Link> Link for Guarded<L> {
     fn mac(&self) -> [u8; 6] {
         self.link.mac()
+    }
+    fn backend(&self) -> crate::NicBackend {
+        self.link.backend()
     }
     fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
         self.link.fill_entropy(bytes)
@@ -547,12 +621,14 @@ impl<L: Link> Owner<L> {
         let mac = link.mac();
         let now = link.now_ms();
         let guard = Rc::new(RefCell::new(Guard::new(policy, mac, now)?));
+        let rx_burst = link.backend().rx_burst_frames();
         let mut port = Port {
             link: Guarded {
                 link,
                 guard: guard.clone(),
             },
             frame_mtu: FRAME_MAX,
+            rx_burst,
             rx: Box::new([0; FRAME_MAX]),
             rx_length: None,
             tx: Box::new([0; FRAME_MAX]),
@@ -604,8 +680,16 @@ impl<L: Link> Owner<L> {
             }
             port.link.pause(1);
         }
-        // No renewing socket survives activation. Its private timer state is never
-        // used to extend this invocation; the independently checked bound is T1.
+        // Preserve the actual DHCP engine state only for explicit lifecycle
+        // operation. The short fixture still drops the socket before activation.
+        let maintenance = if policy.lifecycle {
+            match sockets.remove(handle) {
+                smoltcp::socket::Socket::Dhcpv4(socket) => Some(socket),
+                _ => return Err(Error::Engine),
+            }
+        } else {
+            None
+        };
         drop(sockets);
         drop(iface);
         let lease = guard.borrow().lease.ok_or(Error::Engine)?;
@@ -660,12 +744,17 @@ impl<L: Link> Owner<L> {
         {
             let mut g = guard.borrow_mut();
             g.phase = Phase::Active;
-            g.deadline = port
-                .link
-                .now_ms()
-                .checked_add(ACTIVE_MS)
-                .ok_or(Error::Clock)?
-                .min(lease.renew_ms);
+            g.deadline = if policy.lifecycle {
+                // Selecting REQUEST custody ends at activation.
+                g.request_ms = None;
+                lease.expires_ms
+            } else {
+                port.link
+                    .now_ms()
+                    .checked_add(ACTIVE_MS)
+                    .ok_or(Error::Clock)?
+                    .min(lease.renew_ms)
+            };
         }
         let config = Config {
             address: Ipv4Address::from(lease.address),
@@ -674,7 +763,10 @@ impl<L: Link> Owner<L> {
             rx_buffer: 1024,
             tx_buffer: 1024,
         };
-        let stack = Stack::open(port.link, config).map_err(|_| Error::Engine)?;
+        let mut stack = Stack::open(port.link, config).map_err(|_| Error::Engine)?;
+        if let Some(socket) = maintenance {
+            stack.sockets.add(socket);
+        }
         Ok(Self {
             stack: Some(stack),
             guard,
@@ -694,6 +786,27 @@ impl<L: Link> Owner<L> {
     pub fn stop_ms(&self) -> u64 {
         self.guard.borrow().deadline
     }
+    /// Current installed Stack values and the resolver from the live lease.
+    pub fn effective_config(&mut self) -> Result<(Config, [u8; 4]), Error> {
+        self.check()?;
+        Ok((self.stack.as_ref().unwrap().config(), self.lease().resolver))
+    }
+
+    /// Drive the live Stack even when there is no delegated consumer.
+    pub fn maintain(&mut self) -> Result<(), Error> {
+        self.check()?;
+        self.stack.as_mut().unwrap().poll();
+        self.check()?;
+        // wait() may have only buffered an ACK. Keep the existing deadline
+        // until after the Stack's poll has consumed the guarded input.
+        let mut guard = self.guard.borrow_mut();
+        if let Some(lease) = guard.pending_refresh.take() {
+            guard.deadline = lease.expires_ms;
+            guard.lease = Some(lease);
+        }
+        Ok(())
+    }
+
     pub fn refused_frames(&self) -> u64 {
         self.guard.borrow().refused
     }
@@ -715,9 +828,7 @@ impl<L: Link> Owner<L> {
         Ok(channel)
     }
     pub fn poll<P: Pipe>(&mut self, channel: &mut Channel, pipe: &mut P) -> Result<bool, Error> {
-        self.check()?;
-        self.stack.as_mut().unwrap().poll();
-        self.check()?;
+        self.maintain()?;
         let live = channel.poll(self.stack.as_mut().unwrap(), pipe);
         self.check()?;
         if !live {

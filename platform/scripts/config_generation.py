@@ -10,8 +10,12 @@ import release_record as rr
 
 ROOT='/absd/config'
 SELECTOR=ROOT+'/selector'
-PATHS=('/etc/network.conf','/etc/sshd.conf','/ssh/authorized_keys','/etc/hostname')
-NAMES=('network.conf','sshd.conf','authorized_keys','hostname')
+PATHS=('/etc/network.conf','/etc/sshd.conf','/ssh/authorized_keys','/etc/hostname','/etc/net-access.conf')
+NAMES=('network.conf','sshd.conf','authorized_keys','hostname','net-access.conf')
+# The first REQUIRED are in every generation. The rest are optional: a
+# generation may have no file for one. Its path is then what it was before
+# the component existed: the image's own file if there is one, else nothing.
+REQUIRED=4
 MAX_FILE=4096
 MAX_U64=(1<<64)-1
 class Refused(ValueError): pass
@@ -92,6 +96,8 @@ def boot_view(tree):
     for index,path in enumerate(PATHS):
         source=generation_path(state.good,index)
         data=tree.get(source)
+        # Absent optional component: the path is as the image left it.
+        if data is None and index>=REQUIRED:continue
         if not isinstance(data,bytes) or not 0<=len(data)<=MAX_FILE:raise Refused(f'incomplete configuration generation: {source}')
         output[path]=data
     return output
@@ -118,8 +124,18 @@ def offline_plan(tree,replacements):
     selected=State(state.revision+2,chosen,state.good,0,chosen+1)
     logical=boot_view(tree);logical.update(dict(replacements))
     staged=[]
+    explicit=dict(replacements)
     for index,path in enumerate(PATHS):
-        data=logical[path]
+        # An optional component comes from an explicit replacement or from the
+        # selected generation's own file, never from the physical path: a
+        # legacy file stays the machine's own, unstored, and an unrelated
+        # change neither stores it nor trips over an unusable one.
+        data=(explicit[path] if path in explicit else tree.get(generation_path(state.good,index))) if index>=REQUIRED else logical[path]
+        # An empty replacement would silently return the machine to its own
+        # legacy file or to no policy; say what to install instead.
+        if index>=REQUIRED and data==b'':raise Refused(f'empty optional component: {path} (write a policy; absd-net-access/1 alone refuses everything)')
+        # An absent optional component has no file in the generation.
+        if index>=REQUIRED and data is None:continue
         if not isinstance(data,bytes) or not 0<=len(data)<=MAX_FILE:raise Refused(f'configuration component outside bounds: {path}')
         staged.append((generation_path(chosen,index),data))
     passthrough=[entry for entry in replacements if entry[0] not in PATHS]

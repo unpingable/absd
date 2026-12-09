@@ -37,11 +37,43 @@ pub fn set_mutant(value: u64) {
 pub fn serialized_nway() -> bool {
     crate::smp_nway::enabled() && MUTANT.load(Ordering::Acquire) == 5
 }
-#[repr(C, align(4096))]
-struct Shared([AtomicU64; 512]);
-static SHARED: Shared = Shared([const { AtomicU64::new(0) }; 512]);
+/// The delegation the fixture page is tagged with: above every PCI function
+/// identifier, which is what a `udev-experiment` delegation uses.
+#[cfg(feature = "smp-user-test")]
+const DELEGATION: u32 = 1 << 16;
+/// The one page of 512 words every fixture process shares with the kernel:
+/// an allocator frame tagged `FrameOwner::Delegated`, charged to no process
+/// and never freed. Zero until `allocate_shared`.
+static SHARED_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Takes and zeroes the fixture page once the allocator works. Does nothing
+/// outside the qualification mode, which only an `smp-user-test` build has.
+pub fn allocate_shared(frames: &mut absd_kernel::memory::FrameAllocator) {
+    if !qualification_enabled() {
+        return;
+    }
+    let frame = frames.allocate(fixture_owner()).expect("fixture page");
+    unsafe { crate::vm::zero_frame(frame) };
+    assert_eq!(
+        SHARED_FRAME.swap(frame.start_address(), Ordering::AcqRel),
+        0
+    );
+    crate::smp_nway::publish_epoch_pointer();
+}
+#[cfg(feature = "smp-user-test")]
+fn fixture_owner() -> absd_kernel::memory::FrameOwner {
+    absd_kernel::memory::FrameOwner::Delegated(DELEGATION)
+}
+#[cfg(not(feature = "smp-user-test"))]
+fn fixture_owner() -> absd_kernel::memory::FrameOwner {
+    unreachable!("qualification mode without smp-user-test")
+}
+fn shared_frame() -> u64 {
+    let frame = SHARED_FRAME.load(Ordering::Acquire);
+    assert!(frame != 0, "fixture page used before it was allocated");
+    frame
+}
 pub fn nway_epoch_pointer() -> u64 {
-    core::ptr::addr_of!(SHARED) as u64 + 400 * 8
+    shared_frame() + 400 * 8
 }
 pub fn nway_sample(word: usize) -> u64 {
     assert!((410..456).contains(&word) || (480..493).contains(&word));
@@ -231,6 +263,15 @@ pub fn controller_role() -> u64 {
         0
     }
 }
+/// The #231 crash-record actors of the user fixture (`CRASH_ROLES` in
+/// user/src/bin/smp_user.rs): 230 + 2 * kind + CPU. They lie above every
+/// mode's `max_role` and are placed like any other fixed actor.
+const CRASH_ROLES: core::ops::RangeInclusive<u64> = 230..=235;
+/// Whether `role` is one this boot's fixture can spawn. The benchmark modes
+/// have their own closed role sets and never run the crash actors.
+fn known_role(role: u64) -> bool {
+    role <= max_role() || (crate::smp_bench::mode() == 0 && CRASH_ROLES.contains(&role))
+}
 fn max_role() -> u64 {
     if crate::smp_app_scale::enabled() {
         355
@@ -306,7 +347,9 @@ pub fn ignore_reservation() {
     IGNORE_RESERVATION.store(true, Ordering::Release);
 }
 fn shared(index: usize) -> &'static AtomicU64 {
-    &SHARED.0[index]
+    assert!(index < 512);
+    // The kernel's own writable, never executable alias of the frame.
+    unsafe { &*(shared_frame() as *const AtomicU64).add(index) }
 }
 pub fn pressure_preempt_publish(cpu: u8) {
     assert!(crate::smp_app_pressure::enabled() && (1..crate::cpu::count() as u8).contains(&cpu));
@@ -337,8 +380,10 @@ fn log_event(label: &str, index: usize, pid: u64, claim: CpuClaim) {
 }
 
 /// Install only a dedicated shared qualification page. Its leaf temporarily
-/// substitutes kernel-owned scratch for a private allocated page; retain the
-/// original leaf and restore it before normal ownership-based teardown. This
+/// substitutes the delegated fixture frame, marked foreign, for a private
+/// allocated page (which stays charged to the process, unmapped); retain the
+/// original leaf and restore it before normal ownership-based teardown. No
+/// user entry names a frame of the kernel image. This
 /// address lies outside ELF, stack and anonymous-map windows. No syscall can
 /// unmap it. No private task frame is shared, and roots remain independent.
 pub fn prepare_process(index: usize, process: &mut Process) {
@@ -347,7 +392,7 @@ pub fn prepare_process(index: usize, process: &mut Process) {
         return;
     }
     let role = process.task.context[FRAME_RDX];
-    assert!(role <= max_role(), "unknown AP fixture placement");
+    assert!(known_role(role), "unknown AP fixture placement");
     if crate::smp_bench::mode() != 0 {
         assert!(
             role == 0
@@ -375,6 +420,9 @@ pub fn prepare_process(index: usize, process: &mut Process) {
         crate::smp_nway::placement(role)
     } else if crate::smp_fpu::enabled() && (61..=66).contains(&role) {
         if matches!(role, 61 | 66) { 0 } else { 1 }
+    } else if CRASH_ROLES.contains(&role) {
+        // One actor of each pair on each CPU, in every mode that runs them.
+        (role & 1) as u8
     } else if (crate::modern_smp::enabled() && role >= 56) || crate::smp_bench::mode() == 1 {
         0
     } else {
@@ -400,11 +448,12 @@ pub fn prepare_process(index: usize, process: &mut Process) {
         let table = crate::vm::leaf_table(&process.address_space, SHARED_ADDRESS).unwrap();
         let pte = table + ((SHARED_ADDRESS >> 12) & 0x1ff) * 8;
         let original = core::ptr::read_volatile(pte as *const u64);
-        let scratch = core::ptr::addr_of!(SHARED) as u64;
+        let scratch = shared_frame();
         assert_eq!(scratch & 4095, 0);
+        assert_eq!(original & absd_kernel::memory::ENTRY_FOREIGN, 0);
         core::ptr::write_volatile(
             pte as *mut u64,
-            scratch | (original & !crate::vm::ADDRESS_MASK),
+            scratch | (original & !crate::vm::ADDRESS_MASK) | absd_kernel::memory::ENTRY_FOREIGN,
         );
         (*core::ptr::addr_of_mut!(FIXTURES))[index] = Fixture {
             pid: process.pid,
@@ -446,10 +495,9 @@ pub fn restore_fixture_page(process: &Process) {
                     assert_eq!(process.exit_status, 7);
                     TIMER_EXITS.fetch_add(1, Ordering::Relaxed);
                 }
-                assert_eq!(
-                    core::ptr::read_volatile(f.pte as *const u64) & crate::vm::ADDRESS_MASK,
-                    core::ptr::addr_of!(SHARED) as u64
-                );
+                let entry = core::ptr::read_volatile(f.pte as *const u64);
+                assert_eq!(entry & crate::vm::ADDRESS_MASK, shared_frame());
+                assert_ne!(entry & absd_kernel::memory::ENTRY_FOREIGN, 0);
                 core::ptr::write_volatile(f.pte as *mut u64, f.original);
                 (*core::ptr::addr_of_mut!(FIXTURES))[i] = EMPTY;
                 return;
@@ -800,6 +848,8 @@ pub extern "C" fn ap_user_kernel_enter() {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn ap_user_kernel_leave() {
+    #[cfg(feature = "memory-object-experiment")]
+    crate::syscalls::memory_object::flush_before_return(crate::cpu::current());
     if crate::smp_operator::enabled() {
         let slot = crate::cpu::current();
         let p = &unsafe { crate::sched::table() }.entries[slot];
@@ -865,6 +915,8 @@ pub fn probe_switch(from: u64, to: u64) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn user_stop_ipi(frame: *mut u64) {
     crate::ap::task_eoi();
+    #[cfg(feature = "memory-object-experiment")]
+    crate::syscalls::memory_object::invalidation_ipi();
     crate::smp_operator::check_stop();
     if !enabled() || unsafe { frame.add(16).read() } & 3 == 0 {
         return;
@@ -1011,7 +1063,7 @@ pub fn test_call(op: u64, a: u64, b: u64) -> i64 {
             count as i64
         };
     }
-    if fixture(slot).pid == 0 || fixture(slot).role > max_role() {
+    if fixture(slot).pid == 0 || !known_role(fixture(slot).role) {
         return ERROR_NOT_IMPLEMENTED;
     }
     match op {
@@ -1096,7 +1148,9 @@ pub fn test_call(op: u64, a: u64, b: u64) -> i64 {
         }
         14 => {
             assert!(crate::smp_timer::enabled());
-            assert_eq!(unsafe { crate::sched::stats() }.faults, 49);
+            // 49 from the fixture's own cases, and one from each crash actor.
+            let crash = CRASH_ROLES.end() - CRASH_ROLES.start() + 1;
+            assert_eq!(unsafe { crate::sched::stats() }.faults, 49 + crash);
             assert_eq!(TIMER_FAULTS.load(Ordering::Acquire), 16);
             assert_eq!(TIMER_EXITS.load(Ordering::Acquire), 16);
             crate::serial::write("SMP TIMER TERMINAL faults=16 exits=16 bsp-continued=16\n");
@@ -1299,6 +1353,9 @@ pub fn finish() -> ! {
     crate::serial::decimal(unsafe { STOPS[1] });
     crate::serial::write("\n");
     crate::smp_timer::report();
+    crate::user_frames::report();
+    #[cfg(feature = "entry-ac-check")]
+    crate::entry_ac::report_smp(crate::smp_timer::enabled());
     crate::serial::write("SMP USER COOPERATIVE STRUCTURAL OK\nABSD BOOT OK\n");
     crate::exit_qemu(0)
 }

@@ -12,7 +12,14 @@ spec = importlib.util.spec_from_file_location("gate", path)
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 kernel = os.environ["ABSD_KERNEL_RUN"]
-for features, heap in (("", 8192), ("builder-profile", 98304), ("builder-large-envelope", 524288)):
+# The real-workspace scratch consumer for compiler cfg controls; it also reads
+# the default-feature heap literal from the kernel's source, so the compiled
+# value below is compared with an independent reading, not a second constant.
+spec = importlib.util.spec_from_file_location("fixtures", path.parent / "tests/test_check_abi_elf.py")
+fixtures = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixtures)
+DEFAULT_HEAP = fixtures.kernel_default_heap_pages()
+for features, heap in (("", DEFAULT_HEAP), ("builder-profile", 98304), ("builder-large-envelope", 524288)):
     facts = gate.kernel_facts(kernel, features=features)
     assert facts["USER_HEAP_PAGES"][0] == heap, facts
     assert facts["MAX_MAP_PAGES"][0] == 64, facts
@@ -26,20 +33,16 @@ assert gate.check_kernel(kernel, str(path.parent.parent), out=lines.append) == 0
 assert gate.check_kernel(kernel, str(path.parent.parent), out=lambda _: None, features="builder-profile") == 1
 print("PASS default comparison; selected builder mismatch remains visible")
 
-assert gate.kernel_facts(kernel, profile="release")["USER_HEAP_PAGES"][0] == 8192
+assert gate.kernel_facts(kernel, profile="release")["USER_HEAP_PAGES"][0] == DEFAULT_HEAP
 assert gate.kernel_facts(kernel, profile="unsupported")["USER_HEAP_PAGES"][0] is None
 assert gate.kernel_facts(kernel, target="no-such-target")["USER_HEAP_PAGES"][0] is None
 print("PASS selected release and unsupported profile/target refusal")
-# Use the existing real-workspace scratch consumer for compiler cfg controls.
-spec = importlib.util.spec_from_file_location("fixtures", path.parent / "tests/test_check_abi_elf.py")
-fixtures = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(fixtures)
 with fixtures.tempfile.TemporaryDirectory(prefix="abi-compiler-control-") as directory:
     kdir, pdir = fixtures.scratch(directory)
-    fixtures.mutate(kdir, "abi/src/layout.rs", "pub const USER_HEAP_PAGES: u64 = 8192;",
-                    'pub const USER_HEAP_PAGES: u64 = if cfg!(target_os = "linux") { 8193 } else { 8192 };')
+    fixtures.mutate(kdir, "abi/src/layout.rs", f"pub const USER_HEAP_PAGES: u64 = {DEFAULT_HEAP};",
+                    f'pub const USER_HEAP_PAGES: u64 = if cfg!(target_os = "linux") {{ {DEFAULT_HEAP - 1} }} else {{ {DEFAULT_HEAP} }};')
     result = gate.kernel_facts(kdir, target="x86_64-unknown-linux-gnu")
-    assert result["USER_HEAP_PAGES"][0] == 8193, result
+    assert result["USER_HEAP_PAGES"][0] == DEFAULT_HEAP - 1, result
     assert gate.check_kernel(kdir, pdir, out=lambda _: None) == 1
     fixtures.mutate(kdir, "user/Cargo.toml", 'absd-abi = { path = "../abi" }',
                     'absd-abi = { path = "../abi", features = ["builder-profile"] }')

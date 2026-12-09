@@ -1,3 +1,4 @@
+#[cfg(not(test))]
 pub unsafe fn syscall3(number: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     let raw: u64;
     unsafe {

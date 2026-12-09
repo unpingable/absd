@@ -133,7 +133,12 @@ class S4Equivalence(unittest.TestCase):
         self.refused("pair_mismatch kernel checkout is at f8184cae7dd6", kernel_commit="0" * 40)
 
     def test_stage_refuses_a_platform_commit_the_repository_lacks(self):
-        self.refused("pair_mismatch platform commit", platform_commit="1" * 40)
+        # The S4 commit is in the platform inventory. Only this repository lacks it.
+        platform_repo = self.tmp / "empty-platform.git"
+        subprocess.run(["git", "init", "-q", "--bare", "--template=", str(platform_repo)],
+                       check=True, env=media.clean_env(0))
+        self.refused(f"pair_mismatch platform commit {PLATFORM[:12]} is not in {platform_repo}",
+                     platform_repo=str(platform_repo))
 
     def test_stage_refuses_a_probe_receipt_for_another_platform(self):
         receipt = json.loads((S4 / "inputs/RUNTIME-CORRESPONDENCE.json").read_text())

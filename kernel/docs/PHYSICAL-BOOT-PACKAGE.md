@@ -3,9 +3,12 @@
 Everything an operator needs to take ABSD to a ThinkPad for the first time,
 and everything the evidence must look like. It extends
 docs/PHYSICAL-BOOT.md (the checklist) with exact pins, the exact screen, a
-failure table, and the media instructions. **Nothing here has been run on
-physical hardware.** All of it has been rehearsed under QEMU only, on a
-laptop-shaped machine; that is not physical equivalence.
+failure table, and the media instructions. The pinned ThinkPad package
+was rehearsed on a QEMU laptop-shaped machine. Separate images were
+**demonstrated in development** on the HP Z2 Mini G3 (servo, 2026-10-05,
+survey, BSP suites and one NVMe read) and Igner (2026-11-04/07/08, census,
+AHCI and AMD-Vi checks, raw Ethernet and RAM-served SSH). See the
+[physical boot checklist](PHYSICAL-BOOT.md) for the run records.
 
 **The first physical boot is read-only, by construction.** The ISO's
 kernel is built with the `block-read-only` cargo feature: no block write,

@@ -46,3 +46,24 @@ from one unchanged tree in either order, and visible caller refusals. These test
 qualify packaging behavior. A boot claim additionally requires the actual
 packaged ISO at the supported RAM configuration; a successful host transformation
 alone does not establish a guest boot or an operator qualification result.
+
+## Kernel binary build gate
+
+Run the host-side link check from the kernel checkout with a caller-owned
+scratch directory. The check requires the pinned Rust toolchain, Make,
+GNU readelf, LLVM 18 readobj, and grub-file.
+
+```sh
+python3 -B -I scripts/check-kernel-build.py --work "$scratch"
+```
+
+The checker runs the ordinary x86 `make build` recipe once with default
+Cargo features and once with `frame-admission-v0`. It uses a new target
+directory for each build and removes it afterward. Both builds run offline
+with the checked-in lockfile. A successful Cargo invocation must report
+the executable in its own target directory and the expected features.
+The checker validates each linked ELF through the boot artifact inspector,
+including GRUB's Multiboot2 check, and reports the GNU build ID and full ELF
+SHA256. The final PASS requires distinct artifacts and both profiles to pass.
+This is a compile, link, and static artifact check. Guest boot and runtime
+behavior require native evidence.

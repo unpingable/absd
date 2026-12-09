@@ -29,7 +29,7 @@ SCENARIOS = ("relative-dot", "relative-sub", "relative-up", "argv0-is-path", "ar
              "crash-on-unsupported", "crash-inherit-requested", "crash-inherit-unsupported",
              "crash-inherit-hook-error", "crash-inherit-hook-positive",
              "crash-inherit-begin-refused", "crash-inherit-refused-early", "env-bounds", "env-bad-key",
-             "account-zero", "account-error", "post-begin-no-child", "post-begin-runtime-code",
+             "account-zero", "account-error", "post-begin-no-child", "post-begin-runtime-code", "session-ceiling",
              "translate")
 SANITIZE = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
 MUTANTS = (

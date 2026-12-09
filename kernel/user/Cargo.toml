@@ -5,6 +5,10 @@ edition = "2024"
 description = "Freestanding ABSD userspace: syscall wrappers and the embedded programs"
 
 [features]
+linux-l1 = []
+linux-l2 = []
+low-region = []
+linux-l2-busybox = ["linux-l2"]
 test-init = []
 # #188 slice 4: the shell's USB console qualification mode; passed by the
 # kernel's fault-qualification build only (build.rs, ABSD_USER_FAULT_QUAL).
@@ -15,6 +19,12 @@ input-close-fixture = []
 # the kernel's native-pcm-experiment build (build.rs, ABSD_USER_NATIVE_PCM).
 native-pcm-experiment = []
 mwm-experiment = []
+# Private memory-object test program and wrappers; selected only by
+# `make memory-object-test` (scripts/build-user.sh, ABSD_USER_MEMORY_OBJECT).
+memory-object-experiment = ["absd-abi/memory-object-experiment"]
+# Native JIT fixture and wrappers; selected only by exec-memory-test.
+executable-memory-experiment = ["memory-object-experiment", "absd-abi/executable-memory-experiment"]
+runtime-memory-smp = ["executable-memory-experiment"]
 mwm-successor = ["mwm-experiment"]
 mwm-session = ["mwm-successor", "dep:absd-fbcon"]
 
@@ -29,8 +39,68 @@ bench = false
 
 # Host-side `cargo test` cannot link these freestanding targets.
 [lib]
-test = false
+test = true
 doctest = false
+
+[[bin]]
+name = "linux_l1"
+required-features = ["linux-l1"]
+test = false
+bench = false
+
+[[bin]]
+name = "low_region"
+required-features = ["low-region"]
+test = false
+bench = false
+
+[[bin]]
+name = "foreign_v3"
+required-features = ["low-region"]
+test = false
+bench = false
+
+[[bin]]
+name = "foreign_bound"
+required-features = ["low-region"]
+test = false
+bench = false
+
+[[bin]]
+name = "freebsd_sha256"
+required-features = ["low-region"]
+test = false
+bench = false
+
+[[bin]]
+name = "linux_l2_declared"
+required-features = ["linux-l2"]
+test = false
+bench = false
+
+[[bin]]
+name = "linux_l2_transfer"
+required-features = ["linux-l2"]
+test = false
+bench = false
+
+[[bin]]
+name = "linux_l2_musl"
+required-features = ["linux-l2"]
+test = false
+bench = false
+
+[[bin]]
+name = "linux_l2_bulk"
+required-features = ["linux-l2"]
+test = false
+bench = false
+
+[[bin]]
+name = "linux_l2"
+required-features = ["linux-l2-busybox"]
+test = false
+bench = false
 
 [[bin]]
 name = "init"
@@ -44,6 +114,11 @@ bench = false
 
 [[bin]]
 name = "hello_b"
+test = false
+bench = false
+
+[[bin]]
+name = "exec_memory"
 test = false
 bench = false
 
@@ -304,6 +379,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "mem_object_test"
+required-features = ["memory-object-experiment"]
+test = false
+bench = false
+
+[[bin]]
 name = "mwm"
 required-features = ["mwm-experiment"]
 test = false
@@ -324,5 +405,11 @@ bench = false
 [[bin]]
 name = "test_init"
 required-features = ["test-init"]
+test = false
+bench = false
+
+# Dedicated ordinary native region regression; loaded as an external workload.
+[[bin]]
+name = "regions_probe"
 test = false
 bench = false

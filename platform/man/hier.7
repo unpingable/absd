@@ -1,0 +1,109 @@
+.\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
+.Dd December 3, 2026
+.Dt HIER 7
+.Os ABSD
+.Sh NAME
+.Nm hier
+.Nd provisional native filesystem hierarchy
+.Sh DESCRIPTION
+An absolute pathname is relative to the process's presented view.
+The view and its grants determine access.
+A name alone carries neither authority nor a stable object identity.
+The conventions below apply when a path is exposed.
+Individual views can omit paths or grant narrower access.
+.Ss Implemented paths
+.Bl -tag -width "/var/log"
+.It Pa /
+Root of the presented view.
+Its listings reflect that view's projections.
+.It Pa /bin , /share
+Read-only base commands and release resources.
+The served boot selects both from the same release for that boot.
+Base administrative commands remain reachable under their native names.
+.It Pa /etc
+Persistent site configuration.
+The ordinary operator session reads it without write access.
+.It Pa /home
+Durable principal workspaces.
+The stock operator view grants write access to
+.Pa /home/operator .
+A workspace name is a label.
+.It Pa /var/log
+Service logs and evidence.
+Writer grants and retention follow service policy.
+.It Pa /tmp
+Bounded scratch space.
+Stock operator sessions get separate writable subtrees.
+.El
+.Ss Service-private path
+.Pa /var/state
+holds the file server's recovery ledger and shutdown facts.
+It is not a session path: session views do not present it.
+Sessions read the projected copy under
+.Pa /var/log .
+.Ss Development-only path
+.Pa /share/gnu/bin
+is a GNU guest fixture staging path demonstrated in development.
+The stock image does not carry it.
+.Pa /env/gnu/bin
+is the planned independent GNU projection.
+.Ss Reserved conventions
+.Bl -tag -width "/var/cache"
+.It Pa /lib
+Base runtime providers selected with the base release.
+The convention makes no dynamic-loading claim.
+.It Pa /var/cache
+Regenerable service and application data.
+Keep authoritative data in durable custody.
+.It Pa /run
+Transient boot, session, or service-incarnation state.
+Reconstruct it under current authority.
+.It Pa /local
+Selected native optional software, exposed through
+.Pa bin ,
+.Pa lib ,
+and
+.Pa share
+as read-only projections in ordinary views.
+.It Pa /apps
+Selected application presentations.
+Place mutable application data in its authorized durable view.
+.It Pa /env
+Named environment presentations.
+.Pa gnu
+is a planned GNU userland convention.
+.Pa linux ,
+.Pa freebsd ,
+and
+.Pa darwin
+are foreign-ABI view conventions.
+Each has its own compatibility and authority boundaries.
+.It Pa /mnt
+A conventional location for view-local attachments.
+The same pathname can resolve to different exports or grants.
+.El
+.Sh REPLACEMENT
+Keep base releases, optional software, site configuration, and durable
+state in separate custody.
+Future selections bind future views at the boundary their mechanism
+defines.
+Retain a live view's coherent bindings through its lifetime unless an
+authorized rebind explicitly changes its scope.
+Preserve incompatible state and refuse access or migration until an
+authorized recovery is available.
+Executable rollback does not rewind state or restore old grants.
+.Pp
+Invoke commands normally by name.
+Executable search uses
+.Ev PATH .
+Profile selection chooses the presented artifacts and providers.
+Launch authority governs the resulting process.
+.Pp
+For material access or refusal attributed by the system, evidence should
+identify the actor, view, resolved object or export, and relevant
+binding and grant generation.
+.Sh SEE ALSO
+.Xr afterboot 8 ,
+.Xr filesystem 7 ,
+.Xr handles 7 ,
+.Xr man 1

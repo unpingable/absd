@@ -215,15 +215,29 @@ Install, stage and migrate also check what they are about to write against
 the manifest's `artifacts.files` digests, before any importer boot: every
 file of the release tree and the release record, and for install the site
 defaults (`/etc` files and `authorized_keys`). Each check is on the exact
-bytes the importer then writes. The importer `fixture-import.elf` is copied
-into a private directory and that copy, the one the kernel build embeds, is
-checked. Every copy of the boot image into the operator directory is checked
+bytes the importer then writes. Install and migrate embed a checked private
+copy of `fixture-import.elf`. Release build embeds the worker in stage's
+`importer.iso` and the `import-create.iso`, `import-add.iso` and
+`import-append.iso` variants for the legacy plan. The manifest records these
+ISOs, their kernel sidecars, `durable-boot.sh` and the selection ISO
+variants. Stage checks private copies of the media it uses before any boot.
+Every copy of the boot image into the operator directory is checked
 after copying, and a mismatching copy is removed. A file that differs, a file
 the manifest does not list, a listed file that is gone, a malformed digest, or
 a manifest without an `artifacts.files` table refuses (`manifest_mismatch …`
 or `manifest_unverifiable …`, naming every file).
 `release_manifest.py verify` remains the whole-directory check, including
 the boot image's contents.
+
+Private-development restricted inputs are not release candidates. Producers
+carry an `ABSD-RESTRICTED-INPUT` record in the artifact's own bytes; an L2
+build selected by `ABSD_LINUX_L2_BUSYBOX` fails its artifact check if the
+final image, including a compressed or otherwise opaque container, lacks
+that record. Release build, manifest build/verification, and importer input
+checks refuse the record and the pinned Alpine BusyBox GNU build-ID note
+wherever those bytes occur, without relying on a filename or sidecar. A raw
+scan cannot see inside compressed data, so absence of the note there is not
+a cleanliness proof; the container-level record is mandatory.
 
 ## 4. Boot-failure semantics
 
@@ -286,9 +300,10 @@ operator directory of this tool, where it used to import and then fail. Procedur
 installs the release tree, `/etc` and `/ssh/authorized_keys` from the
 release's `site-defaults`, and `/absd/selected`, verifies the
 result with the host reader, and writes an install receipt. The target is
-identified explicitly (section 9). The write path is the existing one: the
-release's own fixture-importer boots, each file one commit, under the
-existing QEMU and `nvme-write` conventions.
+identified explicitly (section 9). The release's own fixture importer writes the image under QEMU. Each file
+commits separately after read-back. A batch-capable source pair normally
+uses one importer boot, in addition to building the separate selection
+cache ISO.
 The default disk is 128 MiB; `--disk-profile 512m` or `--disk-profile 2g`
 explicitly selects a fresh 512 MiB or 2 GiB disk. This option does not resize
 an existing installation (section 6).
@@ -301,6 +316,38 @@ record are checked against B's manifest before the first write (section 3),
 and afterwards the host reader compares every staged file with those
 verified bytes and verifies B's record. `select B` rewrites `/absd/selected` whole, in one
 commit. The operator then boots B's image.
+
+A batch-capable pair imports whole files in a single boot with a read-only
+Multiboot2 payload. It packs batches by serialized bytes, with a larger file
+in its own batch. The importer streams the file through a bounded buffer and
+syncs the filesystem before each batch receipt. The host requires every
+ordered receipt, a clean guest stop and independent read-back of all batch
+files. The first-stage envelope is 8 MiB per batch, a 256 MiB total payload
+limit, and guest RAM sized for the module plus 384 MiB. Payloads outside
+this envelope and targets with a current recovery intent use the legacy
+importer plan, preserving the original image inode for that intent.
+Stage uses xorriso to attach the attempt's payload to a private copy of the
+verified importer ISO. The release directory stays unchanged. Stage needs
+the packaged media and the ordinary runtime tools, including QEMU and
+xorriso. A kernel checkout and build toolchain are optional for stage.
+Packages predating these artifacts must be rebuilt with the current release
+builder before stage can use them.
+
+Batched stage writes a private candidate under `OUT/.stage-import-<B>/`.
+The source record binds the original image identity and digest, release
+manifest, kernel and ordered file plan. Until the candidate verifies, A's
+operator image remains in place. Repeating the same stage against the
+unchanged original reuses only the exact committed file prefix found by the
+host reader. Before reuse and publication the host compares the candidate's
+exact byte length and every byte outside the declared filesystem. A private
+candidate with unresolved temporary objects, an inconsistent prefix or
+changed non-filesystem bytes is invalid. A failed geometry or image-lock
+probe refuses stage. If the source record has
+different inputs, staging refuses and names the private directory. The
+candidate replaces the image by rename only after the host has verified it,
+published B's boot and selection cache, and synced the candidate. The
+operator directory is synced before the staged receipt and ledger are
+published. The disk still selects A.
 
 Every caught staging failure writes `receipts/stage-failed-<attempt>-<time>.toml`,
 with a unique attempt id, release source, error, phase and effect disposition.
@@ -325,8 +372,8 @@ interrupt. An abrupt process or host loss can prevent a terminal receipt.
 These are staging attempt receipts; other commands retain their existing
 receipt behavior.
 
-Importer steps 1-4 construct each file in an exclusively created temporary
-directory, sync and verify its file's readback, then commit by rename. Steps 1/2 use
+Importer steps 1–4 and 6 construct each file in an exclusively created temporary
+directory, sync and verify its file's readback, then commit by rename. Steps 1, 2 and 6 use
 rename without replacement; step 3 copies the current writable prefix and
 verifies both prefix and suffix before replacement. Append temporarily needs
 space for the complete successor alongside the old file. Each committed chunk
@@ -372,12 +419,63 @@ The states, and exactly when each holds:
 `SERVED_READY` but not `ACCEPTED` is still a candidate; the previous
 accepted release remains known good until B is accepted.
 
-**Rollback** (`scripts/release.py rollback`): refuses unless the ledger's
-last accepted release other than the selected one has its tree on the disk; otherwise rewrites
-`/absd/selected` to it, in one commit, and tells the operator which image
-to boot. State created under B stays on the disk (B wrote under the same
-format into the same site directories); nothing of it is rolled back, and
-nothing of it is interpreted by A except through the format both read. Install, stage and migrate keep each release's selection image (the importer step 4 image that selects it, built by its kernel) with the kernel's boot script in `releases/<id>/` of the operator directory, their digests in `releases/<id>/select.toml` and the receipt, so `rollback` without `--kernel` boots that image and needs no build host; it refuses `select_cache_missing` or `select_cache_mismatch` rather than build one, and `--release` with `--kernel` remains the explicit way to build the selection.
+**Late readiness check.** Pass `accept --require-file-sha256 PATH SHA256`
+to require exact committed bytes for one absolute file path. The host
+reader tests the file after the existing acceptance checks, orderly guest
+shutdown and acceptance-marker readback. A missing or different file
+refuses acceptance. A passing receipt records the path and observed digest.
+
+`accept --rollback-on-readiness-failure` also requires that file check
+and a distinct last accepted release with a compatible selection cache.
+On a file mismatch after an orderly end with a clean writable guard, it
+uses the existing cached rollback under the same mutation lock. The
+acceptance command still exits with failure. `RELEASE ROLLED_BACK` means
+the fallback has been selected. Boot it and verify its running identity
+and service before reporting recovery. A failed boot, an unclean disk, or
+an unavailable cache leaves recovery with the operator. Use the current
+disk throughout. If managed configuration has been initialized since A's
+cache was built, refresh A's cache with its matching release and kernel
+before the trial.
+
+**Rollback.** `scripts/release.py rollback` selects the last accepted release
+other than the selected one. Its tree must still be on the disk and its
+reader must support the disk's format and current configuration fence. The
+tested compatibility scope is two release IDs built from the same kernel and
+platform source pair. Both use the same persistent formats and authority
+reader. Work committed under B, deletions and revocations stay in the current
+state when A is selected. A different code pair or a persistent schema change
+requires its own compatibility evidence.
+
+**Selection publication.** Before an explicit switch, the tool checks the
+staged tree and boot ISO against the release manifest and checks the manifest
+against the install or stage receipt when present. Install, stage, migrate
+and explicit selection also retain a step-4 selection ISO, debug sidecars and
+boot script in `OUT/releases/<id>/`. The cache record `select.toml` binds
+these artifacts to the staged tree, its serving ISO and the current selection
+bytes. Cached rollback checks those bindings at use. A cache with missing
+bindings or an earlier reader fence needs an explicit switch with the
+matching `--release` and `--kernel` to refresh it.
+
+The selection importer changes `/absd/selected` by one whole-file rename.
+Before the importer starts, the host writes a durable intent to
+`OUT/SELECTING`. While the intent exists, the supported launcher, backup and
+release mutators refuse. After verifying the committed selection, the tool
+publishes the matching `OUT/absd-operator.iso`, the switch receipt and the
+ledger with file sync, rename and directory sync. It clears the intent last.
+The existing lock covers the complete switch.
+
+After an interruption, halt the target and run `reconcile-selection` as
+described in the [operator runbook](OPERATOR-RUNBOOK.md#reconcile-an-interrupted-switch).
+The host reader chooses between the two exact selections recorded in the
+intent and requires the other committed file bytes to agree, except for the
+writable guard and importer temporary objects under `/absd`. An old result
+keeps the old ISO and ledger. A new result finishes the publication with one
+receipt and one ledger entry. Any other observed state leaves the intent in
+place for investigation. Reconciliation uses the existing image without an
+importer boot. It preserves the writable guard, so an unclean target still
+requires its normal storage recovery before it can serve. Host fixture restart
+tests exercise the publication boundaries. Native power-loss and unattended
+fail-back are separate qualification obligations.
 
 **Rollback across a format migration** is not a selection: the migration
 retains the pre-migration image file, and rolling back means restoring

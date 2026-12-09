@@ -10,7 +10,7 @@ use absd_kernel::{
 /// it installs their exact references in the child's table.
 pub(super) struct End {
     pub(super) pipe: PipeId,
-    pub(super) rights: u8,
+    pub(super) rights: u32,
 }
 impl Endpoint for End {
     fn pipe_id(&self) -> PipeId {
@@ -35,6 +35,27 @@ pub(super) unsafe fn legacy_spawn_allowed(current: usize) -> bool {
         unsafe { state() },
         current,
         unsafe { super::pipes() }.profile_active(),
+    )
+}
+
+pub(super) unsafe fn legacy_creation(
+    current: usize,
+) -> Option<absd_kernel::process::CreationRight> {
+    absd_kernel::fsd_enrollment::legacy_creation(
+        unsafe { super::table() },
+        unsafe { state() },
+        current,
+        unsafe { super::pipes() }.profile_active(),
+    )
+}
+
+pub(super) unsafe fn spawn_gate(current: usize, number: u64) -> Result<(), i64> {
+    absd_kernel::fsd_enrollment::spawn_gate(
+        unsafe { super::table() },
+        unsafe { state() },
+        current,
+        unsafe { super::pipes() }.profile_active(),
+        number,
     )
 }
 
@@ -174,17 +195,20 @@ fn construction_error(error: absd_kernel::fsd_enrollment::GrantError) -> i64 {
     }
 }
 
-pub(super) unsafe fn construction_preflight(current: usize, flags: u64) -> Result<(), i64> {
+pub(super) unsafe fn construction_preflight(
+    current: usize,
+    flags: u64,
+) -> Result<absd_kernel::process::CreationRight, i64> {
     unsafe { retire_accounts() };
     let profile = unsafe { super::pipes() }.profile_active();
-    absd_kernel::fsd_enrollment::construction_account(
+    absd_kernel::fsd_enrollment::accounted_creation(
         unsafe { super::table() },
         unsafe { state() },
         current,
         flags,
         profile,
     )
-    .map(|_| ())
+    .map(|(_, right)| right)
     .map_err(construction_error)
 }
 
@@ -268,6 +292,9 @@ pub(super) unsafe fn target(current: usize, issuer: u64, request: u64, reserved:
 }
 
 pub(super) unsafe fn account_mode(current: usize, arg0: u64, arg1: u64, arg2: u64) -> i64 {
+    if arg1 == absd_kernel::syscall::FSD_ACCOUNT_USAGE_V1 && arg2 == 0 {
+        return unsafe { account_usage(current, arg0) };
+    }
     if arg0 != 0 || arg1 != 0 || arg2 != 0 {
         return ERROR_INVALID;
     }
@@ -280,6 +307,34 @@ pub(super) unsafe fn account_mode(current: usize, arg0: u64, arg1: u64, arg2: u6
         Ok(true) => absd_kernel::syscall::FSD_ACCOUNT_V1,
         Err(error) => construction_error(error),
     }
+}
+
+/// The caller's own account occupancy only: no PID, account or class is
+/// accepted, and the counts grant nothing.
+unsafe fn account_usage(current: usize, address: u64) -> i64 {
+    use absd_kernel::syscall::{ERROR_FAULT, FSD_ACCOUNT_USAGE_BYTES, FSD_ACCOUNT_V1};
+    let account = match absd_kernel::fsd_enrollment::current_account(
+        unsafe { super::table() },
+        unsafe { state() },
+        current,
+    ) {
+        Ok(Some(account)) => account,
+        Ok(None) => return 0,
+        Err(error) => return construction_error(error),
+    };
+    let usage = absd_kernel::fsd_enrollment::AccountUsage::of(
+        unsafe { super::table() },
+        unsafe { super::pipes() },
+        unsafe { state() }.lease_count(account),
+        account,
+    );
+    let space = unsafe { super::table() }.entries[current].address_space;
+    if unsafe { super::check_user_range(&space, address, FSD_ACCOUNT_USAGE_BYTES, true) }.is_err()
+        || unsafe { super::copy_to_user(&space, address, &usage.to_bytes()) }.is_err()
+    {
+        return ERROR_FAULT;
+    }
+    FSD_ACCOUNT_V1
 }
 
 /// No caller-supplied account, PID, or service class is accepted here.
@@ -784,7 +839,7 @@ pub(super) unsafe fn status(current: usize, issuer: u64, row: u64, output: u64) 
                 ProcessState::Empty => 0,
                 ProcessState::Created => 1,
                 ProcessState::Runnable | ProcessState::Running | ProcessState::Waiting => 2,
-                ProcessState::Terminating => 3,
+                ProcessState::Terminating | ProcessState::RuntimeExitPending => 3,
                 ProcessState::Exited | ProcessState::Faulted | ProcessState::Killed => 4,
             }
         });

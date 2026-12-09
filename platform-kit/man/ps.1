@@ -1,0 +1,140 @@
+.\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
+.Dd November 5, 2026
+.Dt PS 1
+.Os ABSD
+.Sh NAME
+.Nm ps
+.Nd inspect session processes or current kernel process state
+.Sh SYNOPSIS
+.Nm
+.Op Fl A Op Fl -json
+.Sh DESCRIPTION
+.Fl A
+runs the shipped
+.Pa /bin/ps
+program and reports the kernel's boot-scoped process identities, parent,
+running/runnable/waiting/terminal state, wait class, handle count and CPU
+claim. It works in pipelines and does not acquire state through SSH or FSD.
+Each row is a separate snapshot. The IMAGE column is the kernel's program
+index for the row: a name from the kernel's embedded program catalog (for
+example
+.Ql init ,
+.Ql boot-worker ,
+.Ql file-server ,
+.Ql logd ,
+.Ql shell ) ,
+the word
+.Ql filesystem-image
+for a program loaded from a file, or
+.Ql embedded:N
+for an index this ps does not know. Command arguments, CPU percentages and per-process memory
+are not reported. No process-control right is granted.
+.Pp
+Catalog names are ps's own copy of the kernel's catalog order, naming the
+catalog slot; they do not say which file a platform build placed there.
+.Pp
+The kernel record carries no path or other identity for a filesystem
+image, so ps does not name one: such rows stay
+.Ql filesystem-image .
+sshd's log records of the programs it starts are not used, because their
+text is not authenticated as a spawn event.
+.Pp
+.Fl -json
+prints one JSON object per line instead of the table and the closing note,
+one per process record, in slot order. Each object has
+.Li v
+(always 1) and
+.Li snapshot
+(always
+.Qq per-slot :
+rows are read one slot at a time, not atomically), then
+.Li slot , pid , ppid , state , wait , handles ,
+.Li cpu
+(null when the kernel reports no CPU claim),
+.Li image , image_index ,
+.Li exit
+(the exit status, null unless the state is exited) and
+.Li fault_vector
+(null unless the state is faulted). Unknown values, including an unrecognised
+state or wait code, are null, never a default. Every field comes from the
+kernel record.
+.Pp
+The bare command
+.Nm
+without arguments is a builtin of
+.Xr absd-sh 1 .
+The shell asks its session service on the control channel, and the service
+answers for that session.
+This builtin view is limited to the current session; use
+.Fl A
+for kernel process state across the system.
+Invoking
+.Pa /bin/ps
+directly, with no arguments or with
+.Fl A ,
+always selects the kernel view instead.
+.Pp
+The session builtin's answer has three parts:
+.Bl -enum
+.It
+The session: its service-assigned number, whether it
+has a terminal, and how long ago it connected.
+.It
+The processes the server can name: those it holds a process handle to.
+Normally this is the session's shell alone. The shell owns its command
+processes; their handles are not held by the session service, so the
+builtin does not name them. Use the kernel view to inspect those rows.
+.It
+What the server can only count:
+.Ql other holders: input N, file server channels M .
+.Ar N
+is how many more read ends of the session's input pipe exist than the
+shell's own, and
+.Ar M
+how many more write ends of the session's file server channels than the
+server's and the shell's.
+These are counts of additional handle holders, not a process census.
+They can include a running command or an adopted descendant; a nonzero
+count does not by itself identify that process or grant control over it.
+.El
+.Pp
+.Nm
+may start a pipeline
+.Pq Ql ps | wc -l
+and may be redirected.
+.Sh EXIT STATUS
+The session builtin returns 0 when its service answered, or 1 when its
+session control channel is absent or the service did not answer.
+The kernel-view program returns 0 after reading the process snapshots,
+or 1 when a snapshot is unavailable.
+Unsupported arguments return 2; the supported kernel-view options are
+.Fl A
+and
+.Fl A Fl -json .
+.Sh EXAMPLES
+.Bd -literal -offset indent
+absd$ ps
+session 3 (this session), terminal, connected 41 s
+  PID PROGRAM
+   23 /bin/absd-sh
+other holders: input 0, file server channels 0
+absd$ ps -A
+  PID  PPID STATE     WAIT       HANDLES CPU IMAGE
+\&...
+   23     9 waiting   pipe             1 -   filesystem-image
+absd$ ps -A --json
+\&...
+{"v":1,"snapshot":"per-slot","slot":3,"pid":23,"ppid":9,"state":"waiting","wait":"pipe","handles":1,"cpu":null,"image":"filesystem-image","image_index":4294967295,"exit":null,"fault_vector":null}
+.Ed
+.Sh SEE ALSO
+.Xr absd-sh 1 ,
+.Xr process 7
+.Sh CAVEATS
+The counts are of handles, not processes: one leftover process that holds
+both the input and a channel adds one to each.
+They are a snapshot; a leftover process may end at any moment.
+.Pp
+The process table bound is queried from the kernel. If that query is unsupported
+or malformed, ps exits with status 1 and reports that no partial census was
+produced. An older ps that assumes sixteen slots can miss upper-half processes
+on the 32-slot profile. Snapshots remain independent per row.

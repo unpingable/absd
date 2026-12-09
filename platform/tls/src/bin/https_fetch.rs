@@ -1,7 +1,6 @@
 #![cfg_attr(target_os = "absd", feature(restricted_std, absd_fs_ext))]
 
-const USAGE: &str =
-    "usage: net https-fetch [--timeout SECONDS] HTTPS_URL FILE | https-fetch --sample";
+const USAGE: &str = "usage: net https-fetch [--timeout SECONDS] HTTPS_URL FILE\n       net https-fetch --trust";
 
 #[cfg(any(test, target_os = "absd"))]
 fn fetch_args(args: &[String]) -> Result<(&str, &str, u64), &'static str> {
@@ -27,10 +26,12 @@ fn fetch_args(args: &[String]) -> Result<(&str, &str, u64), &'static str> {
 mod native {
     use absd_native_tls_fixture::{
         Hooks, Outcome,
-        app_policy::{AppTime, Sample, verify_direct},
-        fetch::{self, Fetch, Profile},
+        app_policy::Sample,
+        fetch::{self, Civil, Fetch, Mode, Profile, Trust},
+        roots,
     };
-    use absd_net::datagram::channel::KernelPipe;
+    use absd_net::{appnet::Client, datagram::channel::KernelPipe};
+    use absd_runtime::civil_clock;
     use ring::digest::{Context, SHA256};
     use std::{
         fs::{self, File},
@@ -41,7 +42,12 @@ mod native {
 
     const PROFILE: &str = "/etc/https-fetch.conf";
     const ISSUER: &str = "/etc/https-issuer.der";
-    const ANCHOR: &str = "/home/operator/.https-time";
+    const _: () = assert!(
+        fetch::CLOCK_RTC == civil_clock::RTC
+            && fetch::CLOCK_MANUAL == civil_clock::MANUAL
+            && fetch::CLOCK_SNTP_UNAUTHENTICATED == civil_clock::SNTP_UNAUTHENTICATED
+            && fetch::MIN_RTC_UNIX_SECONDS == civil_clock::MIN_RTC_UNIX_SECONDS
+    );
 
     fn sample() -> Option<Sample> {
         Some(Sample {
@@ -60,6 +66,73 @@ mod native {
             return Err(format!("{path}: invalid input length"));
         }
         Ok(bytes)
+    }
+
+    /// Whether `path` exists. Only a plain "not found" counts as absent;
+    /// any other answer refuses, so an unreadable profile is never taken
+    /// for no profile.
+    fn present(path: &str) -> Result<bool, String> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("{path}: {e}")),
+        }
+    }
+
+    fn selected() -> Result<Mode, String> {
+        Ok(fetch::mode(present(PROFILE)?, present(ISSUER)?)?)
+    }
+
+    /// The profile file and the issuer certificate, when this command sees
+    /// a pinned profile.
+    fn provisioned() -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+        Ok(match selected()? {
+            Mode::Pinned => Some((input(PROFILE, 4096)?, input(ISSUER, 4096)?)),
+            Mode::RootStore => None,
+        })
+    }
+
+    /// `--trust`: what decides a certificate. It asks the issuer, so it
+    /// needs the `net` prefix; it resolves and connects to nothing.
+    pub fn trust() -> Result<(), String> {
+        absd_runtime::link_anchor();
+        let (requests, replies) =
+            absd_runtime::netchan::channel(0).ok_or("start with the shell net prefix")?;
+        let files = provisioned()?;
+        let profile = match &files {
+            Some((profile, _)) => Some(Profile::parse(text(profile)?)?),
+            None => None,
+        };
+        let trust = match (&files, &profile) {
+            (Some((profile_file, issuer)), Some(profile)) => Trust::Pinned {
+                profile,
+                profile_file,
+                issuer,
+            },
+            _ => Trust::Roots(roots::builtin()?),
+        };
+        let mut client = Client::attach(
+            KernelPipe {
+                request_reader: replies,
+                reply_writer: requests,
+            },
+            |_| absd_runtime::sleep_ticks(1),
+            5000,
+        )
+        .map_err(|e| format!("network scope: {e:?}"))?;
+        fetch::confirm(&mut client, &trust).map_err(|e| e.to_string())?;
+        match trust {
+            Trust::Pinned { .. } => {
+                println!("https-fetch trust: pinned issuer, {PROFILE} and {ISSUER}");
+            }
+            Trust::Roots(store) => println!(
+                "https-fetch trust: built-in root store, {} roots, sha256={}, {}",
+                store.len(),
+                roots::SHA256,
+                roots::SOURCE
+            ),
+        }
+        Ok(())
     }
 
     fn text(bytes: &[u8]) -> Result<&str, &'static str> {
@@ -149,13 +222,6 @@ mod native {
 
     pub fn command(args: &[String]) -> Result<(), String> {
         absd_runtime::link_anchor();
-        if args == ["--sample"] {
-            print!(
-                "{}",
-                fetch::sample_text(sample().ok_or("clock sample refused")?)
-            );
-            return Ok(());
-        }
         let (url, output, timeout_ms) = super::fetch_args(args)?;
         if absd_runtime::nic::handle() != 0 || absd_runtime::has_block_device() {
             return Err("unexpected raw device authority".into());
@@ -163,21 +229,35 @@ mod native {
         let (requests, replies) =
             absd_runtime::netchan::channel(0).ok_or("start with the shell net prefix")?;
         let target = fetch::url(url)?;
-        let profile = Profile::parse(text(&input(PROFILE, 4096)?)?)?;
-        let issuer = input(ISSUER, 4096)?;
-        let time = Arc::new(AppTime::new(
-            fetch::anchor(text(&input(ANCHOR, 512)?)?)?,
+        let files = provisioned()?;
+        let profile = match &files {
+            Some((profile, _)) => Some(Profile::parse(text(profile)?)?),
+            None => None,
+        };
+        let trust = match (&files, &profile) {
+            (Some((profile_file, issuer)), Some(profile)) => Trust::Pinned {
+                profile,
+                profile_file,
+                issuer,
+            },
+            _ => Trust::Roots(roots::builtin()?),
+        };
+        let civil = civil_clock::info().map_err(|e| format!("system clock unavailable ({e})"))?;
+        let time = Arc::new(fetch::system_time(
+            Civil {
+                source: civil.source,
+                unix_ns: civil.unix_ns,
+            },
             sample,
         )?);
-        profile.check(&target, &issuer, &time)?;
+        trust.check(&target, &time)?;
         let start = absd_runtime::boot_millis();
         let deadline = fetch::deadline(start, timeout_ms)?;
 
         let mut result = Output::create(Path::new(output))?;
         let report = Fetch {
             target: &target,
-            profile: &profile,
-            issuer: &issuer,
+            trust: trust.clone(),
             time: time.clone(),
         }
         .receive_with_timeout(
@@ -211,7 +291,7 @@ mod native {
         let leaf = report.leaf_der.ok_or("missing authenticated certificate")?;
         let digest = result.publish(|| {
             let bounds = time.bounds().ok_or("time unavailable before publication")?;
-            verify_direct(&issuer, &profile.issuer_spki(), &leaf, &target.host, bounds)?;
+            trust.verify(&leaf, &report.intermediates_der, &target.host, bounds)?;
             time.checked_after(bounds)
                 .ok_or("certificate time interval changed")?;
             let now = absd_runtime::boot_millis();
@@ -232,7 +312,11 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     #[cfg(target_os = "absd")]
-    let result = native::command(&args);
+    let result = if args == ["--trust"] {
+        native::trust()
+    } else {
+        native::command(&args)
+    };
     #[cfg(not(target_os = "absd"))]
     let result: Result<(), String> = Err("https-fetch requires the ABSD application grant".into());
     match result {
@@ -270,5 +354,26 @@ mod tests {
         }
         assert!(fetch(&["--timeout", "30", url]).is_err());
         assert!(fetch(&["--timeout", "30", url, "archive", "extra"]).is_err());
+    }
+
+    #[test]
+    fn no_file_or_argument_supplies_validity_time() {
+        // The retired spellings are assembled here, so this file does not
+        // contain them, and the source is read from disk: the TLS source
+        // gate admits neither compile-time concatenation nor inclusion.
+        let join = |parts: [&str; 2]| parts.concat();
+        assert!(fetch(&[join(["--sam", "ple"]).as_str()]).is_err());
+        assert!(!USAGE.contains("sample"));
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/https_fetch.rs");
+        let source = std::fs::read_to_string(path).unwrap();
+        for retired in [
+            join([".https", "-time"]),
+            join(["/ho", "me/"]),
+            join(["fetch::", "anchor"]),
+            join(["--sam", "ple"]),
+        ] {
+            assert!(!source.contains(&retired), "{retired}");
+        }
+        assert!(source.contains(&join(["fetch::", "system_time("])));
     }
 }

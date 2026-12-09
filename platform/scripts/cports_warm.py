@@ -90,6 +90,11 @@ class Rehearsal:
         self.expected_shapes.append('alive')
         self.events = []
         self.baseline = wb.WarmBaseline(m.warm_capacity(), self.expected_shapes, self.emit)
+        # Each group's (and the measured group's) sample is two consecutive
+        # agreeing quiescent readings, the second after one `echo alive`
+        # session; transients are counted and bounded over the run.
+        self.settled = wb.Confirmed(lambda: m.warm_capacity(), lambda: m.alive('Cports warm confirmation'),
+                                    lambda record: self.emit(dict(record, phase='transient')), 'CPORTS WARM')
 
     def emit(self, record):
         self.events.append(record)
@@ -173,7 +178,7 @@ class Rehearsal:
 
     def establish(self):
         try:
-            self.baseline.establish(self.group,self.m.warm_capacity)
+            self.baseline.establish(self.group,self.settled)
             # Actual measured-group prerequisite, identical declared action.
             self.reset()
         except (wb.BaselineError, self.mod.sm.Failed, self.mod.ck.sm.Failed) as e:
@@ -198,5 +203,6 @@ class Rehearsal:
                        'reason':'logical end files differ from rehearsal; no generated-file exemption',
                        'correctness':'Existing measured checks retain their independent result'})
             return
-        self.baseline.measured_group(self.m.warm_capacity())
-        self.emit({'phase':'post-warm','state':'ESTABLISHED','file_correspondence':'exact names/kinds/modes/content; serial generations excluded'})
+        self.baseline.measured_group(self.settled())
+        self.emit({'phase':'post-warm','state':'ESTABLISHED','file_correspondence':'exact names/kinds/modes/content; serial generations excluded',
+                   'transients':self.settled.transients})

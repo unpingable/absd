@@ -26,6 +26,8 @@ mod init_bootstrap;
 use init_bootstrap::{bootstrap_child, bootstrap_child_arg};
 #[path = "../init_assertions.rs"]
 mod init_assertions;
+#[path = "../init_failure.rs"]
+mod init_failure;
 #[path = "../init_topology.rs"]
 mod init_topology;
 use init_topology::{reserve_multicore_service, topology_reservation};
@@ -33,6 +35,10 @@ use init_topology::{reserve_multicore_service, topology_reservation};
 mod init_profile;
 #[path = "../logd_policy.rs"]
 mod logd_policy;
+#[cfg(feature = "runtime-memory-smp")]
+#[allow(dead_code)]
+#[path = "../runtime_memory_protocol.rs"]
+mod runtime_memory_protocol;
 #[path = "../service_append.rs"]
 mod service_append;
 #[path = "../service_control.rs"]
@@ -73,6 +79,9 @@ const NET_WAIT_TICKS_BUILD: &str = env!("ABSD_NET_WAIT_TICKS");
 /// How often init reaps ended orphans a server worker's descendants left
 /// while the worker runs (see `reap_adopted_orphans`).
 const ORPHAN_REAP_TICKS: u64 = 100;
+const BATCH_INPUT_SELECTOR: &[u8] = b"absd-batch-module-v1";
+// First-stage development allowance for the dedicated stage importer only.
+const BATCH_WAIT_TICKS: u64 = 1_800_000;
 const EXTERNAL_LIVE_IO_TICKS: u64 = 5_000;
 const EXTERNAL_LIVE_MAX_BYTES: usize = 128 * 1024;
 const EXTERNAL_LIVE_CREDIT: usize = 64;
@@ -119,7 +128,7 @@ const FSD_TOTAL_CHANNELS: usize =
 // Startup vectors retain their 64-entry wire contract, including optional PCM.
 const _: () = assert!(7 + 2 * FSD_TOTAL_CHANNELS <= MAX_SPAWN_HANDLES);
 const _: () = assert!(
-    12 + 2 * (FSD_CHANNELS + STANDBY_CHANNELS) + cfg!(feature = "native-pcm-experiment") as usize
+    13 + 2 * (FSD_CHANNELS + STANDBY_CHANNELS) + cfg!(feature = "native-pcm-experiment") as usize
         <= MAX_SPAWN_HANDLES
 );
 // Four channel endpoints, seven inherited/liveness/diagnostic handles, six
@@ -167,14 +176,12 @@ fn main(start: Start) -> i32 {
     // served boot restarts the machine on request). Elsewhere it is closed
     // at once: ending init ends those boots.
     if !init_profile::accepts(start.arg, false) {
-        let _ = console.write_str("init: FAILED at production profile startup mode\n");
+        init_failure::report(console, "production profile startup mode", None, "startup");
         return 99;
     }
     let mode = program::init_mode(start.arg);
     if let Err(step) = accounted_bootstrap(mode) {
-        let _ = console.write_str("init: FAILED at ");
-        let _ = console.write_str(step);
-        let _ = console.write_str("\n");
+        init_failure::report(console, step, None, "accounted-bootstrap");
         return 99;
     }
     let keeps_machine = mode == program::INIT_MODE_DURABLE
@@ -184,13 +191,11 @@ fn main(start: Start) -> i32 {
     if keeps_machine {
         unsafe { MACHINE = start.machine };
     } else if start.machine != 0 && close(start.machine).is_err() {
-        let _ = console.write_str("init: FAILED at machine handle close\n");
+        init_failure::report(console, "machine handle close", None, "startup");
         return 99;
     }
     if ENROLL_STREAM && let Err(step) = enroll_admitted(mode, start.nic) {
-        let _ = console.write_str("init: FAILED at ");
-        let _ = console.write_str(step);
-        let _ = console.write_str("\n");
+        init_failure::report(console, step, None, "enrollment");
         return 99;
     }
     // The read-only maintenance target rides to the `fsd` flow, which
@@ -215,25 +220,27 @@ fn main(start: Start) -> i32 {
     }
     let result = match start.arg {
         #[cfg(feature = "native-pcm-experiment")]
-        0x50434d => pcm_tone::run(console),
+        0x50434d => pcm_tone::run(console).map_err(InitFailure::from),
         #[cfg(feature = "native-pcm-experiment")]
-        0x50434e => pcm_tone::underrun(console),
+        0x50434e => pcm_tone::underrun(console).map_err(InitFailure::from),
         #[cfg(feature = "native-pcm-experiment")]
-        0x50434f => pcm_tone::stop_pending(console),
+        0x50434f => pcm_tone::stop_pending(console).map_err(InitFailure::from),
         #[cfg(feature = "native-pcm-experiment")]
-        0x504350 => pcm_tone::producer_death(console),
+        0x504350 => pcm_tone::producer_death(console).map_err(InitFailure::from),
         #[cfg(feature = "native-pcm-experiment")]
-        0x504351 => pcm_tone::death_child(console, start.handle),
+        0x504351 => pcm_tone::death_child(console, start.handle).map_err(InitFailure::from),
         #[cfg(feature = "mwm-experiment")]
-        0x4d57 => mwm_coordinator::run(console),
-        program::INIT_MODE_SHELL => bootstrap_child(console, program::SHELL),
+        0x4d57 => mwm_coordinator::run(console).map_err(InitFailure::from),
+        program::INIT_MODE_SHELL => {
+            bootstrap_child(console, program::SHELL).map_err(InitFailure::from)
+        }
         _ if mode == program::INIT_MODE_SHELL && program::init_step(start.arg) == 1 => {
-            bootstrap_child_arg(console, program::SHELL, 1)
+            bootstrap_child_arg(console, program::SHELL, 1).map_err(InitFailure::from)
         }
-        program::INIT_MODE_EXTERNAL => {
-            topology_reservation().and_then(|_| run_external(console, false))
-        }
-        program::INIT_MODE_EXTERNAL_LIVE => run_external(console, true),
+        program::INIT_MODE_EXTERNAL => topology_reservation()
+            .and_then(|_| run_external(console, false))
+            .map_err(InitFailure::from),
+        program::INIT_MODE_EXTERNAL_LIVE => run_external(console, true).map_err(InitFailure::from),
         arg if program::init_mode(arg) == program::INIT_MODE_BLOCK_PROBE => run_durable(
             console,
             start.handle,
@@ -279,9 +286,9 @@ fn main(start: Start) -> i32 {
             run_durable_fsd(console, start.handle, program::init_step(arg), fixture)
         }
         arg if program::init_mode(arg) == program::INIT_MODE_NET_PROBE => {
-            run_net_probe(console, start.nic, program::init_step(arg))
+            run_net_probe(console, start.nic, program::init_step(arg)).map_err(InitFailure::from)
         }
-        _ => Err("unknown startup mode"),
+        _ => Err("unknown startup mode".into()),
     };
     match result {
         Ok(()) => {
@@ -291,7 +298,7 @@ fn main(start: Start) -> i32 {
             let _ = console.write_str("USERSPACE BOOTSTRAP OK\n");
             0
         }
-        Err(step) => {
+        Err(InitFailure { step, generation }) => {
             // Only a fault during service is recovered here. Once the
             // worker's request was reaped, a failure finishes the orderly
             // end (`end_served` escalates it); once `end_served` ran, it
@@ -303,7 +310,7 @@ fn main(start: Start) -> i32 {
                     request.is_some(),
                 ) {
                     program::ServedFailureRoute::FaultRecovery => {
-                        return recover_served(console, step);
+                        return recover_served(console, step, generation);
                     }
                     program::ServedFailureRoute::OrderlyEnd => {
                         let mut line = LineBuffer::new();
@@ -320,10 +327,31 @@ fn main(start: Start) -> i32 {
             // Best effort: failure diagnostics and status still proceed if
             // captured publication is already retired or this flush fails.
             let _ = console_lines::boundary(console);
-            let _ = console.write_str("init: FAILED at ");
-            let _ = console.write_str(step);
-            let _ = console.write_str("\n");
+            init_failure::report(console, step, generation, format_args!("mode-{mode}"));
             99
+        }
+    }
+}
+
+struct InitFailure {
+    step: &'static str,
+    generation: Option<u64>,
+}
+
+impl InitFailure {
+    fn during_generation(step: &'static str, generation: u64) -> Self {
+        Self {
+            step,
+            generation: Some(generation),
+        }
+    }
+}
+
+impl From<&'static str> for InitFailure {
+    fn from(step: &'static str) -> Self {
+        Self {
+            step,
+            generation: None,
         }
     }
 }
@@ -602,13 +630,23 @@ fn enroll_admitted(mode: u64, nic: u64) -> Result<(), &'static str> {
 /// selected multi-start program receives the input pipe, the block device,
 /// a read-only cell carrying this boot's step number, and its captured
 /// console, in that order.
-fn run_durable(console: Console, block: u64, selected: u64, step: u64) -> Result<(), &'static str> {
+fn run_durable(console: Console, block: u64, selected: u64, step: u64) -> Result<(), InitFailure> {
     if block == 0 {
-        return Err("no block device");
+        return Err("no block device".into());
     }
     reserve_multicore_service()?;
     if broker::enabled() {
         broker::check_policy()?;
+    }
+    if EXTERNAL_INPUT == BATCH_INPUT_SELECTOR
+        && (!matches!(step, 1 | 2 | 3 | 6)
+            || selected != program::EXTERNAL_WORKLOAD
+            || worker_nic() != 0
+            || broker::enabled()
+            || EXTERNAL_READER_PRESENT
+            || ENROLL_STREAM)
+    {
+        return Err("batch input requires a dedicated durable importer".into());
     }
     // Worker generations: a worker that ends with the abort status is
     // replaced, up to the bound, with one added to the step word's
@@ -619,7 +657,8 @@ fn run_durable(console: Console, block: u64, selected: u64, step: u64) -> Result
     let mut step = step;
     let mut generation = 1u64;
     loop {
-        let step_cell = Cell::create(step).map_err(|_| "durable step cell")?;
+        let failure = |step| InitFailure::during_generation(step, generation);
+        let step_cell = Cell::create(step).map_err(|_| failure("durable step cell"))?;
         let extra = [
             SpawnHandleCopy::new(block, RIGHT_READ | RIGHT_WRITE),
             SpawnHandleCopy::new(step_cell.raw(), RIGHT_READ),
@@ -649,24 +688,27 @@ fn run_durable(console: Console, block: u64, selected: u64, step: u64) -> Result
                 stats.reclaimed,
                 broker::idle()
             );
-            external_line(console, &line)?;
+            external_line(console, &line).map_err(failure)?;
             if !broker::idle() {
-                return Err("broker left a child or channel behind");
+                return Err(failure("broker left a child or channel behind"));
             }
         }
-        close(step_cell.raw()).map_err(|_| "durable step cell close")?;
-        let result = match outcome? {
+        close(step_cell.raw()).map_err(|_| failure("durable step cell close"))?;
+        let result = match outcome.map_err(failure)? {
             Outcome::Exited(0) => Ok(()),
             Outcome::Exited(status) if status == program::DURABLE_WORKER_ABORT_STATUS => {
                 // The stream was consumed by the first generation: a
                 // replacement could only run without its input.
                 if ENROLL_STREAM {
-                    return Err("enroll worker aborted");
+                    return Err(failure("enroll worker aborted"));
+                }
+                if EXTERNAL_INPUT == BATCH_INPUT_SELECTOR {
+                    return Err(failure("batch importer aborted"));
                 }
                 if generation >= program::DURABLE_MAX_GENERATIONS {
-                    return Err("durable worker generations exhausted");
+                    return Err(failure("durable worker generations exhausted"));
                 }
-                no_live_descendant()?;
+                no_live_descendant().map_err(failure)?;
                 step = program::durable_replacement_step(step);
                 generation += 1;
                 continue;
@@ -676,11 +718,11 @@ fn run_durable(console: Console, block: u64, selected: u64, step: u64) -> Result
         // The reader reads what the worker left durable, whatever the worker's
         // outcome: a refused or failed write still leaves committed state.
         if EXTERNAL_READER_PRESENT {
-            no_live_descendant()?;
+            no_live_descendant().map_err(failure)?;
             let reader = run_reader(console, block, step);
-            return result.and(reader);
+            return result.and(reader).map_err(failure);
         }
-        return result;
+        return result.map_err(failure);
     }
 }
 
@@ -692,7 +734,8 @@ fn run_durable(console: Console, block: u64, selected: u64, step: u64) -> Result
 /// client ends are gone once the worker has them, so no replacement could
 /// get them. The boot fails if the server ends while the worker runs.
 // Private wrappers for this embedded S1 consumer, not a general user library.
-const SERVED_INIT_FRAMES: u64 = frame_budget(option_env!("ABSD_SERVED_INIT_FRAMES"), 16427);
+// Standalone fallback matches the default geometry in src/frame_geometry.rs.
+const SERVED_INIT_FRAMES: u64 = frame_budget(option_env!("ABSD_SERVED_INIT_FRAMES"), 24635);
 const SERVED_FSD_FRAMES: u64 = frame_budget(option_env!("ABSD_SERVED_FSD_FRAMES"), 9333);
 /// SYS_FRAME_ADMIT_SELF headroom mode: kernel src/frame_admission.rs, same
 /// tree, deliberately not in absd-abi (no permanent ABI for the switch).
@@ -813,22 +856,22 @@ fn run_durable_fsd(
     block: u64,
     step: u64,
     fixture: FsdFixture,
-) -> Result<(), &'static str> {
+) -> Result<(), InitFailure> {
     if served() {
         local_console::claim(console)?;
     }
     if block == 0 {
-        return Err("no block device");
+        return Err("no block device".into());
     }
     if served() {
         admit_served_init(console).map_err(|_| "frame self admission")?;
     }
     reserve_multicore_service()?;
     if !FILE_SERVER_PRESENT {
-        return Err("fsd boot without a file server image");
+        return Err("fsd boot without a file server image".into());
     }
     if broker::enabled() || EXTERNAL_READER_PRESENT {
-        return Err("fsd boot takes no broker policy or reader");
+        return Err("fsd boot takes no broker policy or reader".into());
     }
     // server[i] = (request reader, reply writer); client[i] the opposite.
     let mut server = [(0u64, 0u64); FSD_TOTAL_CHANNELS];
@@ -908,7 +951,8 @@ fn run_durable_fsd(
         };
         inspect_maintenance_target(console, target, channel);
     }
-    let step_cell = Cell::create(step).map_err(|_| "durable step cell")?;
+    let failure = |step| InitFailure::during_generation(step, 1);
+    let step_cell = Cell::create(step).map_err(|_| failure("durable step cell"))?;
     let extra = [SpawnHandleCopy::new(step_cell.raw(), RIGHT_READ)];
     let outcome = run_external_with(
         console,
@@ -918,9 +962,9 @@ fn run_durable_fsd(
         EXTERNAL_INPUT,
         Party::Worker(1),
     );
-    close(step_cell.raw()).map_err(|_| "durable step cell close")?;
+    close(step_cell.raw()).map_err(|_| failure("durable step cell close"))?;
     if LOGD_PRESENT {
-        logd_finish(console)?;
+        logd_finish(console).map_err(failure)?;
     }
     if served() {
         // An exit 0 or 98 is the operator's request: `end_served` decides
@@ -934,7 +978,8 @@ fn run_durable_fsd(
             ) => end_served(console, worker, server_pid, false),
             Ok(_) => Err("served worker fault"),
             Err(step) => Err(step),
-        };
+        }
+        .map_err(failure);
     }
     // The worker's client ends (and init's copies, closed at its spawn)
     // are gone: the server reads end of file on its control channel and
@@ -953,10 +998,10 @@ fn run_durable_fsd(
                     Ok(result) => {
                         let mut line = LineBuffer::new();
                         let _ = writeln!(line, "INIT ORPHAN REAPED pid={}", result.pid);
-                        external_line(console, &line)?;
+                        external_line(console, &line).map_err(failure)?;
                     }
                     Err(Error::Timeout) if time() < deadline => {}
-                    Err(_) => return Err("file server did not stop"),
+                    Err(_) => return Err(failure("file server did not stop")),
                 }
             }
         }
@@ -966,23 +1011,23 @@ fn run_durable_fsd(
         line,
         "FILE SERVER OUTCOME pid={server_pid} status={server_status}"
     );
-    external_line(console, &line)?;
+    external_line(console, &line).map_err(failure)?;
     finish_fsd_logs(console);
     service_outcome(console, server_pid, 2, server_status);
-    let outcome = outcome?;
+    let outcome = outcome.map_err(failure)?;
     let result = match outcome {
         Outcome::Exited(0) => Ok(()),
         _ => Err("durable worker outcome"),
     };
-    no_live_descendant()?;
+    no_live_descendant().map_err(failure)?;
     if server_status != 0 {
-        return Err("file server outcome");
+        return Err(failure("file server outcome"));
     }
-    result?;
+    result.map_err(failure)?;
     // The bounded boot's worker succeeded, its output ended, the file
     // server was reaped successfully and no descendant remains. Regrant
     // this same boot's block authority only for its checked finalizer.
-    finalize_file_server(console, block, true)
+    finalize_file_server(console, block, true).map_err(failure)
 }
 
 /// The end of a served boot. The worker (sshd) has ended its sessions and
@@ -1346,16 +1391,14 @@ fn escalate_served(
 /// a process reclamation fence or a filesystem sync. A second boot mounts
 /// committed metadata or refuses it under the filesystem's rules; data
 /// without a completed sync may reflect a subset of prior writes.
-fn recover_served(console: Console, reason: &'static str) -> i32 {
+fn recover_served(console: Console, reason: &'static str, generation: Option<u64>) -> i32 {
     if LOGD_PRESENT && logd_finish(console).is_err() {
         let _ = console.write_str("SERVED RECOVERY REFUSED logd_reap_unconfirmed\n");
         return 99;
     }
     if !unsafe { SERVED_READY } && !local_console::enabled() {
         let _ = console.write_str("SERVED RECOVERY REFUSED generation_not_ready\n");
-        let _ = console.write_str("init: FAILED at ");
-        let _ = console.write_str(reason);
-        let _ = console.write_str("\n");
+        init_failure::report(console, reason, generation, "served-recovery");
         return 99;
     }
     let mut line = LineBuffer::new();
@@ -1377,7 +1420,7 @@ fn recover_served(console: Console, reason: &'static str) -> i32 {
     let worker = unsafe { SERVED_WORKER_HANDLE };
     let server = unsafe { FSD_SERVER_HANDLE };
     stop_served_process(console, "sshd", worker);
-    stop_served_process(console, "fsd", server);
+    let fsd_status = stop_served_process(console, "fsd", server).or(unsafe { FSD_SERVER_OUTCOME });
 
     let deadline = time().saturating_add(SERVED_RECOVERY_DRAIN_TICKS);
     let mut reaped = 0u64;
@@ -1400,7 +1443,7 @@ fn recover_served(console: Console, reason: &'static str) -> i32 {
         }
     };
     if local_console::enabled() && !unsafe { SERVED_READY } {
-        local_console::hold(console, reason);
+        local_console::hold(console, pre_ready_hold_reason(reason, fsd_status));
     }
     // Init is the only writer of the probe; read it through a raw pointer
     // like `observe_served_ready` does.
@@ -1461,9 +1504,26 @@ fn recover_served(console: Console, reason: &'static str) -> i32 {
     99
 }
 
+/// The maintenance banner's reason before readiness. A file server that
+/// refused writable entry exits with a status naming its guard assessment
+/// (the details are on its own RECOVERY line); the worker then fails only
+/// because it has no server, so the banner names the refusal instead.
+fn pre_ready_hold_reason(reason: &'static str, fsd_status: Option<i64>) -> &'static str {
+    match fsd_status {
+        Some(s) if s == program::FSD_ENTRY_UNFENCED_STATUS as i64 => {
+            "storage fence refused writable entry"
+        }
+        Some(s) if s == program::FSD_ENTRY_STATE_REFUSED_STATUS as i64 => {
+            "recovery state refused writable entry"
+        }
+        _ => reason,
+    }
+}
+
 /// Best effort is measured here; a failed stop or wait never becomes a
 /// fabricated drain claim. Kernel machine reset is the fallback boundary.
-fn stop_served_process(console: Console, name: &str, handle: u64) {
+/// Returns the process's status when the wait joined an exit.
+fn stop_served_process(console: Console, name: &str, handle: u64) -> Option<i64> {
     if handle == 0 {
         let mut line = LineBuffer::new();
         let _ = writeln!(
@@ -1471,7 +1531,7 @@ fn stop_served_process(console: Console, name: &str, handle: u64) {
             "SERVED RECOVERY SERVICE name={name} state=already_reaped_or_absent"
         );
         let _ = external_line(console, &line);
-        return;
+        return None;
     }
     let child = Child::from_raw(handle);
     let Ok(identity) = info(Some(child)) else {
@@ -1481,7 +1541,7 @@ fn stop_served_process(console: Console, name: &str, handle: u64) {
             "SERVED RECOVERY SERVICE name={name} state=stale_handle"
         );
         let _ = external_line(console, &line);
-        return;
+        return None;
     };
     let stop = if identity.state == INFO_STATE_TERMINAL {
         Ok(())
@@ -1496,6 +1556,7 @@ fn stop_served_process(console: Console, name: &str, handle: u64) {
         identity.pid
     );
     let _ = external_line(console, &line);
+    joined.ok().map(outcome_status)
 }
 
 fn line_of(text: &str) -> LineBuffer {
@@ -2696,6 +2757,17 @@ fn run_external_with(
         (0, output_writer)
     };
     let mut stderr_guard = CapturedStderr(stderr_reader);
+    let execute_memory = selected == program::EXTERNAL_WORKLOAD && input_bytes == b"exec-memory\n";
+    #[cfg(feature = "runtime-memory-smp")]
+    let runtime_copies =
+        runtime_memory_protocol::runtime_launch_requested(input_bytes).then(|| {
+            runtime_memory_protocol::external_manager_copies(
+                SpawnHandleCopy::new(input_reader, RIGHT_READ),
+                output_writer,
+            )
+        });
+    #[cfg(not(feature = "runtime-memory-smp"))]
+    let runtime_copies: Option<[SpawnHandleCopy; 4]> = None;
     let child = if recorded {
         spawn_worker_brokered(
             console,
@@ -2705,14 +2777,21 @@ fn run_external_with(
             output_writer,
             stderr_writer,
             local_writer,
+            execute_memory,
         )?
+    } else if let Some(copies) = runtime_copies {
+        spawn_many_copy(selected, &copies).map_err(|_| "runtime manager spawn")?
     } else {
-        let mut copies = [SpawnHandleCopy::new(0, 0); 4];
+        let mut copies = [SpawnHandleCopy::new(0, 0); 5];
         copies[0] = SpawnHandleCopy::new(input_reader, RIGHT_READ);
         copies[1..1 + extra.len()].copy_from_slice(extra);
         copies[1 + extra.len()] = SpawnHandleCopy::console(output_writer, RIGHT_WRITE);
-        spawn_many_copy(selected, &copies[..2 + extra.len()])
-            .map_err(|_| "external workload spawn")?
+        let mut count = 2 + extra.len();
+        if execute_memory {
+            copies[count] = SpawnHandleCopy::execute_memory();
+            count += 1;
+        }
+        spawn_many_copy(selected, &copies[..count]).map_err(|_| "external workload spawn")?
     };
     if let Some(terminal) = terminal.as_mut() {
         terminal.spawned();
@@ -2767,13 +2846,18 @@ fn run_external_with(
     } else {
         None
     };
-    let wait_ticks = format_deadline::select(
-        EXTERNAL_WAIT_TICKS,
-        FORMAT_IMPORT,
-        worker,
-        served_worker,
-        nic_ticks,
-    );
+    let batch = !live && input_bytes == BATCH_INPUT_SELECTOR;
+    let wait_ticks = if batch {
+        BATCH_WAIT_TICKS
+    } else {
+        format_deadline::select(
+            EXTERNAL_WAIT_TICKS,
+            FORMAT_IMPORT,
+            worker,
+            served_worker,
+            nic_ticks,
+        )
+    };
     let deadline = time().saturating_add(wait_ticks);
     // A server worker (NIC, no broker) starts programs itself, and their
     // descendants outlive them (no process-tree kill): init adopts those
@@ -2785,6 +2869,8 @@ fn run_external_with(
     let mut next_orphan_reap = 0u64;
     let mut reaped_worker: Option<Outcome> = None;
     let mut worker_end_tick: Option<u64> = None;
+    let mut batch_bytes = [0u8; 1024];
+    let (mut batch_start, mut batch_end) = (0, 0);
     let mut input_offset = 0usize;
     let mut worker_output =
         worker_console::Output::new(console, unsafe { EXTERNAL_OUTPUT_OFFSET }, unsafe {
@@ -2944,7 +3030,35 @@ fn run_external_with(
                 return Err(error);
             }
         }
-        if !live && writer_open && input_offset < input_bytes.len() {
+        if batch && writer_open && batch_start == batch_end {
+            match console.read_timeout(&mut batch_bytes, 2) {
+                Ok(0) => {
+                    if close(input_writer.raw()).is_err() {
+                        external_abort(child, input_writer, false, output_reader);
+                        return Err("batch input close");
+                    }
+                    writer_open = false;
+                }
+                Ok(count) => {
+                    batch_start = 0;
+                    batch_end = count;
+                }
+                Err(_) => {
+                    external_abort(child, input_writer, true, output_reader);
+                    return Err("batch input read");
+                }
+            }
+        }
+        if batch && writer_open {
+            match input_writer.write_timeout(&batch_bytes[batch_start..batch_end], 2) {
+                Ok(written) if written != 0 => batch_start += written,
+                Err(Error::Timeout) => {}
+                _ => {
+                    external_abort(child, input_writer, true, output_reader);
+                    return Err("batch input write");
+                }
+            }
+        } else if !live && writer_open && input_offset < input_bytes.len() {
             let end = (input_offset + 256).min(input_bytes.len());
             match input_writer.write_timeout(&input_bytes[input_offset..end], 2) {
                 Ok(0) => {
@@ -2975,6 +3089,15 @@ fn run_external_with(
             writer_open = false;
         }
 
+        if batch
+            && writer_open
+            && absd_user::wait_readable(
+                &[output_reader.raw()],
+                absd_abi::syscall::WAIT_READABLE_POLL,
+            ) == Ok(0)
+        {
+            continue;
+        }
         let mut output = [0u8; 96];
         match output_reader.read_timeout(&mut output, 2) {
             Ok(0) => {
@@ -3011,7 +3134,8 @@ fn run_external_with(
             }
         }
     }
-    if (writer_open && terminal.is_none()) || (!live && input_offset != input_bytes.len()) {
+    if (writer_open && terminal.is_none()) || (!live && !batch && input_offset != input_bytes.len())
+    {
         input_error.get_or_insert("external input incomplete");
     }
     if writer_open && terminal.is_none() && reaped_worker.is_none() {
@@ -3153,6 +3277,12 @@ fn reap_adopted_orphans(
             }
             Ok(result) if result.pid == worker_pid => return Ok(Some(result.outcome)),
             Ok(result) if fsd_boot() && result.pid == unsafe { FSD_SERVER_PID } => {
+                // The ended server's last bytes are still in its pipes, and
+                // the recovery this arm leads to never drains them. Collect
+                // them here, before the outcome record, as the logger arm
+                // does. Bounded: sixteen one-tick transfers per stream, then
+                // both readers are closed whatever a writer still holds.
+                finish_fsd_logs(console);
                 unsafe { FSD_SERVER_OUTCOME = Some(outcome_status(result.outcome)) };
                 service_outcome(console, result.pid, 2, outcome_status(result.outcome));
                 unsafe { FSD_SERVER_HANDLE = 0 };
@@ -3199,7 +3329,9 @@ fn worker_nic() -> u64 {
 
 /// Starts the durable worker (without the spawn right in broker mode) with a startup
 /// record: `[startup, input, block, step, (nic), (request, reply, slots..),
-/// console]`. The broker channel is there only when a policy is embedded.
+/// console, (process-rights)]`. The broker channel is there only when a policy
+/// is embedded. The trailing process-rights record occupies no handle position.
+#[allow(clippy::too_many_arguments)]
 fn spawn_worker_brokered(
     console: Console,
     selected: u64,
@@ -3208,6 +3340,7 @@ fn spawn_worker_brokered(
     output_writer: u64,
     stderr_writer: u64,
     local_writer: u64,
+    execute_memory: bool,
 ) -> Result<Child, &'static str> {
     use absd_user::broker::{
         ROLE_BLOCK, ROLE_FS_REPLY, ROLE_FS_REQUEST, ROLE_FS_STANDBY_REPLY, ROLE_FS_STANDBY_REQUEST,
@@ -3240,7 +3373,7 @@ fn spawn_worker_brokered(
     } else {
         0
     };
-    let mut copies = [SpawnHandleCopy::new(0, 0); 15 + PCM_SLOT + CAPACITY];
+    let mut copies = [SpawnHandleCopy::new(0, 0); 16 + PCM_SLOT + CAPACITY];
     let mut roles = [(0u8, 0u8); 13 + PCM_SLOT + CAPACITY];
     copies[0] = SpawnHandleCopy::new(startup_reader, RIGHT_READ);
     copies[1] = SpawnHandleCopy::new(input_reader, RIGHT_READ);
@@ -3403,6 +3536,10 @@ fn spawn_worker_brokered(
     }
     copies[count] = SpawnHandleCopy::console(output_writer, RIGHT_WRITE);
     count += 1;
+    if execute_memory {
+        copies[count] = SpawnHandleCopy::execute_memory();
+        count += 1;
+    }
     // Only broker mode withholds the spawn right (docs/BROKER.md). A NIC
     // worker without a policy keeps it, as every other unbrokered worker
     // does: a server (sshd) starts its session programs from the
@@ -3411,6 +3548,14 @@ fn spawn_worker_brokered(
         absd_abi::syscall::SPAWN_NO_SPAWN
     } else {
         0
+    };
+    // The worker init will enroll as root constructor is born unable to
+    // spawn except as that constructor: before enrollment, and for good if
+    // enrollment is withheld, the kernel refuses its every spawn (B2-F3).
+    let flags = if fsd && FSD_ACCOUNTED {
+        flags | absd_abi::syscall::SPAWN_ACCOUNTED_ONLY
+    } else {
+        flags
     };
     let spawned = if fsd && served() {
         spawn_served_reserved(
@@ -3477,7 +3622,9 @@ fn spawn_worker_brokered(
             // Even a refused startup retains its exact child handle for boot
             // cleanup; do not replace this child after an unknown outcome.
             unsafe { SERVED_WORKER_HANDLE = child.raw() };
-            return Err("file server constructor enrollment");
+            // A file server that refused (and ended) closed its issuer: the
+            // worker starts without the constructor role, as in legacy.
+            settle_refused_enrollment(console, enrolled)?;
         }
     }
     if broker::enabled() {
@@ -3496,6 +3643,52 @@ fn spawn_worker_brokered(
         .map_err(|_| "broker startup write")?;
     close(startup_writer.raw()).map_err(|_| "broker startup close")?;
     Ok(child)
+}
+
+/// How long init waits, after the kernel refused constructor enrollment as
+/// stale, for the file server whose ended issuer explains the refusal.
+const ENROLLMENT_SERVER_END_TICKS: u64 = 1_000;
+
+/// The accounted constructor enrollment needs the file server's live issuer.
+/// A file server that refuses before readiness (the read-only entry refusal
+/// after an unclean end) ends, and its issuer with it, racing this
+/// enrollment. When the kernel refuses it as stale and the exact file-server
+/// child has ended, init settles that server as its reap arm does (its last
+/// bytes, then its outcome) and lets the worker start without the
+/// constructor role: it finds no server and refuses, as in legacy, and the
+/// generation, never ready, is refused by name (DESIGN-B2.md). Any other
+/// refusal, or a file server still running, fails the boot as before.
+#[inline(never)]
+fn settle_refused_enrollment(console: Console, enrolled: i64) -> Result<(), &'static str> {
+    const REFUSED: &str = "file server constructor enrollment";
+    if enrolled != absd_abi::syscall::ERROR_STALE {
+        return Err(REFUSED);
+    }
+    let status = match (unsafe { FSD_SERVER_HANDLE }, unsafe { FSD_SERVER_OUTCOME }) {
+        (0, Some(status)) => status,
+        (0, None) => return Err(REFUSED),
+        (server, _) => {
+            match wait_timeout(Some(Child::from_raw(server)), ENROLLMENT_SERVER_END_TICKS) {
+                Ok(outcome) => {
+                    let status = outcome_status(outcome);
+                    finish_fsd_logs(console);
+                    unsafe {
+                        FSD_SERVER_OUTCOME = Some(status);
+                        FSD_SERVER_HANDLE = 0;
+                    }
+                    service_outcome(console, unsafe { FSD_SERVER_PID }, 2, status);
+                    status
+                }
+                Err(_) => return Err(REFUSED),
+            }
+        }
+    };
+    let mut line = LineBuffer::new();
+    let _ = writeln!(
+        line,
+        "SERVED CONSTRUCTOR WITHHELD reason=file_server_ended file_server_status={status}"
+    );
+    external_line(console, &line)
 }
 
 /// A `net-probe` boot: the kernel's NIC qualification program gets the NIC

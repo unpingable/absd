@@ -44,6 +44,83 @@ source += r'''
             assert!(crate::MOCK.with(|s| s.borrow().stops) > 0);
         }
     }
+    fn arm(scenario: u8, dma: bool) {
+        crate::MOCK.with(|state| *state.borrow_mut() = crate::Mock { scenario, ..Default::default() });
+        unsafe {
+            core::ptr::write(core::ptr::addr_of_mut!(DEVICE), Some(Device {
+                sectors: 1024, dma: dma.then_some(Dma {function: crate::pci::Function {bus:0,device:1,function:1},base:0xc000}), failed:false
+            }));
+            for (index, byte) in (*core::ptr::addr_of_mut!(BOUNCE)).0.iter_mut().enumerate() {
+                *byte = (index / 512) as u8 ^ (index as u8).wrapping_mul(3);
+            }
+            (*core::ptr::addr_of_mut!(PRDT)).0.fill(0xff);
+        }
+    }
+    fn prd(index: usize) -> [u32; 2] {
+        let table = core::ptr::addr_of!(PRDT).cast::<u32>();
+        unsafe { [table.add(2 * index).read(), table.add(2 * index + 1).read()] }
+    }
+    #[test] fn long_dma_read_is_one_command_and_all_or_nothing() {
+        let bounce = core::ptr::addr_of!(BOUNCE) as u64;
+        for sectors in [9usize, 23, 128] {
+            arm(0, true);
+            let mut output = vec![0xa5u8; sectors * 512];
+            assert!(read_sectors(7, &mut output).is_ok());
+            let expected: Vec<u8> = (0..sectors * 512).map(|i| (i / 512) as u8 ^ (i as u8).wrapping_mul(3)).collect();
+            assert_eq!(output, expected);
+            // One bus-master start, one task-file count, EOT on the last PRD only.
+            assert_eq!(crate::MOCK.with(|s| s.borrow().starts), 1);
+            assert_eq!(crate::MOCK.with(|s| s.borrow().counts.clone()), vec![sectors as u8]);
+            assert_eq!(crate::MOCK.with(|s| s.borrow().commands.clone()), vec![0xc8], "one READ DMA");
+            let pages = (sectors * 512).div_ceil(4096);
+            let mut total = 0usize;
+            for index in 0..pages {
+                let entry = prd(index);
+                assert_eq!(u64::from(entry[0]), bounce + index as u64 * 4096);
+                assert_eq!(entry[1] >> 31 == 1, index + 1 == pages);
+                total += (entry[1] & 0xffff) as usize;
+            }
+            assert_eq!(total, sectors * 512);
+            assert_eq!(prd(pages), [0xffff_ffff; 2], "nothing written past the table in use");
+        }
+        // Every failure of a long read publishes nothing and poisons the backend.
+        for scenario in 1..5 {
+            arm(scenario, true);
+            let mut output = vec![0xa5u8; 128 * 512];
+            assert!(read_sectors(0, &mut output).is_err());
+            assert!(output.iter().all(|byte| *byte == 0xa5), "partial bounce must not publish");
+            assert!(device().unwrap().failed && !long_reads());
+            assert_eq!(crate::MOCK.with(|s| s.borrow().disabled), 1);
+        }
+    }
+    #[test] fn long_requests_outside_dma_reads_issue_nothing() {
+        // One past the longest read, a long write, and a long PIO read.
+        // Nothing reached the device: no bus-master start, no task-file
+        // count, no command-register write. Checked after every case.
+        fn untouched(case: &str) {
+            let seen = crate::MOCK.with(|s| { let s = s.borrow(); (s.starts, s.counts.len(), s.commands.len()) });
+            assert_eq!(seen, (0, 0, 0), "{case}");
+            assert!(!device().unwrap().failed, "{case}");
+        }
+        arm(0, true);
+        assert!(long_reads());
+        let mut output = vec![0xa5u8; 129 * 512];
+        assert!(matches!(read_sectors(0, &mut output), Err(BlockError::OutOfRange)));
+        assert!(output.iter().all(|byte| *byte == 0xa5));
+        untouched("one past the longest read");
+        assert!(matches!(write_sectors(0, &vec![0u8; 9 * 512]), Err(BlockError::OutOfRange)));
+        untouched("long write");
+        output.truncate(128 * 512);
+        assert!(matches!(read_sectors(1024 - 127, &mut output), Err(BlockError::OutOfRange)));
+        assert!(output.iter().all(|byte| *byte == 0xa5));
+        untouched("long read straddling the device's end");
+        arm(0, false);
+        assert!(!long_reads());
+        let mut output = vec![0xa5u8; 9 * 512];
+        assert!(matches!(read_sectors(0, &mut output), Err(BlockError::OutOfRange)));
+        assert!(output.iter().all(|byte| *byte == 0xa5));
+        untouched("long PIO read");
+    }
 }
 '''
 harness = r'''
@@ -51,7 +128,7 @@ harness = r'''
 extern crate self as absd_kernel;
 #[path="RULES"] pub mod ata_dma;
 pub mod syscall { pub const BLOCK_SECTOR_BYTES:usize=512; }
-#[derive(Default)] struct Mock {scenario:u8, starts:usize, stops:usize, disabled:usize, running:bool}
+#[derive(Default)] struct Mock {scenario:u8, starts:usize, stops:usize, disabled:usize, running:bool, counts:Vec<u8>, commands:Vec<u8>}
 thread_local! {static MOCK: std::cell::RefCell<Mock> = Default::default();}
 fn io_outl(_:u16,_:u32) {}
 mod kernel_lock {#[derive(Clone,Copy)] pub enum WaitSite {Ata} pub fn assert_bsp_device_access(){} pub fn current_stop_requested()->bool{false}}
@@ -59,11 +136,13 @@ mod block {
  #[derive(Debug)] pub enum BlockError {Absent,Timeout,Device,OutOfRange,ReadOnly}
  pub const WRITES_BUILT:bool=true;
  pub fn wait_for_interrupt(_:crate::kernel_lock::WaitSite){}
- pub fn transfer_sectors(bytes:usize)->Result<usize,BlockError>{if bytes==0||bytes>4096||bytes%512!=0{Err(BlockError::OutOfRange)}else{Ok(bytes/512)}}
+ pub const MAX_READ_SECTORS:usize=128;
+ pub fn transfer_sectors(bytes:usize)->Result<usize,BlockError>{read_transfer_sectors(bytes,8)}
+ pub fn read_transfer_sectors(bytes:usize,limit:usize)->Result<usize,BlockError>{if bytes==0||bytes>limit*512||bytes%512!=0{Err(BlockError::OutOfRange)}else{Ok(bytes/512)}}
 }
 mod serial {
  pub fn write(_: &str){} pub fn hex(_:u64){}
- pub unsafe fn outb(port:u16,value:u8){if port==0xc000{crate::MOCK.with(|s|{let mut s=s.borrow_mut();s.running=value&1!=0;if s.running{s.starts+=1}else{s.stops+=1}})}}
+ pub unsafe fn outb(port:u16,value:u8){if port==0x1f2{crate::MOCK.with(|s|s.borrow_mut().counts.push(value))} if port==0x1f7{crate::MOCK.with(|s|s.borrow_mut().commands.push(value))} if port==0xc000{crate::MOCK.with(|s|{let mut s=s.borrow_mut();s.running=value&1!=0;if s.running{s.starts+=1}else{s.stops+=1}})}}
  pub unsafe fn inb(port:u16)->u8{crate::MOCK.with(|s|{let s=s.borrow();match port {
   0x1f7=>if s.scenario==2 {1}else{0x40},
   0xc002=>match s.scenario{0=>4,1=>2,2=>0,3=>0,4=>if s.running{4}else{1},_=>unreachable!()},
@@ -87,4 +166,5 @@ with tempfile.TemporaryDirectory(prefix='ata-dma-host-') as tmp:
     (tmp/'ata.rs').write_text(source)
     (tmp/'test.rs').write_text(harness.replace('RULES', str(root/'src/ata_dma.rs')).replace('DRIVER', str(tmp/'ata.rs')))
     subprocess.run(['rustc','--edition=2024','--test','-C','relocation-model=static','-C','link-arg=-no-pie',str(tmp/'test.rs'),'-o',str(tmp/'test')],check=True)
-    subprocess.run([str(tmp/'test')],check=True)
+    # The driver's statics are shared: one case at a time.
+    subprocess.run([str(tmp/'test'),'--test-threads=1'],check=True)

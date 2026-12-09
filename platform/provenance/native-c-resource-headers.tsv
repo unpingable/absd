@@ -1,0 +1,35 @@
+# The 26 Clang resource headers the native C share ships (guest/share.tar
+# share/absd-clang/lib/clang/18/include, scripts/native_c.py pin). Each file is
+# byte-identical to clang/lib/Headers/NAME in the pinned llvm-project 18.1.8 tarball
+# (cxx/PIN) and states SPDX Apache-2.0 WITH LLVM-exception in its own header.
+# REVIEWED names the earlier reviewed row: c/picolibc/LICENCE-LABELS.tsv host-path
+# rows (same sha256), or "added #121" for the eight first recorded here (review
+# 2026-11-11 finding 5; limits.h ships the 18.1.8 bytes, not the host 18.1.3 bytes
+# that LICENCE-LABELS.tsv reviewed).
+NAME	SHA256	LICENCE	UPSTREAM	REVIEWED
+__stdarg___gnuc_va_list.h	feca975bfdfb254d17458a8e3d51f8ad6d9bdc9fd6287727f0f8b2fb81fcb0b0	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/__stdarg___gnuc_va_list.h	c/picolibc/LICENCE-LABELS.tsv
+__stdarg___va_copy.h	f0a8d3c963338173f2d57b2cbc209dde38c90536107b15eb0cf78166d4caee1f	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/__stdarg___va_copy.h	c/picolibc/LICENCE-LABELS.tsv
+__stdarg_va_arg.h	db0cca3b7768cf07807553fb88ea74e00cba4503e08a5f5504989fb3cc3e4cf1	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/__stdarg_va_arg.h	c/picolibc/LICENCE-LABELS.tsv
+__stdarg_va_copy.h	bb195f56cb08d4cee6a60bd9f62f34466e8ac4f89f6fed043b044cb2f7ead010	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/__stdarg_va_copy.h	c/picolibc/LICENCE-LABELS.tsv
+__stdarg_va_list.h	81c3055f7033e26e7f53705653bc9d69b5202f25c2692e03b3a4f77ff44a7d76	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/__stdarg_va_list.h	c/picolibc/LICENCE-LABELS.tsv
+__stddef_max_align_t.h	3c1e4de47f4f06b35e2c5890d670052e84f716760505ff51b022fc8b21a9400f	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/__stddef_max_align_t.h	c/picolibc/LICENCE-LABELS.tsv
+__stddef_null.h	b1d71b08563ab3d2c22a1e4f8ddf4d9a1111c89e9404b859a45c307e8ebc6c69	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/__stddef_null.h	c/picolibc/LICENCE-LABELS.tsv
+__stddef_nullptr_t.h	898b4465c5d3040d27e760e82983a751b1b0cae23ba280b18a1b81451841f9eb	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/__stddef_nullptr_t.h	added #121
+__stddef_offsetof.h	e5f0f4ff8ff5fc6a1cc8b535f5065f1728eadd2bf1e1401f021f803ec7b4222f	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/__stddef_offsetof.h	c/picolibc/LICENCE-LABELS.tsv
+__stddef_ptrdiff_t.h	b4178a57f3711b7013cba747a72a2f178c29fa9364e77d75b2159754072ced43	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/__stddef_ptrdiff_t.h	c/picolibc/LICENCE-LABELS.tsv
+__stddef_rsize_t.h	132339d4f07e852bf2d879bc91c4ccdfcf08c581c7c97f6f3794510e0bdda7bd	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/__stddef_rsize_t.h	c/picolibc/LICENCE-LABELS.tsv
+__stddef_size_t.h	d86ddc0238da09b385846ebef814ffc50a44e40cf85d4e3793f485952b7e73ad	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/__stddef_size_t.h	c/picolibc/LICENCE-LABELS.tsv
+__stddef_unreachable.h	bba07c327f8168f37b266a19aed625e0fa633a25cabef4f54f21faf3df5522b8	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/__stddef_unreachable.h	added #121
+__stddef_wchar_t.h	1900d4998aef3698b06399ed686db0c21e26509b08638a25734fb97ae89b1001	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/__stddef_wchar_t.h	c/picolibc/LICENCE-LABELS.tsv
+__stddef_wint_t.h	f2ededa38c5454397242aceaefa65b42b292a1b3cc258e7ca6e216f146e51f0d	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/__stddef_wint_t.h	c/picolibc/LICENCE-LABELS.tsv
+float.h	7503eae108f6828e729e91044ff231ce3a8198d0bbc7b67f0a8d9b4ec69e1fe8	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/float.h	c/picolibc/LICENCE-LABELS.tsv
+iso646.h	174b578786a20e17b3371283d05dc956ab7bfe87a9f092fd21370bb8430dfa05	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/iso646.h	added #121
+limits.h	de837ee8c890eb2f23b2e7b8753a62648dbeaa3d93c1c936a0fe93177a1943fa	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/limits.h	added #121
+stdalign.h	0375392ce44c0bce9d2dda696b0b2e7129e2e58233e002f532d010c9ac02d27b	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/stdalign.h	added #121
+stdarg.h	b47104b4497b3906f3a2784d547fbe4f01f47f8df80d2288cbba3e8153bbd2f8	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/stdarg.h	c/picolibc/LICENCE-LABELS.tsv
+stdatomic.h	4e4de7f617643a9f6e49c678866c05266b3d8d4145eb653066f1ca3f6e49b0be	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/stdatomic.h	c/picolibc/LICENCE-LABELS.tsv
+stdbool.h	a50ba3d832c0bb4faa973612a8c9114a7aa128a2e0a7753b32488860cfa1753d	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/stdbool.h	c/picolibc/LICENCE-LABELS.tsv
+stdckdint.h	808854b229028d66012bef0eb5f7cccb2d9a228edcdc5eb2bc710bc7cea4b25a	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/stdckdint.h	added #121
+stddef.h	23b9e2c5d397e05164b24bb46466bf14d951b8caec2d8e1a67a95b14f9a38625	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/stddef.h	c/picolibc/LICENCE-LABELS.tsv
+stdint.h	7ce5540d5fb6e8da9760928e76cbdd5ebef329d701ad598d30d8e6f9d5d78b34	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/stdint.h	added #121
+stdnoreturn.h	8eb35f092aaf7aa8586313c465f134be93a7560c2370362ba549f3c9bc8b9b27	Apache-2.0 WITH LLVM-exception	llvm-project-18.1.8.src/clang/lib/Headers/stdnoreturn.h	added #121

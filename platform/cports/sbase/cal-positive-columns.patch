@@ -1,0 +1,5 @@
+--- a/cal.c
++++ b/cal.c
+@@ -179 +179 @@
+-		ncols = estrtonum(EARGF(usage()), 0, MIN(SIZE_MAX, LLONG_MAX));
++		ncols = estrtonum(EARGF(usage()), 1, MIN(SIZE_MAX, LLONG_MAX));

@@ -11,7 +11,9 @@ on ABSD. Its exact kernel/platform compatibility pair, actual runtime build
 source, packaging tool identity and file inventory are in
 `metadata/manifest.json`. Compatibility is a tested pair, not an ABI freeze.
 Keep that pair's image, checksum and MANIFEST together. Packaging requires a
-clean Git build-source checkout; exported source snapshots are refused.
+clean Git build-source checkout, `llvm-ar-18`, `llvm-nm-18`, and the pinned
+Rust 1.95.0 library copyright notice. The packager verifies that notice's
+digest before copying it. Exported source snapshots are refused.
 
 ## Install and verify on the development host
 
@@ -61,7 +63,9 @@ int main(int argc, char **argv) {
 }
 ```
 
-Save it as `words.c` on the development host:
+The driver accepts several source files in one invocation, including files
+with the same basename in different directories. Save this single-file
+example as `words.c` on the development host:
 
 ```sh
 "$SDK/bin/absd-cc" -O2 -o words words.c
@@ -161,7 +165,14 @@ libraries, drivers and headers, creates a deterministic archive and full
 inventory, and copies supplied notice evidence without granting clearance.
 Original build receipts remain in the owning build evidence; installed
 sanitized receipts preserve source/tool/archive identities and record the
-original receipt hashes. Full downloadable-content provenance and independent
+original receipt hashes. The SDK's `c/lib/libc.a` and `c/include/stdlib.h`
+carry no Picolibc rand48-family object or declaration (owner decision
+2026-11-12, #121; `scripts/native_c_rand48.py`); `c/BUILT-FROM` records
+both shipped digests, and with C++0 the runtime's receipt names the shipped
+`libc.a` beside the kit's original. `licenses/NOTICE` and `licenses/notices/`
+are the SDK's own notices (artifact `host-sdk` in `provenance/config.toml`),
+including the Rust standard library's notice copied from the pinned 1.95.0
+toolchain. Full downloadable-content provenance and independent
 archive-only execution are required before any distribution decision. Full
 archive/header licence qualification is held for an owner decision; this lane
 does not broaden licence labels or gate policy.

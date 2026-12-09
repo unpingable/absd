@@ -61,17 +61,47 @@ pub(crate) fn presentation_request(
     let managed = absd_kernel::console_presentation::request(
         pid, parent, program, handles, console, mode, reserved,
     )?;
-    // Old queued diagnostics stay ahead of the UI's bytes in the same FIFO.
-    if managed {
+    let was = MANAGED_PRESENTATION.load(Ordering::Acquire);
+    if managed && !was {
+        // Old queued diagnostics stay ahead of the UI's bytes in the same
+        // FIFO. A request for the current mode changes nothing, so it cannot
+        // drain paced output outside the pacing balance.
         finish_output();
+    }
+    if !managed && was {
+        abandon_screen_backlog();
+    }
+    if managed != was {
+        pacing_transition();
     }
     MANAGED_PRESENTATION.store(managed, Ordering::Release);
     Ok(())
 }
 
+/// A managed-mode transition (release, reclaim, emergency): whatever busy
+/// interval COM1 had belongs to the earlier spell, so the next paced pump
+/// starts a fresh one. Without this a release and reclaim between pumps
+/// would keep an expired interval and could reach the stall rule at once.
+fn pacing_transition() {
+    unsafe { WAS_PACING = false };
+    stall().enter();
+}
+
 /// Terminal kernel paths restore detailed fatal output, never normal UI work.
+/// Drops any paced screen backlog first, so no queued UI byte is drawn
+/// ahead of, or in the middle of, the terminal record that follows.
 pub(crate) fn emergency_presentation() {
+    abandon_screen_backlog();
+    pacing_transition();
     MANAGED_PRESENTATION.store(false, Ordering::Release);
+}
+
+/// A terminal record that must be visible even after managed presentation
+/// (the ACPI power-button fallback): presentation is restored, and any
+/// paced screen backlog dropped, before its first byte.
+pub(crate) fn emergency_line(text: &str) {
+    emergency_presentation();
+    write(text);
 }
 
 pub(crate) fn presenter_ended(pid: u64, parent: u64, program: usize) {
@@ -130,8 +160,166 @@ fn terminal_wait() {
 /// further output, and publishes a changed loss count.
 pub(crate) fn pump() {
     assert_tx_owner();
-    tx().pump(&mut Com1);
+    paced_pump();
     report_loss();
+}
+
+// Console pacing (B3), while the local console UI owns the presentation
+// ([`pacing`]). Every byte to COM1 is a port write, and every byte drawn is
+// a glyph written to the framebuffer; under KVM these cost about 40 to 150 us
+// and 110 us a byte, and the console wrote and drew each 256-byte write
+// synchronously with interrupts off: 37 ms on average, up to 358 ms, half
+// the machine during a flood, which starved fsd and sshd. While paced, a
+// console write only queues its bytes (COM1 queue and screen queue), and
+// pumps render them in bursts of at most 16 bytes each, every burst charged
+// to a TSC balance that allows console rendering `serial_pace::SHARE` (3/4)
+// of the time (`absd_kernel::serial_pace::render`). A real 16550A takes a
+// 16-byte burst in a few microseconds, so this never limits its line rate.
+static mut PACE: absd_kernel::serial_pace::Balance = absd_kernel::serial_pace::Balance::new();
+/// COM1's no-progress clock for the stall rule.
+static mut STALL: absd_kernel::serial_pace::StallClock =
+    absd_kernel::serial_pace::StallClock::new();
+/// Console bytes waiting to be drawn, in order, while paced.
+static mut SCREEN: Tx = Tx::new();
+
+fn pace() -> &'static mut absd_kernel::serial_pace::Balance {
+    unsafe { &mut *core::ptr::addr_of_mut!(PACE) }
+}
+
+fn stall() -> &'static mut absd_kernel::serial_pace::StallClock {
+    unsafe { &mut *core::ptr::addr_of_mut!(STALL) }
+}
+
+fn screen_queue() -> &'static mut Tx {
+    unsafe { &mut *core::ptr::addr_of_mut!(SCREEN) }
+}
+
+/// The framebuffer as a transmitter: always room for a 16-byte burst.
+struct Screen;
+
+impl Uart for Screen {
+    fn room(&mut self) -> usize {
+        16
+    }
+    fn put(&mut self, byte: u8) {
+        screen(byte);
+    }
+}
+
+fn tsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// Whether output is paced: calibrated, running, and the local console UI
+/// owns the presentation (managed presentation; init claims it only on a
+/// served boot with the local console). That is where a console flood meets
+/// the services. Other boots (durable workloads, imports, the kernel deck)
+/// write their console and evidence lines unpaced, as before, so their
+/// workload deadlines are unchanged.
+fn pacing() -> bool {
+    ENDING.running() && pace().calibrated() && MANAGED_PRESENTATION.load(Ordering::Acquire)
+}
+
+/// Drops a paced screen backlog: once output is not paced (presentation
+/// released, an emergency, a terminal path) COM1 goes first and queued UI
+/// bytes are never drawn behind or inside newer records. The screen backlog
+/// does not contribute to COM1 loss accounting.
+fn abandon_screen_backlog() {
+    screen_queue().abandon();
+}
+
+/// Whether the last pump was paced, to reset COM1's stall clock on entry.
+static mut WAS_PACING: bool = false;
+
+/// Renders queued console output: paced, a burst of each queue at a time
+/// while the balance lasts, all charged (`serial_pace::render`), with COM1's
+/// stall clock reset on entry to pacing; unpaced, all of COM1, as before,
+/// and any screen backlog dropped. Returns the COM1 bytes sent.
+fn paced_pump() -> usize {
+    let tick = crate::sched::now();
+    pace().observe(tick, tsc());
+    let paced = pacing();
+    if paced && !core::mem::replace(unsafe { &mut *core::ptr::addr_of_mut!(WAS_PACING) }, true) {
+        // A backlog left by unpaced output has no busy interval yet.
+        stall().enter();
+    }
+    if !paced {
+        unsafe { WAS_PACING = false };
+    }
+    if paced {
+        let done = absd_kernel::serial_pace::render(
+            pace(),
+            tsc,
+            tx(),
+            &mut Com1,
+            screen_queue(),
+            &mut Screen,
+        );
+        stall().rendered(done, tick);
+        done.com1_sent
+    } else {
+        let sent = tx().pump(&mut Com1);
+        abandon_screen_backlog();
+        sent
+    }
+}
+
+/// One console `write` of `bytes` (at most 256), whole or not at all, so a
+/// line its caller writes in one call stays one line. Paced: the bytes are
+/// queued for COM1 and the screen, and pumps render them within the balance.
+/// `None` when either queue has no room for them (`serial_pace::admit`): the
+/// caller is to wait a tick and write the same bytes again, which is
+/// backpressure instead of loss or a long stretch here. If COM1 has been
+/// observed busy for `serial_pace::STALL_TICKS` with bytes pending, its
+/// queue no longer holds writes back, and bytes it cannot hold are refused
+/// and counted, as before. Unpaced (early boot, other boots, terminal
+/// paths): every byte through [`display_byte_out`], as before.
+pub fn console_write(bytes: &[u8]) -> Option<usize> {
+    use absd_kernel::serial_pace::{Admit, admit};
+    if !pacing() {
+        for &byte in bytes {
+            display_byte_out(byte);
+        }
+        return Some(bytes.len());
+    }
+    assert_tx_owner();
+    paced_pump();
+    let stalled = stall().stalled(tx().pending(), crate::sched::now());
+    if admit(
+        tx().pending(),
+        screen_queue().pending(),
+        bytes.len(),
+        stalled,
+    ) == Admit::Retry
+    {
+        report_loss();
+        return None;
+    }
+    for &byte in bytes {
+        digest(byte);
+        tx().enqueue(byte);
+        screen_queue().enqueue(byte);
+    }
+    report_loss();
+    Some(bytes.len())
+}
+
+fn digest(byte: u8) {
+    DIGEST.store(
+        (DIGEST.load(Ordering::Relaxed) ^ u64::from(byte)).wrapping_mul(FNV_PRIME),
+        Ordering::Relaxed,
+    );
+    DIGEST_BYTES.fetch_add(1, Ordering::Relaxed);
+}
+
+fn screen(byte: u8) {
+    if !unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SCREEN_MUTED)) } {
+        if unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SCREEN_DEFERRED)) } {
+            unsafe { (*core::ptr::addr_of_mut!(DEFERRED)).push(byte) };
+        } else {
+            crate::framebuffer::put(byte);
+        }
+    }
 }
 
 /// Outside a terminal path: an immediate drain; pending bytes stay queued, in
@@ -142,6 +330,10 @@ pub fn finish_output() {
     assert_tx_owner();
     ENDING.finish(tx(), &mut Com1);
     report_loss();
+    // COM1 first; a paced screen backlog left behind is dropped.
+    if !pacing() {
+        abandon_screen_backlog();
+    }
 }
 
 fn report_loss() {
@@ -347,10 +539,14 @@ pub fn byte_out(byte: u8) {
     }
 }
 
-/// E24 only (census lines, reservation exhaustion): the line reaches COM1
+/// E24 and lab observer diagnostics: the line reaches COM1
 /// even while userspace manages the console presentation (the kernel log
 /// keeps it too).
-#[cfg(any(feature = "e24-init-census", feature = "e24-headroom"))]
+#[cfg(any(
+    feature = "e24-init-census",
+    feature = "e24-headroom",
+    feature = "regions-measurement"
+))]
 pub fn com1_write(s: &str) {
     for byte in s.bytes() {
         byte_out(byte);
@@ -366,26 +562,26 @@ pub fn display_byte_out(byte: u8) {
     assert_tx_owner();
     // The load/store relies on ordinary nonfatal caller serialization,
     // as does the FIFO; complete NMI, kernel-fault and panic traces are not promised.
-    DIGEST.store(
-        (DIGEST.load(Ordering::Relaxed) ^ u64::from(byte)).wrapping_mul(FNV_PRIME),
-        Ordering::Relaxed,
-    );
-    DIGEST_BYTES.fetch_add(1, Ordering::Relaxed);
+    digest(byte);
     if tx().pending() == TX_CAPACITY {
         terminal_wait();
     }
     // Never waits outside a terminal path: a stalled consumer costs one
     // line-status read here, and a full FIFO refuses (and counts) the byte.
+    // While paced, both queues drain within the pacing balance.
+    if pacing() {
+        tx().enqueue(byte);
+        screen_queue().enqueue(byte);
+        paced_pump();
+        report_loss();
+        return;
+    }
+    // COM1 first, as before; a paced screen backlog never delays it.
     tx().push(byte, &mut Com1);
     terminal_wait();
     report_loss();
-    if !unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SCREEN_MUTED)) } {
-        if unsafe { core::ptr::read_volatile(core::ptr::addr_of!(SCREEN_DEFERRED)) } {
-            unsafe { (*core::ptr::addr_of_mut!(DEFERRED)).push(byte) };
-        } else {
-            crate::framebuffer::put(byte);
-        }
-    }
+    abandon_screen_backlog();
+    screen(byte);
 }
 
 /// While set, screen bytes wait in [`DEFERRED`]. Set before the IOMMU comes up in

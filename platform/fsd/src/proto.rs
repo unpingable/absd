@@ -120,6 +120,22 @@ pub mod op {
     /// CONTROL only, lease profile: root-sourced reservations still in fsd
     /// custody ([`crate::control::encode_rows`]). Read-only.
     pub const LEASE_CUSTODY: u8 = 40;
+    /// Bound spare, channel-bank profile (`crate::route`): this channel
+    /// gives up its view and becomes a file helper of its session
+    /// (`u32 helper protocol`, [`crate::route::PROTOCOL`]). The reply's
+    /// status is its one-based spare number in the session's DERIVE list.
+    /// The channel then carries
+    /// forwarded requests (on its reply pipe) and their answers.
+    pub const HELPER: u8 = 41;
+    /// Session or bound spare, channel-bank profile: add a routed,
+    /// read-only mount to this channel's own view (`u8 helper spare,
+    /// u64 export, path`), served by a helper of the same session. The
+    /// mount point is an existing directory the view already sees. The
+    /// reply's status is the mount's session-local number.
+    pub const ATTACH: u8 = 42;
+    /// End the routed mount at `path` in this channel's view: everywhere it
+    /// was passed down when this is the view that attached it.
+    pub const DETACH: u8 = 43;
 }
 
 pub mod derive {
@@ -149,6 +165,8 @@ pub mod status {
     pub const READ_ONLY: i64 = -30;
     /// Also the filesystem's `UnsupportedFormat`: another format version.
     pub const UNSUPPORTED: i64 = -95;
+    /// A routed mount's helper did not answer in time ([`crate::route`]).
+    pub const TIMED_OUT: i64 = -110;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,9 +234,38 @@ impl<'a> Reader<'a> {
 }
 
 /// Builds one frame: header and trailer are filled in by
-/// [`Frame::finish_seq`]; [`Frame::finish`] uses sequence 0, which the
-/// sender restamps with [`stamp_seq`].
+/// [`Frame::finish_seq`]; [`Frame::finish`] uses sequence 0. To defer
+/// assigning the sequence, use [`Frame::finish_unstamped`].
 pub struct Frame(pub Vec<u8>);
+
+/// A frame awaiting its sequence and checksum. Stamp it to get wire bytes.
+///
+/// ```
+/// use absd_fsd::proto::{self, Frame};
+/// let wire = Frame::reply(0).finish_unstamped().stamp(42);
+/// assert_eq!(proto::parse_header(&wire), Some((8, 42)));
+/// assert!(proto::verify(&wire));
+/// ```
+///
+/// ```compile_fail,E0308
+/// use absd_fsd::proto::Frame;
+/// fn send(_: &[u8]) {}
+/// let reply = Frame::reply(0).finish_unstamped();
+/// send(&reply);
+/// ```
+#[derive(Clone, Debug)]
+pub struct UnstampedFrame(Vec<u8>);
+
+impl UnstampedFrame {
+    pub fn stamp(mut self, seq: u64) -> Vec<u8> {
+        stamp_seq(&mut self.0, seq);
+        self.0
+    }
+
+    pub(crate) fn reply_status(&self) -> i64 {
+        Reader(&self.0[HEADER..self.0.len() - TRAILER]).i64().unwrap_or(status::INVALID)
+    }
+}
 
 impl Frame {
     pub fn request(op: u8) -> Self {
@@ -269,14 +316,16 @@ impl Frame {
     pub fn finish(self) -> Vec<u8> {
         self.finish_seq(0)
     }
-    pub fn finish_seq(mut self, seq: u64) -> Vec<u8> {
+    pub fn finish_seq(self, seq: u64) -> Vec<u8> {
+        self.finish_unstamped().stamp(seq)
+    }
+    /// Prepare the frame for a sender that assigns its sequence later.
+    pub fn finish_unstamped(mut self) -> UnstampedFrame {
         let body = (self.0.len() - HEADER) as u32;
         self.0[..4].copy_from_slice(&MAGIC);
         self.0[4..8].copy_from_slice(&body.to_le_bytes());
-        self.0[8..16].copy_from_slice(&seq.to_le_bytes());
-        let sum = fnv1a(&self.0);
-        self.0.extend_from_slice(&sum.to_le_bytes());
-        self.0
+        self.0.extend_from_slice(&[0; TRAILER]);
+        UnstampedFrame(self.0)
     }
 }
 

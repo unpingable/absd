@@ -200,10 +200,13 @@ def main():
             env["ABSD_TLS_IPV6_CASE"] = case
 
 
+    # Only https-fetch links the built-in root store (tls/src/roots.rs).
+    features = ["--features", "root-store"] if args.fetch_app else []
+
     def build(name, output):
         subprocess.run(["cargo", "+1.95.0", "--config", remap_config, "build", "--manifest-path", str(ROOT / "tls/Cargo.toml"),
                         "-Z", "build-std=core,alloc,std,panic_abort", "--release", "--locked", "--offline",
-                        "--target", "x86_64-unknown-absd", "--bin", name], cwd=ROOT, env=env, check=True)
+                        "--target", "x86_64-unknown-absd", "--bin", name, *features], cwd=ROOT, env=env, check=True)
         subprocess.run(["llvm-strip-18", "-o", str(output), str(ROOT / "tls/target/x86_64-unknown-absd/release" / name)],
                        cwd=ROOT, env=env, check=True)
         outputs[name] = {"path": str(output), "sha256": sha(output), "bytes": output.stat().st_size}
@@ -258,7 +261,9 @@ def main():
                                       ROOT / "tls/target/x86_64-unknown-absd/release/deps", client_name)}
     if args.fetch_app:
         receipt["application"] = {"schema": "absd-https-fetch-build/1", "config": "/etc/https-fetch.conf",
-                                  "issuer": "/etc/https-issuer.der", "trust": "runtime direct issuer SPKI pin",
+                                  "issuer": "/etc/https-issuer.der",
+                                  "trust": "built-in root store; a provisioned profile selects a runtime direct issuer SPKI pin instead",
+                                  "features": ["root-store"],
                                   "network": "application grant from the shell net prefix",
                                   "fixture_selectors": False,
                                   "target_dep_info": document_dep_info(

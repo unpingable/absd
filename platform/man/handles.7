@@ -86,8 +86,14 @@ the working directory
 .Pa /
 and an empty environment;
 .It
-the spawn right, only if it is the shell (the shell's own commands never
-get it);
+the spawn right: in the default (accounted) profile for every process of
+the session, bounded by the session's ceilings (see
+.Xr process 7 ) ,
+except the file-transfer worker
+.Xr absd-sftp 8 ,
+which never has it;
+in the legacy profile only if it is the shell (the shell's own commands
+never get it);
 .It
 for a shell only, a session control channel: two pipes to the SSH server,
 one on which the server tells the shell of ^C and of the session's end and

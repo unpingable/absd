@@ -32,8 +32,8 @@ use absd_kernel::layout::{
 use absd_kernel::memory::{Frame, FrameAllocator, FrameOwner, MAX_OWNER_ID, PAGE_SIZE};
 use absd_kernel::object::{CellTable, PipeTable};
 use absd_kernel::process::{
-    AddressSpace, ClaimError, FpuState, KERNEL_PARENT, MAX_PROCESSES, Process, ProcessState,
-    ProcessTable, SpawnAbort, SpawnBinding, WaitKind, stack_growth_page,
+    AddressSpace, ClaimError, CreationRight, FpuState, KERNEL_PARENT, KernelCreator, MAX_PROCESSES,
+    Process, ProcessState, ProcessTable, SpawnAbort, SpawnBinding, WaitKind, stack_growth_page,
 };
 use absd_kernel::syscall::{
     ERROR_AGAIN, ERROR_FAULT, ERROR_INVALID, ERROR_NO_CHILD, ERROR_NO_MEMORY, ERROR_NOT_FOUND,
@@ -47,9 +47,9 @@ pub(crate) use rt_runtime::{complete as rt_complete, flush as flush_rt_trace, ma
 
 /// Init's machine handle: stop now, restart at the end of the boot, and
 /// reset now without accounting.
-const INIT_MACHINE_RIGHTS: u8 = (absd_kernel::syscall::MACHINE_RIGHT_STOP
+const INIT_MACHINE_RIGHTS: u32 = (absd_kernel::syscall::MACHINE_RIGHT_STOP
     | absd_kernel::syscall::MACHINE_RIGHT_RESTART
-    | absd_kernel::syscall::MACHINE_RIGHT_RECOVER) as u8;
+    | absd_kernel::syscall::MACHINE_RIGHT_RECOVER) as u32;
 
 /// `Process::program` for a child started by `spawn_image`.
 pub(crate) const IMAGE_PROGRAM: usize = absd_kernel::program::IMAGE as usize;
@@ -405,10 +405,10 @@ pub unsafe fn init() {
         stats().frame_baseline = vm::frames().allocated_frames();
     }
 }
-pub(crate) unsafe fn spawn_startup_actor() -> u64 {
-    unsafe { spawn_startup_actor_role(31) }
+pub(crate) unsafe fn spawn_startup_actor(creator: &KernelCreator) -> u64 {
+    unsafe { spawn_startup_actor_role(creator, 31) }
 }
-pub(crate) unsafe fn spawn_startup_actor_role(role: u64) -> u64 {
+pub(crate) unsafe fn spawn_startup_actor_role(creator: &KernelCreator, role: u64) -> u64 {
     assert!(crate::smp_startup::active());
     crate::kernel_lock::assert_held(0);
     assert!(
@@ -420,7 +420,7 @@ pub(crate) unsafe fn spawn_startup_actor_role(role: u64) -> u64 {
     let pid = unsafe {
         spawn_with_arg(
             absd_kernel::program::SMP_USER as usize,
-            KERNEL_PARENT,
+            creator.child_right(),
             role,
             init_entry::RootGrants::Withheld,
         )
@@ -451,7 +451,7 @@ pub(crate) unsafe fn spawn_startup_actor_role(role: u64) -> u64 {
 /// allocated-frame count and process table exactly as they were; the one
 /// success is ended and must reclaim to baseline too. Runs before the first
 /// real spawn.
-pub unsafe fn exhaustion_test(program: usize) -> bool {
+pub unsafe fn exhaustion_test(creator: &KernelCreator, program: usize) -> bool {
     let stack_audit_before = unsafe { stats().stack_growth_audit };
     let frames = unsafe { vm::frames() };
     let baseline = frames.allocated_frames();
@@ -466,7 +466,7 @@ pub unsafe fn exhaustion_test(program: usize) -> bool {
         // with the objects they name. The probe that fits is torn down
         // below, and a released maintenance-target handle would otherwise
         // retire the target before init exists (bob, 2026-11-09, case A).
-        let result = unsafe { spawn_probe(program) };
+        let result = unsafe { spawn_probe(creator, program) };
         let table = unsafe { table() };
         match result {
             Err(SpawnError::NoMemory)
@@ -553,10 +553,10 @@ impl SpawnError {
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub unsafe fn spawn(
     program: usize,
-    parent: u64,
+    right: CreationRight,
     root: init_entry::RootGrants,
 ) -> Result<u64, SpawnError> {
-    unsafe { spawn_with_arg(program, parent, 0, root) }
+    unsafe { spawn_with_arg(program, right, 0, root) }
 }
 
 /// Creates and atomically activates a legacy-entry program with an explicit
@@ -564,11 +564,11 @@ pub unsafe fn spawn(
 /// userspace spawn reaches the same build-then-activate boundary.
 pub unsafe fn spawn_with_arg(
     program: usize,
-    parent: u64,
+    right: CreationRight,
     arg: u64,
     root: init_entry::RootGrants,
 ) -> Result<u64, SpawnError> {
-    let pid = unsafe { spawn_with(program, parent, None, arg, root, SpawnBinding::Inherit)? };
+    let pid = unsafe { spawn_with(program, right, None, arg, root, SpawnBinding::Inherit)? };
     unsafe { activate_spawn(pid) };
     Ok(pid)
 }
@@ -580,7 +580,7 @@ pub use absd_kernel::handle::Transfer;
 /// transferred cell handle carries is taken before the child can run.
 pub unsafe fn spawn_with(
     program: usize,
-    parent: u64,
+    right: CreationRight,
     transfer: Option<Transfer>,
     arg: u64,
     root: init_entry::RootGrants,
@@ -588,7 +588,7 @@ pub unsafe fn spawn_with(
 ) -> Result<u64, SpawnError> {
     let one = [transfer.unwrap_or(Transfer::EMPTY)];
     let transfers = if transfer.is_some() { &one[..] } else { &[] };
-    unsafe { spawn_transferred(program, parent, transfers, arg, false, root, binding) }
+    unsafe { spawn_transferred(program, right, transfers, arg, false, root, binding) }
 }
 
 /// Creates a child with an ordered, explicitly copy-only set of handles.
@@ -596,7 +596,7 @@ pub unsafe fn spawn_with(
 /// near the top of its own stack and `RDX` holding the vector length.
 pub unsafe fn spawn_many_copy(
     program: usize,
-    parent: u64,
+    right: CreationRight,
     transfers: &[Transfer],
     root: init_entry::RootGrants,
     binding: SpawnBinding,
@@ -604,13 +604,13 @@ pub unsafe fn spawn_many_copy(
     if transfers.len() > MAX_SPAWN_HANDLES {
         return Err(SpawnError::NoHandles);
     }
-    unsafe { spawn_transferred(program, parent, transfers, 0, true, root, binding) }
+    unsafe { spawn_transferred(program, right, transfers, 0, true, root, binding) }
 }
 
 #[cfg(feature = "frame-admission-v0")]
 pub unsafe fn spawn_many_copy_reserved(
     program: usize,
-    parent: u64,
+    right: CreationRight,
     transfers: &[Transfer],
     total: usize,
     root: init_entry::RootGrants,
@@ -630,7 +630,7 @@ pub unsafe fn spawn_many_copy_reserved(
         spawn_from_budget(
             program,
             image.bytes,
-            parent,
+            right,
             transfers,
             0,
             true,
@@ -675,7 +675,7 @@ impl ImageSource for UserImage {
 /// recorded with the program index `IMAGE`.
 pub unsafe fn spawn_image(
     image: &UserImage,
-    parent: u64,
+    right: CreationRight,
     transfers: &[Transfer],
     root: init_entry::RootGrants,
     binding: SpawnBinding,
@@ -687,7 +687,7 @@ pub unsafe fn spawn_image(
         spawn_from(
             IMAGE_PROGRAM,
             image,
-            parent,
+            right,
             transfers,
             0,
             true,
@@ -701,7 +701,7 @@ pub unsafe fn spawn_image(
 #[cfg(feature = "frame-reservation-experiment")]
 pub unsafe fn spawn_image_reserved(
     image: &UserImage,
-    parent: u64,
+    right: CreationRight,
     transfers: &[Transfer],
     total: usize,
     root: init_entry::RootGrants,
@@ -714,7 +714,7 @@ pub unsafe fn spawn_image_reserved(
         spawn_from_budget(
             IMAGE_PROGRAM,
             image,
-            parent,
+            right,
             transfers,
             0,
             true,
@@ -727,7 +727,7 @@ pub unsafe fn spawn_image_reserved(
 
 unsafe fn spawn_transferred(
     program: usize,
-    parent: u64,
+    right: CreationRight,
     transfers: &[Transfer],
     arg: u64,
     vector_start: bool,
@@ -744,7 +744,7 @@ unsafe fn spawn_transferred(
         spawn_from(
             program,
             image.bytes,
-            parent,
+            right,
             transfers,
             arg,
             vector_start,
@@ -757,7 +757,7 @@ unsafe fn spawn_transferred(
 #[cfg(feature = "frame-reservation-experiment")]
 pub unsafe fn spawn_reserved(
     program: usize,
-    parent: u64,
+    right: CreationRight,
     total: usize,
     transfer: Option<Transfer>,
     root: init_entry::RootGrants,
@@ -770,7 +770,7 @@ pub unsafe fn spawn_reserved(
         spawn_from_budget(
             program,
             image.bytes,
-            parent,
+            right,
             transfers,
             0,
             uses_multi_start(program),
@@ -788,15 +788,22 @@ pub unsafe fn spawn_reserved(
 /// Round 9's probe built through `spawn_from_budget` alone and skipped
 /// activation; the test's spawn accounting then underflowed and the boot
 /// ended before init (servo, 2026-11-09, importer boot).
-unsafe fn spawn_probe(program: usize) -> Result<u64, SpawnError> {
-    unsafe { spawn_with_arg(program, KERNEL_PARENT, 0, init_entry::RootGrants::Withheld) }
+unsafe fn spawn_probe(creator: &KernelCreator, program: usize) -> Result<u64, SpawnError> {
+    unsafe {
+        spawn_with_arg(
+            program,
+            creator.child_right(),
+            0,
+            init_entry::RootGrants::Withheld,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn spawn_from<S: ImageSource + ?Sized>(
     program: usize,
     image: &S,
-    parent: u64,
+    right: CreationRight,
     transfers: &[Transfer],
     arg: u64,
     vector_start: bool,
@@ -807,7 +814,7 @@ unsafe fn spawn_from<S: ImageSource + ?Sized>(
         spawn_from_budget(
             program,
             image,
-            parent,
+            right,
             transfers,
             arg,
             vector_start,
@@ -823,7 +830,7 @@ unsafe fn spawn_from<S: ImageSource + ?Sized>(
 #[rustfmt::skip] unsafe fn spawn_from_budget<S: ImageSource + ?Sized>(
     program: usize,
     image: &S,
-    parent: u64,
+    right: CreationRight,
     transfers: &[Transfer],
     arg: u64,
     vector_start: bool,
@@ -833,22 +840,16 @@ unsafe fn spawn_from<S: ImageSource + ?Sized>(
 ) -> Result<u64, SpawnError> {
     #[cfg(not(feature = "frame-admission-core"))]
     let _ = budget;
+    let parent = right.parent();
     let table = unsafe { table() };
     // PID 0 is the kernel's single root grant to init. Every userspace child
     // derives its default console authority from console handles the parent
     // actually holds; parentage alone never mints console rights.
-    let default_console_rights = if parent == 0 {
-        RIGHT_READ | RIGHT_WRITE
-    } else {
-        table
-            .slot_of(parent)
-            .map(|index| table.entries[index].handles.console_rights())
-            .unwrap_or(0)
-    };
+    let default_console_rights = absd_kernel::spawn_startup::default_console_rights(table, parent);
     let parent_incarnation = table
         .slot_of(parent)
         .map_or(0, |index| table.entries[index].incarnation);
-    let index = match table.claim_with_binding(parent, program, MAX_OWNER_ID as u64, binding) {
+    let index = match table.claim_created(right, program, MAX_OWNER_ID as u64, binding) {
         Ok(index) => index,
         Err(ClaimError::Full) => {
             unsafe {
@@ -886,17 +887,19 @@ unsafe fn spawn_from<S: ImageSource + ?Sized>(
     // starts with it; the spawn syscalls clear it when asked.
     process.may_spawn = true;
     let frames = unsafe { vm::frames() }; #[cfg(feature = "builder-class-heap")] let budget = crate::builder_heap::construction_budget(budget, parent, program);
+    #[cfg(all(feature = "regions-measurement", target_arch = "x86_64"))] crate::region_measurement::claim(frames, index, process);
     #[cfg(feature = "frame-admission-core")]
     if let Some(total) = budget
         && frames.admit(pid as u32, total).is_err()
     {
         #[cfg(feature = "builder-class-heap")] crate::builder_heap::construction_refused(frames, pid, parent, budget, "admit");
+        #[cfg(all(feature = "regions-measurement", target_arch = "x86_64"))] crate::region_measurement::close(frames, process, None);
         table.refuse_construction(index, |child| write_spawn_aborted(child, frames.frames_owned_by(pid as u32), SpawnAbort::Abandoned));
         return Err(SpawnError::NoMemory);
     }
     if let Err(error) = unsafe { load_process(frames, process, image, default_console_rights) } {
-        unsafe { release_resources(frames, process, &mut table.keyboard) };
-        table.refuse_construction(index, |child| write_spawn_aborted(child, frames.frames_owned_by(pid as u32), SpawnAbort::Abandoned)); #[cfg(feature = "builder-class-heap")] crate::builder_heap::construction_refused(frames, pid, parent, budget, "construct");
+        absd_kernel::spawn_transition::refuse(&mut KernelAbort(SpawnAbort::Abandoned), pid);
+        #[cfg(feature = "builder-class-heap")] crate::builder_heap::construction_refused(frames, pid, parent, budget, "construct");
         return Err(error);
     }
     // The kernel's root grants to init, placed in its entry registers by
@@ -948,23 +951,9 @@ unsafe fn spawn_from<S: ImageSource + ?Sized>(
         grants.machine = Some(handle);
     }
     init_entry::place(&mut process.task.context, grants);
-    let console_index = transfers.iter().position(|transfer| transfer.as_console);
-    let mut requested = [(Object::None, 0); MAX_SPAWN_HANDLES];
-    for (slot, transfer) in requested.iter_mut().zip(transfers.iter()) {
-        *slot = (transfer.object, transfer.rights);
-    }
     let mut issued = [0u64; MAX_SPAWN_HANDLES];
-    if process
-        .handles
-        .install_spawn_transfers(
-            console_index.map(|_| process.task.context.argument(0)),
-            &requested[..transfers.len()],
-            &mut issued[..transfers.len()],
-        )
-        .is_err()
-    {
-        unsafe { release_resources(frames, process, &mut table.keyboard) };
-        table.refuse_construction(index, |child| write_spawn_aborted(child, frames.frames_owned_by(pid as u32), SpawnAbort::Abandoned));
+    if absd_kernel::spawn_startup::install(process, transfers, &mut issued[..transfers.len()]).is_err() {
+        absd_kernel::spawn_transition::refuse(&mut KernelAbort(SpawnAbort::Abandoned), pid);
         return Err(SpawnError::NoHandles);
     }
     if vector_start && !transfers.is_empty() {
@@ -980,8 +969,7 @@ unsafe fn spawn_from<S: ImageSource + ?Sized>(
             for &handle in &issued[..transfers.len()] {
                 let _ = process.handles.close(handle);
             }
-            unsafe { release_resources(frames, process, &mut table.keyboard) };
-            table.refuse_construction(index, |child| write_spawn_aborted(child, frames.frames_owned_by(pid as u32), SpawnAbort::Abandoned));
+            absd_kernel::spawn_transition::refuse(&mut KernelAbort(SpawnAbort::Abandoned), pid);
             return Err(SpawnError::BadImage);
         }
         // Keep the startup vector above the initial stack pointer so the
@@ -1023,9 +1011,6 @@ unsafe fn spawn_from<S: ImageSource + ?Sized>(
         }
         unsafe { retain_object(transfer.object, transfer.rights) };
     }
-    if let Some(console_index) = console_index {
-        process.task.context.set_argument(0, issued[console_index]);
-    }
     if !vector_start
         && let Some((index, _)) = transfers
             .iter()
@@ -1046,6 +1031,7 @@ unsafe fn spawn_from<S: ImageSource + ?Sized>(
         }
         serial::write("SHELL AUTHORITY handles=1 kinds=console\n");
     }
+    #[cfg(all(feature = "regions-measurement", target_arch = "x86_64"))] crate::region_measurement::checkpoint(frames, process);
     Ok(pid)
 }
 
@@ -1081,6 +1067,17 @@ impl absd_kernel::spawn_transition::PublishEffects for KernelSpawn {
 
     fn prepare(&mut self, index: usize) {
         let process = unsafe { &mut table().entries[index] };
+        assert_eq!(
+            process.region_owner,
+            Some(process.identity()),
+            "publication without incarnation-bound regions"
+        );
+        assert!(
+            !process.region_plan.regions().is_empty(),
+            "publication without region declarations"
+        );
+        #[cfg(all(feature = "regions-measurement", target_arch = "x86_64"))]
+        crate::region_measurement::checkpoint(unsafe { vm::frames() }, process);
         crate::smp_user::prepare_process(index, process);
         #[cfg(target_arch = "x86_64")]
         crate::smp_operator::publish(index, process);
@@ -1151,49 +1148,66 @@ fn write_spawn_aborted(process: &Process, owned: usize, reason: absd_kernel::pro
     );
 }
 
+/// `abort_spawn`'s effects, carrying the reason its record names.
+struct KernelAbort(absd_kernel::process::SpawnAbort);
+
+impl absd_kernel::spawn_transition::AbortEffects for KernelAbort {
+    fn table(&mut self) -> &mut ProcessTable {
+        unsafe { table() }
+    }
+
+    fn reason(&self) -> absd_kernel::process::SpawnAbort {
+        self.0
+    }
+
+    fn fence(&mut self, index: usize) {
+        unsafe { crate::syscalls::fence_fsd_process(index) };
+    }
+
+    fn release_handle(&mut self, index: usize, value: u64, handle: absd_kernel::handle::Handle) {
+        unsafe { end_trace_edge(index, value, handle) };
+        unsafe { release_object(handle.object, handle.rights) };
+    }
+
+    fn release_resources(&mut self, index: usize) -> bool {
+        unsafe { release_resources(vm::frames(), table(), index) }
+    }
+
+    fn refuse_construction(&mut self, index: usize) {
+        let table = unsafe { table() };
+        let frames = unsafe { vm::frames() };
+        let pid = table.entries[index].pid;
+        let reason = self.0;
+        table.refuse_construction(index, |child| {
+            write_spawn_aborted(child, frames.frames_owned_by(pid as u32), reason)
+        });
+    }
+
+    fn spawn_aborted(&mut self, index: usize) {
+        unsafe { record_spawn_aborted(index, self.0) };
+    }
+
+    fn after_unclaim(&mut self) {
+        unsafe { crate::syscalls::retire_fsd_accounts() };
+    }
+}
+
 /// Abandons a fully built but unpublished child. Object references are
 /// released one at a time, then all frames and the table claim are returned.
 pub unsafe fn abort_spawn(pid: u64, reason: absd_kernel::process::SpawnAbort) {
-    /// `abort_spawn`'s effects, carrying the reason its record names.
-    struct KernelAbort(absd_kernel::process::SpawnAbort);
-
-    impl absd_kernel::spawn_transition::AbortEffects for KernelAbort {
-        fn table(&mut self) -> &mut ProcessTable {
-            unsafe { table() }
-        }
-
-        fn fence(&mut self, index: usize) {
-            unsafe { crate::syscalls::fence_fsd_process(index) };
-        }
-
-        fn release_handle(
-            &mut self,
-            index: usize,
-            value: u64,
-            handle: absd_kernel::handle::Handle,
-        ) {
-            unsafe { end_trace_edge(index, value, handle) };
-            unsafe { release_object(handle.object, handle.rights) };
-        }
-
-        fn release_resources(&mut self, index: usize) {
-            let table = unsafe { table() };
-            let frames = unsafe { vm::frames() };
-            unsafe { release_resources(frames, &mut table.entries[index], &mut table.keyboard) };
-        }
-
-        fn spawn_aborted(&mut self, index: usize) {
-            unsafe { record_spawn_aborted(index, self.0) };
-        }
-
-        fn after_unclaim(&mut self) {
-            unsafe { crate::syscalls::retire_fsd_accounts() };
-        }
-    }
-
     // The shared sequence fences the Created root's authority while its stamp
     // is present, releases every handle and frame, records, then unclaims.
     absd_kernel::spawn_transition::abort(&mut KernelAbort(reason), pid);
+}
+
+#[cfg(feature = "memory-object-experiment")]
+unsafe fn retry_deferred_spawn_abort(current: usize) {
+    let table = unsafe { table() };
+    let pid = table.entries[current].pid;
+    let reason = table.entries[current]
+        .runtime_abort
+        .expect("deferred spawn abort without its reason");
+    absd_kernel::spawn_transition::retry_deferred_abort(&mut KernelAbort(reason), pid);
 }
 
 /// Closes the authority-trace edge, if still open, for one handle drained
@@ -1229,10 +1243,23 @@ unsafe fn load_process<S: ImageSource + ?Sized>(
     frames: &mut FrameAllocator,
     process: &mut Process,
     bytes: &S,
-    console_rights: u8,
+    console_rights: u32,
 ) -> Result<(), SpawnError> {
     let owner = process.pid as u32;
     let image = elf::parse_source(bytes).map_err(|_| SpawnError::BadImage)?;
+    #[cfg(feature = "frame-admission-core")]
+    let reserved = frames.reservation(owner).is_some();
+    #[cfg(not(feature = "frame-admission-core"))]
+    let reserved = false;
+    let heap_end = absd_kernel::frame_geometry::heap_search_end(reserved);
+    #[cfg(feature = "builder-class-heap")]
+    let heap_end =
+        crate::builder_heap::construction_window_end(process.parent, process.program, heap_end);
+    let regions = absd_kernel::regions::RegionPlan::native(&image, heap_end)
+        .map_err(|_| SpawnError::BadImage)?;
+    if !process.bind_regions(process.identity(), regions) {
+        return Err(SpawnError::BadImage);
+    }
     process.address_space =
         unsafe { vm::create(frames, owner, KERNEL_PDPT) }.ok_or(SpawnError::NoMemory)?;
     unsafe { populate(frames, process, &image, bytes)? };
@@ -1250,6 +1277,139 @@ unsafe fn load_process<S: ImageSource + ?Sized>(
         },
     );
     Ok(())
+}
+
+#[cfg(all(feature = "linux-l1", target_arch = "x86_64"))]
+unsafe fn refuse_declared(index: usize, error: SpawnError) -> SpawnError {
+    let pid = unsafe { table() }.entries[index].pid;
+    absd_kernel::spawn_transition::refuse(&mut KernelAbort(SpawnAbort::Abandoned), pid);
+    error
+}
+
+#[cfg(all(feature = "linux-l1", target_arch = "x86_64"))]
+pub(crate) unsafe fn construct_declared(
+    right: CreationRight,
+    declaration: absd_kernel::declared_image::Declaration,
+    reservation: absd_kernel::declared_image::Reservation,
+    foreign: absd_kernel::foreign::ForeignState,
+) -> Result<(u64, absd_kernel::declared_image::Declaration), SpawnError> {
+    let table = unsafe { table() };
+    let index = match table.claim_created(
+        right,
+        IMAGE_PROGRAM,
+        MAX_OWNER_ID as u64,
+        SpawnBinding::Inherit,
+    ) {
+        Ok(index) => index,
+        Err(ClaimError::Full) => return Err(SpawnError::NoSlot),
+        Err(ClaimError::PidExhausted) => return Err(SpawnError::PidExhausted),
+        Err(ClaimError::ProcessLimit) => return Err(SpawnError::ProcessLimit),
+        Err(ClaimError::AccountReset | ClaimError::ParentClosing) => {
+            return Err(SpawnError::BindingRefused);
+        }
+    };
+    let process = &mut table.entries[index];
+    let pid = process.pid;
+    process.may_spawn = false;
+    let frames = unsafe { vm::frames() };
+    #[cfg(all(feature = "regions-measurement", target_arch = "x86_64"))]
+    crate::region_measurement::claim(frames, index, process);
+    #[cfg(feature = "frame-admission-core")]
+    if reservation.admit(frames, pid as u32).is_err() {
+        return Err(unsafe { refuse_declared(index, SpawnError::NoMemory) });
+    }
+    #[cfg(not(feature = "frame-admission-core"))]
+    let _ = reservation;
+    if !process.bind_regions(process.identity(), *declaration.plan()) {
+        return Err(unsafe { refuse_declared(index, SpawnError::BadImage) });
+    }
+    // A low-base declaration gets a split root: its regions hang from PML4
+    // entry 0 of a root that does not map the kernel there. An ordinary
+    // declaration keeps the shared-kernel root. The plan decides, and vm
+    // refuses any page outside the root's own region.
+    #[cfg(feature = "low-region")]
+    let created = if declaration.plan().low() {
+        if crate::smp_user::enabled() {
+            // Application processors have no split-root entry path.
+            return Err(unsafe { refuse_declared(index, SpawnError::BadImage) });
+        }
+        unsafe { vm::create_low(frames, pid as u32, KERNEL_PDPT) }
+    } else {
+        unsafe { vm::create(frames, pid as u32, KERNEL_PDPT) }
+    };
+    #[cfg(not(feature = "low-region"))]
+    let created = unsafe { vm::create(frames, pid as u32, KERNEL_PDPT) };
+    process.address_space = match created {
+        Some(space) => space,
+        None => return Err(unsafe { refuse_declared(index, SpawnError::NoMemory) }),
+    };
+    let mut stack = None;
+    for region in declaration.plan().regions() {
+        if region.kind() == absd_kernel::regions::Kind::Stack {
+            stack = Some((region.start(), region.end()));
+        }
+        let mut page = region.initial_start();
+        while page < region.end() {
+            if !process.region_allows(
+                process.identity(),
+                page,
+                region.permissions().writable(),
+                region.permissions().executable(),
+            ) {
+                return Err(unsafe { refuse_declared(index, SpawnError::BadImage) });
+            }
+            let mapped = unsafe {
+                vm::map_user_page(
+                    frames,
+                    &mut process.address_space,
+                    pid as u32,
+                    page,
+                    region.permissions().writable(),
+                    region.permissions().executable(),
+                )
+            };
+            match mapped {
+                Ok(_) => {}
+                Err(vm::MapError::NoMemory) => {
+                    return Err(unsafe { refuse_declared(index, SpawnError::NoMemory) });
+                }
+                Err(_) => return Err(unsafe { refuse_declared(index, SpawnError::BadImage) }),
+            }
+            page += PAGE_SIZE;
+        }
+    }
+    let kernel_stack =
+        match frames.allocate_contiguous(KERNEL_STACK_PAGES, FrameOwner::KernelStack(pid as u32)) {
+            Some(stack) => stack,
+            None => return Err(unsafe { refuse_declared(index, SpawnError::NoMemory) }),
+        };
+    for page in 0..KERNEL_STACK_PAGES {
+        unsafe {
+            vm::fill_frame(
+                Frame(kernel_stack.start_address() + page as u64 * PAGE_SIZE),
+                KERNEL_STACK_CANARY,
+            );
+        }
+    }
+    let begin = declaration.begin();
+    let Some((stack_bottom, stack_top)) = stack else {
+        return Err(unsafe { refuse_declared(index, SpawnError::BadImage) });
+    };
+    let task = &mut process.task;
+    task.tid = pid;
+    task.fpu = FpuState::INITIAL;
+    crate::arch_runtime::fresh_fpu(task);
+    task.kernel_stack_base = kernel_stack.start_address();
+    task.kernel_stack_top = kernel_stack.start_address() + KERNEL_STACK_BYTES;
+    task.user_stack_top = stack_top;
+    task.user_stack_bottom = stack_bottom;
+    task.context = crate::arch_runtime::initial_context(begin.entry, begin.stack_pointer);
+    task.context_valid = true;
+    task.thread_pointer = begin.initial_thread_pointer;
+    process.foreign = foreign;
+    #[cfg(all(feature = "regions-measurement", target_arch = "x86_64"))]
+    crate::region_measurement::checkpoint(frames, process);
+    Ok((pid, declaration))
 }
 
 unsafe fn populate<S: ImageSource + ?Sized>(
@@ -1273,6 +1433,9 @@ unsafe fn populate<S: ImageSource + ?Sized>(
         while page < end {
             let writable = segment.flags & PF_WRITE != 0;
             let executable = segment.flags & PF_EXECUTE != 0;
+            if !process.region_allows(process.identity(), page, writable, executable) {
+                return Err(SpawnError::BadImage);
+            }
             let mapped = unsafe {
                 vm::map_user_page(
                     frames,
@@ -1295,6 +1458,14 @@ unsafe fn populate<S: ImageSource + ?Sized>(
     unsafe { copy_image_chunk(&process.address_space, image, 0, bytes)? };
     let user_stack_bottom = USER_STACK_TOP - USER_STACK_PAGES as u64 * PAGE_SIZE;
     for page in 0..USER_STACK_PAGES {
+        if !process.region_allows(
+            process.identity(),
+            user_stack_bottom + page as u64 * PAGE_SIZE,
+            true,
+            false,
+        ) {
+            return Err(SpawnError::BadImage);
+        }
         let mapped = unsafe {
             vm::map_user_page(
                 frames,
@@ -1328,6 +1499,7 @@ unsafe fn populate<S: ImageSource + ?Sized>(
     task.kernel_stack_top = kernel_stack.start_address() + KERNEL_STACK_BYTES;
     task.user_stack_top = USER_STACK_TOP;
     task.user_stack_bottom = user_stack_bottom;
+    task.stack_growable = true;
     task.context = crate::arch_runtime::initial_context(image.entry, USER_STACK_TOP);
     task.context_valid = true;
     crate::arch_runtime::sync_executable(&process.address_space, image);
@@ -1356,12 +1528,51 @@ unsafe fn copy_image_chunk<S: ImageSource + ?Sized>(
     )
 }
 
+#[cfg(all(feature = "linux-l1", target_arch = "x86_64"))]
+pub(crate) unsafe fn copy_declared_chunk(
+    space: &AddressSpace,
+    address: u64,
+    source: &UserImage,
+) -> Result<(), SpawnError> {
+    let mut offset = 0usize;
+    while offset < source.length {
+        let destination_address = address
+            .checked_add(offset as u64)
+            .ok_or(SpawnError::BadImage)?;
+        let physical =
+            unsafe { vm::translate(space, destination_address) }.ok_or(SpawnError::BadImage)?;
+        let take = (PAGE_SIZE as usize - (destination_address as usize & (PAGE_SIZE as usize - 1)))
+            .min(source.length - offset);
+        let destination = unsafe { core::slice::from_raw_parts_mut(physical as *mut u8, take) };
+        source
+            .read(offset, destination)
+            .map_err(|_| SpawnError::BadImage)?;
+        offset += take;
+    }
+    Ok(())
+}
+
 /// Returns every frame a process owns: its address space and kernel stack.
 /// Must not run while that process's CR3 or kernel stack is active.
-#[rustfmt::skip] unsafe fn release_resources(frames: &mut FrameAllocator, process: &mut Process, keyboard: &mut Option<absd_kernel::keyboard_control::Authority>) {
-    // No process-table reborrow: these are disjoint fields under the BKL.
-    // All construction failures and terminal paths retire before reclaiming.
-    if let Some(keyboard) = keyboard { keyboard.process_exit(process.pid); }
+#[rustfmt::skip] unsafe fn release_resources(frames: &mut FrameAllocator, table: &mut ProcessTable, current: usize) -> bool {
+    #[cfg(all(feature = "regions-measurement", target_arch = "x86_64"))] let mut observed_stack_used = None;
+    // Each entry or keyboard borrow ends before the memory hook reuses the
+    // one table borrow; all construction failures and terminal paths retire
+    // before reclaiming.
+    let pid = table.entries[current].pid;
+    #[cfg(feature = "memory-object-experiment")]
+    let runtime_exit_retry = table.entries[current].runtime_exit_pending;
+    #[cfg(not(feature = "memory-object-experiment"))]
+    let runtime_exit_retry = false;
+    if !runtime_exit_retry && let Some(keyboard) = &mut table.keyboard { keyboard.process_exit(pid); }
+    #[cfg(feature = "udev-experiment")]
+    if !runtime_exit_retry { crate::syscalls::udev::process_exit(pid as u32); }
+    #[cfg(feature = "memory-object-experiment")]
+    if !unsafe { crate::syscalls::memory_object::process_exit(frames, table, current) } {
+        table.entries[current].defer_runtime_exit();
+        return true;
+    }
+    let process = &mut table.entries[current];
     #[cfg(feature = "frame-admission-v0")]
     {
         process.may_admit_frames = false;
@@ -1380,9 +1591,12 @@ unsafe fn copy_image_chunk<S: ImageSource + ?Sized>(
         "reclaim before stop departure"
     );
     crate::smp_app_pressure::check_terminal_frames(process, frames);
+    #[cfg(all(feature = "regions-measurement", target_arch = "x86_64"))] crate::region_measurement::before_reclaim(frames, process);
+    #[cfg(all(feature = "entry-ac-check", feature = "low-region", target_arch = "x86_64"))] if vm::low_base(&process.address_space) { crate::entry_ac::report_low_root(); }
+    #[cfg(target_arch = "x86_64")] crate::user_frames::check(frames, process); // Before the fixture's entry is restored: the checker sees what the process ran with.
     crate::smp_user::restore_fixture_page(process);
     #[cfg(target_arch = "x86_64")]
-    if process.state != ProcessState::Terminating {
+    if !process.is_retiring() {
         crate::smp_operator::terminal(process);
     }
     rt_runtime::remove(process);
@@ -1392,10 +1606,11 @@ unsafe fn copy_image_chunk<S: ImageSource + ?Sized>(
             "address-space teardown for pid {} failed: {error:?}",
             process.pid
         );
-    }
+    } #[cfg(feature = "udev-experiment")] crate::syscalls::udev::address_space_gone(owner); // On the brace's line to keep the addition to one line; the default build's line table is not preserved (the cfg lines above already shift it).
     if process.task.kernel_stack_base != 0 {
         unsafe { check_kernel_stack_at(process.pid, process.task.kernel_stack_base, "exit") };
         let used = unsafe { kernel_stack_used(process.task.kernel_stack_base) };
+        #[cfg(all(feature = "regions-measurement", target_arch = "x86_64"))] { observed_stack_used = Some(used); }
         let stats = unsafe { stats() };
         stats.kernel_stack_peak = stats.kernel_stack_peak.max(used);
         for page in 0..KERNEL_STACK_PAGES {
@@ -1425,6 +1640,13 @@ unsafe fn copy_image_chunk<S: ImageSource + ?Sized>(
             process.pid
         );
     }
+    // Frames and reservations are retired before removing their declaration
+    // owner. The process record itself remains until ordinary record custody
+    // releases it; neither an old PID nor a retained stage can reuse this plan.
+    #[cfg(all(feature = "regions-measurement", target_arch = "x86_64"))] crate::region_measurement::close(frames, process, observed_stack_used);
+    process.region_owner = None;
+    process.region_plan = absd_kernel::regions::RegionPlan::EMPTY;
+    false
 }
 
 /// Bytes of a kernel stack that were ever written, judged by the lowest
@@ -1479,6 +1701,9 @@ unsafe fn resume_process(index: usize, previous_pid: u64) -> ! {
         crate::smp_fpu::restore_negative(process);
         crate::smp_nway::restore_negative(index, process);
         crate::smp_timer::restore_negative();
+        // The saved thread pointer is x86 FS base; no ARM64 call can set one.
+        #[cfg(target_arch = "x86_64")]
+        cpu::restore_thread_pointer(process.task.thread_pointer);
         crate::set_kernel_stack(process.task.kernel_stack_top);
         resume_user_context(
             process.task.context.as_ptr(),
@@ -1552,6 +1777,8 @@ pub extern "C" fn commit_cpu_switch() -> ! {
             .expect("switch without CPU owner");
         assert_eq!(claim.cpu, cpu::id());
         crate::smp_user::departure(current, claim);
+        #[cfg(feature = "memory-object-experiment")]
+        crate::syscalls::memory_object::cpu_departure(current);
         table().entries[current].depart_cpu(claim);
         crate::modern_smp::departed(current, claim);
         cpu::set_current(cpu::NO_TASK);
@@ -1606,7 +1833,20 @@ pub extern "C" fn commit_cpu_switch() -> ! {
 /// All selection paths resolve phase releases before ordinary hardware/time wakes.
 unsafe fn prepare_runnable() {
     unsafe {
+        #[cfg(feature = "linux-l1")]
+        {
+            absd_kernel::foreign::fail_unsupervised(table());
+            crate::syscalls::reconcile_foreign_losses();
+        }
         drain_ap_departures();
+        #[cfg(feature = "memory-object-experiment")]
+        for current in 0..MAX_PROCESSES {
+            if table().entries[current].runtime_exit_pending
+                && table().entries[current].pending_end.is_none()
+            {
+                terminate(current);
+            }
+        }
         progress_bound_ends();
         wake_sleepers();
         // IRQ/device rings remain BSP-owned, including their waiter scans.
@@ -1622,6 +1862,8 @@ unsafe fn prepare_runnable() {
             wake_readable_waiters();
             wake_console_readers();
             wake_nic_receivers();
+            #[cfg(feature = "udev-experiment")]
+            crate::syscalls::udev::wake_waiter();
         }
         for entry in &table().entries {
             rt_runtime::assert_bridge(entry);
@@ -1701,7 +1943,8 @@ pub(crate) fn deadline(timeout: u64) -> Option<u64> {
 }
 
 /// Wakes every `Waiting` process whose deadline has passed: a sleep ends
-/// with 0, any other wait is cut short with `-110`.
+/// with 0, a restarted syscall and an RT release with no result written,
+/// any other wait is cut short with `-110` (`Process::timed_wake_result`).
 unsafe fn wake_sleepers() {
     let tick = now();
     let table = unsafe { table() };
@@ -1736,23 +1979,25 @@ unsafe fn wake_sleepers() {
         if entry.wait_kind == WaitKind::StopFence {
             panic!("remote stop did not reach departure ACK before PIT deadline");
         }
-        let rt_release = entry.wait_kind == WaitKind::RtRelease;
         let result = if entry.wait_kind == WaitKind::Readable {
             unsafe {
                 stats().timeouts += 1;
             }
-            absd_kernel::readable_wait::timeout_completion(entry, tick)
-                .expect("readable deadline disagrees with timer scan")
-        } else if entry.wait_kind == WaitKind::Sleep || rt_release {
-            0
+            Some(
+                absd_kernel::readable_wait::timeout_completion(entry, tick)
+                    .expect("readable deadline disagrees with timer scan"),
+            )
         } else {
-            unsafe {
-                stats().timeouts += 1;
+            let result = entry.timed_wake_result();
+            if result == Some(ERROR_TIMEOUT) {
+                unsafe {
+                    stats().timeouts += 1;
+                }
             }
-            ERROR_TIMEOUT
+            result
         };
         entry.clear_wait();
-        if !rt_release {
+        if let Some(result) = result {
             entry.task.context.set_result((result as u64) as i64);
         }
         make_runnable(entry);
@@ -1783,7 +2028,7 @@ pub extern "C" fn idle_loop() -> ! {
                     .and_then(|a| a.seat.readiness())
                     .unwrap_or(absd_kernel::keyboard::KeyboardReady::NONE);
                 let live_waits = table.entries.iter().any(|entry| {
-                    (entry.state == ProcessState::Terminating && entry.pending_end.is_some())
+                    entry.is_retiring()
                         || entry.state == ProcessState::Waiting
                             && (entry.wake_at.is_some()
                                 || matches!(
@@ -1893,6 +2138,8 @@ pub extern "C" fn reap_current_and_schedule() -> ! {
             .expect("reap without CPU owner");
         assert_eq!(claim.cpu, cpu::id());
         crate::smp_user::departure(current, claim);
+        #[cfg(feature = "memory-object-experiment")]
+        crate::syscalls::memory_object::cpu_departure(current);
         table().entries[current].depart_cpu(claim);
         crate::modern_smp::departed(current, claim);
         cpu::set_current(cpu::NO_TASK);
@@ -1960,7 +2207,18 @@ unsafe fn finish_departed_stop(index: usize, claim: absd_kernel::process::CpuCla
 /// a later `wait`, or drops it when the kernel is the parent.
 pub(crate) unsafe fn terminate(current: usize) {
     unsafe {
-        if table().entries[current].state == ProcessState::Terminating {
+        if table().entries[current].is_retiring() {
+            #[cfg(feature = "memory-object-experiment")]
+            if table().entries[current].runtime_exit_pending {
+                if table().entries[current].pending_end.is_some() {
+                    progress_bound_ends();
+                } else if table().entries[current].runtime_abort.is_some() {
+                    retry_deferred_spawn_abort(current);
+                } else if let Some((pid, parent)) = drain_process_resources(current) {
+                    finish_terminated_process(current, pid, parent);
+                }
+                return;
+            }
             progress_bound_ends();
             return;
         }
@@ -1974,13 +2232,15 @@ pub(crate) unsafe fn terminate(current: usize) {
             table().bound_child_record(pid).is_none(),
             "bound children bypassed continuation"
         );
-        let (pid, parent) = drain_process_resources(current);
+        let Some((pid, parent)) = drain_process_resources(current) else {
+            return;
+        };
         finish_terminated_process(current, pid, parent);
     }
 }
 
 /// Physical destruction is separate from logical subtree completion.
-unsafe fn drain_process_resources(current: usize) -> (u64, u64) {
+unsafe fn drain_process_resources(current: usize) -> Option<(u64, u64)> {
     unsafe {
         crate::syscalls::fence_fsd_process(current);
         staged::discard(current);
@@ -2001,7 +2261,12 @@ unsafe fn drain_process_resources(current: usize) -> (u64, u64) {
             );
             let pid = table.entries[current].pid;
             let parent = table.entries[current].parent;
+            #[cfg(feature = "memory-object-experiment")]
+            let runtime_exit_retry = table.entries[current].runtime_exit_pending;
+            #[cfg(not(feature = "memory-object-experiment"))]
+            let runtime_exit_retry = false;
             if !table.entries[current].is_terminal()
+                && !runtime_exit_retry
                 && !table.entries[current].pending_end.is_some_and(|end| {
                     table.entries[current].state == ProcessState::Terminating
                         && end.phase == absd_kernel::process::DrainPhase::Draining
@@ -2009,9 +2274,22 @@ unsafe fn drain_process_resources(current: usize) -> (u64, u64) {
             {
                 panic!("reap requested for live pid {pid}");
             }
-            // Account committed grow-down mappings before resource destruction
-            // clears the stack bounds. This common path covers exits, faults and
-            // kills; it changes neither mapping nor reclamation accounting.
+            if !table.entries[current].is_retiring() {
+                crate::smp_app_pressure::bsp_before_remove(current, &table.entries[current]);
+                crate::smp_app_scale::before_remove(current, &table.entries[current]);
+            }
+            crate::modern_smp::remove(current);
+            if release_resources(frames, table, current) {
+                #[cfg(feature = "memory-object-experiment")]
+                {
+                    table.entries[current].defer_runtime_exit();
+                    return None;
+                }
+                #[cfg(not(feature = "memory-object-experiment"))]
+                unreachable!();
+            }
+            // A deferred attempt is not another terminal process. Account its
+            // committed grow-down mappings once, after resource release succeeds.
             let process = &table.entries[current];
             let role = if process.program == absd_kernel::program::STACK_GROW as usize {
                 crate::stack_growth_audit::Role::StackGrowProbe
@@ -2026,12 +2304,14 @@ unsafe fn drain_process_resources(current: usize) -> (u64, u64) {
                 process.task.user_stack_bottom,
                 USER_STACK_PAGES as u64,
             );
-            if table.entries[current].state != ProcessState::Terminating {
-                crate::smp_app_pressure::bsp_before_remove(current, &table.entries[current]);
-                crate::smp_app_scale::before_remove(current, &table.entries[current]);
+            #[cfg(feature = "memory-object-experiment")]
+            {
+                table.entries[current].complete_runtime_exit();
+                #[cfg(target_arch = "x86_64")]
+                if runtime_exit_retry && !table.entries[current].is_retiring() {
+                    crate::smp_operator::terminal(&table.entries[current]);
+                }
             }
-            crate::modern_smp::remove(current);
-            release_resources(frames, &mut table.entries[current], &mut table.keyboard);
             (pid, parent)
         };
         // Generic release can reacquire the global table (keyboard authority
@@ -2047,12 +2327,12 @@ unsafe fn drain_process_resources(current: usize) -> (u64, u64) {
             release_object(handle.object, handle.rights);
         }
         let table = table();
-        if table.entries[current].state != ProcessState::Terminating {
+        if !table.entries[current].is_retiring() {
             crate::smp_app_pressure::bsp_after_release(current, &table.entries[current]);
             crate::smp_app_scale::reclaimed(&table.entries[current]);
         }
 
-        (pid, parent)
+        Some((pid, parent))
     }
 }
 
@@ -2123,6 +2403,16 @@ unsafe fn finish_terminated_process(current: usize, pid: u64, parent: u64) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn user_timer_schedule(frame: *mut u64) -> ! {
+    // An application processor's timer entry was observed in ap_user_timer,
+    // which calls this with the same frame.
+    #[cfg(all(feature = "entry-ac-check", target_arch = "x86_64"))]
+    if cpu::id() == 0 {
+        crate::entry_ac::observe(
+            crate::entry_ac::Path::Timer,
+            unsafe { *frame.add(17) },
+            true,
+        );
+    }
     crate::smp_measure::tag(crate::smp_measure::TIMER);
     crate::debug_assert_interrupts_disabled();
     unsafe { switch_from_frame(frame, true) }
@@ -2151,6 +2441,7 @@ pub extern "C" fn user_stack_page_fault(
         let current = cpu::current();
         let process = &mut table.entries[current];
         if process.state != ProcessState::Running
+            || !process.task.stack_growable
             || !crate::arch_runtime::owns_fault_frame(frame_base, process)
         {
             return 0;
@@ -2202,6 +2493,9 @@ pub extern "C" fn user_stack_page_fault(
             }
             return 0;
         };
+        if !process.region_allows(process.identity(), page, true, false) {
+            return 0;
+        }
         let owner = process.pid as u32;
         if vm::map_user_page(
             vm::frames(),
@@ -2226,6 +2520,24 @@ pub extern "C" fn user_stack_page_fault(
     }
 }
 
+/// First call of a ring-3 page-fault entry, on the bootstrap processor and
+/// on an application processor, before the kernel lock and before any
+/// branch that can leave the entry (a pending stop, a refusal, a resume).
+/// The frame is fifteen general registers, the error code, then RIP, CS and
+/// RFLAGS. Only an `entry-ac-check` kernel does anything here.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(no_mangle)]
+pub extern "C" fn user_pagefault_entry(frame_base: u64) {
+    #[cfg(feature = "entry-ac-check")]
+    crate::entry_ac::observe(
+        crate::entry_ac::Path::PageFault,
+        unsafe { *(frame_base as *const u64).add(18) },
+        false,
+    );
+    #[cfg(not(feature = "entry-ac-check"))]
+    let _ = frame_base;
+}
+
 /// The resumable page-fault path reaches this final serialized boundary
 /// before restoring user state. A stop committed while a prior bounded
 /// continuation yielded must leave on the terminal CPU-owned reaper path.
@@ -2248,6 +2560,12 @@ pub extern "C" fn bsp_pagefault_stop_guard() {
 /// CR3 loaded, so the faulting process's resources can be released at once.
 #[unsafe(no_mangle)]
 pub extern "C" fn user_exception(vector: u64, error: u64, rip: u64) -> ! {
+    #[cfg(all(feature = "entry-ac-check", target_arch = "x86_64"))]
+    crate::entry_ac::observe(
+        crate::entry_ac::Path::Exception,
+        cpu::crash_frame_flags(),
+        false,
+    );
     crate::smp_measure::tag(crate::smp_measure::FAULT);
     crate::debug_assert_interrupts_disabled();
     let address = crate::arch_runtime::fault_address(vector, rip);

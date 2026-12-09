@@ -5,8 +5,8 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parent.parent
-UTILS_COMMIT = "ed288eefc9d7322f4ff7c1aaf19b5a779a9e9542"
-UTILS_TREE = "044f72892095f4907c50a809213b0b0bab2a4f12"
+UTILS_COMMIT = "4606e24a1bcf4296222e881a18d5637460711be2"
+UTILS_TREE = "164fd909be8d23ee38669bf4960bc771f4786dba"
 source = subprocess.check_output([
     "/bin/sh", "-ec", "root=$1; . \"$2\"; absd_source UTILS",
     "sh", str(ROOT), str(ROOT / "scripts/inputs.sh"),

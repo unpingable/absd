@@ -32,3 +32,9 @@ fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
 /// Linked by `crt0.c` so the archive member holding `_start` is always pulled.
 #[unsafe(no_mangle)]
 pub extern "C" fn __absd_c_anchor() {}
+
+#[cfg(feature = "c-foreground")]
+use absd_runtime::{foreground, keyboard_wire};
+#[cfg(feature = "c-foreground")]
+#[path = "../../../runtime/src/foreground_c.rs"]
+mod foreground_c;

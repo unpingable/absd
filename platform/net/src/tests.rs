@@ -20,6 +20,8 @@ struct Wire {
     sent: u64,
     /// Link-failure fallbacks: a healthy wire must never pause.
     pauses: u64,
+    /// What both ends report as their NIC backend.
+    backend: NicBackend,
 }
 
 struct End {
@@ -31,6 +33,10 @@ struct End {
 impl Link for End {
     fn mac(&self) -> [u8; 6] {
         self.mac
+    }
+
+    fn backend(&self) -> NicBackend {
+        self.wire.borrow().backend
     }
 
     fn send(&mut self, frame: &[u8]) -> Result<(), i64> {
@@ -77,12 +83,21 @@ fn pair(drop_every: u64) -> (Rc<RefCell<Wire>>, Stack<End>, Stack<End>) {
 }
 
 fn pair_buffers(drop_every: u64, buffer: usize) -> (Rc<RefCell<Wire>>, Stack<End>, Stack<End>) {
+    pair_backend(drop_every, buffer, NicBackend::E1000)
+}
+
+fn pair_backend(
+    drop_every: u64,
+    buffer: usize,
+    backend: NicBackend,
+) -> (Rc<RefCell<Wire>>, Stack<End>, Stack<End>) {
     let wire = Rc::new(RefCell::new(Wire {
         queues: [VecDeque::new(), VecDeque::new()],
         now_ms: 1,
         drop_every,
         sent: 0,
         pauses: 0,
+        backend,
     }));
     let config = |last| Config {
         address: Ipv4Address::new(10, 0, 2, last),
@@ -565,6 +580,7 @@ fn spent_handles_and_bad_configs_are_refused() {
         drop_every: 0,
         sent: 0,
         pauses: 0,
+        backend: NicBackend::E1000,
     }));
     assert!(
         Stack::open(
@@ -760,6 +776,16 @@ fn dead_config() -> Config {
         rx_buffer: 8 * 1024,
         tx_buffer: 8 * 1024,
     }
+}
+
+#[test]
+fn wait_inputs_failures_use_the_bounded_legacy_wait() {
+    for error in [-38, -9, -1, -22] {
+        assert!(crate::wait_inputs_uses_legacy_wait(&Err(error), false));
+    }
+    assert!(!crate::wait_inputs_uses_legacy_wait(&Err(-110), false));
+    assert!(crate::wait_inputs_uses_legacy_wait(&Ok(1), true));
+    assert!(!crate::wait_inputs_uses_legacy_wait(&Ok(1), false));
 }
 
 /// A persistent link failure must degrade the poll loop to the ordinary
@@ -2079,8 +2105,12 @@ fn effective_ipv4_reads_installed_interface_and_route_instead_of_cached_request(
 /// the transfer is not measured: a window advertised before another
 /// connection opened stands until this side's next segment replaces it.
 fn concurrent_receive_burst(senders: usize) -> usize {
+    concurrent_receive_burst_on(NicBackend::E1000, senders)
+}
+
+fn concurrent_receive_burst_on(backend: NicBackend, senders: usize) -> usize {
     const TOTAL: usize = 256 * 1024;
-    let (wire, mut server, mut client) = pair_buffers(0, 64 * 1024);
+    let (wire, mut server, mut client) = pair_backend(0, 64 * 1024, backend);
     let listener = server.listen(7000, senders).unwrap();
     let connections: Vec<Connection> = (0..senders)
         .map(|index| {
@@ -2147,4 +2177,83 @@ fn a_scaling_peer_is_held_to_the_receive_burst() {
 fn concurrent_bulk_senders_each_get_one_burst() {
     assert_eq!(concurrent_receive_burst(3), 3 * RX_BURST_FRAMES * 1460);
     assert_eq!(concurrent_receive_burst(4), 4 * RX_BURST_FRAMES * 1460);
+}
+
+/// The burst is admitted by backend name; everything else is held to one
+/// frame, tag 0 (a kernel from before the tag) and unassigned tags included.
+#[test]
+fn only_named_backends_are_admitted_to_the_receive_burst() {
+    for (tag, backend, burst) in [
+        (0, NicBackend::Unknown, RX_BURST_HELD),
+        (1, NicBackend::E1000, RX_BURST_FRAMES),
+        (2, NicBackend::I219, RX_BURST_HELD),
+        (3, NicBackend::Rtl8125, RX_BURST_HELD),
+        (4, NicBackend::VirtioNet, RX_BURST_FRAMES),
+    ] {
+        assert_eq!(NicBackend::from_tag(tag), backend);
+        assert_eq!(backend.rx_burst_frames(), burst, "{backend:?}");
+    }
+    for tag in 5..=u8::MAX {
+        assert_eq!(NicBackend::from_tag(tag), NicBackend::Unknown, "tag {tag}");
+    }
+    assert_eq!((RX_BURST_HELD, NicBackend::default()), (1, NicBackend::Unknown));
+    assert_eq!(
+        [0, 1, 2, 3, 4].map(|tag| NicBackend::from_tag(tag).word()),
+        ["unknown", "e1000", "i219", "rtl8125", "virtio-net"]
+    );
+}
+
+/// A `nic_info` record as kernels before the tag wrote it: the counters end
+/// at byte 56 and the last eight bytes are zero.
+#[test]
+fn a_record_from_a_kernel_without_the_tag_is_unknown_and_held() {
+    let mut info = [0xffu8; INFO_BYTES];
+    info[56..].fill(0);
+    assert_eq!(backend_from_info(&info), NicBackend::Unknown);
+    assert_eq!(backend_from_info(&info).rx_burst_frames(), RX_BURST_HELD);
+    // Only byte 56 is the tag; the reserved bytes after it select nothing.
+    let mut info = [0u8; INFO_BYTES];
+    info[57..].fill(1);
+    assert_eq!(backend_from_info(&info), NicBackend::Unknown);
+    info[56] = 3;
+    assert_eq!(backend_from_info(&info), NicBackend::Rtl8125);
+    info[56] = 1;
+    assert_eq!(backend_from_info(&info), NicBackend::E1000);
+}
+
+/// A link that does not name its backend is unknown, and a stack opened on
+/// one advertises the held burst.
+#[test]
+fn a_link_that_does_not_name_its_backend_is_held() {
+    let link = DeadLink(Rc::new(RefCell::new(DeadState { now_ms: 0, pauses: Vec::new() })));
+    assert_eq!(link.backend(), NicBackend::Unknown);
+    for (backend, burst) in [
+        (NicBackend::Unknown, RX_BURST_HELD),
+        (NicBackend::Rtl8125, RX_BURST_HELD),
+        (NicBackend::I219, RX_BURST_HELD),
+        (NicBackend::E1000, RX_BURST_FRAMES),
+        (NicBackend::VirtioNet, RX_BURST_FRAMES),
+    ] {
+        let (_, server, _) = pair_backend(0, 8 * 1024, backend);
+        assert_eq!(
+            phy::Device::capabilities(&server.port).max_burst_size,
+            Some(burst),
+            "{backend:?}"
+        );
+        assert_eq!(serve::Host::receive_burst(&server), (backend, burst));
+    }
+}
+
+/// On the wire: a bulk sender to a stack on the RTL8125, the I219 or an
+/// unknown backend never has more than one segment in that stack's NIC queue per
+/// connection, where the same transfer on the e1000 gets the burst.
+#[test]
+fn held_backends_keep_each_peer_to_one_frame() {
+    for backend in [NicBackend::Rtl8125, NicBackend::I219, NicBackend::Unknown] {
+        let one = concurrent_receive_burst_on(backend, 1);
+        assert!((1..=1460).contains(&one), "{backend:?}: {one}");
+        let four = concurrent_receive_burst_on(backend, 4);
+        assert!((1..=4 * 1460).contains(&four), "{backend:?}: {four}");
+    }
+    assert!(concurrent_receive_burst_on(NicBackend::E1000, 1) > FRAME_MAX);
 }

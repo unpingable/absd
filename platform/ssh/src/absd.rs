@@ -69,6 +69,7 @@ use crate::conn::{
 use crate::control::{self, Decoder, Frame as ControlFrame};
 use crate::etc;
 use crate::keys;
+use crate::launch::{Launch, Profile, Queued, RemoteSession, Role, Source};
 
 /// Set once the control channel has answered: from then on sshd's
 /// refusals also reach the console (the file server's `NOTICE`) and its
@@ -441,8 +442,7 @@ fn drive_endings(now: Instant) -> bool {
     })
 }
 
-/// How often an idle control channel is looked at for a request (each
-/// look is a one-tick timed read).
+/// How often an idle control channel is looked at for a request.
 const CONTROL_LOOK: Duration = Duration::from_millis(10);
 
 /// sshd's ends of a session control channel (`control.rs`): it writes
@@ -854,6 +854,25 @@ impl SessionChild for AbsdChild {
         }
     }
     fn audit_pid(&self) -> Option<u64> { Some(self.pid as u64) }
+    fn readiness_handles(&self) -> Vec<u64> {
+        let mut handles = Vec::new();
+        if let Some(pipe) = &self.stdout {
+            handles.push(pipe.as_raw_handle());
+        }
+        if let Some(pipe) = &self.stderr {
+            handles.push(pipe.as_raw_handle());
+        }
+        if let Some(control) = &self.control {
+            handles.push(control.requests);
+        }
+        if let Some(direct) = &self.foreground {
+            handles.push(direct.requests);
+        }
+        if let Some(lease) = &self.appnet {
+            handles.extend(lease.readiness_handles());
+        }
+        handles
+    }
     fn describe(&mut self) -> String {
         // Named: the one process of this session sshd holds a handle to.
         // The shell starts its commands itself, in the foreground only, so
@@ -906,8 +925,8 @@ impl AbsdChild {
         Err(reason)
     }
 
-    /// The shell's next whole request. A look at an idle channel costs a
-    /// one-tick read, so it is made at most every `CONTROL_LOOK`.
+    /// The shell's next whole request. An idle channel is looked at every
+    /// `CONTROL_LOOK`, and read only when the look finds something.
     fn read_request(&mut self, now: Instant) -> Result<Option<ControlRequest>, String> {
         // #225: a held configuration request goes on once the application
         // grants have drained (or the bound passed); nothing else is read
@@ -919,27 +938,15 @@ impl AbsdChild {
         let Some(control) = self.control.as_mut() else {
             return Ok(None);
         };
-        let frame = match control.decoder.next() {
-            Ok(Some(frame)) => Some(frame),
-            Ok(None) if now < control.next_look => return Ok(None),
-            Ok(None) => {
-                control.next_look = now + CONTROL_LOOK;
-                let mut buf = [0u8; 256];
-                match absd_runtime::read_within(control.requests, &mut buf, PIPE_WAIT_TICKS) {
-                    Ok(0) => return Err("the shell closed it".to_string()),
-                    Ok(n) => {
-                        control.decoder.push(&buf[..n]);
-                        control
-                            .decoder
-                            .next()
-                            .map_err(|_| "malformed request".to_string())?
-                    }
-                    Err(ERROR_TIMEOUT) => None,
-                    Err(code) => return Err(format!("requests pipe: {code}")),
-                }
-            }
-            Err(_) => return Err("malformed request".to_string()),
-        };
+        let requests = control.requests;
+        let frame = crate::pipe_read::control_frame(
+            &mut control.decoder,
+            &mut control.next_look,
+            now,
+            CONTROL_LOOK,
+            || fsd_client::pipe_info(requests),
+            |bytes| absd_runtime::read_within(requests, bytes, PIPE_WAIT_TICKS),
+        )?;
         match frame {
             None => Ok(None),
             Some(ControlFrame::Machine(words)) => Ok(Some(ControlRequest::Machine(words))),
@@ -1000,13 +1007,22 @@ struct NativeConfigurationStore;
 impl crate::config_owner::Store for NativeConfigurationStore {
     fn call(&mut self,body:&[u8])->Result<crate::config_owner::Info,String>{
         let frame=absd_fsd::proto::Frame::request(absd_fsd::proto::op::CONFIG).bytes(body).finish();
-        let (status,payload)=absd_runtime::fsd::request_on_within(0,frame,3000).map_err(|code|format!("configuration channel: {code}"))?;
+        let (status,payload)=crate::config_owner::settled_exchange(
+            |ticks|absd_runtime::fsd::request_on_within(0,frame,ticks),
+            absd_runtime::fsd::reconcile_own_channel)?;
         if status<0{return Err(format!("configuration owner refused {status}; inspect config show before retry"));}
         crate::config_owner::decode_info(&payload)
     }
 }
 fn configuration_owner(config:&Config,cold:bool)->crate::config_owner::Owner {
     let mut read_error=None;
+    // One read says both what the policy file holds and whether there is one:
+    // an empty file is a file, and refused everything before as it does now.
+    let (policy_file,policy_file_exists)=match std::fs::read(crate::appnet_session::POLICY_PATH){
+        Ok(bytes)=>(bytes,true),
+        Err(error) if error.kind()==io::ErrorKind::NotFound=>(Vec::new(),false),
+        Err(error)=>{read_error=Some(format!("configuration read {}: {error}; storage outcome unavailable",crate::appnet_session::POLICY_PATH));(Vec::new(),false)},
+    };
     let mut file=|path:&str,fallback:&[u8]|match std::fs::read(path){
         Ok(bytes)=>bytes,
         Err(error) if error.kind()==io::ErrorKind::NotFound=>fallback.to_vec(),
@@ -1018,6 +1034,9 @@ fn configuration_owner(config:&Config,cold:bool)->crate::config_owner::Owner {
         file(etc::SSHD_PATH,b""),
         file(config.authorized_keys.to_str().unwrap_or(logical[2]),b""),
         file(etc::HOSTNAME_PATH,b"absd\n"),
+        // Absent stays absent here: the interactive default is given only to
+        // a store that takes it (`open_machine`).
+        policy_file,
     ]);
     if let Some(error)=read_error{let mut owner=crate::config_owner::Owner::unavailable(legacy,error);owner.runtime_available=!cold;return owner;}
     if config.authorized_keys!=std::path::Path::new(logical[2]){
@@ -1026,7 +1045,12 @@ fn configuration_owner(config:&Config,cold:bool)->crate::config_owner::Owner {
     // An empty sshd.conf means existing defaults; the stored representation is
     // nonempty without changing that parser's semantics.
     let mut legacy=legacy;if legacy.0[1].is_empty(){legacy.0[1]=b"# existing sshd defaults\n".to_vec();}
-    let mut owner=crate::config_owner::Owner::open(&mut NativeConfigurationStore,legacy);
+    // The interactive default names a resolver only for the network the
+    // built-in address describes (QEMU's user network). Any other network
+    // has none until the operator applies a policy that names one.
+    let resolver=(etc::parse_network(&legacy.0[0])==Ok(etc::Network::DEFAULT)).then_some(absd_net::appnet::QEMU_USER_RESOLVER);
+    let default=absd_net::appnet::interactive_default(resolver);
+    let mut owner=crate::config_owner::Owner::open_machine(&mut NativeConfigurationStore,legacy,policy_file_exists,default.as_bytes());
     if cold{owner.runtime_available=false;owner.active_id=0;}
     owner
 }
@@ -1058,7 +1082,8 @@ struct Prepared {
     _preparation: Option<AccountedPreparation>,
     document: Option<(absd_net::datagram::Address, u64)>,
     accounted: bool,
-    shell: bool,
+    /// The child's spawn right (launch.rs), applied at its spawn only.
+    spawn: bool,
     binding: Binding,
     control_ticket: Option<absd_runtime::child_endpoints::Ticket<1>>,
     control: Option<Control>,
@@ -1109,8 +1134,9 @@ impl crate::start_owner::Construction for NativeConstruction {
     // The runtime holds one job per process; it settles and resumes it.
     fn rebound(&mut self) { absd_runtime::process::resumable_rebound(); }
 }
-type Starts = crate::start_owner::Starts<NativeConstruction, Prepared, AbsdChild>;
-
+type Starts = crate::start_owner::Starts<NativeConstruction, Prepared, AbsdChild, Queued>;
+/// A remote start queued behind the one in flight (DESIGN-B1.md): what
+/// `prepare_session` needs once it is promoted. Accounted starts only.
 /// Bound of one recovery exchange on sshd's own channel. An administrator's
 /// `fsd-rebind` waits at most this long for the file server; a REBIND not
 /// answered in time is resumed by the next `fsd-rebind`, never resent.
@@ -1283,27 +1309,123 @@ impl Spawner for AbsdSpawner {
     }
     fn configuration_request(&mut self,origin:crate::config_owner::Origin,bytes:&[u8])->Result<String,String>{
         let request=crate::config_request::Request::decode(bytes)?;
-        self.configuration.request(&mut NativeConfigurationStore,origin,request,absd_runtime::ticks(),self.configuration_busy||!self.documents.borrow().idle()||!self.starts.borrow().idle())
-    }
-    fn spawn(&mut self, command: &conn::Command, terminal: Option<&crate::tty::Terminal>) -> io::Result<AbsdChild> {
-        self.spawn_session(command, terminal, Origin::Remote)
+        self.configuration.request(&mut NativeConfigurationStore,origin,request,absd_runtime::ticks(),self.configuration_busy||!self.documents.borrow().idle()||self.starts.borrow().outstanding())
     }
     fn spawn_local(&mut self, command: &conn::Command, terminal: Option<&crate::tty::Terminal>) -> io::Result<AbsdChild> {
-        self.spawn_session(command, terminal, Origin::Local)
+        self.spawn_session(command, terminal, Source::Console)
     }
-    fn start(&mut self, command: &conn::Command, terminal: Option<&crate::tty::Terminal>) -> io::Result<conn::Start<AbsdChild>> {
+    fn cancel_local_start(&mut self) { self.starts.borrow_mut().local_cancelled(); }
+    fn start(&mut self, command: &conn::Command, terminal: Option<&crate::tty::Terminal>, session: RemoteSession) -> io::Result<conn::Start<AbsdChild>> {
         // Only the accounted construction is resumable; legacy stays synchronous.
         if !resumable_starts() {
-            return self.spawn_session(command, terminal, Origin::Remote).map(conn::Start::Ready);
+            return self.spawn_session(command, terminal, Source::Remote(session)).map(conn::Start::Ready);
         }
-        if let Some(refusal) = self.starts.borrow().refusal() { return Err(refusal); }
-        let (mut prepared, mut process) = self.prepare_session(command, terminal, Origin::Remote)?;
-        match process.spawn_pending(absd_runtime::process::CONSTRUCTION_TICKS) {
+        if let Some(hold) = self.starts.borrow().hold() { return Err(hold); }
+        // Busy, others already waiting, or a local console start due at the
+        // next idle point (#288 R2-2): queue behind them (DESIGN-B1.md).
+        if self.starts.borrow().remote_must_queue(Instant::now()) {
+            let request = Queued { command: command.clone(), terminal: terminal.cloned(), session };
+            return Ok(conn::Start::Pending(Starts::queue(&self.starts, request)));
+        }
+        match self.construct(command, terminal, session)? {
+            Ok((prepared, construction)) => Ok(conn::Start::Pending(Starts::admit(&self.starts, prepared, construction))),
+            Err(settled) => settled.map(conn::Start::Ready),
+        }
+    }
+}
+/// #288: where a session child's stated spawn right comes from.
+enum Observed {
+    /// The kernel's own `may_spawn` for the published child.
+    Kernel(bool),
+    /// No diagnostics grant (an unserved boot): nothing to read.
+    NoGrant,
+    /// A grant, but no answer: why.
+    Failed(String),
+}
+
+/// #288: the kernel's `may_spawn` for the process `pid`, read through the
+/// read-only Diagnostics grant init gives the served sshd (startup role 20;
+/// kernel observation.rs, record word 14). The slots scanned are the
+/// kernel's own process-table size from its capacity record, never a
+/// constant here; a just-published child is usually near the lowest.
+fn observed_may_spawn(pid: u64) -> Observed {
+    const PID: usize = 4;
+    const STATE: usize = 7;
+    const MAY_SPAWN: usize = 14;
+    let handle = absd_runtime::diagnostics_handle();
+    if handle == 0 { return Observed::NoGrant; }
+    let slots = match absd_runtime::observation::capacity() {
+        Ok(capacity) => capacity.processes,
+        Err(code) => return Observed::Failed(format!("capacity read {code}")),
+    };
+    for slot in 0..slots {
+        let record = match absd_runtime::observation::read_with_handle(handle, slot as u64) {
+            Ok(record) => record,
+            Err(code) => return Observed::Failed(format!("slot {slot} read {code}")),
+        };
+        let word = |index| absd_runtime::observation::word(&record, index);
+        if word(STATE) != 0 && word(PID) == pid { return Observed::Kernel(word(MAY_SPAWN) != 0); }
+    }
+    Observed::Failed(format!("pid {pid} not live in {slots} slots"))
+}
+
+/// #288: start one session child with exactly its own spawn right.
+///
+/// The runtime keeps the child flag in a process-wide cell
+/// (`deny_spawn_to_children`), so this is what keeps one session's decision
+/// from reaching another's child: sshd has one thread and one loop, the
+/// flag is set here and read exactly once at the start of `start` (std's
+/// spawn and `spawn_pending` both take it in their first step and pass it
+/// in the construction request), and nothing runs in between. Afterwards
+/// the flag is put back to "no spawn right", so any later spawn that was
+/// not given a decision fails closed. Enforcement is the kernel's:
+/// `SPAWN_NO_SPAWN` clears the child's `may_spawn` when it is published.
+fn with_spawn_right<T>(spawn: bool, start: impl FnOnce() -> T) -> T {
+    absd_runtime::process::deny_spawn_to_children(!spawn);
+    let started = start();
+    absd_runtime::process::deny_spawn_to_children(true);
+    started
+}
+
+impl AbsdSpawner {
+    /// #234: advance the pending start and any retirement, without
+    /// waiting, once per loop pass. Returns whether anything moved.
+    fn drive_pending(&mut self) -> bool {
+        let starts = self.starts.clone();
+        let moved = Starts::promote_remote(
+            &starts,
+            Instant::now(),
+            self,
+            Self::session_profile,
+            |backend, command, terminal, argv, launch| {
+                let (prepared, process) = backend.prepare_authorized(command, terminal, Origin::Remote, argv, launch)?;
+                Ok(backend.begin_construction(prepared, process))
+            },
+        );
+        moved | Starts::drive(&starts, |prepared, started| self.finish_session(prepared, started))
+    }
+    /// Prepare an immediately admitted remote session and begin its construction.
+    fn construct(
+        &mut self,
+        command: &conn::Command,
+        terminal: Option<&crate::tty::Terminal>,
+        session: RemoteSession,
+    ) -> io::Result<crate::start_owner::BeginResult<NativeConstruction, Prepared, AbsdChild>> {
+        let (prepared, process) = self.prepare_session(command, terminal, Source::Remote(session))?;
+        Ok(self.begin_construction(prepared, process))
+    }
+
+    fn begin_construction(
+        &mut self,
+        mut prepared: Prepared,
+        mut process: Command,
+    ) -> crate::start_owner::BeginResult<NativeConstruction, Prepared, AbsdChild> {
+        match with_spawn_right(prepared.spawn, || process.spawn_pending(absd_runtime::process::CONSTRUCTION_TICKS)) {
             Err(error) => {
                 let error = if error.kind() == io::ErrorKind::WouldBlock {
                     io::Error::new(io::ErrorKind::WouldBlock, "an earlier session start is still retiring; try again shortly")
                 } else { error };
-                self.finish_session(prepared, Err(error)).map(conn::Start::Ready)
+                Err(self.finish_session(prepared, Err(error)))
             }
             Ok(child) => {
                 // The runtime spent every armed intent at begin.
@@ -1312,31 +1434,68 @@ impl Spawner for AbsdSpawner {
                 absd_runtime::foreground::cancel_next_child();
                 absd_runtime::terminal::cancel_next_child();
                 prepared._preparation.take();
-                Ok(conn::Start::Pending(Starts::admit(&self.starts, prepared, NativeConstruction(child))))
+                Ok((prepared, NativeConstruction(child)))
             }
         }
     }
-}
-impl AbsdSpawner {
-    /// #234: advance the pending start and any retirement, without
-    /// waiting, once per loop pass. Returns whether anything moved.
-    fn drive_pending(&mut self) -> bool {
-        let starts = self.starts.clone();
-        Starts::drive(&starts, |prepared, started| self.finish_session(prepared, started))
-    }
-    fn spawn_session(&mut self, command: &conn::Command, terminal: Option<&crate::tty::Terminal>, origin: Origin) -> io::Result<AbsdChild> {
-        // One construction per process: `spawn`, `spawn_local` and the
-        // unaccounted start all come here, and refuse while a resumable
+    fn spawn_session(&mut self, command: &conn::Command, terminal: Option<&crate::tty::Terminal>, source: Source) -> io::Result<AbsdChild> {
+        // The local console and the unaccounted start both come here
+        // and refuse while a resumable
         // construction or its retirement is outstanding (the runtime's
-        // synchronous hook refuses too).
-        if let Some(refusal) = self.starts.borrow().refusal() { return Err(refusal); }
-        let (prepared, mut process) = self.prepare_session(command, terminal, origin)?;
-        let spawned = process.spawn();
+        // synchronous hook refuses too). A local console start does not
+        // wait for queued remote starts (#288 R2-2): it is refused as busy
+        // only while one is in flight, and then runs at the next idle point.
+        let refusal = match &source {
+            Source::Console => self.starts.borrow_mut().local_refusal(Instant::now()),
+            Source::Remote(_) => self.starts.borrow().refusal(),
+        };
+        if let Some(refusal) = refusal { return Err(refusal); }
+        if matches!(source, Source::Console) { self.starts.borrow_mut().local_taken(); }
+        let (prepared, mut process) = self.prepare_session(command, terminal, source)?;
+        let spawned = with_spawn_right(prepared.spawn, || process.spawn());
         self.finish_session(prepared, spawned)
     }
+    fn session_profile(
+        &self,
+        command: &conn::Command,
+        terminal: Option<&crate::tty::Terminal>,
+    ) -> io::Result<(Vec<String>, Profile)> {
+        let argv = self.config.argv(command).map_err(|m| io::Error::new(io::ErrorKind::InvalidInput, m))?;
+        let profile = Profile {
+            shell: self.config.runs_shell(command),
+            document: crate::document::admitted(command, &argv, &self.config, terminal.is_some())?,
+            accounted: fsd_client::private_channel_active(),
+            nic: self.appnet.borrow().has_nic(),
+        };
+        Ok((argv, profile))
+    }
+
     /// Everything a session start holds before its child exists, and the
-    /// child's `Command`. Shared by the synchronous and the #234 path.
-    fn prepare_session(&mut self, command: &conn::Command, terminal: Option<&crate::tty::Terminal>, origin: Origin) -> io::Result<(Prepared, Command)> {
+    /// child's command. Used when starting without a queue turn.
+    fn prepare_session(
+        &mut self,
+        command: &conn::Command,
+        terminal: Option<&crate::tty::Terminal>,
+        source: Source,
+    ) -> io::Result<(Prepared, Command)> {
+        let (argv, profile) = self.session_profile(command, terminal)?;
+        let origin = match &source {
+            Source::Console => Origin::Local,
+            Source::Remote(_) => Origin::Remote,
+        };
+        source.prepare(command, profile, |launch| {
+            self.prepare_authorized(command, terminal, origin, argv, launch)
+        })
+    }
+
+    fn prepare_authorized(
+        &mut self,
+        command: &conn::Command,
+        terminal: Option<&crate::tty::Terminal>,
+        origin: Origin,
+        mut argv: Vec<String>,
+        launch: Launch,
+    ) -> io::Result<(Prepared, Command)> {
         if self.requested.is_some() {
             return Err(io::Error::other("the system is going down"));
         }
@@ -1414,14 +1573,10 @@ impl AbsdSpawner {
             }
             _ => "none".into(),
         };
-        let mut argv = self
-            .config
-            .argv(command)
-            .map_err(|m| io::Error::new(io::ErrorKind::InvalidInput, m))?;
-        let accounted=fsd_client::private_channel_active();
+        let accounted = launch.accounted;
         let construction=if accounted{Some(absd_runtime::process::ConstructionScope::begin().map_err(|code|io::Error::other(format!("construction scope {code}")))?)}else{None};
         let _preparation=if accounted{Some(AccountedPreparation)}else{None};
-        let document = if crate::document::admitted(command, &argv, &self.config, terminal.is_some())? {
+        let document = if launch.document {
             Some(self.documents.borrow().prepare(self.configuration.new_network_admission())?)
         } else {
             None
@@ -1429,10 +1584,6 @@ impl AbsdSpawner {
         if let Some((_, until)) = document {
             argv.extend(["--grant-expiry".into(), until.to_string()]);
         }
-        // Accounted roots retain the existing kernel ceiling for nested
-        // make/compiler execution. Legacy direct exec keeps its old policy.
-        let shell = self.config.runs_shell(command);
-        absd_runtime::process::deny_spawn_to_children(!shell && !accounted);
         absd_runtime::process::merge_output_for_children(terminal.is_some());
         // The session's authority: a slot bound to its mounts. A shell,
         // which starts commands, also gets spares for its children.
@@ -1445,7 +1596,7 @@ impl AbsdSpawner {
             // retirement. This existing owner holds no spare or release RPC.
             Binding{pool:self.pool.clone(),slots:Vec::new(),origin}
         }else{
-            let binding=bind(&self.pool,&session_mounts(id),if shell{2}else{0},origin)?;
+            let binding=bind(&self.pool,&session_mounts(id),if launch.role == Role::ShellControl {2}else{0},origin)?;
             fsd_client::set_next_child(ChildFs::Slot{own:binding.slots[0],spares:binding.slots[1..].to_vec()});binding
         };
         // A shell also gets a session control channel (^C, the session's
@@ -1453,8 +1604,9 @@ impl AbsdSpawner {
         // a process only when it is spawned: every child that keeps the
         // spawn right, so that sshd can tell it to end what it started.
         // Nothing else of sshd's gets one.
-        let control_ticket=if accounted && shell{Some(absd_runtime::session::arm_next_child().map_err(|code|io::Error::other(format!("session control intent {code}")))?)}else{None};
-        let control = if shell && !accounted {
+        let control_role = launch.role == Role::ShellControl;
+        let control_ticket=if accounted && control_role{Some(absd_runtime::session::arm_next_child().map_err(|code|io::Error::other(format!("session control intent {code}")))?)}else{None};
+        let control = if control_role && !accounted {
             Some(Control::new(
                 absd_runtime::session::give_next_child()
                     .map_err(|code| io::Error::other(format!("session control channel: {code}")))?,
@@ -1466,7 +1618,7 @@ impl AbsdSpawner {
         // reason (only in a boot whose issuer has a stack; none otherwise,
         // and the shell then refuses `net`).
         // Owned at once: every error return below closes them (Drop).
-        let network_needed=shell && self.appnet.borrow().has_nic();
+        let network_needed=launch.network;
         let network_ticket=if accounted && network_needed{Some(absd_runtime::netchan::arm_fresh_next_child(absd_runtime::netchan::MAX).map_err(|code|io::Error::other(format!("network channel intent {code}")))?)}else{None};
         let net_channels: Option<Vec<crate::appnet_session::KernelChannel>> = (!accounted && network_needed)
             .then(|| absd_runtime::netchan::give_fresh_to_next_child(absd_runtime::netchan::MAX).ok())
@@ -1476,7 +1628,7 @@ impl AbsdSpawner {
             stdin: if terminal.is_some() { crate::keyboard_wire::InputKind::Terminal } else { crate::keyboard_wire::InputKind::Stream },
             stdout_terminal: terminal.is_some(), stderr_terminal: terminal.is_some(),
         };
-        let foreground_needed=!shell && document.is_none() && !matches!(command,conn::Command::Sftp);
+        let foreground_needed=launch.role == Role::Foreground;
         let foreground_ticket=if accounted && foreground_needed{Some(absd_runtime::foreground::arm_next_child().map_err(|code|io::Error::other(format!("foreground intent {code}")))?)}else{None};
         let foreground = if !accounted && foreground_needed {
             Some(DirectControl::new(absd_runtime::foreground::give_next_child().map_err(|e|io::Error::other(format!("foreground pair {e}")))?, provenance))
@@ -1513,12 +1665,12 @@ impl AbsdSpawner {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        Ok((Prepared { construction, _preparation, document, accounted, shell, binding, control_ticket, control, network_ticket, net_channels,
+        Ok((Prepared { construction, _preparation, document, accounted, spawn: launch.spawn, binding, control_ticket, control, network_ticket, net_channels,
             foreground_ticket, foreground, publisher_ticket, publisher, provenance, argv, request_sha256, origin }, command))
     }
     /// The child's start, settled: the tail of every session start.
     fn finish_session(&mut self, prepared: Prepared, spawned: io::Result<std::process::Child>) -> io::Result<AbsdChild> {
-        let Prepared { construction, _preparation, document, accounted, shell, binding, control_ticket, mut control, network_ticket, mut net_channels,
+        let Prepared { construction, _preparation, document, accounted, spawn, binding, control_ticket, mut control, network_ticket, mut net_channels,
             foreground_ticket, mut foreground, publisher_ticket, mut publisher, provenance, argv, request_sha256, origin } = prepared;
         drop(_preparation);
         // Spent by the spawn; if it never got that far, never by a later one.
@@ -1550,10 +1702,29 @@ impl AbsdSpawner {
             ENDING.with(|list|list.borrow_mut().push(Ending{stdout:child.stdout.take(),stderr:child.stderr.take(),pid:child.id(),child:EndingChild::Process(child),control,accounted:true,intent:false,last_error:None,document:None,since:Instant::now(),sent:false,read:None,_binding:Some(binding)}));
             return Err(error);
         }
+        // #288: the spawn right the line states is the kernel's own
+        // `may_spawn` for the published child, not sshd's decision, wherever
+        // sshd can read it (every served boot). Elsewhere it is the decision
+        // applied. A kernel value that differs from the decision is said.
+        // `spawn_source` says which: `kernel`, or `decided` where nothing
+        // could be read. A failed read on a boot with a grant is said.
+        let (spawn_right, spawn_source) = match observed_may_spawn(child.id() as u64) {
+            Observed::Kernel(kernel) => {
+                if kernel != spawn {
+                    say!("sshd: session child pid={} has kernel spawn right {kernel} but sshd decided {spawn}", child.id());
+                }
+                (kernel, "kernel")
+            }
+            Observed::NoGrant => (spawn, "decided"),
+            Observed::Failed(why) => {
+                say!("sshd: session child pid={}: kernel spawn right not read ({why}); stating sshd's decision {spawn}", child.id());
+                (spawn, "decided")
+            }
+        };
         if accounted{
-            info!("SSH SESSION CHILD pid={} spawn_right=true argv0={} fs_mode=accounted spares=[] control={}",child.id(),argv[0],control.is_some());
+            info!("SSH SESSION CHILD pid={} spawn_right={spawn_right} argv0={} fs_mode=accounted spares=[] spawn_source={spawn_source} control={}",child.id(),argv[0],control.is_some());
         }else{info!(
-            "SSH SESSION CHILD pid={} spawn_right={shell} argv0={} fs_slot={} spares={:?} control={}",
+            "SSH SESSION CHILD pid={} spawn_right={spawn_right} argv0={} fs_slot={} spares={:?} spawn_source={spawn_source} control={}",
             child.id(),
             argv[0],
             binding.slots[0],
@@ -1800,6 +1971,10 @@ where
         info!("SSH FILTER profile=off default=pass");
     }
     ssh_transport::announce();
+    // Which driver the kernel reported for the NIC and the receive burst
+    // the engine took for it (kernel docs/NETWORK.md, backend tag).
+    let (backend, frames) = stack.receive_burst();
+    info!("SSH NET BURST backend={} frames={frames}", backend.word());
     let port = settings.port;
     let mut listener = stack
         .listen(port, crate::capacity::sockets(config.max_connections).clamp(1, 8))
@@ -1860,6 +2035,7 @@ where
     let pool = Rc::new(RefCell::new(Pool::new(slots, absd_runtime::local_terminal_handle() != 0, config.max_connections)));
     let documents = Rc::new(RefCell::new(crate::document::native::Issuer::default()));
     let appnet = Rc::new(RefCell::new(AppnetIssuer::new(true, crate::appnet_session::getrandom_entropy)));
+    appnet.borrow_mut().set_trust_source(crate::appnet_session::machine_trust);
     let mut appnet_cursor = { let mut seed = [0u8; 2]; let _ = getrandom::fill(&mut seed); u16::from_be_bytes(seed) };
     let mut spawner = AbsdSpawner {
         starts: Rc::default(),
@@ -1893,7 +2069,10 @@ where
     let mut configuration_reply_deadline = None;
     let mut filter_report_after = 0;
     let mut reported_filter_counts = absd_net::frame_policy::Counters::default();
+    let mut readiness_cursor = 0;
+    let mut non_nic_ready = false;
     loop {
+        let unread_non_nic = crate::owner_readiness::take_unread(&mut non_nic_ready);
         // One liveness beat per pass of the server loop (kernel
         // docs/service-lifecycle-20261008/LIVENESS.md).
         absd_runtime::liveness_beat();
@@ -1912,13 +2091,14 @@ where
         // #225: link loss fences at once; shutdown, restart and a pending or
         // running configuration change drain briefly, then fence.
         appnet.borrow_mut().set_engine_busy(stack.configuration_busy());
-        appnet.borrow_mut().step(
+        appnet.borrow_mut().set_policy_epoch(spawner.configuration.net_access_epoch);
+        let appnet_moved = appnet.borrow_mut().step(
             &mut crate::appnet_session::StackNic { stack: &mut stack, cursor: &mut appnet_cursor },
             !watch.disabled() && watch.carrier() == Carrier::Up,
             crate::appnet_session::administrative_drain(shutdown.is_some(), spawner.requested.is_some(),
                 spawner.configuration.new_network_admission()),
             absd_runtime::boot_millis(),
-            &crate::appnet_session::read_policy,
+            &|| crate::appnet_session::policy_of(spawner.configuration.net_access()),
         );
         stack.poll();
         if let Some(filter) = &filter {
@@ -1949,6 +2129,11 @@ where
         let sample_end = absd_runtime::ticks();
         if let Some((changed, ipv4)) = sample {
             if changed { say!("SSH NET {}", watch.fields(&stack)); }
+            diagnostics.set_appnet(crate::appnet_session::standing(
+                spawner.configuration.net_access(),
+                spawner.configuration.active_id,
+                appnet.borrow().observation(absd_runtime::boot_millis()),
+            ));
             diagnostics.fresh(&watch, crate::net_diagnostics::Sample {
                 start: sample_start,
                 end: sample_end,
@@ -2053,7 +2238,7 @@ where
         // poll() may admit application endpoint requests. Refresh after that
         // owner step so remote config admission does not use its earlier view.
         spawner.configuration_busy=stack.configuration_busy() || !documents.borrow().idle();
-        let mut busy = false;
+        let mut busy = appnet_moved;
         for slot in slots.iter_mut() {
             busy |= service(
                 slot,
@@ -2237,7 +2422,7 @@ where
         if reported_reclaimed != Some(accepted_reclaimed)
             && slots.is_empty()
             && !ending
-            && spawner.starts.borrow().idle()
+            && !spawner.starts.borrow().outstanding()
             && documents.borrow().idle()
             && stack.closing_count() == 0
             && pool_sessions == 0
@@ -2252,15 +2437,27 @@ where
             );
             reported_reclaimed = Some(accepted_reclaimed);
         }
-        // Nothing moved: sleep in the NIC until a frame or a timer, at most
-        // a few ticks (child pipes and a pending start's file-server replies
-        // are looked at again after it). A start that moved runs the next
-        // pass at once.
+        // Nothing moved: one bounded wait over the NIC and the pipes that
+        // can produce work. A non-NIC wake that produces no work gets one
+        // legacy bounded wait next, so an intentionally unread input cannot
+        // spin. Synchronous file-server exchanges keep their one-tick cadence.
         let children = ending || !documents.borrow().idle()
             || slots.iter_mut().any(|s| s.conn.child_mut().is_some())
             || local.active();
-        if let Some(ticks) = crate::start_owner::pass_wait(busy, start_moved, children, !spawner.starts.borrow().idle(), absd_net::MAX_WAIT_MS) {
-            stack.wait(ticks);
+        if let Some(ticks) = crate::start_owner::pass_wait(busy, start_moved, children, spawner.starts.borrow().outstanding(), absd_net::MAX_WAIT_MS) {
+            if crate::owner_readiness::legacy_wait_after_unread(unread_non_nic, busy, start_moved) {
+                stack.wait(ticks);
+                continue;
+            }
+            let mut inputs = Vec::new();
+            for slot in &mut slots {
+                if let Some(child) = slot.conn.child_mut() {
+                    inputs.extend(child.readiness_handles());
+                }
+            }
+            inputs.extend(local.readiness_handles());
+            let selected = crate::owner_readiness::window(&inputs, &mut readiness_cursor);
+            non_nic_ready = stack.wait_inputs(&selected, ticks) & !1 != 0;
         }
     }
 }
@@ -2384,7 +2581,7 @@ fn local_verifier() -> Option<crate::local_auth::Verifier> {
 fn local_step(local: &mut crate::local_console::Manager<AbsdChild>, verifier: &Option<crate::local_auth::Verifier>, spawner: &mut AbsdSpawner) {
     let now = Instant::now();
     if spawner.requested.is_some() {
-        local.end_all(now);
+        if local.end_all(now) { spawner.starts.borrow_mut().local_cancelled(); }
         return;
     }
     let (input, _) = absd_runtime::standard_stream_handles();
@@ -2436,7 +2633,7 @@ pub fn run_local_only(config: Config, slots: usize) -> ! {
         local_step(&mut local, &verifier, &mut spawner);
         drive_endings(Instant::now());
         if let Some(request) = spawner.requested {
-            local.end_all(Instant::now());
+            if local.end_all(Instant::now()) { spawner.starts.borrow_mut().local_cancelled(); }
             while drive_endings(Instant::now()) { absd_runtime::sleep_ticks(1); }
             let _ = write_fact(absd_fsd::recovery::SERVED_END, &boot_id, Some(request.word()));
             std::process::exit(match request { MachineRequest::Halt => 0, MachineRequest::Restart => SERVED_WORKER_RESTART_STATUS });

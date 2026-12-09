@@ -115,7 +115,9 @@ platform repositories except for paths:
   again); the notice then carries that licence's terms verbatim.
 - `denied`: copyleft and source-available families, which name why a term
   fails (weak copyleft too).
-- `exception`: only GRUB and the GNU Unifont 15.1.01 boot font, each bound
+- `exception`: GRUB, the GNU Unifont 15.1.01 boot font and, by path, the
+  BSD-3-Clause-Clear tags quoted in the native C Picolibc notice (owner
+  2026-11-12, #121 BSD3-9), each bound
   to the component's name, version, the artifacts it may ship in and its
   source identity; for wording, to exact paths and families.
 - `election`: an OR that also offers a denied licence, with the component,
@@ -181,9 +183,21 @@ run, whether or not a problem is detected; a PASS never implies it:
   SPDX list version and the boolean.py version are the recorded ones.
 
 Owner requirements the gate does not verify are printed `OPEN` on every run
-and named in the verdict line: today the Cygnus Support and University of
-California, Berkeley acknowledgements that release documentation must carry.
-Reporting an obligation never waives an owner requirement.
+and named in the verdict line. Reporting an obligation never waives an owner
+requirement. The acknowledgements accepted terms require (today Cygnus
+Support and the University of California, Berkeley) are verified when
+`[licence_policy] acknowledgements_document` names the release
+documentation: each must be one line of that tracked file, or the
+distribution fails; without it they stay `OPEN`. The platform names
+`docs/RELEASE-ACKNOWLEDGEMENTS.md` (owner 2026-11-12, #121).
+
+A licence tag is judged as written, with one exception:
+`[[licence_policy.tag_reading]]` names an exact file, line number and line
+whose deprecated SPDX identifier the library would read as other terms (for
+example `BSD-2-Clause-FreeBSD`, read as `BSD-2-Clause-Views`), and the
+licence the text's own words state (`read_as`, with the reason). The reading
+is judged instead and listed as `tag-reading`. If the line changed, the tag
+as written is judged and the stale record is detected (O3).
 
 Without a peer the verdict says `no peer given`. With `--peer`, the shared
 tools and paired records are compared too, but those comparisons stay
@@ -303,6 +317,18 @@ The collector writes each consumed input's notice and the acknowledgements.
 The build wrapper requests `-nostdlibinc` (`scripts/build-picolibc.sh` and
 `scripts/test_target_host_headers.py`); collection independently checks the
 actual recorded commands, including retained builds that recorded host probes.
+
+`scripts/provenance.py check` binds the receipt by its sha256 and relinks
+nothing, so it cannot see a receipt whose `relinked_map_sha256` no longer
+describes the build. A content change to any Rust member of the kit's
+`libabs.a` does that to every port at once: rustc names anonymous constants
+by content, the maps list those section names, and the linked bytes stay
+the same. `scripts/check-picolibc-receipt-maps.py` relinks every port of a
+built userland with the collector's own link step and compares the map
+hashes, the linked members and the loaded-but-not-retained lists with the
+receipt; `scripts/check-all.sh` runs it after the userland build. When it
+reports `STALE`, regenerate the receipt and update `receipt_sha256` in
+`provenance/config.toml`.
 
 ### The repository inventory and host tools
 

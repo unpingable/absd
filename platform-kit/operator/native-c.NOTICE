@@ -1,0 +1,23 @@
+Private ABSD native C development composition (#197)
+
+LLVM, Clang, LLD, libc++ and libc++abi: LLVM project 18.1.8,
+Apache-2.0 WITH LLVM-exception. The unmodified upstream LICENSE.TXT files
+are installed in notices/{llvm,clang,lld,libcxx,libcxxabi}/. ABSD's LLVM
+port modifications are recorded in cxx/patches/llvm and the supplied
+BUILT-FROM receipt; these are relinked native ABSD tools, not upstream
+binaries. See cxx/PIN for the upstream source archive identity.
+
+Compiler-rt builtins: Ubuntu libclang-rt-18-dev 1:18.1.3-1ubuntu1.
+The package's copyright/notice text is notices/compiler-rt/COPYING.compiler-rt;
+its Apache 2.0 license and LLVM exception text are provided in
+notices/llvm/LICENSE.TXT. The archive digest is pinned by guest/share.tar.
+
+Picolibc 1.8.12: the linked components are BSD-licensed as recorded in
+c/picolibc/PROVENANCE.tsv and LICENCE-LABELS.tsv. The full aggregate upstream
+copyright/notice text is notices/picolibc/COPYING.picolibc. That aggregate
+also describes unlinked source-tree files; it is not a claim those files
+were included. Picolibc distribution remains on HOLD under #121.
+
+ABSD startup/runtime: Apache-2.0. See the platform source's LICENSE and
+provenance records. This notice does not discharge the publication hold
+or establish complete distribution approval. NOT-FOR-PUBLICATION applies.

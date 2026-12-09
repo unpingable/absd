@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 23, 2026
+.Dd December 2, 2026
 .Dt SYSINFO 1
 .Os ABSD
 .Sh NAME
@@ -7,7 +7,9 @@
 .Nd what this machine is serving, and what it has left
 .Sh SYNOPSIS
 .Nm
-.Op Fl -frame-peak
+.Op Fl -memory | Fl -frame-peak
+.Nm
+.Fl -help
 .Sh DESCRIPTION
 .Nm
 without arguments prints six lines, each a live answer from the kernel or the file server
@@ -21,6 +23,12 @@ kernel: 6 process slots, 41 handles, 14 pipes, 2 cells
 limits: 64 processes, 128 handles/process, 64 spawn transfers, 256 pipes, 32 cells
 filesystem: absd:0123456789abcdef, 16216 KiB, 9960 KiB used (62%), 6256 KiB free, commit 212
 .Ed
+With
+.Fl -memory ,
+prints just the current allocator memory line shown above.
+This mode makes the frame-statistics query without querying the release,
+filesystem, census, or Diagnostics capacity.
+.Pp
 With
 .Fl -frame-peak ,
 prints only a separate versioned observation:
@@ -84,7 +92,11 @@ With
 .Fl -frame-peak ,
 0 when the observation was printed; 1 when the observation or boot identity
 was unavailable, with an error on standard error and no observation printed.
-An unrecognized argument exits with status 2 in either mode.
+With
+.Fl -memory ,
+0 when the memory line was answered; 1 with an unknown memory line when
+the allocator query was refused.
+Invalid arguments exit with status 2.
 .Sh EXAMPLES
 A process without a file server channel
 .Pq Ql nofs sysinfo

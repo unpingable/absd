@@ -1,0 +1,4 @@
+RUNTIME S1 READER pid=[0-9]+
+RUNTIME S1 READER pid=[0-9]+
+RUNTIME S1 readers=2 result=42
+RUNTIME S1 OK

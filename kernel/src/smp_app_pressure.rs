@@ -38,14 +38,34 @@ pub fn omit_refusal(site: u64) -> bool {
     true
 }
 
-// Sealed SMP_USER image: 15 RX + 1 RW pages; 3 upper + 3 leaf tables;
-// 2 initial user-stack pages; the kernel stack (8 pages, 16 in the #115
-// builder profile); 1 retained scratch leaf: 33 frames, or 41 in the profile.
-// Re-derive this test-fixture budget if that image/layout changes. Ordinary
-// processes retain the suite's existing 24-frame allowance.
+// The existing budget for the startup and non-test-init BSP profiles.
 pub(crate) const ACTOR_FRAMES: usize = 16 + 3 + 3 + 2 + absd_kernel::layout::KERNEL_STACK_PAGES + 1;
 #[cfg(not(feature = "builder-profile"))]
 const _: () = assert!(ACTOR_FRAMES == 33);
+
+#[cfg(feature = "test-init")]
+// BSP test-init inventory: 16 RX pages for the SMP_USER payload with the
+// crash-record sentinels and one RW page. The image, initial user stack and
+// scratch mapping occupy three separate 2 MiB ranges in one 1 GiB directory.
+// Budget one leaf table per range, plus a PML4, PDPT and directory. The
+// actor owns its ABI initial user and kernel stacks and one scratch frame,
+// retained when the scratch PTE is replaced with the shared page.
+pub(crate) const BSP_ACTOR_FRAMES: usize = 16
+    + 1
+    + 3
+    + 3
+    + absd_kernel::layout::USER_STACK_PAGES
+    + absd_kernel::layout::KERNEL_STACK_PAGES
+    + 1;
+
+fn actor_frames() -> usize {
+    #[cfg(feature = "test-init")]
+    if bsp_mode() {
+        return BSP_ACTOR_FRAMES;
+    }
+    ACTOR_FRAMES
+}
+
 static mut FRAME_PIDS: [u64; 10] = [0; 10];
 // A bounded test-only attribution receipt. Per-CPU immutable entry identity
 // survives pinned lock-release waits; no handler/table borrow is re-derived.
@@ -177,7 +197,7 @@ pub fn prepare_frames(p: &Process, role: u64) {
     assert_eq!(p.state, ProcessState::Created);
     assert_eq!(p.parent, absd_kernel::process::KERNEL_PARENT);
     let frames = unsafe { crate::vm::frames() }.frames_owned_by(p.pid as u32);
-    let expected = ACTOR_FRAMES - usize::from(FRAME_MUTANT.load(Ordering::Acquire));
+    let expected = actor_frames() - usize::from(FRAME_MUTANT.load(Ordering::Acquire));
     if FRAME_MUTANT.load(Ordering::Acquire) {
         crate::serial::write("SMP BSP FRAME BUDGET INJECT expected=");
         crate::serial::decimal(expected as u64);
@@ -214,7 +234,7 @@ pub fn check_terminal_frames(p: &Process, frames: &absd_kernel::memory::FrameAll
     assert!(unsafe { (*core::ptr::addr_of!(FRAME_PIDS)).contains(&p.pid) });
     assert_eq!(
         frames.frames_owned_by(p.pid as u32),
-        ACTOR_FRAMES,
+        actor_frames(),
         "reserved pressure actor changed frame ownership"
     );
 }
@@ -225,7 +245,7 @@ pub fn reserved_frames() -> usize {
     let pids = unsafe { &*core::ptr::addr_of!(FRAME_PIDS) };
     assert!(pids[..actors].iter().all(|pid| *pid != 0));
     assert!(pids[actors..].iter().all(|pid| *pid == 0));
-    actors * ACTOR_FRAMES
+    actors * actor_frames()
 }
 /// The local timer has completed calibration and is masked before readiness
 /// is published. No AP may claim work until the BSP observes every such fence.
@@ -405,7 +425,6 @@ pub fn bsp_before_remove(slot: usize, p: &Process) {
     );
     assert!(p.cpu_owner.is_none());
     assert_eq!(p.state, ProcessState::Exited);
-    assert_eq!(p.exit_status, 0);
     assert!(!observer.exited && observer.terminal_generation == 0);
     observer.terminal_generation = generation;
 }
@@ -425,9 +444,10 @@ pub fn bsp_after_release(slot: usize, p: &Process) {
     assert!(observer.generation > 0 && observer.calls > 0 && !observer.exited);
     assert!(p.cpu_owner.is_none() && p.address_space.root == 0 && p.task.kernel_stack_base == 0);
     assert_eq!(p.state, ProcessState::Exited);
-    assert_eq!(p.exit_status, 0);
     observer.exited = true;
-    app_end();
+    if p.exit_status == 0 {
+        app_end();
+    }
 }
 pub fn skip_native_timer(pid: u64) -> bool {
     if !enabled() || !SKIP_TIMER.load(Ordering::Acquire) {
@@ -625,6 +645,14 @@ pub fn report() {
         return;
     }
     crate::kernel_lock::assert_current_owner();
+    // A failed init run still drains. The suite owns the failure verdict.
+    if bsp_mode()
+        && unsafe { crate::sched::stats() }
+            .init_status
+            .is_some_and(|status| status != 0)
+    {
+        return;
+    }
     assert!(unsafe { APP_STARTED && APP_ENDED });
     let counts = counts();
     for cpu in 1..crate::cpu::count() {

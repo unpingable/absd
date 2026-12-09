@@ -3,9 +3,9 @@ use alloc::{vec,vec::Vec};
 use absd_fsd::exact_exchange::{Client,Transport};
 use absd_fsd::proto::{self,Frame,op};
 use std::collections::VecDeque;
-struct Wire{tick:u64,written:Vec<u8>,reply:VecDeque<u8>,stop_write:usize,stall_read:bool,empty_result:Option<Result<usize,i64>>,reply_delay:u64,read_max:usize}
+struct Wire{tick:u64,clock_reads:usize,written:Vec<u8>,reply:VecDeque<u8>,stop_write:usize,stall_read:bool,empty_result:Option<Result<usize,i64>>,reply_delay:u64,read_max:usize}
 impl Transport for Wire{
-    fn ticks(&mut self)->u64{self.tick}
+    fn ticks(&mut self)->u64{self.clock_reads+=1;self.tick}
     fn write(&mut self,bytes:&[u8],ticks:u64)->Result<usize,i64>{
         if self.written.len()>=self.stop_write{self.tick+=ticks;return Err(-110);}let n=bytes.len().min(7).min(self.stop_write-self.written.len());self.written.extend_from_slice(&bytes[..n]);Ok(n)
     }
@@ -13,7 +13,7 @@ impl Transport for Wire{
         if self.stall_read||self.reply.is_empty(){if let Some(result)=self.empty_result{return result;}self.tick+=ticks;return Err(-110);}let n=bytes.len().min(self.read_max).min(self.reply.len());for out in &mut bytes[..n]{*out=self.reply.pop_front().unwrap();}self.tick+=self.reply_delay;self.reply_delay=0;Ok(n)
     }
 }
-fn wire()->Wire{Wire{tick:100,written:vec![],reply:VecDeque::new(),stop_write:usize::MAX,stall_read:false,empty_result:None,reply_delay:0,read_max:9}}
+fn wire()->Wire{Wire{tick:100,clock_reads:0,written:vec![],reply:VecDeque::new(),stop_write:usize::MAX,stall_read:false,empty_result:None,reply_delay:0,read_max:9}}
 fn reply(seq:u64,payload:&[u8])->Vec<u8>{let mut reply=Frame::reply(0).bytes(payload).finish();proto::stamp_seq(&mut reply,seq);reply}
 #[test]
 fn lease_exact_client_partial_request_timeout_retains_exact_offset_and_refuses_new_work(){
@@ -79,9 +79,9 @@ fn step_without_room_or_reply_is_idle_and_never_moves_the_original_deadline(){
 }
 #[test]
 fn stepped_conversation_writes_the_same_bytes_as_a_blocking_request(){
- let frame=Frame::request(op::READ_AT).bytes(&[7u8;600]).finish();
+ let frame = Frame::request(op::READ_AT).bytes(&[7u8;600]);
  let mut blocking=Client::new();let mut a=wire();a.reply=reply(77,b"same").into();
- assert_eq!(blocking.request_before(&mut a,frame.clone(),77,1000),Ok((0,b"same".to_vec())));
+ assert_eq!(blocking.request_before(&mut a,Frame::request(op::READ_AT).bytes(&[7u8;600]).finish(),77,1000),Ok((0,b"same".to_vec())));
  let mut stepped=Client::new();let mut b=wire();b.reply=reply(77,b"same").into();stepped.start(frame,77,1000).unwrap();
  assert_eq!(drive_steps(&mut stepped,&mut b,1000),Step::Done(Ok((0,b"same".to_vec()))));assert_eq!(a.written,b.written);
 }
@@ -333,4 +333,25 @@ fn rebind_discards_buffered_old_transport_bytes_before_a_new_conversation(){
  assert_eq!(client.settle_rebind(&rebind_report(seq,reply(seq,b"old reply"))),absd_fsd::control::Resolution::Clean);
  let mut fresh=wire();fresh.reply=reply(seq+2,b"new transport").into();
  assert_eq!(client.request(&mut fresh,Frame::request(op::SPACE).finish(),seq+2,50),Ok((0,b"new transport".to_vec())),"old transport bytes cannot contaminate replacement input");
+}
+
+#[test]
+fn blocking_exchange_reads_once_per_unit_and_refuses_a_reply_at_deadline() {
+    for delay in [4, 5] {
+        let mut client = Client::new();
+        let mut wire = wire();
+        wire.reply = reply(71, b"done").into();
+        wire.read_max = usize::MAX;
+        wire.reply_delay = delay;
+        let request = Frame::request(op::MOUNTS).finish();
+        let length = request.len();
+        let expected = if delay == 5 { Err(-110) } else { Ok((0, b"done".to_vec())) };
+        assert_eq!(client.request_before(&mut wire, request, 71, 105), expected);
+        assert_eq!(wire.tick, 100 + delay);
+        assert_eq!(wire.clock_reads, length.div_ceil(7) + 2);
+        if delay == 5 {
+            assert_eq!(client.pending(), Some((71, length, 105)));
+            assert_eq!(client.reconcile(&mut wire, 1), Ok((0, b"done".to_vec())));
+        }
+    }
 }

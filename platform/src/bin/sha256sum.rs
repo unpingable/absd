@@ -1,12 +1,8 @@
 #![feature(restricted_std)]
-//! `sha256sum [FILE...]`: the SHA-256 of each file (standard input, named
-//! `-`, when none is given) as `HEX  NAME`, the line format of GNU
-//! coreutils. `sha256sum -c LIST` reads such lines from LIST and reports
-//! `NAME: OK` or `NAME: FAILED` for each, exit 1 if any failed or could
-//! not be read. The digest is the `sha2` crate's.
+//! Compute SHA-256 digests or check a streaming checksum manifest.
 
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{self, BufRead, BufReader, Read, Write};
 
 fn digest(mut input: impl Read) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
@@ -18,73 +14,140 @@ fn digest(mut input: impl Read) -> std::io::Result<String> {
         }
         hasher.update(&buffer[..n]);
     }
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
-fn check(list: &str) -> i32 {
-    let text = match std::fs::read_to_string(list) {
-        Ok(text) => text,
-        Err(error) => {
-            eprintln!("sha256sum: {list}: {error}");
-            return 1;
-        }
-    };
+const USAGE: &str = "usage: sha256sum [--] [FILE ...] | sha256sum -c LIST";
+
+fn input_digest(path: &str) -> io::Result<String> {
+    if path == "-" {
+        digest(io::stdin().lock())
+    } else {
+        std::fs::File::open(path).and_then(digest)
+    }
+}
+
+fn entry(line: &str) -> Option<(&str, &str)> {
+    let (expected, rest) = line.split_at_checked(64)?;
+    if !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let name = rest
+        .strip_prefix("  ")
+        .or_else(|| rest.strip_prefix(" *"))?;
+    (!name.is_empty()).then_some((expected, name))
+}
+
+fn check(list: &str, input: impl BufRead, output: &mut impl Write) -> io::Result<i32> {
+    let mut seen = false;
     let mut status = 0;
-    for line in text.lines().filter(|l| !l.is_empty()) {
-        let Some((expected, name)) = line.split_once("  ").filter(|(h, _)| h.len() == 64) else {
-            eprintln!("sha256sum: {list}: improperly formatted line: {line}");
+    for (index, line) in input.lines().enumerate() {
+        let line = match line {
+            Ok(line) => line,
+            Err(error) => {
+                eprintln!("sha256sum: {list}: {error}");
+                return Ok(1);
+            }
+        };
+        if line.is_empty() {
+            continue;
+        }
+        let Some((expected, name)) = entry(&line) else {
+            eprintln!("sha256sum: {list}: improperly formatted line {}", index + 1);
             status = 1;
             continue;
         };
-        match std::fs::File::open(name).and_then(digest) {
-            Ok(actual) if actual == expected.to_ascii_lowercase() => println!("{name}: OK"),
+        seen = true;
+        if list == "-" && name == "-" {
+            eprintln!("sha256sum: standard input is already the checksum list");
+            status = 1;
+            continue;
+        }
+        match input_digest(name) {
+            Ok(actual) if actual.eq_ignore_ascii_case(expected) => writeln!(output, "{name}: OK")?,
             Ok(_) => {
-                println!("{name}: FAILED");
+                writeln!(output, "{name}: FAILED")?;
                 status = 1;
             }
             Err(error) => {
-                println!("{name}: FAILED open or read");
+                writeln!(output, "{name}: FAILED open or read")?;
                 eprintln!("sha256sum: {name}: {error}");
                 status = 1;
             }
         }
     }
-    status
+    if !seen {
+        eprintln!("sha256sum: {list}: no checksum entries");
+        status = 1;
+    }
+    Ok(status)
 }
 
-fn main() {
-    absd_runtime::link_anchor();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|a| a == "-c") {
-        let [_, list] = args.as_slice() else {
-            eprintln!("sha256sum: usage: sha256sum -c LIST");
-            std::process::exit(2);
-        };
-        std::process::exit(check(list));
-    }
-    if args.iter().any(|a| a.starts_with('-') && a != "-") {
-        eprintln!("sha256sum: usage: sha256sum [FILE...] | sha256sum -c LIST");
-        std::process::exit(2);
-    }
+fn run(args: &[String], output: &mut impl Write) -> io::Result<i32> {
     let mut status = 0;
-    if args.is_empty() {
-        match digest(std::io::stdin().lock()) {
-            Ok(hex) => println!("{hex}  -"),
-            Err(error) => {
-                eprintln!("sha256sum: -: {error}");
-                status = 1;
-            }
+    let paths = match args {
+        [flag] if flag == "--help" => {
+            writeln!(output, "{USAGE}\nUse - for standard input.")?;
+            return Ok(0);
         }
-    }
-    for path in &args {
-        let result = if path == "-" { digest(std::io::stdin().lock()) } else { std::fs::File::open(path).and_then(digest) };
-        match result {
-            Ok(hex) => println!("{hex}  {path}"),
+        [flag, list] if flag == "-c" => {
+            return if list == "-" {
+                check(list, io::stdin().lock(), output)
+            } else {
+                match std::fs::File::open(list) {
+                    Ok(file) => check(list, BufReader::new(file), output),
+                    Err(error) => {
+                        eprintln!("sha256sum: {list}: {error}");
+                        Ok(1)
+                    }
+                }
+            };
+        }
+        [flag, paths @ ..] if flag == "--" => paths,
+        paths
+            if paths
+                .iter()
+                .all(|path| !path.starts_with('-') || path == "-") =>
+        {
+            paths
+        }
+        _ => {
+            eprintln!("sha256sum: {USAGE}");
+            return Ok(2);
+        }
+    };
+    let stdin = ["-".to_owned()];
+    for path in if paths.is_empty() { &stdin } else { paths } {
+        if path.contains(['\n', '\r']) {
+            eprintln!("sha256sum: cannot represent path in checksum list: {path:?}");
+            status = 1;
+            continue;
+        }
+        match input_digest(path) {
+            Ok(hex) => writeln!(output, "{hex}  {path}")?,
             Err(error) => {
                 eprintln!("sha256sum: {path}: {error}");
                 status = 1;
             }
         }
     }
+    Ok(status)
+}
+
+fn main() {
+    absd_runtime::link_anchor();
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mut output = io::stdout().lock();
+    let status = match run(&args, &mut output).and_then(|status| output.flush().map(|()| status)) {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("sha256sum: standard output: {error}");
+            1
+        }
+    };
     std::process::exit(status);
 }

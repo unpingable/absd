@@ -7,6 +7,7 @@ Only the operator and recovery-slot image-size constants are reduced for these l
 Native served recovery remains a separate qualification requirement.
 """
 
+import builtins
 import contextlib
 import hashlib
 import importlib.util
@@ -276,6 +277,26 @@ class RecoveryControls(unittest.TestCase):
             with self.assertRaisesRegex(rel.Failed, "recovery_point_unclean"):
                 rel.cmd_backup(Args(target=str(self.source), backup=str(destination), recovery_point=True))
             self.assertFalse(destination.exists()); self.assertEqual(sha(self.source / rel.IMAGE), before)
+
+    def test_backup_refuses_missing_cryptography_without_a_copy(self):
+        destination = self.work / "missing-crypto"
+        before = sha(self.source / rel.IMAGE)
+        stderr = io.StringIO()
+        argv = ["release.py", "backup", "--target", str(self.source), str(destination)]
+        real_import = builtins.__import__
+
+        def without_cryptography(name, *args, **kwargs):
+            if name == "cryptography" or name.startswith("cryptography."):
+                raise ModuleNotFoundError("No module named 'cryptography'", name="cryptography")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(builtins, "__import__", without_cryptography):
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as stopped:
+                rel.main()
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertIn("release: refused: host Python requires the 'cryptography' package", stderr.getvalue())
+        self.assertFalse(destination.exists())
+        self.assertEqual(sha(self.source / rel.IMAGE), before)
 
     def test_held_source_cannot_produce_point(self):
         destination = self.work / "held-point"

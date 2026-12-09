@@ -13,6 +13,7 @@ import stat
 import sys
 import tarfile
 import tempfile
+import tomllib
 
 sys.dont_write_bytecode = True
 os.environ['GIT_OPTIONAL_LOCKS'] = '0'  # Git identity reads must not refresh the input index.
@@ -28,7 +29,53 @@ def helper(name):
 
 sdk = helper('sdk_check')
 source_helper = helper('c_kit_source')
+rand48 = helper('native_c_rand48')
 Refused = sdk.Refused
+
+NOTICE_ROOT = 'provenance/linked-notices/native-c-197/'
+RUST_TOOLCHAIN = '1.95.0-x86_64-unknown-linux-gnu'
+RUST_NOTICE = 'share/doc/rust/COPYRIGHT-library.html'
+RUST_NOTICE_SHA256 = '90567e2718bf7fd65a71a3a43c5596488e80e5f51ed02bfea6fec54458b5f3d1'
+
+
+def rust_library_notice():
+    default = Path.home() / '.rustup/toolchains' / RUST_TOOLCHAIN
+    toolchain = Path(os.environ.get('ABSD_RUST_TOOLCHAIN', str(default)))
+    path = toolchain / RUST_NOTICE
+    payload = path.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != RUST_NOTICE_SHA256:
+        raise Refused(f'{path}: Rust library notice digest differs from the pinned 1.95.0 toolchain')
+    return payload
+
+
+def notice_files(cxx):
+    """The host SDK's notices: (installed path under licenses/, bytes), from
+    provenance/config.toml artifact host-sdk in this packaging checkout. The
+    Rust library notice is copied from the pinned toolchain and hash-checked."""
+    root = SCRIPTS.parent
+    config = tomllib.loads((root / 'provenance/config.toml').read_text())
+    artifacts = [a for a in config.get('artifact', []) if a.get('name') == 'host-sdk']
+    if len(artifacts) != 1:
+        raise Refused('provenance/config.toml must declare exactly one host-sdk artifact')
+    out = {'NOTICE': (root / 'provenance/host-sdk.NOTICE').read_bytes()}
+    for component in artifacts[0].get('component', []):
+        if component.get('optional') == 'cxx' and not cxx:
+            continue
+        for source in component.get('notice_files', []):
+            if source == f'~/.rustup/toolchains/{RUST_TOOLCHAIN}/{RUST_NOTICE}':
+                out['notices/rust/COPYRIGHT-library.html'] = rust_library_notice()
+            elif source.startswith(NOTICE_ROOT):
+                out['notices/' + source[len(NOTICE_ROOT):]] = (root / source).read_bytes()
+            elif source.startswith('provenance/linked-notices/picolibc-') and source.count('/') == 3:
+                # The upstream aggregate, as the operator image carries it.
+                out['notices/picolibc/' + source.rsplit('/', 1)[1]] = (root / source).read_bytes()
+            elif source == 'LICENSE':
+                out['LICENSE'] = (root / source).read_bytes()
+            else:
+                raise Refused('host-sdk notice outside the notice tree: ' + source)
+    return out
+
+
 LIBS = ('libabs.a', 'libabs_builtins.a', 'crt0.o', 'libc.a', 'libm.a')
 C_FIELDS = {'commit', 'dirty', 'source', 'rustc', 'cargo', 'clang', 'ld.lld',
             'llvm-ar', 'picolibc-libc.a', 'picolibc-libm.a',
@@ -177,7 +224,19 @@ def build(args, stage):
     for path in sorted(args.kit.rglob('*')):
         if path.is_file() and path != args.kit / 'BUILT-FROM':
             copy_file(path, stage / 'c' / path.relative_to(args.kit), path == args.kit / 'bin/absd-cc')
-    text_file(stage / 'c/BUILT-FROM', sanitized(c_rows))
+    # Owner decision 2026-11-12 (#121): no rand48-family object or
+    # declaration ships; the C kit's own archive is unchanged.
+    libc, stdlib = stage / 'c/lib/libc.a', stage / 'c/include/stdlib.h'
+    if not stdlib.is_file():
+        raise Refused('C kit include/stdlib.h missing')
+    libc.write_bytes(rand48.without_members(libc.read_bytes()))
+    stdlib.write_text(rand48.strip_header(stdlib.read_text()))
+    headers = {str(p.relative_to(stage)): p.read_text(errors='replace') for p in sorted((stage / 'c/include').rglob('*.h'))}
+    problems = rand48.archive_problems(libc.read_bytes(), headers, 'c/lib/libc.a')
+    if problems:
+        raise Refused('rand48 family still shipped: ' + '; '.join(problems))
+    text_file(stage / 'c/BUILT-FROM', sanitized(c_rows) + ''.join(
+        f'shipped-without-rand48 {name} {sdk.digest(stage / "c" / name)}\n' for name in ('lib/libc.a', 'include/stdlib.h')))
     receipts = {'c_original_sha256': hashlib.sha256(c_original).hexdigest()}
     if args.cxx:
         # Inspect only installed subsets: build logs/work can contain symlinks.
@@ -206,7 +265,18 @@ def build(args, stage):
             if path.is_file():
                 copy_file(path, stage / 'cxx/include/c++/v1' / path.relative_to(include))
         copy_file(args.cxx / 'bin/absd-c++', stage / 'cxx/bin/absd-c++', True)
-        text_file(stage / 'cxx/BUILT-FROM', sanitized(rows))
+        # The runtime was built against the kit's libc.a; the SDK ships it
+        # without the rand48 family. Sound only if neither archive refers to
+        # the family: then the driver's binding names the shipped archive,
+        # and the receipt keeps the original identity beside it.
+        for name in ('libc++.a', 'libc++abi.a'):
+            used = rand48.references((args.cxx / 'lib' / name).read_bytes())
+            if used:
+                raise Refused(f'{name} refers to the removed rand48 family: ' + ', '.join(sorted(used)))
+        original_libc = field(rows, 'kit-lib/libc.a')
+        cxx_rows = [f'kit-lib/libc.a {sdk.digest(libc)}' if row.split()[:1] == ['kit-lib/libc.a'] else row for row in rows]
+        cxx_rows.append(f'kit-lib/libc.a-before-rand48-removal {original_libc}')
+        text_file(stage / 'cxx/BUILT-FROM', sanitized(cxx_rows))
         text_file(stage / 'bin/absd-c++', wrapper('"$root/cxx/bin/absd-c++"', True), True)
         receipts['cxx_original_sha256'] = hashlib.sha256(original).hexdigest()
         for name in ('cxx0.cpp', 'cxx0.expected'):
@@ -217,12 +287,17 @@ def build(args, stage):
     text_file(stage / 'bin/absd-check-elf', wrapper('python3 -I "$root/metadata/check-c-elf.py"'), True)
     copy_file(SCRIPTS / 'sdk_check.py', stage / 'metadata/sdk_check.py')
     copy_file(SCRIPTS / 'check-c-elf.py', stage / 'metadata/check-c-elf.py')
+    for name, payload in sorted(notice_files(bool(args.cxx)).items()):
+        target = stage / 'licenses' / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+        target.chmod(0o644)
     if args.licenses:
         tree(args.licenses, lambda name, directory: True)
         for path in sorted(args.licenses.rglob('*')):
             if path.is_file():
                 copy_file(path, stage / 'licenses/evidence' / path.relative_to(args.licenses))
-    text_file(stage / 'licenses/STATUS', 'Pending complete downloadable-content licence qualification. Local engineering only. Publication is not authorized. Supplied notices are evidence, not clearance.\n')
+    text_file(stage / 'licenses/STATUS', 'Pending complete downloadable-content licence qualification (#121 HOLD). Local engineering only. Publication is not authorized. licenses/NOTICE and licenses/notices are this SDK\'s notices; supplied evidence is not clearance.\n')
     text_file(stage / 'README', f'''ABSD host SDK {args.version} (local engineering candidate)
 Ubuntu 24.04 x86-64 host prerequisites: Python 3, clang-18, ld.lld-17,
 llvm-nm-18, GNU readelf (binutils), sha256sum (coreutils), openssh-client,
@@ -245,7 +320,7 @@ Licence qualification is pending. Do not publish or distribute this candidate.
     packaging = source_helper.source(SCRIPTS.parent)
     packaging_identity = {k: packaging[k] for k in ('commit', 'dirty')}
     packaging_identity['tool_sha256'] = {name: sdk.digest(SCRIPTS / name) for name in
-        ('package-sdk.py', 'sdk_check.py', 'check-c-elf.py', 'c_kit_source.py')}
+        ('package-sdk.py', 'sdk_check.py', 'check-c-elf.py', 'c_kit_source.py', 'native_c_rand48.py')}
     record = {'schema_version': 1, 'version': args.version,
               'compatibility': {'kernel_commit': args.kernel_commit, 'platform_commit': args.platform_commit},
               'build_source': current, 'packaging_source': packaging_identity,

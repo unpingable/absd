@@ -27,6 +27,10 @@ const STATE_KERNEL: u32 = 2;
 const STATE_PAGE_TABLE: u32 = 3;
 const STATE_USER_PAGE: u32 = 4;
 const STATE_KERNEL_STACK: u32 = 5;
+#[cfg(feature = "memory-object-experiment")]
+const STATE_SHARED_PAGE: u32 = 6;
+#[cfg(feature = "delegated-frames")]
+const STATE_DELEGATED: u32 = 7;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Frame(pub u64);
@@ -47,13 +51,26 @@ pub enum FrameOwner {
     UserPage(u32),
     /// A process's kernel-mode stack.
     KernelStack(u32),
+    /// A data or index frame of a memory object, charged to the PID of the
+    /// object's custodian. No address space owns it: mappers hold only PTEs.
+    #[cfg(feature = "memory-object-experiment")]
+    SharedPage(u32),
+    /// Backing the kernel lends to the holder of a device authority (the
+    /// identifier names the delegation, not a process). Charged to no
+    /// process, never kernel-private, and outside the kernel image.
+    #[cfg(feature = "delegated-frames")]
+    Delegated(u32),
 }
 
 impl FrameOwner {
     pub const fn pid(self) -> Option<u32> {
         match self {
             Self::Kernel => None,
+            #[cfg(feature = "delegated-frames")]
+            Self::Delegated(_) => None,
             Self::PageTable(pid) | Self::UserPage(pid) | Self::KernelStack(pid) => Some(pid),
+            #[cfg(feature = "memory-object-experiment")]
+            Self::SharedPage(pid) => Some(pid),
         }
     }
     const fn encode(self) -> Option<u32> {
@@ -62,6 +79,10 @@ impl FrameOwner {
             Self::PageTable(pid) => (STATE_PAGE_TABLE, pid),
             Self::UserPage(pid) => (STATE_USER_PAGE, pid),
             Self::KernelStack(pid) => (STATE_KERNEL_STACK, pid),
+            #[cfg(feature = "memory-object-experiment")]
+            Self::SharedPage(pid) => (STATE_SHARED_PAGE, pid),
+            #[cfg(feature = "delegated-frames")]
+            Self::Delegated(id) => (STATE_DELEGATED, id),
         };
         if owner > MAX_OWNER_ID {
             return None;
@@ -75,6 +96,10 @@ impl FrameOwner {
             STATE_PAGE_TABLE => Some(Self::PageTable(owner)),
             STATE_USER_PAGE => Some(Self::UserPage(owner)),
             STATE_KERNEL_STACK => Some(Self::KernelStack(owner)),
+            #[cfg(feature = "memory-object-experiment")]
+            STATE_SHARED_PAGE => Some(Self::SharedPage(owner)),
+            #[cfg(feature = "delegated-frames")]
+            STATE_DELEGATED => Some(Self::Delegated(owner)),
             _ => None,
         }
     }
@@ -86,6 +111,54 @@ pub enum FrameState {
     Unavailable,
     Free,
     Allocated(FrameOwner),
+}
+
+/// What a frame named by a present user leaf entry may be.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UserFrameClass {
+    /// Charged to this process.
+    Private(u32),
+    /// Lent under this delegation (`FrameOwner::Delegated`).
+    #[cfg(feature = "delegated-frames")]
+    Delegated(u32),
+    /// Not allocator RAM: device registers.
+    Device,
+}
+
+/// Why a frame must never be reachable through a user leaf entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KernelPrivate {
+    /// Inside a range the kernel keeps for itself whatever its tag says
+    /// (the kernel image, the boot information block), or RAM the allocator
+    /// does not hand out (reserved or beyond its tracking).
+    Reserved,
+    /// Below 1 MiB.
+    LowMemory,
+    /// Free allocator RAM.
+    Free,
+    /// Kernel memory, a page table, or a kernel stack.
+    Owned(FrameOwner),
+}
+
+/// The physical ranges, each `[start, end)`, that decide whether an
+/// unallocated frame may be user-mapped as a device page.
+#[derive(Clone, Copy, Debug)]
+pub struct KernelRanges<'a> {
+    /// Never user-mapped whatever the tag says: the kernel image and the
+    /// pages of the boot information block.
+    pub kept: &'a [(u64, u64)],
+    /// RAM by the boot memory map. A frame here that the allocator does not
+    /// own (reserved for an allocator table or a boot module, or beyond the
+    /// tracked span) is the kernel's, never a device page.
+    pub ram: &'a [(u64, u64)],
+}
+
+impl KernelRanges<'_> {
+    fn holds(ranges: &[(u64, u64)], address: u64) -> bool {
+        ranges
+            .iter()
+            .any(|range| address < range.1 && address.saturating_add(PAGE_SIZE) > range.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -145,6 +218,8 @@ pub struct FrameAllocator {
     free_frames: usize,
     allocated_frames: usize,
     peak_allocated: usize,
+    #[cfg(feature = "regions-measurement")]
+    observer: crate::region_observer::Observer,
     #[cfg(feature = "frame-admission-core")]
     reservations: [Reservation; crate::process::MAX_PROCESSES],
     #[cfg(feature = "frame-admission-core")]
@@ -191,6 +266,8 @@ impl FrameAllocator {
             free_frames: 0,
             allocated_frames: 0,
             peak_allocated: 0,
+            #[cfg(feature = "regions-measurement")]
+            observer: crate::region_observer::Observer::new(),
             #[cfg(feature = "frame-admission-core")]
             reservations: [Reservation::EMPTY; crate::process::MAX_PROCESSES],
             #[cfg(feature = "frame-admission-core")]
@@ -382,6 +459,8 @@ impl FrameAllocator {
             used: used as u32,
         };
         self.idle_reserved += idle;
+        #[cfg(feature = "regions-measurement")]
+        self.observe_reservation_event(pid);
         Ok(())
     }
 
@@ -495,6 +574,8 @@ impl FrameAllocator {
             }
             self.idle_reserved -= self.reservations[i].total as usize;
             self.reservations[i] = Reservation::EMPTY;
+            #[cfg(feature = "regions-measurement")]
+            self.observe_reservation_event(pid);
         }
         Ok(())
     }
@@ -511,6 +592,41 @@ impl FrameAllocator {
                 Some(owner) => FrameState::Allocated(owner),
                 None => FrameState::Unavailable,
             },
+        }
+    }
+
+    /// Classifies the frame a user leaf entry names, or says why no user
+    /// entry may name it. A frame is a device page only when the allocator
+    /// does not own it and the boot memory map does not call it RAM: an
+    /// unavailable or untracked frame alone is not evidence of a device,
+    /// because the allocator's own table, boot modules and RAM beyond the
+    /// tracked span read the same. Memory the firmware map types reserved
+    /// is not RAM here; admitting a device address remains its caller's
+    /// decision.
+    pub fn user_frame_class(
+        &self,
+        frame: Frame,
+        ranges: &KernelRanges,
+    ) -> Result<UserFrameClass, KernelPrivate> {
+        let address = frame.start_address();
+        if KernelRanges::holds(ranges.kept, address) {
+            return Err(KernelPrivate::Reserved);
+        }
+        match self.state(frame) {
+            FrameState::Allocated(FrameOwner::UserPage(pid)) => Ok(UserFrameClass::Private(pid)),
+            #[cfg(feature = "delegated-frames")]
+            FrameState::Allocated(FrameOwner::Delegated(id)) => Ok(UserFrameClass::Delegated(id)),
+            FrameState::Allocated(owner) => Err(KernelPrivate::Owned(owner)),
+            FrameState::Free => Err(KernelPrivate::Free),
+            FrameState::Untracked | FrameState::Unavailable if address < 0x10_0000 => {
+                Err(KernelPrivate::LowMemory)
+            }
+            FrameState::Untracked | FrameState::Unavailable
+                if KernelRanges::holds(ranges.ram, address) =>
+            {
+                Err(KernelPrivate::Reserved)
+            }
+            FrameState::Untracked | FrameState::Unavailable => Ok(UserFrameClass::Device),
         }
     }
 
@@ -541,6 +657,37 @@ impl FrameAllocator {
 
     pub fn allocate(&mut self, owner: FrameOwner) -> Option<Frame> {
         self.allocate_contiguous(1, owner)
+    }
+
+    /// Whether a serialized operation can allocate this many single frames
+    /// for one owner. This promises no contiguous run. The caller must retain
+    /// allocator serialization until every allocation or refusal completes.
+    pub fn can_allocate_pages(&mut self, owner: FrameOwner, count: usize) -> bool {
+        if owner.encode().is_none()
+            || count == 0
+            || count > self.free_frames
+            || self
+                .quota
+                .is_some_and(|q| count > q.saturating_sub(self.allocated_frames))
+        {
+            return false;
+        }
+        #[cfg(feature = "frame-admission-core")]
+        {
+            let reservation = owner.pid().and_then(|pid| self.reservation_index(pid));
+            let allowance = reservation.map_or(self.available_frames() - self.idle_reserved, |i| {
+                let r = self.reservations[i];
+                (r.total - r.used) as usize
+            });
+            if count > allowance {
+                #[cfg(feature = "e24-headroom")]
+                if let Some(i) = reservation {
+                    self.exhausted = Some((self.reservations[i].pid, count, allowance));
+                }
+                return false;
+            }
+        }
+        true
     }
 
     /// Allocates `count` physically consecutive frames, all tagged `owner`.
@@ -605,6 +752,11 @@ impl FrameAllocator {
                     if run_start == self.hint {
                         self.hint = run_start + count;
                     }
+                    #[cfg(feature = "regions-measurement")]
+                    {
+                        let reservation = self.observe_reservation(owner.pid());
+                        self.observer.allocated(owner, count, reservation);
+                    }
                     return Some(Frame(self.base + run_start as u64 * PAGE_SIZE));
                 }
             } else {
@@ -644,13 +796,290 @@ impl FrameAllocator {
         self.free_frames += 1;
         self.allocated_frames -= 1;
         self.hint = self.hint.min(index);
+        #[cfg(feature = "regions-measurement")]
+        {
+            let reservation = self.observe_reservation(owner.pid());
+            self.observer.freed(owner, reservation);
+        }
         Ok(())
+    }
+}
+
+/// Custody of memory-object frames (feature `memory-object-experiment`).
+#[cfg(feature = "memory-object-experiment")]
+impl FrameAllocator {
+    /// Frames tagged as shared, for any custodian.
+    pub fn shared_frames(&self) -> usize {
+        self.tags[..self.high_water]
+            .iter()
+            .filter(|&&tag| tag >> TAG_SHIFT == STATE_SHARED_PAGE)
+            .count()
+    }
+
+    /// Whether `count` shared frames now charged to `old` could be charged
+    /// to `new` instead. No frame is allocated, so free frames matter only
+    /// where the old custodian's reservation gets them back as idle backing.
+    pub fn can_recharge_shared(&self, old: u32, new: u32, count: usize) -> bool {
+        if old == 0 || new == 0 || old > MAX_OWNER_ID || new > MAX_OWNER_ID {
+            return false;
+        }
+        if old == new {
+            return true;
+        }
+        #[cfg(feature = "frame-admission-core")]
+        {
+            let from = self.reservation_index(old);
+            match self.reservation_index(new) {
+                Some(i) => {
+                    let r = self.reservations[i];
+                    if count > (r.total - r.used) as usize {
+                        return false;
+                    }
+                }
+                None => {
+                    if from.is_some() && count > self.available_frames() - self.idle_reserved {
+                        return false;
+                    }
+                }
+            }
+        }
+        let _ = count;
+        true
+    }
+
+    /// Moves the charge for `count` shared frames, named by `frame_at(0..count)`,
+    /// from `old` to `new` in one step: admission and every tag are checked
+    /// before the first tag changes, so a refusal changes nothing, and both
+    /// reservations move by `count` together. No frame is free, kernel-owned
+    /// or doubly counted at any point a caller can observe.
+    pub fn recharge_shared(
+        &mut self,
+        count: usize,
+        old: u32,
+        new: u32,
+        frame_at: impl Fn(usize) -> Frame,
+    ) -> Result<(), FrameError> {
+        let from = FrameOwner::SharedPage(old);
+        let to = FrameOwner::SharedPage(new);
+        let tag = to.encode().ok_or(FrameError::InvalidOwner)?;
+        let expected = from.encode().ok_or(FrameError::InvalidOwner)?;
+        if !self.can_recharge_shared(old, new, count) {
+            return Err(FrameError::InvalidOwner);
+        }
+        for i in 0..count {
+            let index = self.index(frame_at(i)).ok_or(FrameError::Untracked)?;
+            let found = self.tags[index];
+            if found != expected {
+                return Err(match FrameOwner::decode(found) {
+                    Some(owner) => FrameError::WrongOwner(owner),
+                    None => FrameError::NotAllocated,
+                });
+            }
+        }
+        if old == new {
+            return Ok(());
+        }
+        for i in 0..count {
+            let index = self.index(frame_at(i)).ok_or(FrameError::Untracked)?;
+            // A frame named twice would be charged twice below.
+            if self.tags[index] != expected {
+                for j in 0..i {
+                    if let Some(k) = self.index(frame_at(j)) {
+                        self.tags[k] = expected;
+                    }
+                }
+                return Err(FrameError::NotAllocated);
+            }
+            self.tags[index] = tag;
+        }
+        #[cfg(feature = "frame-admission-core")]
+        {
+            if let Some(i) = self.reservation_index(old) {
+                self.reservations[i].used -= count as u32;
+                self.idle_reserved += count;
+            }
+            if let Some(i) = self.reservation_index(new) {
+                self.reservations[i].used += count as u32;
+                self.idle_reserved -= count;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "regions-measurement")]
+impl FrameAllocator {
+    pub fn observe_process_claim(
+        &mut self,
+        slot: usize,
+        process: &crate::process::Process,
+    ) -> Result<(), crate::region_observer::Error> {
+        if process.state != crate::process::ProcessState::Created
+            || process.stop != crate::process::StopState::Active
+            || process.pending_end.is_some()
+            || process.cpu_owner.is_some()
+            || process.address_space != crate::process::AddressSpace::EMPTY
+            || process.task.kernel_stack_base != 0
+            || process.task.kernel_stack_top != 0
+            || process.region_owner.is_some()
+            || !process.region_plan.regions().is_empty()
+        {
+            return Err(crate::region_observer::Error::Inconsistent);
+        }
+        self.observe_claim(slot, process.identity())
+    }
+
+    pub fn observe_process_close(
+        &mut self,
+        process: &crate::process::Process,
+    ) -> Result<crate::region_observer::Snapshot, crate::region_observer::Error> {
+        if process.cpu_owner.is_some()
+            || matches!(
+                process.stop,
+                crate::process::StopState::Requested | crate::process::StopState::Observed
+            )
+            || process.address_space != crate::process::AddressSpace::EMPTY
+            || process.task.kernel_stack_base != 0
+            || process.task.kernel_stack_top != 0
+            || process
+                .region_owner
+                .is_some_and(|owner| owner != process.identity())
+            || (process.region_owner.is_none()
+                && process.state != crate::process::ProcessState::Created)
+        {
+            return Err(crate::region_observer::Error::Inconsistent);
+        }
+        self.observe_checkpoint(process.identity(), crate::region_observer::Coverage::EMPTY)?;
+        self.observe_close(process.identity())
+    }
+
+    pub fn observe_checkpoint(
+        &mut self,
+        identity: crate::process::Identity,
+        coverage: crate::region_observer::Coverage,
+    ) -> Result<crate::region_observer::Checkpoint, crate::region_observer::Error> {
+        self.observe_check(identity)?;
+        let result = self.observer.checkpoint(identity, coverage);
+        if let Err(error) = result {
+            self.observer.refuse(error);
+        }
+        result
+    }
+
+    pub fn observe_claim(
+        &mut self,
+        slot: usize,
+        identity: crate::process::Identity,
+    ) -> Result<(), crate::region_observer::Error> {
+        if identity.pid > u64::from(MAX_OWNER_ID)
+            || self.frames_owned_by(identity.pid as u32) != 0
+            || self.reservation(identity.pid as u32).is_some()
+        {
+            return Err(crate::region_observer::Error::StillOwned);
+        }
+        self.observer.claim(slot, identity)
+    }
+
+    fn observe_reservation(&self, pid: Option<u32>) -> Option<crate::region_observer::Reservation> {
+        pid.and_then(|pid| self.reservation(pid))
+            .map(|(total, used)| crate::region_observer::Reservation {
+                total: total as u64,
+                used: used as u64,
+            })
+    }
+
+    fn observe_reservation_event(&mut self, pid: u32) {
+        let reservation = self.observe_reservation(Some(pid));
+        self.observer.reservation(pid, reservation);
+    }
+
+    pub fn observe_snapshot(
+        &self,
+        identity: crate::process::Identity,
+    ) -> Result<crate::region_observer::Snapshot, crate::region_observer::Error> {
+        self.observer.snapshot(identity)
+    }
+
+    /// Independent actual-tag scan; no observer counter supplies this result.
+    pub fn observe_check(
+        &mut self,
+        identity: crate::process::Identity,
+    ) -> Result<(), crate::region_observer::Error> {
+        let snapshot = self.observer.snapshot(identity)?;
+        let mut user = 0;
+        let mut tables = 0;
+        let mut stack = 0;
+        for &tag in &self.tags[..self.high_water] {
+            match FrameOwner::decode(tag) {
+                Some(FrameOwner::UserPage(pid)) if u64::from(pid) == identity.pid => user += 1,
+                Some(FrameOwner::PageTable(pid)) if u64::from(pid) == identity.pid => tables += 1,
+                Some(FrameOwner::KernelStack(pid)) if u64::from(pid) == identity.pid => stack += 1,
+                _ => {}
+            }
+        }
+        if (user, tables, stack)
+            != (
+                snapshot.current.user,
+                snapshot.current.tables,
+                snapshot.current.stack,
+            )
+            || snapshot.current.reservation != self.observe_reservation(Some(identity.pid as u32))
+        {
+            self.observer
+                .refuse(crate::region_observer::Error::Inconsistent);
+            return Err(crate::region_observer::Error::Inconsistent);
+        }
+        Ok(())
+    }
+
+    pub fn observe_close(
+        &mut self,
+        identity: crate::process::Identity,
+    ) -> Result<crate::region_observer::Snapshot, crate::region_observer::Error> {
+        self.observe_check(identity)?;
+        self.observer.close(identity)
+    }
+
+    pub fn observe_fault(&self) -> Option<crate::region_observer::Error> {
+        self.observer.fault()
+    }
+    pub fn observe_refuse(&mut self, error: crate::region_observer::Error) {
+        self.observer.refuse(error);
     }
 }
 
 impl Default for FrameAllocator {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(all(test, feature = "regions-measurement"))]
+mod observer_tag_controls {
+    use super::*;
+    use crate::process::Identity;
+    use std::boxed::Box;
+
+    #[test]
+    fn independent_scan_rejects_role_substitution_even_with_same_pid_and_total() {
+        let mut f = Box::new(FrameAllocator::new());
+        f.add_usable(PAGE_SIZE, 8 * PAGE_SIZE);
+        let id = Identity {
+            pid: 7,
+            incarnation: 30,
+        };
+        f.observe_claim(0, id).unwrap();
+        let frame = f.allocate(FrameOwner::UserPage(7)).unwrap();
+        f.observe_check(id).unwrap();
+        // Deliberately substitute real tag bytes, leaving the diagnostic
+        // ledger untouched. Equal ownership totals cannot conceal the role.
+        let index = f.index(frame).unwrap();
+        f.tags[index] = FrameOwner::PageTable(7).encode().unwrap();
+        assert!(f.observe_check(id).is_err());
+        assert_eq!(
+            f.observe_fault(),
+            Some(crate::region_observer::Error::Inconsistent)
+        );
     }
 }
 
@@ -754,6 +1183,20 @@ pub const ENTRY_PRESENT: u64 = 1;
 pub const ENTRY_WRITABLE: u64 = 1 << 1;
 pub const ENTRY_USER: u64 = 1 << 2;
 pub const ENTRY_NO_EXECUTE: u64 = 1 << 63;
+/// Software marker (PTE bit 9, ignored by the MMU) on a user mapping of a
+/// frame the process does not own (a device BAR page or a page of a
+/// kernel-retained DMA region, #218 `udev-experiment`). Teardown does not
+/// free it, `unmap` refuses it, and kernel copies never translate it.
+pub const ENTRY_FOREIGN: u64 = 1 << 9;
+/// Software-available PTE bit: the entry belongs to a memory-object mapping
+/// (feature `memory-object-experiment`). With the present bit it maps a
+/// frame of the object, which the address space does not own; without it
+/// (`USER | SHARED`, no frame) it holds the address with no access. Teardown
+/// frees neither, private `unmap` refuses both, `translate` and the kernel's
+/// user-memory primitives see neither, and both occupy their address.
+pub const ENTRY_SHARED: u64 = 1 << 10;
+/// Software marker set only by anonymous map, never by image/stack/object loaders.
+pub const ENTRY_RUNTIME_ANONYMOUS: u64 = 1 << 11;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PageTableEntry(u64);
 impl PageTableEntry {
@@ -1503,3 +1946,7 @@ mod exhaustion_tests {
         assert_eq!(f.take_reservation_exhaustion(), None);
     }
 }
+
+#[cfg(all(test, feature = "memory-object-experiment"))]
+#[path = "memory_shared_tests.rs"]
+mod shared_tests;

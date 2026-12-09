@@ -333,6 +333,15 @@ int main(int argc, char **argv)
     } else if (is("post-begin-runtime-code")) {
         /* The runtime's own refusal: the POSIX errno, and its name. */
         refused_after_begin(ABSD_SPAWN_RT_NOT_A_FILE, EACCES);
+    } else if (is("session-ceiling")) {
+        /* A session ceiling the runtime named: EAGAIN, and the ceiling. */
+        static const char *const tool[] = {"/bin/tool", "--flag"};
+        refuse_spawn = ABSD_SPAWN_RT_SESSION_PROCESS_LIMIT;
+        struct absd_spawn_result r = run("/bin/tool", tool, 2, ABSD_SPAWN_CRASH_OFF);
+        assert(r.state == ABSD_SPAWN_RUNTIME_ERROR && r.error_number == EAGAIN);
+        assert(!strcmp(absd_spawn_reason(&r),
+                       "this session is at its limit of 8 processes, counting its shell (see process(7))"));
+        refuse_spawn = 0;
     } else if (is("translate")) {
         static const struct {
             int64_t native;
@@ -341,7 +350,10 @@ int main(int argc, char **argv)
             {ABSD_SPAWN_RT_INVALID, EINVAL}, {ABSD_SPAWN_RT_TOO_LARGE, E2BIG},
             {ABSD_SPAWN_RT_NO_PATH_SEARCH, ENOENT}, {ABSD_SPAWN_RT_BAD_ENVIRONMENT, EINVAL},
             {ABSD_SPAWN_RT_NOT_A_FILE, EACCES}, {ABSD_SPAWN_RT_IMAGE_TOO_LARGE, ENOEXEC},
-            {ABSD_SPAWN_RT_NOT_A_DIRECTORY, ENOTDIR}, {-2, ENOENT}, {-8, ENOEXEC},
+            {ABSD_SPAWN_RT_NOT_A_DIRECTORY, ENOTDIR}, {-2015, EPERM},
+            {ABSD_SPAWN_RT_SESSION_PROCESS_LIMIT, EAGAIN}, {ABSD_SPAWN_RT_SESSION_LEASE_LIMIT, EAGAIN},
+            {ABSD_SPAWN_RT_SESSION_PIPE_LIMIT, EAGAIN}, {ABSD_SPAWN_RT_SESSION_START_BUSY, EAGAIN},
+            {-2, ENOENT}, {-8, ENOEXEC},
             {-110, ETIMEDOUT}, {-116, ESTALE}, {-38, ENOSYS}, {-108, EIO}, {-2000, EIO}, {-2105, EIO},
             {-9999, EIO}, {0, EIO}, {2, EIO},
         };

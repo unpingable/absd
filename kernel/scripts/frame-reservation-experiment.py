@@ -139,6 +139,15 @@ def check(log, mode):
              and 0 < int(occupancy[0][1]) < MAX_PROCESS_SLOTS, 'exact source process capacity')
     for marker in [b'B EXHAUSTED', b'B REEXHAUSTED', b'refusal=-12 retries=3',b'exact_return=true']:
         _require((marker in output), ((marker,output)))
+    # SPAWN_ACCOUNTED_ONLY at the syscall boundary: the narrowed probe child
+    # gets ERROR_RIGHTS from every legacy spawn, experimental_spawn included;
+    # the unnarrowed control gets each call's own refusal of bit 41.
+    gate = re.findall(rb'^SPAWN GATE control experimental=(-?[0-9]+) spawn=(-?[0-9]+) spawn_image=(-?[0-9]+) '
+                      rb'accounted_only experimental=(-?[0-9]+) spawn=(-?[0-9]+) spawn_image=(-?[0-9]+)$', output, re.M)
+    _require(len(gate) == 1, 'spawn gate probe line')
+    gate = [int(value) for value in gate[0]]
+    _require(gate[3:] == [-1, -1, -1], ('narrowed child spawn results', gate))
+    _require(gate[:3] == [-22 if mode == 'protected' else -38, -22, -22], ('control spawn results', gate))
     admission = re.findall(rb'^B EXHAUSTED pages=[0-9]+ refusal=-12 retries=3 competing_admit=(-?[0-9]+)$', output, re.M)
     _require((admission == [b'-12' if mode == 'protected' else b'-38']), (('B admission result', admission)))
     if mode=='protected':

@@ -1,4 +1,4 @@
-.Dd November 23, 2026
+.Dd November 29, 2026
 .Dt FREE 1
 .Os ABSD
 .Sh NAME
@@ -6,6 +6,9 @@
 .Nd find the native memory snapshot
 .Sh STATUS
 Not provided as an ABSD executable.
+.Sh WHY
+Use the allocator snapshot to see how much tracked physical memory remains
+free when checking memory headroom before or during a workload.
 .Sh CURRENTLY AVAILABLE
 Run
 .Xr sysinfo 1
@@ -16,12 +19,13 @@ The line reports frame counts, frame size, and corresponding KiB.
 It includes an allocation limit when one is set.
 Its scope depends on which physical memory the boot made available to
 the allocator.
-.Pp
-Use this snapshot to see how much tracked memory is free.
-It does not report installed RAM, a Unix page cache, swap usage, or
-per-process resident memory.
 If the kernel refuses the query,
-.Nm sysinfo
-prints that the memory value is unknown.
+.Ic sysinfo
+prints
+.Ql memory: unknown
+with the refusal code and exits with status 1.
+.Sh LIMITS
+The snapshot gives no installed RAM total, cache or buffer breakdown,
+swap usage, estimate of reclaimable memory, or per-process resident memory.
 .Sh SEE ALSO
 .Xr sysinfo 1

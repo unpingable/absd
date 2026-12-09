@@ -58,7 +58,7 @@ impl Spawner for Spawn {
         }
         Ok(Child { available: self.available.clone(), existing, sent: false })
     }
-    fn start(&mut self, command: &Command, terminal: Option<&Terminal>) -> io::Result<Start<Child>> {
+    fn start(&mut self, command: &Command, terminal: Option<&Terminal>, _: crate::launch::RemoteSession) -> io::Result<Start<Child>> {
         let existing = matches!(command, Command::Exec(text) if text == "existing");
         if existing || self.mode == Mode::Synchronous { return self.spawn(command, terminal).map(Start::Ready); }
         self.entered.send(()).unwrap();
@@ -238,7 +238,7 @@ impl Spawner for Starter {
     type Child = Recorder;
     fn machine_request(&mut self, _: MachineRequest) -> Result<String, String> { panic!("not requested") }
     fn spawn(&mut self, _: &Command, _: Option<&Terminal>) -> io::Result<Recorder> { panic!("a pending backend never spawns synchronously") }
-    fn start(&mut self, _: &Command, _: Option<&Terminal>) -> io::Result<Start<Recorder>> {
+    fn start(&mut self, _: &Command, _: Option<&Terminal>, _: crate::launch::RemoteSession) -> io::Result<Start<Recorder>> {
         self.0.borrow_mut().admitted += 1;
         Ok(Start::Pending(Box::new(Job(self.0.clone(), false))))
     }

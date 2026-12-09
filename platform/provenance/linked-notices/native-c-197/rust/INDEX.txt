@@ -1,0 +1,21 @@
+Rust crate licence files of libabs.a and libabs_builtins.a (#121)
+
+Each file is the crate's own, byte for byte (the pinned crates.io archive or
+rust-src 1.95.0). A text several crates carry byte for byte is here once:
+LICENSE-APACHE (sha256 a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5)
+is the LICENSE-APACHE of block-buffer 0.10.4, cpufeatures 0.2.17,
+crypto-common 0.1.7, digest 0.10.7 and sha2 0.10.9.
+
+crate                     files
+block-buffer 0.10.4       block-buffer-0.10.4/LICENSE-MIT, LICENSE-APACHE
+cfg-if 1.0.4              cfg-if-1.0.4/LICENSE-MIT, cfg-if-1.0.4/LICENSE-APACHE
+cpufeatures 0.2.17        cpufeatures-0.2.17/LICENSE-MIT, LICENSE-APACHE
+crypto-common 0.1.7       crypto-common-0.1.7/LICENSE-MIT, LICENSE-APACHE
+digest 0.10.7             digest-0.10.7/LICENSE-MIT, LICENSE-APACHE
+generic-array 0.14.7      generic-array-0.14.7/LICENSE
+getrandom 0.4.3           getrandom-0.4.3/LICENSE-MIT, getrandom-0.4.3/LICENSE-APACHE (RDRAND backend, vendored in the kit runtime)
+sha2 0.10.9               sha2-0.10.9/LICENSE-MIT, LICENSE-APACHE
+typenum 1.20.1            typenum-1.20.1/LICENSE, LICENSE-MIT, LICENSE-APACHE (in typenum-1.20.1/)
+compiler_builtins 0.1.160 compiler_builtins-0.1.160/LICENSE.txt
+libm 0.2.16               libm-0.2.16/LICENSE.txt
+core, alloc (rust-src 1.95.0)  COPYRIGHT-library.html (copied from the toolchain at build time)

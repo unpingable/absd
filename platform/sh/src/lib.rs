@@ -104,13 +104,14 @@ pub enum Output<W> {
 }
 
 /// The filesystem authority a started command gets, never more than the
-/// shell's own: the shell's, the shell's read-only (`ro CMD`), or none
-/// (`nofs CMD`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// shell's own: the shell's, the shell's read-only (`ro CMD`), none
+/// (`nofs CMD`), or an explicit narrower list (`access run`).
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Authority {
     Shell,
     ReadOnly,
     None,
+    Mounts(Vec<(String, bool)>),
 }
 
 /// Leading `ro` / `nofs` words: the authority they ask for and the command
@@ -135,6 +136,18 @@ pub fn network(words: &[String]) -> (bool, &[String]) {
     }
 }
 
+fn stage_authority<H: Host>(host: &mut H, words: &[String], cwd: &str) -> io::Result<(Authority, Vec<String>)> {
+    if words.first().map(String::as_str) == Some("access") && words.get(1).map(String::as_str) == Some("run") {
+        let (program, args, authority) = host.access_run(&words[2..], cwd)?;
+        let mut command = vec![program];
+        command.extend(args);
+        Ok((authority, command))
+    } else {
+        let (authority, words) = authority(words);
+        Ok((authority, words.to_vec()))
+    }
+}
+
 /// One command of a pipeline, ready to start.
 #[derive(Debug)]
 pub struct Stage<S, W> {
@@ -144,7 +157,8 @@ pub struct Stage<S, W> {
     pub cwd: String,
     /// Complete child environment, including command-local assignments.
     pub env: Vec<(String, String)>,
-    /// What of the shell's filesystem authority the command gets.
+    /// What of the shell's filesystem authority the command gets: its own, a
+    /// read-only or empty view, or an explicit narrower mount list.
     pub authority: Authority,
     /// Started with `net`: it receives one network request channel.
     pub network: bool,
@@ -197,6 +211,12 @@ pub trait Host {
     /// `File` outputs through pipes, and waits for all of them. One result
     /// per stage, in order.
     fn run(&mut self, stages: Vec<Stage<Self::Source, Self::Sink>>) -> Vec<Ran>;
+    /// Resolve `access run` inside the shell, whose spawn right and current
+    /// FSD channel are retained until the ordinary stage starts.
+    fn access_run(&mut self, args: &[String], cwd: &str) -> io::Result<(String, Vec<String>, Authority)> {
+        let _ = (args, cwd);
+        Err(io::ErrorKind::Unsupported.into())
+    }
     fn run_pipeline(&mut self, stages: Vec<Stage<Self::Source, Self::Sink>>, trace: bool) -> (Vec<Ran>, Vec<Observation>) {
         let _ = trace;
         (self.run(stages), Vec::new())
@@ -326,6 +346,7 @@ pub struct Shell<H: Host> {
     functions: BTreeMap<String, conch_parser::ast::DefaultCompoundCommand>,
     loop_control: Option<bool>,
     loop_depth: usize,
+    return_scope: language::ReturnScope,
     depth: usize,
     steps: usize,
     halted: bool,
@@ -405,7 +426,8 @@ impl<H: Host> Shell<H> {
             vars: BTreeMap::from([("PATH".into(), "/bin".into()), ("HOME".into(), "/".into()), ("PWD".into(), cwd.clone())]),
             exported: BTreeSet::from(["PATH".into(), "HOME".into(), "PWD".into()]),
             positional: vec!["sh".into()], functions: BTreeMap::new(),
-            loop_control: None, loop_depth: 0, depth: 0, steps: 0, halted: false,
+            loop_control: None, loop_depth: 0, return_scope: language::ReturnScope::Outside,
+            depth: 0, steps: 0, halted: false,
             substitution_status: None, report_native_status: true, errexit: false, errexit_suppressed: 0, status_ignored: false, output_context: outer_streams(),
         }
     }
@@ -585,7 +607,7 @@ impl<H: Host> Shell<H> {
     fn configuration(&mut self,args:&[String],out:&mut dyn Write,err:&mut dyn Write)->i32 {
         use config_request::{Request,COMPONENTS,MAX_FILE,MIN_TRIAL_SECONDS,MAX_TRIAL_SECONDS};
         use std::io::Read as _;
-        let usage="usage: config show [COMPONENT] | check COMPONENT FILE | try REV COMPONENT FILE [SECONDS] | apply REV COMPONENT FILE [COMPONENT FILE ...] | confirm ID | rollback ID";
+        let usage="usage: config show [COMPONENT] | check COMPONENT FILE | try REV COMPONENT FILE [SECONDS] | apply REV COMPONENT FILE [COMPONENT FILE ...] | confirm ID | rollback ID | migrate REV net-access";
         let result=(||{
             let component=|s:&str|COMPONENTS.iter().position(|&name|name==s).ok_or_else(||format!("unknown component {s}"));
             let number=|s:&str|s.parse::<u64>().map_err(|_|"expected a decimal generation or revision".to_string());
@@ -595,6 +617,7 @@ impl<H: Host> Shell<H> {
                 ("show",[part])=>Request::Show(Some(component(part)?)),
                 ("confirm",[id])=>Request::Confirm(number(id)?),
                 ("rollback",[id])=>Request::Rollback(number(id)?),
+                ("migrate",[revision,part])=>Request::Migrate{revision:number(revision)?,component:component(part)?},
                 ("apply", [revision, pairs @ ..]) => {
                     let revision = number(revision)?;
                     if pairs.is_empty() || pairs.len() % 2 != 0 || pairs.len() > 2 * COMPONENTS.len() {
@@ -765,7 +788,13 @@ impl<H: Host> Shell<H> {
     fn pipeline_with(&mut self, commands: Vec<Command>, out: &mut dyn Write, err: &mut dyn Write, traced: bool, verbose: bool) -> (i32, bool) {
         for (index, command) in commands.iter().enumerate() {
             let (network, words) = network(&command.words);
-            let (narrowed, words) = authority(words);
+            let (narrowed, words) = match stage_authority(&mut self.host, words, &self.cwd) {
+                Ok(selected) => selected,
+                Err(error) => {
+                    let _ = writeln!(err, "access: {error}");
+                    return (if error.kind() == io::ErrorKind::InvalidInput { STATUS_USAGE } else { 1 }, false);
+                }
+            };
             let Some(name) = words.first().map(String::as_str) else {
                 let _ = writeln!(err, "absd-sh: {}: needs a program", command.words[0]);
                 return (STATUS_USAGE, false);
@@ -804,7 +833,13 @@ impl<H: Host> Shell<H> {
         let last = commands.len() - 1;
         for (index, command) in commands.iter().enumerate() {
             let (network, words) = network(&command.words);
-            let (narrowed, words) = authority(words);
+            let (narrowed, words) = match stage_authority(&mut self.host, words, &self.cwd) {
+                Ok(selected) => selected,
+                Err(error) => {
+                    let _ = writeln!(err, "access: {error}");
+                    return (if error.kind() == io::ErrorKind::InvalidInput { STATUS_USAGE } else { 1 }, false);
+                }
+            };
             let (name, args) = words.split_first().expect("non-empty");
             if is_output_builtin(name) && !(name == "ps" && words.len() > 1) {
                 // Only first, and never last (a lone builtin runs above):
@@ -1032,7 +1067,7 @@ sh: scripts: sh FILE [ARG...] | sh -c COMMAND [NAME [ARG...]] | sh -s
   streams: 2>&1 1>&2 (literal output descriptors 1 or 2); shell /dev/null
   native input: <<WORD <<-WORD heredocs (quoted delimiter keeps literal text)
 builtins: cd pwd echo [-n] exit status help true false : export unset
-  set -e | +e | -- [ARG...]; shift [N] break continue sh . FILE
+  set -e | +e | -- [ARG...]; shift [N] break continue return [N] sh . FILE
   ps (session) ; ps ARGS (/bin/ps, if installed)
   lastcrash: registers of the last child that faulted (when recorded)
   shutdown -h|-p|-r now ; reboot

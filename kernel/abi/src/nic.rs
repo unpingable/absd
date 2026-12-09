@@ -35,12 +35,27 @@ pub const NIC_FRAME_MIN: usize = 14;
 /// A 1500-byte payload plus the header; no VLAN tag, no jumbo frames.
 pub const NIC_FRAME_MAX: usize = 1514;
 pub const NIC_INFO_BYTES: usize = 64;
+/// Offset of `NicInfo::backend` in the record. The seven bytes after it are
+/// reserved and written as zero.
+pub const NIC_INFO_BACKEND: usize = 56;
 
 /// `NicInfo::flags`: the device reports link up.
 pub const NIC_FLAG_LINK_UP: u16 = 1;
 /// `NicInfo::flags`: the driver disabled the device after it reported
 /// something impossible; every send and receive now fails with `ERROR_IO`.
 pub const NIC_FLAG_DISABLED: u16 = 1 << 1;
+
+/// `NicInfo::backend`: not reported. A kernel older than the tag left this
+/// byte zero, and a reader takes any value it does not recognise as this.
+pub const NIC_BACKEND_UNKNOWN: u8 = 0;
+/// `NicInfo::backend`: the 82540-family e1000 driver.
+pub const NIC_BACKEND_E1000: u8 = 1;
+/// `NicInfo::backend`: the I219-LM driver.
+pub const NIC_BACKEND_I219: u8 = 2;
+/// `NicInfo::backend`: the RTL8125B driver.
+pub const NIC_BACKEND_RTL8125: u8 = 3;
+/// `NicInfo::backend`: the virtio-net driver.
+pub const NIC_BACKEND_VIRTIO_NET: u8 = 4;
 
 /// What `nic_info` reports. Counters run from boot.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -65,6 +80,11 @@ pub struct NicInfo {
     /// carrier, once per expiry with carrier present (which disables the
     /// NIC). Sends refused while a descriptor is held count nothing.
     pub tx_errors: u64,
+    /// Which driver serves this NIC (`NIC_BACKEND_*`), fixed for the boot.
+    /// It names the driver and nothing else: what a backend's receive ring
+    /// does when it runs out is that driver's documented behaviour
+    /// (docs/NETWORK.md), and what to do about it is the reader's decision.
+    pub backend: u8,
 }
 
 impl NicInfo {
@@ -85,6 +105,7 @@ impl NicInfo {
         {
             bytes[8 + index * 8..16 + index * 8].copy_from_slice(&word.to_le_bytes());
         }
+        bytes[NIC_INFO_BACKEND] = self.backend;
         bytes
     }
 
@@ -105,6 +126,7 @@ impl NicInfo {
             tx_frames: word(3),
             tx_refused: word(4),
             tx_errors: word(5),
+            backend: bytes[NIC_INFO_BACKEND],
         }
     }
 }
@@ -133,10 +155,43 @@ mod tests {
             tx_frames: 4,
             tx_refused: 5,
             tx_errors: 6,
+            backend: NIC_BACKEND_RTL8125,
         };
         assert_eq!(NicInfo::from_bytes(&info.to_bytes()), info);
         assert_eq!(&info.to_bytes()[8..16], &1u64.to_le_bytes());
         assert_eq!(&info.to_bytes()[48..56], &6u64.to_le_bytes());
-        assert_eq!(&info.to_bytes()[56..], &[0u8; 8]);
+        assert_eq!(info.to_bytes()[56], 3);
+        assert_eq!(&info.to_bytes()[57..], &[0u8; 7]);
+    }
+
+    #[test]
+    fn backend_tags_are_fixed_and_zero_is_unknown() {
+        assert_eq!(
+            [
+                NIC_BACKEND_UNKNOWN,
+                NIC_BACKEND_E1000,
+                NIC_BACKEND_I219,
+                NIC_BACKEND_RTL8125,
+                NIC_BACKEND_VIRTIO_NET
+            ],
+            [0, 1, 2, 3, 4]
+        );
+        assert_eq!(NIC_INFO_BACKEND, 56);
+        assert_eq!(NicInfo::default().backend, NIC_BACKEND_UNKNOWN);
+    }
+
+    /// A record from a kernel older than the tag: byte 56 was always zero.
+    #[test]
+    fn a_record_without_the_tag_reads_as_unknown() {
+        let old = NicInfo {
+            mac: [0x52, 0x54, 0, 0x12, 0x34, 0x56],
+            flags: NIC_FLAG_LINK_UP,
+            tx_errors: u64::MAX,
+            ..NicInfo::default()
+        };
+        let mut bytes = old.to_bytes();
+        bytes[56..].fill(0);
+        assert_eq!(NicInfo::from_bytes(&bytes).backend, NIC_BACKEND_UNKNOWN);
+        assert_eq!(NicInfo::from_bytes(&bytes), old);
     }
 }

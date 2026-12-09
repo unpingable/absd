@@ -11,6 +11,9 @@ use absd_user::{Error, Start, map, unmap};
 absd_user::entry!(main);
 
 const PAGE: usize = 4096;
+const REGRESSION_PAGES: usize = 32 * 1024 * 1024 / PAGE;
+const GUARD_CHUNKS: usize = (USER_HEAP_PAGES as usize - REGRESSION_PAGES) / MAX_MAP_PAGES as usize;
+static mut GUARDS: [*mut u8; GUARD_CHUNKS] = [core::ptr::null_mut(); GUARD_CHUNKS];
 
 fn main(start: Start) -> i32 {
     let console = start.console;
@@ -86,14 +89,29 @@ fn run() -> Result<(), &'static str> {
         _ => return Err("unmap past window"),
     }
 
-    // Fill the whole window, then one more page must be refused.
-    let mut chunks = [core::ptr::null_mut::<u8>(); (USER_HEAP_PAGES / MAX_MAP_PAGES) as usize];
+    // Retain the original bounded 32 MiB regression workload. The larger
+    // demand window is address coverage, not a promise that guest RAM can
+    // back every permitted page. The dedicated regions_probe checks >64 MiB
+    // under its separately specified memory profile.
+    let mut chunks = [core::ptr::null_mut::<u8>(); REGRESSION_PAGES / MAX_MAP_PAGES as usize];
     for chunk in chunks.iter_mut() {
-        *chunk = map(MAX_MAP_PAGES).map_err(|_| "fill window")?;
+        *chunk = map(MAX_MAP_PAGES).map_err(|_| "fill 32 MiB regression span")?;
     }
-    match map(1) {
+    // Leave one backed page in every later 64-page chunk. Another 64-page
+    // request must fail for lack of a contiguous run without filling the
+    // enlarged window or relying on the guest's physical-memory size.
+    let guards = unsafe { &mut *core::ptr::addr_of_mut!(GUARDS) };
+    for guard in guards.iter_mut() {
+        let chunk = map(MAX_MAP_PAGES).map_err(|_| "fragment enlarged window")?;
+        unmap(chunk, MAX_MAP_PAGES - 1).map_err(|_| "release fragmented prefix")?;
+        *guard = unsafe { chunk.add((MAX_MAP_PAGES - 1) as usize * PAGE) };
+    }
+    match map(MAX_MAP_PAGES) {
         Err(Error::NoMemory) => {}
-        _ => return Err("map beyond window"),
+        _ => return Err("map without a contiguous enlarged-window run"),
+    }
+    for guard in guards {
+        unmap(*guard, 1).map_err(|_| "drain fragmented page")?;
     }
     for chunk in chunks {
         unmap(chunk, MAX_MAP_PAGES).map_err(|_| "drain window")?;

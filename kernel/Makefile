@@ -14,12 +14,18 @@ QEMU := qemu-system-x86_64
 INIT_HEADROOM_CHECK_DIR ?= build/init-headroom-check
 # Map source paths in every kernel compilation unit, including dependencies.
 KERNEL_CARGO = sh scripts/kernel-cargo.sh
+KERNEL_X86_RUSTC = $(KERNEL_CARGO) rustc --bin absd-kernel $(KERNEL_BUILD_ARGS)
+KERNEL_X86_FLAGS = -C relocation-model=static -C code-model=kernel -C no-redzone=yes -C link-arg=-Tlinker.ld -C link-arg=-nostdlib -C link-arg=-no-pie -C link-arg=-Wl,--build-id=sha1
+LLVM_READOBJ ?= llvm-readobj-18
+# Optional Cargo arguments for the ordinary x86 link (before the rustc flags).
+KERNEL_BUILD_ARGS ?=
 EXTERNAL_TARGET := build/external/target
 EXTERNAL_KERNEL := $(EXTERNAL_TARGET)/debug/absd-kernel
 EXTERNAL_INPUT ?= tests/external-input.txt
 EXTERNAL_EXPECTED ?= $(EXTERNAL_INPUT)
 EXTERNAL_USER_ELF ?=
 EXTERNAL_KERNEL_FEATURES ?=
+EXTERNAL_BOOT_OPTIONS ?=
 # Optional second durable program: runs after the worker with a read-only
 # duplicate of the block handle, fed EXTERNAL_READER_INPUT.
 EXTERNAL_READER_ELF ?=
@@ -61,6 +67,10 @@ DURABLE_OPTIONS ?=
 # device of a `block-module` boot, src/ram_block.rs); empty means none.
 # Pair it with BLOCK_SELECT= so no disk selection rides along.
 DURABLE_MODULE ?=
+# Read-only input for dedicated importer steps 1–3 (legacy plan) or 6 (batch).
+ifneq ($(origin DURABLE_BATCH_INPUT),command line)
+override DURABLE_BATCH_INPUT :=
+endif
 DURABLE_ISO = build/durable/absd-durable-$(DURABLE_STEP).iso
 # QEMU's scratch NVMe controller serial. A kernel writes an NVMe namespace
 # only when the boot option `nvme-write=` names its controller's serial, so
@@ -119,12 +129,23 @@ provenance-check:
 provenance-full:
 	python3 -I scripts/provenance.py full --out build/provenance
 
+.PHONY: check-all
+check-all: check
+
 check:
 	python3 -I scripts/provenance.py check
+	python3 -I scripts/test-entry-ac.py --mutants
+	python3 -I scripts/test-executable-memory-serial.py
+	python3 -I scripts/test-runtime-memory-smp-order.py
+	python3 -I scripts/test-runtime-memory-smp-placement.py
+	python3 -I scripts/test-runtime-memory-smp-recipes.py
+	python3 -I scripts/test-kernel-stack-frames.py
+	$(MAKE) check-kernel-stack-frames
 	python3 -I scripts/test-production-refusal.py
 	python3 -I scripts/test-service-append-refusal.py
 	python3 -I scripts/test-service-append-refusal.py --mutants
 	python3 -I scripts/test-broker-roles.py --mutants
+	python3 -I scripts/test-smp-user-roles.py --mutants
 	python3 -I scripts/test_provenance.py
 	python3 -I scripts/test-iommu-mutants-verdict.py
 	python3 -I scripts/test-boot-mutant-verdict.py
@@ -150,12 +171,16 @@ check:
 	python3 -I scripts/test-external-frame.py
 	python3 -I scripts/test-worker-console-lines.py
 	python3 -I scripts/test-logd-console.py
+	python3 -I scripts/test-init-fsd-reap-drain.py
+	python3 -I scripts/test-init-served-enrollment.py
 	python3 -I scripts/test-logd-admission.py
 	python3 -I scripts/test-init-profile.py
 	python3 -I scripts/test-init-build-profile.py
 	python3 -I scripts/test-physical-suite-gate.py
 	python3 -I scripts/test-capacity-selftests.py
+	python3 -I scripts/test-linux-l2-abi-gate.py
 	$(MAKE) spawn-construction-host-test fsd-escrow-host-test fsd-preparing-host-test frame-peak-host-test
+	$(MAKE) user-frame-class-host-test
 	python3 -I scripts/test-smoke-accounting.py
 	python3 -I scripts/test-capacity-oracles.py
 	python3 -I scripts/test-machine-recover-oracle.py
@@ -179,6 +204,7 @@ check:
 	python3 -I scripts/check-nvme-probe-order.py --self-test
 	python3 -I scripts/ahci-image-check.py --self-test
 	python3 -I scripts/ahci-block-test.py --self-test
+	python3 -I scripts/block-probe-commands.py --self-test
 	python3 -I scripts/evidence-digest.py --self-test
 	python3 -I scripts/amdvi-oracle-smoke.py --self-test
 	sh scripts/test-session-bound-model.sh
@@ -212,6 +238,14 @@ check:
 .PHONY: spawn-construction-host-test fsd-escrow-host-test fsd-preparing-host-test fsd-bootstrap-host-test frame-peak-host-test broker-roles-parity-test
 # Pure host consumers use a fresh output root. Preserve failure inputs for
 # diagnosis; successful foreground runs release only their own scratch.
+# "User mappings never alias kernel-owned pages": the leaf walker over the
+# real VM source, then the udev-experiment foreign mapper and delegated tag.
+.PHONY: user-frame-class-host-test
+user-frame-class-host-test:
+	cargo run --example user_frame_class
+	cargo run --example user_frame_class --features udev-experiment
+	cargo test --lib --features udev-experiment udev_policy
+
 spawn-construction-host-test:
 	@work=$$(mktemp -d /tmp/absd-staged-host.XXXXXX); \
 	if python3 -B -I scripts/test-staged-spawn.py --work "$$work/run"; then rm -r "$$work"; else echo "host evidence: $$work"; exit 1; fi
@@ -264,7 +298,13 @@ user:
 # The kernel is interrupted in ring 0 (boot timer test, controlled fault),
 # so it must not keep data below RSP.
 build:
-	$(KERNEL_CARGO) rustc --bin absd-kernel -- -C relocation-model=static -C code-model=kernel -C no-redzone=yes -C link-arg=-Tlinker.ld -C link-arg=-nostdlib -C link-arg=-no-pie -C link-arg=-Wl,--build-id=sha1
+	$(KERNEL_X86_RUSTC) -- $(KERNEL_X86_FLAGS)
+
+.PHONY: check-kernel-stack-frames
+check-kernel-stack-frames:
+	python3 -I scripts/check-kernel-stack-frames.py --readobj "$(LLVM_READOBJ)" \
+		--allowlist budgets/kernel-stack-frame-allowlist.tsv -- \
+		$(KERNEL_X86_RUSTC) -- $(KERNEL_X86_FLAGS)
 
 # Advisory only: a lower bound on the syscall path's fixed kernel-stack
 # frames in the linked kernel, with what it could not account for. Not a
@@ -274,15 +314,18 @@ kernel-stack-estimate: build
 	python3 -I scripts/kernel-stack-estimate.py --allowlist budgets/kernel-stack-allowlist.txt $(KERNEL)
 
 .PHONY: init-headroom-check init-headroom-check-host-test hostile-kill-refusals-host-test
-$(INIT_HEADROOM_CHECK_DIR)/build-script: build.rs build_identity.rs src/elf.rs src/frame_geometry.rs abi/src/layout.rs
+$(INIT_HEADROOM_CHECK_DIR)/build-script: build.rs build_identity.rs src/elf.rs src/frame_geometry.rs src/regions.rs abi/src/layout.rs
 	mkdir -p $(INIT_HEADROOM_CHECK_DIR)
 	rustc --edition=2024 build.rs -o $@
-# Source binding only; external-build still checks the constructed init image.
+# The record parses and derives as external-build does (build.rs). Freshness
+# is judged by the landing gate running scripts/check-init-headroom-identity.py
+# under env -i PATH=/usr/bin:/bin, not under make (docs/INIT-HEADROOM-CHECK.md).
 init-headroom-check: $(INIT_HEADROOM_CHECK_DIR)/build-script
 	$(INIT_HEADROOM_CHECK_DIR)/build-script --check-served-init-headroom
 init-headroom-check-host-test: $(INIT_HEADROOM_CHECK_DIR)/build-script
 	python3 -B -I scripts/test-init-headroom-check.py $(INIT_HEADROOM_CHECK_DIR)/build-script
 	python3 -B -I scripts/test-generate-init-headroom.py
+	python3 -B -I scripts/test-init-headroom-identity.py
 hostile-kill-refusals-host-test:
 	python3 -B -I scripts/test-hostile-kill-refusals.py $(INIT_HEADROOM_CHECK_DIR)/hostile-kill
 
@@ -479,7 +522,7 @@ hostile-test: hostile-iso
 	other_kills=$$(python3 -I scripts/kernel_capacities.py HOSTILE_NON_BOMB_KILLS); \
 	bomb=$$((capacity - occupants)); kills=$$((bomb + other_kills)); \
 	grep -qx "hostile: fork bomb spawned=$$bomb capacity=$$capacity occupied=$$occupants" $$output; \
-	grep -qx 'hostile: heap window filled pages=8192' $$output; \
+	grep -qx 'hostile: heap window filled pages=196608' $$output; \
 	grep -qx 'hostile: vm churn cycles=512' $$output; \
 	grep -qx 'hostile: case kill-mapped pages=96' $$output; \
 	grep -qx 'hostile: cells filled=32' $$output; \
@@ -493,7 +536,7 @@ hostile-test: hostile-iso
 	test "$$(grep -c '^USER KILLED ' $$output)" -eq "$$kills"; \
 	grep -qx 'HOSTILE WITNESS OK' $$output; \
 	test "$$(grep -cx 'user-B: hello from ELF userspace' $$output)" -eq 2; \
-	grep -q '^HOSTILE status=0 frames=0 faults=46 kills='"$$kills"' preempts=[1-9][0-9]* refused unknown=1[0-9][0-9][0-9][0-9][0-9][0-9]* pointer=19 handle=34 wait=2 spawn=1 map=12 cell=1 pipe=0 timeouts=2$$' $$output; \
+	grep -q '^HOSTILE status=0 frames=0 faults=46 kills='"$$kills"' preempts=[1-9][0-9]* refused unknown=1[0-9][0-9][0-9][0-9][0-9][0-9]* pointer=19 handle=58 wait=2 spawn=1 map=12 cell=1 pipe=0 timeouts=2$$' $$output; \
 	grep -qx 'HOSTILE OK' $$output; grep -qx 'ABSD BOOT OK' $$output; grep -qx 'USERSPACE BOOTSTRAP OK' $$output; \
 	if grep -q 'PANIC\|KERNEL FAULT' $$output; then echo "hostile-test: unexpected output matching 'PANIC\|KERNEL FAULT' in $$output" >&2; exit 1; fi; \
 	if [ "$$status" -ne 3 ]; then echo "unexpected QEMU exit: $$status" >&2; exit 1; fi; \
@@ -519,11 +562,21 @@ external-build:
 	ABSD_EXTERNAL_USER_ELF="$$override" CARGO_TARGET_DIR="$(EXTERNAL_TARGET)" \
 	$(KERNEL_CARGO) rustc --bin absd-kernel $(if $(EXTERNAL_KERNEL_FEATURES),--features $(EXTERNAL_KERNEL_FEATURES)) -- -C relocation-model=static -C code-model=kernel -C no-redzone=yes -C link-arg=-Tlinker.ld -C link-arg=-nostdlib -C link-arg=-no-pie -C link-arg=-Wl,--build-id=sha1
 
+linux-l2-artifacts:
+	ABSD_USER_LINUX_L2=1 sh scripts/build-user.sh build/linux-l2/user
+	python3 -I scripts/carry-restricted-input.py carry build/linux-l2/user/linux_l2_musl.elf
+	$(if $(ABSD_LINUX_L2_BUSYBOX),python3 -I scripts/carry-restricted-input.py carry build/linux-l2/user/linux_l2.elf)
+
+linux-l2-iso-check:
+	$(if $(ABSD_LINUX_L2_BUSYBOX),$(MAKE) linux-l2-artifacts)
+	$(if $(ABSD_LINUX_L2_BUSYBOX),python3 -I scripts/carry-restricted-input.py carry $(ISO))
+
 external-iso: external-build
 	mkdir -p build/external/iso/boot/grub
 	cp $(EXTERNAL_KERNEL) build/external/iso/boot/absd-kernel
-	printf '%s\n' 'set timeout=0' 'menuentry "ABSD external workload" {' '  multiboot2 /boot/absd-kernel external' '  boot' '}' > build/external/iso/boot/grub/grub.cfg
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD external workload" {' '  multiboot2 /boot/absd-kernel external $(EXTERNAL_BOOT_OPTIONS)' '  boot' '}' > build/external/iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-external.iso build/external/iso
+	$(MAKE) --no-print-directory linux-l2-iso-check ISO=build/absd-external.iso
 
 .PHONY: mwm-build mwm-demo-iso mwm-fault-iso mwm-protocol-test
 mwm-protocol-test:
@@ -558,10 +611,123 @@ mwm-fault-iso: mwm-build
 
 # Opt-in generic integration boot. It is intentionally not a dependency of
 # `check`; callers may replace only the multi-start workload ELF and input.
+.PHONY: linux-l1-host-test linux-l1-test
+linux-l1-host-test:
+	python3 -I scripts/test-linux-l1-host.py tests/fixtures/linux-l1
+	python3 -I scripts/test-linux-l1-host-contract.py
+
+linux-l1-test: EXTERNAL_INPUT := $(CURDIR)/tests/fixtures/linux-l1/input.txt
+linux-l1-test: EXTERNAL_EXPECTED := $(CURDIR)/tests/fixtures/linux-l1/expected.txt
+linux-l1-test: EXTERNAL_KERNEL_FEATURES := linux-l1
+linux-l1-test: linux-l1-host-test external-test
+	python3 -I scripts/test-linux-l1-host.py tests/fixtures/linux-l1 --embedded $(EXTERNAL_TARGET)/debug/build/absd-kernel-*/out/cargo/x86_64-unknown-linux-gnu/release/build/absd-user-*/out/linux_l1.elf
+
+# Low-base address spaces (docs/LOW-REGION.md): the #155 F1 regression.
+.PHONY: low-region-host-test low-region-test
+low-region-host-test:
+	python3 -I scripts/test-low-region-fixture.py
+	cargo run --example low_region_vm --features low-region
+	cargo test --lib --features low-region low_addresses_need_the_explicit_supervised_low_base_version
+
+low-region-test: low-region-host-test
+	ABSD_USER_LOW_REGION=1 sh scripts/build-user.sh build/low-region/user
+	printf '%s\n' 'LOW REGION NATIVE OK children=2 overwritten=\[0x100000,0x1400000\) ticks=[0-9]+ frames=exact' > build/low-region/expected
+	$(MAKE) --no-print-directory external-test EXTERNAL_USER_ELF="$(abspath build/low-region/user/low_region.elf)" EXTERNAL_EXPECTED="$(abspath build/low-region/expected)" EXTERNAL_EXPECTED_MODE=regex EXTERNAL_KERNEL_FEATURES=low-region,spawn-image-rollback-test
+
+# Foreign wire version 3 (docs/FOREIGN-WIRE.md).
+.PHONY: foreign-v3-test
+foreign-v3-test:
+	python3 -I scripts/test-low-region-fixture.py
+	cargo test -p absd-abi foreign
+	cargo test --lib --features linux-l1 foreign::
+	ABSD_USER_LOW_REGION=1 sh scripts/build-user.sh build/low-region/user
+	printf '%s\n' 'FOREIGN V3 NATIVE OK requests=5 forwarded=4,60,231,1 wrong_replies=refused carry=clear,set rdx=set,kept restart=reissued end=42 copy=8192,refusals=6,late_pages=atomic,retry=both,stale supervisor_loss=ended,ended-runnable frames=exact' > build/low-region/foreign-v3-expected
+	$(MAKE) --no-print-directory external-test EXTERNAL_USER_ELF="$(abspath build/low-region/user/foreign_v3.elf)" EXTERNAL_EXPECTED="$(abspath build/low-region/foreign-v3-expected)" EXTERNAL_KERNEL_FEATURES=low-region,spawn-image-rollback-test
+
+.PHONY: foreign-bound-test
+foreign-bound-test:
+	python3 -I scripts/check-foreign-bound-serial.py --self-test
+	ABSD_USER_LOW_REGION=1 sh scripts/build-user.sh build/low-region/user
+	: > build/low-region/empty-input
+	printf '%s\n' 'FOREIGN BOUND CHILD pid=[0-9]+ incarnation=[0-9]+' 'FOREIGN BOUND NATIVE OK' > build/low-region/foreign-bound-expected
+	$(MAKE) --no-print-directory external-test EXTERNAL_USER_ELF="$(abspath build/low-region/user/foreign_bound.elf)" EXTERNAL_INPUT="$(abspath build/low-region/empty-input)" EXTERNAL_EXPECTED="$(abspath build/low-region/foreign-bound-expected)" EXTERNAL_EXPECTED_MODE=regex EXTERNAL_KERNEL_FEATURES=low-region,spawn-image-rollback-test
+	python3 -I scripts/check-foreign-bound-serial.py build/external.serial.log
+
+# An unmodified static FreeBSD executable (docs/FREEBSD.md). Needs RDRAND
+# in the guest: run QEMU with a CPU model that has it.
+.PHONY: freebsd-sha256-test
+freebsd-sha256-test:
+	python3 -I scripts/test-freebsd-fixture.py
+	ABSD_USER_LOW_REGION=1 sh scripts/build-user.sh build/low-region/user
+	printf '%s\n' 'SHA256 \(/input.bin\) = 06b7bbfb7824aa03382051691630eb26de85102d1b08a81e907ec0744cd8a286' 'SHA256 \(/input.bin\) = 06b7bbfb7824aa03382051691630eb26de85102d1b08a81e907ec0744cd8a286' 'FREEBSD SHA256 NATIVE OK image=freebsd-15.1-static requests=[0-9]+ unanswered=0 frames=exact' > build/low-region/freebsd-sha256-expected
+	$(MAKE) --no-print-directory external-test EXTERNAL_USER_ELF="$(abspath build/low-region/user/freebsd_sha256.elf)" EXTERNAL_EXPECTED="$(abspath build/low-region/freebsd-sha256-expected)" EXTERNAL_EXPECTED_MODE=regex EXTERNAL_KERNEL_FEATURES=low-region,spawn-image-rollback-test
+
+.PHONY: linux-l2-host-test linux-l2-declared-test
+linux-l2-host-test:
+	python3 -I scripts/test-linux-l2-host.py build/linux-l2/host
+	python3 -I scripts/test-linux-l2-host-contract.py
+	python3 -I scripts/check-foreign-bound-serial.py --self-test
+	python3 -I scripts/test-linux-l2-abi-gate.py
+	python3 scripts/test_restricted_input.py
+	cargo test -p absd-abi declared_image
+	cargo test -p absd-user linux_elf
+	ABSD_DECLARED_IMAGE_FIXTURE="$(abspath build/linux-l2/host/declared_image)" cargo test -p absd-user assembled_declared_fixture -- --ignored
+	cargo test -p absd-user linux_stack
+	cargo test -p absd-user linux_syscalls
+	cargo test -p absd-user sendfile_rejects_writable_only_without_reading_or_advancing
+	cargo test -p absd-user console_write_count_crosses_the_kernel_ceiling_and_keeps_short_counts
+	cargo test -p absd-user random::tests
+	cargo test -p absd-kernel declared_image
+	cargo test -p absd-kernel --features frame-admission-core declared_image
+	cargo test -p absd-kernel regions_tests::back_
+	cargo run --example l2_region_back --features vm-read-count | grep -x 'L2 REGION BACK HOST OK placement=history-only search=page-by-page-equal rollback=exact reads=counted'
+	cargo test -p absd-kernel thread_pointer
+	cargo test -p absd-kernel injection
+
+linux-l2-declared-test: linux-l2-host-test
+	ABSD_USER_LINUX_L2=1 sh scripts/build-user.sh build/linux-l2/user
+	printf '%s\n' 'DECLARED IMAGE NATIVE OK regions=9,16 rollback=exact tp=isolated tp_pairs=1024 tp_ticks=[0-9]+ tp_per_op=[0-9]+ memory_pairs=1024 memory_ticks=[0-9]+ memory_per_op=[0-9]+' > build/linux-l2/expected
+	$(MAKE) --no-print-directory external-test EXTERNAL_USER_ELF="$(abspath build/linux-l2/user/linux_l2_declared.elf)" EXTERNAL_EXPECTED="$(abspath build/linux-l2/expected)" EXTERNAL_EXPECTED_MODE=regex EXTERNAL_KERNEL_FEATURES=linux-l1,spawn-image-rollback-test
+
+linux-l2-transfer-test: linux-l2-host-test
+	ABSD_USER_LINUX_L2=1 sh scripts/build-user.sh build/linux-l2/user
+	printf '%s\n' 'TRANSFER NATIVE OK requests=10 stale=atomic duplicate=refused controller_loss=ended sendfile=40 write_errors=EPIPE controller_spin=ended' > build/linux-l2/transfer-expected
+	$(MAKE) --no-print-directory external-test EXTERNAL_USER_ELF="$(abspath build/linux-l2/user/linux_l2_transfer.elf)" EXTERNAL_EXPECTED="$(abspath build/linux-l2/transfer-expected)" EXTERNAL_KERNEL_FEATURES=linux-l1,spawn-image-rollback-test
+	test "$$(grep -c 'FOREIGN END .*cause=supervisor-lost' build/external.serial.log)" -eq 3
+	test "$$(grep 'FOREIGN END .*cause=supervisor-lost' build/external.serial.log | sed -E 's/.*pid=([0-9]+) incarnation=([0-9]+).*/\1:\2/' | sort -u | wc -l)" -eq 3
+
+linux-l2-musl-test: linux-l2-host-test
+	ABSD_USER_LINUX_L2=1 sh scripts/build-user.sh build/linux-l2/user
+	printf '%s\n' 'MUSL STARTUP OK' 'MUSL STARTUP OK' 'MUSL NATIVE OK random_a=[0-9]+ random_b=[0-9]+' > build/linux-l2/musl-expected
+	$(MAKE) --no-print-directory external-test EXTERNAL_USER_ELF="$(abspath build/linux-l2/user/linux_l2_musl.elf)" EXTERNAL_EXPECTED="$(abspath build/linux-l2/musl-expected)" EXTERNAL_EXPECTED_MODE=regex EXTERNAL_KERNEL_FEATURES=linux-l1,spawn-image-rollback-test
+
+.PHONY: linux-l2-bulk-test
+linux-l2-bulk-test: linux-l2-host-test
+	ABSD_USER_LINUX_L2=1 sh scripts/build-user.sh build/linux-l2/user
+	: > build/linux-l2/empty-input
+	python3 -I scripts/write-linux-l2-bulk-expected.py build/linux-l2/bulk-expected
+	$(MAKE) --no-print-directory external-test EXTERNAL_USER_ELF="$(abspath build/linux-l2/user/linux_l2_bulk.elf)" EXTERNAL_INPUT="$(abspath build/linux-l2/empty-input)" EXTERNAL_EXPECTED="$(abspath build/linux-l2/bulk-expected)" EXTERNAL_KERNEL_FEATURES=linux-l1,spawn-image-rollback-test
+
+linux-l2-busybox-test: export ABSD_LINUX_L2_BUSYBOX ?= $(CURDIR)/build/linux-l2/input/busybox
+linux-l2-busybox-test: linux-l2-host-test
+	ABSD_LINUX_L2_BUSYBOX="$(ABSD_LINUX_L2_BUSYBOX)" $(MAKE) --no-print-directory linux-l2-artifacts
+	printf '%s\n' 'LINUX L2 OK' > build/linux-l2/busybox-expected
+	cat tests/fixtures/linux-l2/granted.txt >> build/linux-l2/busybox-expected
+	printf '%s\n' "cat: can't open 'absd-fixture-does-not-exist': No such file or directory" 'cat: write error: No space left on device' '/' '67 granted.txt' 'ABSD Linux L2 Alpine BusyBox granted input.' '34b730bd479f540229156606b28461e95bb9241e4439a78843afd125a262a675  granted.txt' 'two.txt' '/one' 'PATH=/usr/bin:/bin' 'L2 printf' 'Linux' 'Linux absd 0.0.0-absd ABSD Linux L2 development personality x86_64 Linux' 'LINUX L2 TRUE OK' 'LINUX L2 OK' 'LINUX L2 ECHO OK' >> build/linux-l2/busybox-expected
+	cat tests/fixtures/linux-l2/granted.txt >> build/linux-l2/busybox-expected
+	printf '%s\n' 'LINUX L2 CAT OK' "cat: can't open 'absd-fixture-does-not-exist': No such file or directory" 'LINUX L2 CAT MISSING OK' 'cat: write error: No space left on device' 'LINUX L2 CAT FULL OK' '/' 'LINUX L2 PWD OK' '67 granted.txt' 'LINUX L2 WC OK' 'ABSD Linux L2 Alpine BusyBox granted input.' 'LINUX L2 HEAD OK' '34b730bd479f540229156606b28461e95bb9241e4439a78843afd125a262a675  granted.txt' 'LINUX L2 SHA256SUM OK' 'two.txt' 'LINUX L2 BASENAME OK' '/one' 'LINUX L2 DIRNAME OK' 'PATH=/usr/bin:/bin' 'LINUX L2 ENV OK' 'L2 printf' 'LINUX L2 PRINTF OK' 'Linux' 'LINUX L2 UNAME OK' 'Linux absd 0.0.0-absd ABSD Linux L2 development personality x86_64 Linux' 'LINUX L2 UNAME ALL OK' >> build/linux-l2/busybox-expected
+	cat tests/fixtures/linux-l2/granted.txt >> build/linux-l2/busybox-expected
+	printf '%s\n' 'LINUX L2 CAT AGAIN OK' >> build/linux-l2/busybox-expected
+	$(MAKE) --no-print-directory external-test EXTERNAL_USER_ELF="$(abspath build/linux-l2/user/linux_l2.elf)" EXTERNAL_EXPECTED="$(abspath build/linux-l2/busybox-expected)" EXTERNAL_KERNEL_FEATURES=linux-l1,spawn-image-rollback-test ABSD_LINUX_L2_BUSYBOX="$(ABSD_LINUX_L2_BUSYBOX)"
+
 external-test: external-iso
 	@set -eu; output="build/external.serial.log"; rm -f "$$output"; status=0; \
 	timeout 180s $(QEMU) -cdrom build/absd-external.iso -display none -serial file:$$output -no-reboot -no-shutdown -device isa-debug-exit,iobase=0xf4,iosize=0x04 >/dev/null 2>&1 || status=$$?; \
-	python3 -I scripts/check-external-output.py "$$output" "$(EXTERNAL_EXPECTED)"; \
+	if [ "$(EXTERNAL_EXPECTED_MODE)" = regex ]; then \
+		python3 -I scripts/check-external-output.py --regex "$$output" "$(EXTERNAL_EXPECTED)"; \
+	else \
+		python3 -I scripts/check-external-output.py "$$output" "$(EXTERNAL_EXPECTED)"; \
+	fi; \
 	grep -qx 'EXTERNAL status=0 frames=0 processes=0 cells=0 pipes=0' $$output; \
 	grep -qx 'EXTERNAL WORKLOAD OK' $$output; grep -qx 'ABSD BOOT OK' $$output; \
 	if grep -q 'PANIC\|KERNEL FAULT\|EXTERNAL WORKLOAD FAILED' $$output; then echo "external-test: unexpected output matching 'PANIC\|KERNEL FAULT\|EXTERNAL WORKLOAD FAILED' in $$output" >&2; exit 1; fi; \
@@ -634,13 +800,36 @@ block-probe-iso: build
 	printf '%s\n' 'set timeout=0' 'menuentry "ABSD block probe" {' '  multiboot2 /boot/absd-kernel block-probe $(BLOCK_SELECT)' '  boot' '}' > build/block-probe-iso/boot/grub/grub.cfg
 	$(BOOT_ISO) -o build/absd-block-probe.iso build/block-probe-iso
 
+# BLOCK_TRACE=1 also records QEMU's command-issue and transfer events for
+# this boot and holds the long-read section to them
+# (scripts/block-probe-commands.py). Off by default: the events are a
+# property of the QEMU build.
+BLOCK_TRACE ?= 0
+ifeq ($(BLOCK_DEVICE),nvme)
+BLOCK_TRACE_EVENTS = -trace enable=pci_nvme_io_cmd -trace enable=pci_nvme_admin_cmd -trace enable=pci_nvme_read -trace enable=pci_nvme_write
+else
+BLOCK_TRACE_EVENTS = -trace enable=ide_bus_exec_cmd -trace enable=ide_dma_cb -trace enable=ide_sector_read -trace enable=ide_sector_write -trace enable=process_ncq_command -trace enable=execute_ncq_command_read -trace enable=execute_ncq_command_write -trace enable=execute_ncq_command_unsup
+endif
+ifeq ($(BLOCK_TRACE),1)
+BLOCK_TRACE_ARGS = $(BLOCK_TRACE_EVENTS) -D build/block-probe.trace
+else
+BLOCK_TRACE_ARGS =
+endif
+ifeq ($(BLOCK_DEVICE),ata)
+BLOCK_LONG_READS = taken
+else
+BLOCK_LONG_READS = refused
+endif
 block-probe-test: block-probe-iso
-	@set -eu; output="build/block-probe.serial.log"; image="build/block-probe.img"; rm -f "$$output" "$$image"; status=0; \
+	@set -eu; output="build/block-probe.serial.log"; image="build/block-probe.img"; rm -f "$$output" "$$image" build/block-probe.trace; status=0; \
 	truncate -s 2M "$$image"; \
-	timeout 180s $(QEMU) -cdrom build/absd-block-probe.iso $(BLOCK_ATTACH) -display none -serial file:$$output -no-reboot -no-shutdown -device isa-debug-exit,iobase=0xf4,iosize=0x04 >/dev/null 2>&1 || status=$$?; \
+	timeout 180s $(QEMU) $(BLOCK_TRACE_ARGS) -cdrom build/absd-block-probe.iso $(BLOCK_ATTACH) -display none -serial file:$$output -no-reboot -no-shutdown -device isa-debug-exit,iobase=0xf4,iosize=0x04 >/dev/null 2>&1 || status=$$?; \
 	grep -qx 'BLOCK DEVICE OK sectors=4096' $$output; \
 	grep -qx 'BLOCK BACKEND $(BLOCK_DEVICE) access=read-write' $$output; \
 	python3 -I scripts/check-external-output.py "$$output" tests/block-probe-expected.txt; \
+	if [ '$(BLOCK_DEVICE)' = ata ]; then grep -q 'static-prdt admitted$$' $$output; grep -qx 'ATA DMA first-complete read sectors=128' $$output; if grep -q '^BLOCK LONG READ REFUSED' $$output; then echo 'block-probe-test: ATA DMA refused a long read' >&2; exit 1; fi; \
+	else grep -qx 'BLOCK LONG READ REFUSED backend=$(BLOCK_DEVICE) limit=8' $$output; fi; \
+	if [ '$(BLOCK_TRACE)' = 1 ]; then python3 -I scripts/block-probe-commands.py build/block-probe.trace $(BLOCK_LONG_READS) 4096; fi; \
 	python3 -I scripts/block-probe-image-check.py "$$image"; \
 	grep -q '^DURABLE status=0 frames=0 processes=0 cells=0 pipes=0 block_reads=[1-9][0-9]* block_writes=[1-9][0-9]* block_flushes=3 block_errors=[0-9]* block_waits=[0-9]* block_irqs=$(BLOCK_IRQS) ticks=[0-9]*$$' $$output; \
 	grep -qx 'DURABLE WORKLOAD OK' $$output; grep -qx 'ABSD BOOT OK' $$output; \
@@ -1099,6 +1288,7 @@ net-test: net-iso
 	grep -q '^NIC CONTROLLER pci=[0-9a-f:.]* vendor=8086 device=100e mac=52:54:00:12:34:56$$' $$log; \
 	grep -qx 'NETWORK LINK OK rx_descriptors=32 tx_descriptors=16 buffer_bytes=2048' $$log; \
 	grep -qx 'NIC REFUSALS OK' $$log; \
+	grep -qx 'NIC PROBE BACKEND e1000' $$log; \
 	grep -qx 'NIC RX REFUSED length=1515' $$log; grep -qx 'NIC RX REFUSED length=1518' $$log; \
 	grep -qx 'NIC PROBE REFLECTED frames=38 largest=1514 ignored=0 rx_frames=39 rx_refused=3 tx_frames=39' $$log; \
 	grep -qx 'NIC PROBE OK' $$log; \
@@ -1113,6 +1303,7 @@ net-test: net-iso
 	grep -qx 'NIC PROBE LINK DOWN mac=52:54:00:12:34:56' $$log; grep -qx 'NIC PROBE LINK UP' $$log; \
 	grep -qx 'NIC RX REFUSED length=1515' $$log; grep -qx 'NET status=0 frames=0 processes=0 cells=0 pipes=0' $$log; \
 	grep -qx 'NIC REFUSALS OK' $$log; \
+	grep -qx 'NIC PROBE BACKEND e1000' $$log; \
 	grep -qx 'NIC PROBE REFLECTED frames=38 largest=1514 ignored=0 rx_frames=39 rx_refused=3 tx_frames=40' $$log; \
 	grep -qx 'NIC PROBE OK' $$log; \
 	grep -qx 'NIC STATS rx_frames=39 rx_refused=3 rx_missed=0 tx_frames=40 tx_refused=5 tx_errors=0 flags=1' $$log; \
@@ -1149,7 +1340,7 @@ net-test: net-iso
 	log=build/net-absent.serial.log; rm -f "$$log"; status=0; \
 	timeout 60s $$common -cdrom build/absd-net-probe.iso -serial file:$$log -nic none >/dev/null 2>&1 || status=$$?; \
 	test "$$status" -eq 7; \
-	grep -qx 'NIC UNAVAILABLE Absent' $$log; grep -qx 'init: FAILED at no NIC' $$log; \
+	grep -qx 'NIC UNAVAILABLE Absent' $$log; grep -qx 'init: FAILED at no NIC generation=none phase=mode-7' $$log; \
 	grep -qx 'NET WORKLOAD FAILED' $$log; if grep -q 'NETWORK LINK OK\|ABSD BOOT OK\|NIC TX HOLD\|NIC PROBE TX' $$log; then echo "net-test: unexpected output matching 'NETWORK LINK OK\|ABSD BOOT OK\|NIC TX HOLD\|NIC PROBE TX' in $$log" >&2; exit 1; fi; \
 	echo 'net-test: NETWORK LINK OK, refusals, byte-exact reflection, oversize refused, link down at the probe granted and recovered, ring fault disables the NIC, transmit bound without carrier held and released, stuck hold disabled, absent NIC refused'
 
@@ -1184,10 +1375,12 @@ durable-iso: external-build
 	mkdir -p build/durable/iso-$(DURABLE_STEP)/boot/grub
 	cp $(EXTERNAL_KERNEL) build/durable/iso-$(DURABLE_STEP)/boot/absd-kernel
 	$(if $(DURABLE_MODULE),@test "$$(realpath -- "$(DURABLE_MODULE)")" != "$$(realpath -m -- build/durable/iso-$(DURABLE_STEP)/boot/absd-operator.img)" || { echo 'durable-iso: module source is the staging destination' >&2; exit 1; })
-	rm -f build/durable/iso-$(DURABLE_STEP)/boot/absd-operator.img
+	rm -f build/durable/iso-$(DURABLE_STEP)/boot/absd-operator.img build/durable/iso-$(DURABLE_STEP)/boot/batches.bin
 	$(if $(DURABLE_MODULE),python3 -I scripts/ram_module.py "$(DURABLE_MODULE)" build/durable/iso-$(DURABLE_STEP)/boot/absd-operator.img)
-	printf '%s\n' 'insmod all_video' 'set timeout=0' 'menuentry "ABSD durable step" {' '  multiboot2 /boot/absd-kernel durable=$(DURABLE_STEP) $(DURABLE_OPTIONS) $(BLOCK_SELECT)' $(if $(DURABLE_MODULE),'  module2 /boot/absd-operator.img absd-block') '  boot' '}' > build/durable/iso-$(DURABLE_STEP)/boot/grub/grub.cfg
+	$(if $(DURABLE_BATCH_INPUT),test -n "$(filter 1 2 3 6,$(DURABLE_STEP))" && cp "$(DURABLE_BATCH_INPUT)" build/durable/iso-$(DURABLE_STEP)/boot/batches.bin)
+	printf '%s\n' 'insmod all_video' 'set timeout=0' 'menuentry "ABSD durable step" {' '  multiboot2 /boot/absd-kernel durable=$(DURABLE_STEP) $(DURABLE_OPTIONS) $(BLOCK_SELECT)' $(if $(DURABLE_MODULE),'  module2 /boot/absd-operator.img absd-block') $(if $(DURABLE_BATCH_INPUT),'  module2 /boot/batches.bin absd-import-batches') '  boot' '}' > build/durable/iso-$(DURABLE_STEP)/boot/grub/grub.cfg
 	$(BOOT_ISO) -o $(DURABLE_ISO) build/durable/iso-$(DURABLE_STEP)
+	$(MAKE) --no-print-directory linux-l2-iso-check ISO=$(DURABLE_ISO)
 	@echo "durable-iso: $(DURABLE_ISO)"
 
 shell-iso: build
@@ -1296,6 +1489,7 @@ smoke: suite-iso
 	grep -q '^paging entry frame: 0x[0-9a-f]*$$' $$output; \
 	grep -qx 'PAGE MAP OK' $$output; \
 	grep -qx 'IDT BREAKPOINT OK' $$output; \
+	grep -qx 'IDT FAULT STACKS OK nmi=ist3 machine-check=ist4 probe=hostile-rsp' $$output; \
 	grep -q '^TIMER OK ticks=[1-9][0-9]*$$' $$output; \
 	grep -qx 'HEAP OK' $$output; \
 	grep -q '^SPAWN EXHAUSTION frames_per_process=[1-9][0-9]*$$' $$output; grep -qx 'SPAWN EXHAUSTION OK' $$output; \
@@ -1468,6 +1662,40 @@ mutants:
 iommu-mutants:
 	python3 -I scripts/iommu-mutants.py
 
+# Memory-object experiment (docs/MEMORY-OBJECTS.md): each omitted rule must
+# fail its named host test. Feature build; not part of `check`.
+.PHONY: memory-object-mutants
+memory-object-mutants:
+	python3 -I scripts/memory-object-mutants.py
+
+# The memory-object experiment's three-process boot test and its
+# creator-exit run (docs/MEMORY-OBJECTS.md). Single-CPU boots: the facility
+# refuses every call in a boot with an application processor. Not part of
+# `check`; needs QEMU through the admitted wrapper.
+.PHONY: memory-object-test
+memory-object-test:
+	mkdir -p build/memory-object-test
+	ABSD_USER_MEMORY_OBJECT=1 sh scripts/build-user.sh build/memory-object-test/user
+	: > build/memory-object-test/empty
+	printf 'creator-exit\n' > build/memory-object-test/creator-exit
+	for run in three-process creator-exit; do \
+		if [ "$$run" = three-process ]; then input=build/memory-object-test/empty; else input=build/memory-object-test/creator-exit; fi; \
+		$(MAKE) --no-print-directory external-test EXTERNAL_KERNEL_FEATURES=memory-object-experiment EXTERNAL_USER_ELF="$(abspath build/memory-object-test/user/mem_object_test.elf)" EXTERNAL_INPUT="$(abspath $$input)" EXTERNAL_EXPECTED="$(abspath tests/memory-object/$$run.expected)" || exit 1; \
+		cp build/external.serial.log build/memory-object-test/$$run.serial.log; \
+		python3 -I scripts/check-memory-object-serial.py $$run build/memory-object-test/$$run.serial.log || exit 1; \
+	done
+
+# Native JIT authority, private and shared W^X transitions. Single-CPU only;
+# not part of `check`; needs QEMU through the admitted wrapper.
+.PHONY: shared-exec-memory-test
+shared-exec-memory-test:
+	mkdir -p build/shared-exec-memory-test
+	ABSD_USER_MEMORY_OBJECT=1 ABSD_USER_EXECUTABLE_MEMORY=1 sh scripts/build-user.sh build/shared-exec-memory-test/user
+	printf 'exec-memory\n' > build/shared-exec-memory-test/input
+	$(MAKE) --no-print-directory external-test EXTERNAL_KERNEL_FEATURES=executable-memory-experiment EXTERNAL_USER_ELF="$(abspath build/shared-exec-memory-test/user/mem_object_test.elf)" EXTERNAL_INPUT="$(abspath build/shared-exec-memory-test/input)" EXTERNAL_EXPECTED="$(abspath tests/executable-memory/expected)"
+	cp build/external.serial.log build/shared-exec-memory-test/serial.log
+	python3 -I scripts/check-executable-memory-serial.py build/shared-exec-memory-test/serial.log
+
 # Every behavioural bypass of the shared xHCI event consumer must fail to
 # compile (module privacy); see scripts/test-xhci-credit-privacy.py.
 .PHONY: xhci-credit-privacy
@@ -1485,7 +1713,7 @@ xhci-credit-mutants:
 		absd_mutant_xhci_credit_streak_refusal absd_mutant_xhci_credit_ack_after_erdp \
 		absd_mutant_xhci_layout_overlap_unchecked absd_mutant_xhci_walk_reserved_unchecked; do \
 		log="build/xhci-credit-mutants/$$mutant.log"; \
-		if CARGO_TARGET_DIR=build/xhci-credit-mutants/target RUSTFLAGS="--cfg $$mutant" \
+		if CARGO_TARGET_DIR="build/xhci-credit-mutants/target-$$mutant" RUSTFLAGS="--cfg $$mutant" \
 			cargo test --lib -- xhci_irq:: xhci_ring:: xhci_legacy:: >"$$log" 2>&1; then \
 			echo "xhci-credit-mutants: $$mutant survived ($$log)" >&2; exit 1; \
 		fi; \
@@ -1700,6 +1928,23 @@ FPU_GRUB = printf '%s\n' 'set timeout=0' 'menuentry "ABSD fpu-test" {' '  multib
 fpu-build:
 	CARGO_TARGET_DIR=build/fpu/target $(KERNEL_CARGO) rustc --features test-init --bin absd-kernel -- -C relocation-model=static -C code-model=kernel -C no-redzone=yes -C link-arg=-Tlinker.ld -C link-arg=-nostdlib -C link-arg=-no-pie -C link-arg=-Wl,--build-id=sha1
 
+# B3: console-write retry through the real trap and scheduler. The suite
+# kernel with the test-only fixture forcing console-write refusals
+# (src/console_retry_fixture.rs, user/src/test_init/console_retry.rs).
+.PHONY: console-retry-build console-retry-test
+console-retry-build:
+	CARGO_TARGET_DIR=build/console-retry/target $(KERNEL_CARGO) rustc --features console-retry-fixture --bin absd-kernel -- -C relocation-model=static -C code-model=kernel -C no-redzone=yes -C link-arg=-Tlinker.ld -C link-arg=-nostdlib -C link-arg=-no-pie -C link-arg=-Wl,--build-id=sha1
+
+console-retry-test: console-retry-build
+	@set -eu; mkdir -p build/console-retry-iso/boot/grub; \
+	cp build/console-retry/target/debug/absd-kernel build/console-retry-iso/boot/absd-kernel; \
+	printf '%s\n' 'set timeout=0' 'menuentry "ABSD console retry (test-init)" {' '  multiboot2 /boot/absd-kernel suite' '  boot' '}' > build/console-retry-iso/boot/grub/grub.cfg; \
+	$(BOOT_ISO) -o build/absd-console-retry.iso build/console-retry-iso; \
+	output="build/console-retry.serial.log"; rm -f "$$output"; status=0; \
+	timeout 600s $(QEMU) -cdrom build/absd-console-retry.iso -display none -serial file:$$output -no-reboot -no-shutdown -device isa-debug-exit,iobase=0xf4,iosize=0x04 >/dev/null 2>&1 || status=$$?; \
+	python3 -I scripts/check-console-retry.py "$$output"; \
+	if [ "$$status" -ne 3 ]; then echo "console-retry-test: unexpected QEMU exit: $$status" >&2; exit 1; fi
+
 fpu-iso: fpu-build
 	mkdir -p build/fpu-iso/boot/grub
 	cp build/fpu/target/debug/absd-kernel build/fpu-iso/boot/absd-kernel
@@ -1790,6 +2035,10 @@ record-contract-test:
 .PHONY: binding-observe-test
 binding-observe-test:
 	python3 -I scripts/test-binding-observe.py --work "$(or $(BINDING_OBSERVE_WORK),build/binding-observe)"
+# B2-F3: SPAWN_ACCOUNTED_ONLY narrows the enrolled worker before it runs; host tests, mutants.
+.PHONY: spawn-accounted-only-test
+spawn-accounted-only-test:
+	python3 -I scripts/test-spawn-accounted-only.py --work "$(or $(SPAWN_ACCOUNTED_ONLY_WORK),build/spawn-accounted-only)"
 # #231: one SPAWN ABORTED per never-published child; host tests, fence fixture, mutants.
 .PHONY: spawn-aborted-test
 spawn-aborted-test:
@@ -1854,6 +2103,21 @@ mwm-session-test:
 	rustc --edition 2024 --test -O -D warnings user/src/mwm_session_client_tests.rs -L build/mwm-tests --extern absd_abi=build/mwm-tests/libabsd_abi.rlib --extern absd_user=build/mwm-tests/libabsd_user_host.rlib -o build/mwm-tests/session-client
 	build/mwm-tests/session-client --test-threads=1
 
+# absd-coord#283: the MWM session as Linux processes, built from the unchanged
+# native sources. Host behavioural evidence only (host/mwm-linux/README.md).
+.PHONY: mwm-linux-test
+mwm-linux-test:
+	mkdir -p build/mwm-linux
+	rustc --edition 2024 --crate-name absd_abi --crate-type rlib abi/src/lib.rs -C debuginfo=0 -o build/mwm-linux/libabsd_abi.rlib
+	rustc --edition 2024 --crate-name absd_fbcon --crate-type rlib fbcon/src/lib.rs -C debuginfo=0 -o build/mwm-linux/libabsd_fbcon.rlib
+	ABSD_MWM_SUCCESSOR_SHA=$$(sha256sum user/src/bin/mwm_session_client.rs | cut -c1-64) rustc --edition 2024 --test -O -D warnings --crate-name absd_user host/mwm-linux/absd_user.rs --extern absd_abi=build/mwm-linux/libabsd_abi.rlib --extern absd_fbcon=build/mwm-linux/libabsd_fbcon.rlib -o build/mwm-linux/model-tests
+	build/mwm-linux/model-tests --test-threads=1
+	cargo run --example mwm_display_model --features mwm-experiment
+	rustc --edition 2024 -O -D warnings --crate-name absd_user --crate-type rlib host/mwm-linux/absd_user.rs --extern absd_abi=build/mwm-linux/libabsd_abi.rlib --extern absd_fbcon=build/mwm-linux/libabsd_fbcon.rlib -C debuginfo=0 -o build/mwm-linux/libabsd_user.rlib
+	ABSD_MWM_SUCCESSOR_SHA=$$(sha256sum user/src/bin/mwm_session_client.rs | cut -c1-64) rustc --edition 2024 -O -D warnings host/mwm-linux/main.rs -L build/mwm-linux --extern absd_abi=build/mwm-linux/libabsd_abi.rlib --extern absd_user=build/mwm-linux/libabsd_user.rlib -o build/mwm-linux/mwm-linux
+	rm -rf build/mwm-linux/session
+	python3 -I host/mwm-linux/run.py --binary build/mwm-linux/mwm-linux --output build/mwm-linux/session
+
 mwm-successor-test:
 	mkdir -p build/mwm-tests
 	rustc --edition 2024 --test -O -D warnings user/src/mwm_successor_tests.rs -o build/mwm-tests/successor
@@ -1905,3 +2169,44 @@ format-deadline-test:
 	rustc --edition=2024 --test -D warnings user/src/format_deadline.rs -o build/format-deadline/test
 	build/format-deadline/test
 	python3 -I scripts/test-format-profile.py
+
+# Dedicated #255 ordinary-profile case. The caller supplies the admitted QEMU
+# wrapper/profile (512 MiB in the native plan); no builder feature is needed.
+.PHONY: regions-native-test
+regions-native-test:
+	mkdir -p build/regions-native-test
+	sh scripts/build-user.sh build/regions-native-test/user
+	: > build/regions-native-test/empty
+	printf '%s\n' 'REGIONS NATIVE OK data_pages=16640 leaves=33 bytes=68157440 holes=checked' > build/regions-native-test/expected
+	$(MAKE) --no-print-directory external-test EXTERNAL_USER_ELF="$(abspath build/regions-native-test/user/regions_probe.elf)" EXTERNAL_INPUT="$(abspath build/regions-native-test/empty)" EXTERNAL_EXPECTED="$(abspath build/regions-native-test/expected)"
+
+# Lab observer controls require an explicit fresh campaign-owned output root.
+REGION_OBSERVER_WORK ?=
+.PHONY: check-region-observer-host
+check-region-observer-host:
+	@test -n "$(REGION_OBSERVER_WORK)" && test ! -e "$(REGION_OBSERVER_WORK)" || { echo 'set REGION_OBSERVER_WORK to a fresh owned output root' >&2; exit 1; }
+	mkdir -p "$(REGION_OBSERVER_WORK)"
+	cargo test --lib --features regions-measurement
+	cargo run --example region_observer_vm --features regions-measurement,host-fixture
+	python3 -I scripts/test-region-observer-wiring.py
+	python3 -I scripts/test-region-observer-summary.py
+	python3 -I scripts/test-region-observer.py --work "$(REGION_OBSERVER_WORK)/compiled"
+	python3 -I scripts/test-region-observer-summary-mutants.py --work "$(REGION_OBSERVER_WORK)/reader"
+	python3 -I scripts/test-region-observer-transport.py --work "$(REGION_OBSERVER_WORK)/transport"
+
+
+.PHONY: exec-memory-build exec-memory-test exec-memory-refused-test
+exec-memory-build:
+	mkdir -p build/exec-memory/user
+	ABSD_USER_EXEC_MEMORY=1 sh scripts/build-user.sh build/exec-memory/user
+	$(MAKE) --no-print-directory external-iso EXTERNAL_USER_ELF="$(abspath build/exec-memory/user/exec_memory.elf)" EXTERNAL_INPUT="$(abspath tests/fixtures/exec-memory/input)" EXTERNAL_EXPECTED="$(abspath tests/fixtures/exec-memory/expected)"
+
+exec-memory-test: exec-memory-build
+	$(MAKE) --no-print-directory external-test EXTERNAL_USER_ELF="$(abspath build/exec-memory/user/exec_memory.elf)" EXTERNAL_INPUT="$(abspath tests/fixtures/exec-memory/input)" EXTERNAL_EXPECTED="$(abspath tests/fixtures/exec-memory/expected)"
+	cp build/external.serial.log build/exec-memory/serial.log
+
+exec-memory-refused-test:
+	mkdir -p build/exec-memory/user
+	ABSD_USER_EXEC_MEMORY=1 sh scripts/build-user.sh build/exec-memory/user
+	$(MAKE) --no-print-directory external-test EXTERNAL_USER_ELF="$(abspath build/exec-memory/user/exec_memory.elf)" EXTERNAL_INPUT="$(abspath tests/fixtures/exec-memory/plain-input)" EXTERNAL_EXPECTED="$(abspath tests/fixtures/exec-memory/refused-expected)"
+	cp build/external.serial.log build/exec-memory/refused-serial.log

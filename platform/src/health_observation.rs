@@ -1,8 +1,8 @@
-//! Fixed health projection. No runtime calls or filesystem I/O here: collection
-//! owns its existing rights, while this module preserves explicit source errors.
-use absd_fsd::{log, version::Refusal};
+//! Fixed health projection and bounded acquisition of the boot's recovery verdict.
+use absd_fsd::{log, recovery, version::Refusal};
 use serde_json::{Value, json};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
+use std::path::Path;
 
 pub const SCHEMA: &str = "absd.observation_health.v1";
 pub const MAX_BYTES: usize = 8192;
@@ -57,23 +57,20 @@ fn read_issue(kind: ErrorKind) -> Issue {
     }
 }
 
-pub fn recovery(
-    boot: &str,
-    current: Result<Vec<u8>, ErrorKind>,
-    rotated: Result<Vec<u8>, ErrorKind>,
-) -> Result<log::Generation, Issue> {
-    let current = current.map_err(read_issue)?;
-    let rotated = match rotated {
-        Ok(bytes) => bytes,
-        Err(ErrorKind::NotFound) => Vec::new(),
-        Err(kind) => return Err(read_issue(kind)),
-    };
-    log::generation(&rotated, &current, boot).map_err(|why| match why {
-        log::Unknown::NoBootLine | log::Unknown::NoRecoveryLine => {
-            Issue::unavailable("recovery_not_retained")
-        }
-        log::Unknown::Malformed => Issue::malformed("recovery_malformed"),
-    })
+pub fn read_recovery(boot: &str, path: &Path) -> Result<log::Generation, Issue> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take((recovery::HEALTH_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|error| read_issue(error.kind()))?;
+    let (recorded_boot, generation) =
+        recovery::parse_health_projection(&bytes).ok_or(Issue::malformed("recovery_malformed"))?;
+    if recorded_boot != boot.as_bytes() {
+        return Err(Issue::unavailable("wrong_boot"));
+    }
+    Ok(generation)
 }
 
 pub struct Sample {
@@ -192,7 +189,7 @@ pub fn render(sample: Sample) -> Result<(String, i32), &'static str> {
             "fsd.recovery",
             "fsd",
             "held-fsd",
-            "fsd_log_current_and_rotated",
+            "fsd_boot_recovery_projection",
             recovery_value,
             recovery_lifetime,
             true,

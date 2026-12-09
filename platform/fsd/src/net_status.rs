@@ -36,6 +36,32 @@ pub enum Ipv4Source {
     Unknown,
 }
 
+/// Where the application network policy in force came from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AppPolicy {
+    /// The built-in interactive default, unchanged.
+    Default,
+    /// Any other valid `net-access.conf`.
+    File,
+    /// No policy: every request refused.
+    None,
+    /// A stored policy that does not parse: every request refused.
+    Invalid,
+}
+
+/// The issuer's standing at the sample (version 3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Appnet {
+    pub policy: AppPolicy,
+    /// The configuration generation the policy was read from; 0 when the
+    /// machine's configuration is not generation-managed.
+    pub generation: u64,
+    /// Application grants live at the sample, every session.
+    pub live: u16,
+    /// The most the issuer admits at once. Never zero.
+    pub capacity: u16,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Record {
     pub boot: [u8; 32],
@@ -51,6 +77,9 @@ pub struct Record {
     pub origin: Origin,
     pub listener: Listener,
     pub port: u16,
+    /// Present in a version 3 record only, which is always an engine or
+    /// unknown IPv4 sample.
+    pub appnet: Option<Appnet>,
 }
 
 fn check(bytes: &[u8]) -> u64 {
@@ -71,6 +100,7 @@ impl Record {
                 .iter()
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
             || (self.carrier == Carrier::Unknown) != self.disabled.is_none()
+            || self.appnet.is_some_and(|a| a.capacity == 0 || self.ipv4_source == Ipv4Source::Requested)
         {
             return false;
         }
@@ -114,13 +144,24 @@ impl Record {
         match self.ipv4_source {
             Ipv4Source::Requested => out[..8].copy_from_slice(b"ABSDNET1"),
             Ipv4Source::Engine | Ipv4Source::Unknown => {
-                out[..8].copy_from_slice(b"ABSDNET2");
+                out[..8].copy_from_slice(if self.appnet.is_some() { b"ABSDNET3" } else { b"ABSDNET2" });
                 out[80] = if self.ipv4_source == Ipv4Source::Engine {
                     1
                 } else {
                     2
                 };
             }
+        }
+        if let Some(appnet) = self.appnet {
+            out[81] = match appnet.policy {
+                AppPolicy::Default => 1,
+                AppPolicy::File => 2,
+                AppPolicy::None => 3,
+                AppPolicy::Invalid => 4,
+            };
+            out[82..84].copy_from_slice(&appnet.live.to_le_bytes());
+            out[84..86].copy_from_slice(&appnet.capacity.to_le_bytes());
+            out[88..96].copy_from_slice(&appnet.generation.to_le_bytes());
         }
         out[8..40].copy_from_slice(&self.boot);
         for (offset, value) in [(40, self.recovery), (48, self.start), (56, self.end)] {
@@ -161,17 +202,36 @@ impl Record {
         let bytes: &[u8; BYTES] = bytes.try_into().ok()?;
         let ipv4_source = match (&bytes[..8], bytes[80]) {
             (b"ABSDNET1", 0) => Ipv4Source::Requested,
-            (b"ABSDNET2", 1) => Ipv4Source::Engine,
-            (b"ABSDNET2", 2) => Ipv4Source::Unknown,
+            (b"ABSDNET2" | b"ABSDNET3", 1) => Ipv4Source::Engine,
+            (b"ABSDNET2" | b"ABSDNET3", 2) => Ipv4Source::Unknown,
             _ => return None,
         };
-        if bytes[81..CHECK].iter().any(|&b| b != 0)
+        let version3 = &bytes[..8] == b"ABSDNET3";
+        let reserved = if version3 { 96 } else { 81 };
+        if bytes[reserved..CHECK].iter().any(|&b| b != 0)
+            || (version3 && bytes[86..88] != [0; 2])
             || check(&bytes[..CHECK]).to_le_bytes() != bytes[CHECK..]
         {
             return None;
         }
         let u64_at =
             |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("fixed interval"));
+        let appnet = if version3 {
+            Some(Appnet {
+                policy: match bytes[81] {
+                    1 => AppPolicy::Default,
+                    2 => AppPolicy::File,
+                    3 => AppPolicy::None,
+                    4 => AppPolicy::Invalid,
+                    _ => return None,
+                },
+                generation: u64_at(88),
+                live: u16::from_le_bytes([bytes[82], bytes[83]]),
+                capacity: u16::from_le_bytes([bytes[84], bytes[85]]),
+            })
+        } else {
+            None
+        };
         let gateway = match bytes[69] {
             0 if bytes[70..74] == [0; 4] => None,
             1 => Some(bytes[70..74].try_into().expect("fixed address")),
@@ -210,6 +270,7 @@ impl Record {
                 _ => return None,
             },
             port: u16::from_le_bytes(bytes[78..80].try_into().expect("fixed port")),
+            appnet,
         };
         record.valid().then_some(record)
     }
@@ -359,7 +420,47 @@ mod tests {
             origin: Origin::Defaults,
             listener: Listener::Listening,
             port: 22,
+            appnet: None,
         }
+    }
+
+    #[test]
+    fn version_3_adds_the_application_network_and_leaves_versions_1_and_2_alone() {
+        let mut sample = record();
+        sample.ipv4_source = Ipv4Source::Engine;
+        let version2 = sample.encode().unwrap();
+        assert_eq!(&version2[..8], b"ABSDNET2");
+        for (policy, code) in [(AppPolicy::Default, 1), (AppPolicy::File, 2), (AppPolicy::None, 3), (AppPolicy::Invalid, 4)] {
+            sample.appnet = Some(Appnet { policy, generation: 0x0102_0304_0506_0708, live: 3, capacity: 6 });
+            let bytes = sample.encode().unwrap();
+            assert_eq!(&bytes[..8], b"ABSDNET3");
+            assert_eq!(bytes[81..96], [code, 3, 0, 6, 0, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1]);
+            // Everything a version 2 reader shows is where it was.
+            assert_eq!(bytes[8..81], version2[8..81]);
+            assert_eq!(Record::parse(&bytes), Some(sample));
+        }
+        let good = sample.encode().unwrap();
+        let resealed = |mut bytes: [u8; BYTES]| {
+            let sum = check(&bytes[..CHECK]);
+            bytes[CHECK..].copy_from_slice(&sum.to_le_bytes());
+            bytes
+        };
+        // Unknown policy code, zero capacity, reserved bytes: refused with a correct check.
+        for (at, value) in [(81, 0u8), (81, 5), (84, 0), (86, 1), (87, 1), (96, 1), (503, 1)] {
+            let mut bytes = good;
+            bytes[at] = value;
+            assert_eq!(Record::parse(&resealed(bytes)), None, "offset {at}");
+        }
+        // The application fields are not version 2: the same bytes under that magic are refused.
+        let mut bytes = good;
+        bytes[7] = b'2';
+        assert_eq!(Record::parse(&resealed(bytes)), None);
+        // A requested-only (version 1) sample cannot carry them.
+        sample.ipv4_source = Ipv4Source::Requested;
+        assert_eq!(sample.encode(), None);
+        sample.ipv4_source = Ipv4Source::Engine;
+        sample.appnet = Some(Appnet { policy: AppPolicy::Default, generation: 1, live: 0, capacity: 0 });
+        assert_eq!(sample.encode(), None);
     }
 
     #[test]

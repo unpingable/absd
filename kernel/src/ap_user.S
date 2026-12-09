@@ -5,6 +5,7 @@
 .code64
 .global ap_user_spurious_stub
 ap_user_spurious_stub:
+    clear_ac
     nway_epoch 8, 1
     iretq
 .global ap_operator_park
@@ -42,6 +43,7 @@ ap_enter_user_idle:
 .global ap_user_syscall_stub
 .type ap_user_syscall_stub, @function
 ap_user_syscall_stub:
+    clear_ac
     nway_epoch 8, 1
     pushq %rax
     pushq %rcx
@@ -154,6 +156,52 @@ ap_restore_gprs:
     popq %rax
     iretq
 
+.macro ap_exception vector, has_error
+ap_user_exception_\vector:
+    clear_ac
+.if \vector == 14
+    jmp ap_user_page_fault
+.else
+.if \has_error == 0
+    pushq $0
+.endif
+    pushq $\vector
+    jmp ap_user_exception_common
+.endif
+.endm
+ap_exception 0, 0
+ap_exception 1, 0
+ap_exception 2, 0
+ap_exception 3, 0
+ap_exception 4, 0
+ap_exception 5, 0
+ap_exception 6, 0
+ap_exception 7, 0
+ap_exception 8, 1
+ap_exception 9, 0
+ap_exception 10, 1
+ap_exception 11, 1
+ap_exception 12, 1
+ap_exception 13, 1
+ap_exception 14, 1
+ap_exception 15, 0
+ap_exception 16, 0
+ap_exception 17, 1
+ap_exception 18, 0
+ap_exception 19, 0
+ap_exception 20, 0
+ap_exception 21, 1
+ap_exception 22, 0
+ap_exception 23, 0
+ap_exception 24, 0
+ap_exception 25, 0
+ap_exception 26, 0
+ap_exception 27, 0
+ap_exception 28, 0
+ap_exception 29, 1
+ap_exception 30, 1
+ap_exception 31, 0
+
 ap_user_page_fault:
     nway_epoch 16, 1
     testb $3, 16(%rsp)
@@ -178,7 +226,12 @@ ap_user_page_fault:
     pushq %r15
     cld
     ap_local %r14
+ap_user_page_fault_lookup_end:
     fxsave {cpu_user_fpu}(%r14)
+    movq %rsp, %rdi                  /* frame base, before any exit branch */
+    subq $8, %rsp
+    call user_pagefault_entry
+    addq $8, %rsp
     subq $8, %rsp
     call ap_user_kernel_enter
     addq $8, %rsp
@@ -244,10 +297,10 @@ ap_user_page_fault:
     jmp ap_user_exception_common
 
 ap_user_exception_common:
-    nway_epoch 24, 1
     cld
     testb $3, 24(%rsp)               /* CS */
-    jz 2f
+    jz ap_user_exception_kernel
+    nway_epoch 24, 1
     /* Ring 3 (#231): spill the user's GPRs before anything clobbers them,
        in the syscall/preemption frame order, then copy them and the iret
        frame into this CPU's crash frame in ExecutionContext order. After the
@@ -269,6 +322,7 @@ ap_user_exception_common:
     pushq %r14
     pushq %r15
     ap_local %r15
+ap_user_exception_common_lookup_end:
     leaq {cpu_crash_frame}(%r15), %rdi
     movq %rsp, %rsi
     movl $15, %ecx
@@ -293,59 +347,78 @@ ap_user_exception_common:
     movq %r14, %rdx
     call user_exception
     hlt
+ap_user_exception_kernel:
+    /* Only an interrupted pre-lookup entry or the terminal path needs the
+       nested report. Post-lookup CPL3 code must take the ordinary report. */
+    movq 16(%rsp), %rax
+    leaq ap_user_exception_0(%rip), %rcx
+    cmpq %rcx, %rax
+    jb 1f
+    leaq ap_user_page_fault_lookup_end(%rip), %rcx
+    cmpq %rcx, %rax
+    jb ap_user_exception_nested
+1:
+    leaq ap_user_exception_common(%rip), %rcx
+    cmpq %rcx, %rax
+    jb 2f
+    leaq ap_user_exception_common_lookup_end(%rip), %rcx
+    cmpq %rcx, %rax
+    jb ap_user_exception_nested
 2:
+    leaq ap_user_exception_kernel(%rip), %rcx
+    cmpq %rcx, %rax
+    jb 3f
+    leaq ap_user_exception_kernel_lookup_end(%rip), %rcx
+    cmpq %rcx, %rax
+    jb ap_user_exception_nested
+3:
+    leaq ap_user_exception_nested(%rip), %rcx
+    cmpq %rcx, %rax
+    jb 4f
+    leaq ap_user_exception_nested_end(%rip), %rcx
+    cmpq %rcx, %rax
+    jb ap_user_exception_nested
+4:
     ap_local %r15
+ap_user_exception_kernel_lookup_end:
     movq (%rsp), %rdi                /* vector */
     movq 8(%rsp), %rsi               /* error code */
     movq 16(%rsp), %rdx              /* faulting RIP */
     leaq {cpu_report_stack_top}(%r15), %rsp
+ap_user_exception_report:
     call kernel_exception_report
     hlt
 
-.macro ap_exception vector, has_error
-ap_user_exception_\vector:
-.if \vector == 14
-    jmp ap_user_page_fault
-.else
-.if \has_error == 0
-    pushq $0
-.endif
-    pushq $\vector
-    jmp ap_user_exception_common
-.endif
-.endm
-ap_exception 0, 0
-ap_exception 1, 0
-ap_exception 2, 0
-ap_exception 3, 0
-ap_exception 4, 0
-ap_exception 5, 0
-ap_exception 6, 0
-ap_exception 7, 0
-ap_exception 8, 1
-ap_exception 9, 0
-ap_exception 10, 1
-ap_exception 11, 1
-ap_exception 12, 1
-ap_exception 13, 1
-ap_exception 14, 1
-ap_exception 15, 0
-ap_exception 16, 0
-ap_exception 17, 1
-ap_exception 18, 0
-ap_exception 19, 0
-ap_exception 20, 0
-ap_exception 21, 1
-ap_exception 22, 0
-ap_exception 23, 0
-ap_exception 24, 0
-ap_exception 25, 0
-ap_exception 26, 0
-ap_exception 27, 0
-ap_exception 28, 0
-ap_exception 29, 1
-ap_exception 30, 1
-ap_exception 31, 0
+ap_user_exception_nested:
+    cli
+    /* APNEST\r\n in transmit order. The emergency path has no data or
+       stack accesses. Give up on a busy UART after a bounded poll. */
+    movabsq $0x0a0d5453454e5041, %rbx
+1:
+    movl $65536, %ecx
+    movw $0x3fd, %dx                 /* COM1 line status */
+2:
+    inb %dx, %al
+    testb $0x20, %al
+    jnz 3f
+    decl %ecx
+    jnz 2b
+    jmp 4f
+3:
+    movw $0x3f8, %dx                 /* COM1 transmit */
+    movb %bl, %al
+    outb %al, %dx
+    shrq $8, %rbx
+    jnz 1b
+4:
+    movl $42, %eax                   /* isa-debug-exit status 85 */
+    movw $0xf4, %dx
+    outl %eax, %dx
+5:
+    hlt
+    jmp 5b
+ap_user_exception_nested_end:
+
 .section .rodata.ap_user,"a",@progbits
 .global ap_user_exception_table
 ap_user_exception_table:
@@ -387,6 +460,7 @@ ap_user_exception_table:
 .macro stop_entry name, storage
 .global \name
 \name:
+    clear_ac
 .ifc \storage,AP_USER_CPU_LOCAL
     nway_epoch 8, 1
 .else
@@ -456,6 +530,7 @@ stop_entry bsp_user_stop_stub, BSP_CPU_LOCAL
    through its existing continuation and must preserve kernel FPU scratch. */
 .global ap_user_timer_stub
 ap_user_timer_stub:
+    clear_ac
     nway_epoch 8, 1
     pushq %rax
     pushq %rcx
@@ -505,5 +580,6 @@ ap_user_timer_stub:
     jmp 1b
 
 .purgem nway_epoch
+.purgem clear_ac
 
 .purgem ap_local

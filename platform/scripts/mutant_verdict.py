@@ -9,7 +9,7 @@ mutant removed. Counting that as a kill makes a mutant suite pass while proving 
   WRONG     the run reached a test verdict, but an expected test did not fail (another test failed instead)
   INVALID   no trustworthy test verdict: a compile/build error, a pytest collection/import/fixture error,
             pytest's interrupted/internal/usage/no-tests exit codes, a cargo run that executed no test, or a
-            missing or unparsable report
+            missing or unparsable report. A failed cargo/libtest result requires exit 101.
 
 Usage:
   mutant_verdict.py pytest --junit REPORT.xml --rc N [--expect NODEID ...]
@@ -104,8 +104,8 @@ def cargo_verdict(log_text, rc, expected=()):
         if failed:
             return "INVALID", "FAILED test lines without a FAILED result"
         return "SURVIVED", f"{len(results)} test binaries ok"
-    if rc == 0:
-        return "INVALID", "a FAILED test result with exit 0"
+    if rc != 101:
+        return "INVALID", f"a FAILED test result with exit {rc} (expected 101)"
     if not expected:
         return "WRONG", f"no expected test named; failed: {', '.join(failed[:4])}"
     missing = [want for want in expected

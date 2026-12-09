@@ -29,6 +29,9 @@ pub struct DocumentSettings<'a> {
     pub name: &'a str,
     pub path: &'a str,
     pub issuer_spki: [u8; 32],
+    /// `Some`: validate the presented chain against this store, and ignore
+    /// the issuer and its pin. `None`: the pinned direct issuer.
+    pub roots: Option<Arc<RootCertStore>>,
     pub time: Arc<crate::app_policy::AppTime>,
 }
 
@@ -65,9 +68,9 @@ fn verify_document(
     remaining_fetch_ms: u64,
 ) -> Result<(u64, u64), Outcome> {
     let bounds = document.time.bounds().ok_or(Outcome::Time)?;
-    let leaf = tls
+    let (leaf, intermediates) = tls
         .peer_certificates()
-        .and_then(|chain| chain.first())
+        .and_then(|chain| chain.split_first())
         .ok_or(Outcome::Certificate)?;
     let horizon = remaining_fetch_ms
         .checked_add(crate::app_policy::COVERAGE_CLOCK_MARGIN_MS)
@@ -77,15 +80,27 @@ fn verify_document(
     // One immutable direct leaf has one contiguous validity interval. Validate
     // a larger coverage window once; actual clock uncertainty stays <=5 seconds.
     // Near-expiry leaves may be conservatively refused before sending HTTP.
-    for point in [bounds.0, upper] {
-        crate::app_policy::verify_direct(
-            issuer,
-            &document.issuer_spki,
+    if let Some(roots) = &document.roots {
+        // The same for a chain to the root store: one path, valid at both ends.
+        crate::app_policy::verify_chain(
+            roots,
             leaf.as_ref(),
+            intermediates,
             document.name,
-            (point, point),
+            (bounds.0, upper),
         )
         .map_err(|_| Outcome::Certificate)?;
+    } else {
+        for point in [bounds.0, upper] {
+            crate::app_policy::verify_direct(
+                issuer,
+                &document.issuer_spki,
+                leaf.as_ref(),
+                document.name,
+                (point, point),
+            )
+            .map_err(|_| Outcome::Certificate)?;
+        }
     }
     let coverage = (
         bounds.0 / 1000 * 1000,
@@ -216,6 +231,8 @@ pub struct Report {
     /// Application output is released only after the complete terminal checks.
     pub document: Option<Vec<u8>>,
     pub leaf_der: Option<Vec<u8>>,
+    /// The certificates the peer presented after its leaf, in its order.
+    pub intermediates_der: Vec<Vec<u8>>,
     pub verified_time: Option<(u64, u64)>,
 }
 impl Report {
@@ -242,6 +259,7 @@ impl Report {
             max_crypto_ms: 0,
             document: None,
             leaf_der: None,
+            intermediates_der: Vec::new(),
             verified_time: None,
         }
     }
@@ -399,13 +417,24 @@ fn prepare_profile(
     application_fetch: bool,
 ) -> Result<(ClientConnection, ResponseParser, u64), Outcome> {
     let deadline = transaction_deadline(settings, (hooks.now_ms)(), application_fetch)?;
-    if root.is_empty() || root.len() > 4096 {
+    let store = document.and_then(|document| document.roots.clone());
+    if store.as_ref().map_or(root.is_empty() || root.len() > 4096, |roots| {
+        roots.is_empty() || !root.is_empty()
+    }) {
         return Err(Outcome::Config);
     }
-    let (parser, roots, time): (_, _, Arc<dyn TimeProvider>) = if let Some(document) = document {
+    let (parser, roots, time): (_, Arc<RootCertStore>, Arc<dyn TimeProvider>) = if let Some(
+        document,
+    ) = document
+    {
         document_request(document)?;
-        let roots = crate::app_policy::pinned_roots(root, &document.issuer_spki)
-            .map_err(|_| Outcome::Config)?;
+        let roots = match store {
+            Some(roots) => roots,
+            None => Arc::new(
+                crate::app_policy::pinned_roots(root, &document.issuer_spki)
+                    .map_err(|_| Outcome::Config)?,
+            ),
+        };
         (ResponseParser::document(), roots, document.time.clone())
     } else {
         let parser =
@@ -423,7 +452,7 @@ fn prepare_profile(
             )
             .ok_or(Outcome::Time)?,
         );
-        (parser, roots, time)
+        (parser, Arc::new(roots), time)
     };
     time.current_time().ok_or(Outcome::Time)?;
     let mut config = ClientConfig::builder_with_details(
@@ -812,7 +841,11 @@ fn run_over<P: Pipe>(
                         Ok(coverage) => verified_coverage = Some(coverage),
                         Err(cause) => {
                             if cause == Outcome::Certificate {
-                                report.tls_error_code = Some("DIRECT_ISSUER_COVERAGE");
+                                report.tls_error_code = Some(if document.roots.is_some() {
+                                    "CHAIN_COVERAGE"
+                                } else {
+                                    "DIRECT_ISSUER_COVERAGE"
+                                });
                             }
                             report.outcome = gate.fail(cause);
                             break;
@@ -943,10 +976,11 @@ fn run_over<P: Pipe>(
             match checked {
                 Ok(bounds) => {
                     report.document = parser.take_document();
-                    report.leaf_der = tls
-                        .peer_certificates()
-                        .and_then(|c| c.first())
-                        .map(|c| c.as_ref().to_vec());
+                    let presented = tls.peer_certificates().and_then(|c| c.split_first());
+                    report.leaf_der = presented.map(|(leaf, _)| leaf.as_ref().to_vec());
+                    report.intermediates_der = presented
+                        .map(|(_, rest)| rest.iter().map(|c| c.as_ref().to_vec()).collect())
+                        .unwrap_or_default();
                     report.verified_time = Some(bounds);
                 }
                 Err(cause) => report.outcome = gate.fail(cause),

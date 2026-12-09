@@ -12,23 +12,25 @@ extern crate self as absd_runtime;
 pub fn link_anchor() {}
 pub mod foreground {
     #[derive(Debug)] pub enum Error { Unavailable, Other }
-    #[derive(Clone, Copy)] pub enum DataIntent { Unused, Data }
+    #[derive(Clone, Copy, PartialEq)] pub enum DataIntent { Unused, Data }
     #[derive(Clone, Copy)] pub enum InputKind { Terminal, Stream }
     #[derive(Clone, Copy)] pub struct Provenance { pub stdin: InputKind, pub stdout_terminal: bool, pub stderr_terminal: bool }
     pub struct Key(Vec<u8>);
     impl Key { pub fn as_bytes(&self) -> &[u8] { &self.0 } }
-    pub struct Client { provenance: Provenance }
+    pub struct Client { provenance: Provenance, intent: Option<DataIntent> }
     impl Client {
         pub fn connect() -> Result<Self, Error> {
             if std::env::var("PAGER_CONNECT").unwrap_or_default() == "unavailable" { return Err(Error::Unavailable); }
             let terminal = std::env::var("PAGER_STDOUT").unwrap_or_default() == "pty";
             let stdin = if std::env::var("PAGER_STDIN").unwrap_or_default() == "terminal" { InputKind::Terminal } else { InputKind::Stream };
-            Ok(Self { provenance: Provenance { stdin, stdout_terminal: terminal, stderr_terminal: terminal } })
+            Ok(Self { provenance: Provenance { stdin, stdout_terminal: terminal, stderr_terminal: terminal }, intent: None })
         }
         pub fn provenance(&self) -> Provenance { self.provenance }
         pub fn acquire(&mut self, intent: DataIntent) -> Result<(), Error> {
             if std::env::var("PAGER_FORBID_KEYS").unwrap_or_default() == "1" { eprintln!("FORBIDDEN acquire"); std::process::exit(97); }
             if std::env::var("PAGER_ACQUIRE_REFUSE").unwrap_or_default() == "1" { return Err(Error::Other); }
+            if self.intent.is_some_and(|previous| previous != intent) { return Err(Error::Other); }
+            self.intent = Some(intent);
             if matches!(intent, DataIntent::Data) && matches!(self.provenance.stdin, InputKind::Terminal) { return Err(Error::Other); }
             Ok(())
         }
@@ -60,6 +62,14 @@ def main():
         (work / 'more.rs').write_text(STUB + source)
         binary = work / 'more'
         subprocess.run(['rustc', '+1.95.0', '--edition=2024', '-Adead_code', str(work / 'more.rs'), '-o', str(binary)], check=True)
+        result = run(binary, ['--help'], {'PAGER_STDOUT': 'pty', 'PAGER_FORBID_KEYS': '1'})
+        assert result.returncode == 0 and b'usage: more' in result.stdout, result
+        result = run(binary, ['-'], {'PAGER_STDOUT': 'pipe', 'PAGER_FORBID_KEYS': '1'}, b'a\x00\nb')
+        assert (result.returncode, result.stdout, result.stderr) == (0, b'a\x00\nb', b''), result
+        result = run(binary, ['-n', '1', '-'], {'PAGER_STDOUT': 'pty', 'PAGER_KEYS': 'q'}, b'a\nb\n')
+        assert result.returncode == 0 and result.stdout == b'a\n--More-- (1 lines; Space/Enter/q)\n', result
+        result = run(binary, ['-'], {'PAGER_STDOUT': 'pty', 'PAGER_STDIN': 'terminal'}, b'a\n')
+        assert result.returncode == 1 and b'keyboard' in result.stderr, result
         data = work / 'data'
         raw = bytes(range(256)) + b'\n'
         data.write_bytes(raw)
@@ -86,6 +96,32 @@ def main():
                     b'5\n--More-- (2 lines; Space/Enter/q)\n')
         assert result.returncode == 0 and result.stdout == expected, result
 
+        for args, payload in (([str(lines), '-'], b'1\n2\n3\n4\n5\npipe\n'),
+                              (['-', str(lines)], b'pipe\n1\n2\n3\n4\n5\n')):
+            result = run(binary, args, {'PAGER_STDOUT': 'pty'}, b'pipe\n')
+            assert (result.returncode, result.stdout, result.stderr) == (0, payload, b''), result
+
+        result = run(binary, ['-B', '-n', '1', str(lines)],
+                     {'PAGER_STDOUT': 'pty', 'PAGER_KEYS': ' b q'})
+        prompt = b'--More-- (1 lines; Space/Enter/b/q)\n'
+        assert (result.returncode, result.stdout, result.stderr) == (
+            0, b'1\n' + prompt + b'2\n' + prompt + b'1\n' + prompt + b'2\n' + prompt, b''), result
+        short_final = work / 'short-final'
+        short_final.write_bytes(b'1\n2\n3')
+        result = run(binary, ['-B', '-n', '2', str(short_final)],
+                     {'PAGER_STDOUT': 'pty', 'PAGER_KEYS': ' b q'})
+        prompt = b'--More-- (2 lines; Space/Enter/b/q)\n'
+        assert (result.returncode, result.stdout, result.stderr) == (
+            0, b'1\n2\n' + prompt + b'3\n' + prompt + b'1\n2\n' + prompt + b'3\n' + prompt, b''), result
+
+        history = work / 'history'
+        history.write_bytes(b''.join(f'row {i}\n'.encode() for i in range(10)))
+        result = run(binary, ['-B', '-n', '1', str(history)],
+                     {'PAGER_STDOUT': 'pty', 'PAGER_KEYS': ' ' * 9 + 'b' * 8 + 'q'})
+        assert result.returncode == 0 and result.stdout.count(b'--Oldest retained page--') == 1, result
+        assert result.stdout.count(b'row 1\n') == 1 and result.stdout.count(b'row 2\n') == 2, result
+        result = run(binary, ['-B', '-'], {'PAGER_STDOUT': 'pipe', 'PAGER_FORBID_KEYS': '1'}, raw)
+        assert (result.returncode, result.stdout) == (0, raw), result
         second = work / 'second'
         second.write_text('second must not appear\n')
         result = run(binary, ['-n', '1', str(lines), str(second)], {'PAGER_STDOUT': 'pty', 'PAGER_KEYS': 'q'})

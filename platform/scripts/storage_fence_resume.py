@@ -76,6 +76,7 @@ def image_sectors(path):
         raise Refused("image_size", f"{path} is {size} bytes, not a whole number of sectors")
     return size // absd_fs.SECTOR
 LEDGER = "RELEASES"
+SELECTION_INTENT = "SELECTING"
 RECOVERY = "recovery"
 LOCK = "lock"
 ACTIVE = "active.toml"
@@ -1204,6 +1205,11 @@ def platform_commit():
         return "unknown"
 
 
+def refuse_selection_pending(out):
+    if os.path.lexists(pathlib.Path(out) / SELECTION_INTENT):
+        raise Refused("selection_pending", "run release.py reconcile-selection before boot or mutation")
+
+
 def act(out, *, attest_sole_instance, accept_committed_state, reason, target_identity=None, log=print):
     """The act, DESIGN-v5 2.6: (1) every check, no write; (2) intent; (3)
     one 512-byte pwrite of R at the slot (identity verified, current bytes
@@ -1311,6 +1317,7 @@ def reconcile_under_lock(out, image, console, log, fd=None):
     `record_unverified`) is recorded on the returned decision as
     `failure`: the classification of the unchanged state then still
     *predicts* a later row, which no caller may treat as reached."""
+    refuse_selection_pending(out)
     probe = probe_of(out, image, image_fd=fd)
     decision = classify(probe)
     failure = None
@@ -1396,6 +1403,7 @@ def revoke(out, *, reason, log=print):
     if not reason or not reason.strip():
         raise Refused("attestation_required", "--reason TEXT is required")
     with recovery_lock(out), exclusion(image) as (fd, f):
+        refuse_selection_pending(out)
         probe = probe_of(out, image, image_fd=fd)
         decision = classify(probe)
         if decision.row in (0, 1):
@@ -1461,6 +1469,7 @@ def precheck(out, *, console=None, log=print):
     out = pathlib.Path(out).resolve()
     image = out / IMAGE
     try:
+        refuse_selection_pending(out)
         with exclusion(image) as (fd, f):
             decision, probe = reconcile_under_lock(out, image, console, log, fd=fd)
             if decision.failure is not None:
@@ -1741,6 +1750,7 @@ def mutation(out, image, *, replacing=False, probe=True):
     duration (tool_busy), the OFD probe taken and released once
     (image_locked), recovery_pending refused."""
     with recovery_lock(out):
+        refuse_selection_pending(out)
         if probe and pathlib.Path(image).exists():
             probe_exclusion(image)
         refuse_pending(out, image, replacing=replacing)

@@ -7,6 +7,8 @@ import os
 import pathlib
 import re
 import sys
+import subprocess
+from types import SimpleNamespace
 import tempfile
 import time
 import unittest
@@ -96,5 +98,66 @@ class Capture(unittest.TestCase):
             self.assertEqual(obj.calls, 1)
             self.assertIn('OPERATOR JOURNAL CAPTURE FAILED:', stderr.getvalue())
             self.assertEqual((work / 'sshd-journal-observations').read_bytes(), b'blocked')
+class JournalWait(unittest.TestCase):
+    def run_wait(self, samples, budget):
+        now = 0
+        calls = []
+        sleeps = []
+
+        def read_journal(timeout):
+            nonlocal now
+            calls.append(timeout)
+            duration, sample = next(samples)
+            now += duration
+            if sample is None:
+                raise subprocess.TimeoutExpired("logs", timeout)
+            return ([sample], 4), ""
+
+        def sleep(seconds):
+            nonlocal now
+            sleeps.append(seconds)
+            now += seconds
+
+        tree = ast.parse(ORIGINAL)
+        cls = next(node for node in tree.body
+                   if isinstance(node, ast.ClassDef) and node.name == "OperatorMatrix")
+        method = next(node for node in cls.body
+                      if isinstance(node, ast.FunctionDef) and node.name == "await_sshd")
+        namespace = dict(subprocess=subprocess,
+                         time=SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+        exec(compile(ast.Module(body=[method], type_ignores=[]), str(SOURCE), "exec"),
+             namespace)
+        matrix = SimpleNamespace(sshd_journal=read_journal)
+
+        def judge(lines, after):
+            self.assertEqual(after, 3)
+            return lines == ["target"], "target missing" if lines != ["target"] else "covered"
+
+        result = namespace["await_sshd"](matrix, judge, 3, timeout=budget)
+        return result, calls, sleeps, now
+
+    def test_final_timeout_returns_negative_verdict(self):
+        result, calls, sleeps, now = self.run_wait(iter([(0.125, None)]), 0.125)
+        self.assertFalse(result[0])
+        self.assertIn("timed out", result[1])
+        self.assertEqual((calls, sleeps, now), ([0.125], [], 0.125))
+
+    def test_does_not_launch_a_query_after_deadline(self):
+        result, calls, sleeps, now = self.run_wait(iter([(0.75, "other")]), 1)
+        self.assertEqual(result, (False, "target missing"))
+        self.assertEqual((calls, sleeps, now), ([1], [0.25], 1))
+
+    def test_late_target_does_not_satisfy_judge(self):
+        result, calls, sleeps, now = self.run_wait(iter([(1.25, "target")]), 1)
+        self.assertFalse(result[0])
+        self.assertIn("deadline", result[1])
+        self.assertEqual((calls, sleeps, now), ([1], [], 1.25))
+
+    def test_recovers_from_per_query_timeout_within_budget(self):
+        result, calls, sleeps, now = self.run_wait(iter([(120, None), (1, "target")]), 130)
+        self.assertEqual(result, (True, "covered"))
+        self.assertEqual((calls, sleeps, now), ([120, 9], [1], 122))
+
+
 if __name__ == '__main__':
     unittest.main()

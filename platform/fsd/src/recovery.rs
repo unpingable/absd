@@ -20,10 +20,10 @@
 //! so a charge allocates nothing and a full disk still serves. A fact
 //! that is all zero bytes is absent.
 //!
-//! A separate diagnostic projection under `/var/log` copies the checked
-//! ledger bytes after charge and before readiness. It uses the same encoding
-//! and only existing owner-write/session-read rights. It never rotates or
-//! writes periodically; the canonical ledger remains private and authoritative.
+//! Two fixed diagnostic files under `/var/log` describe the charged
+//! generation and its recovery verdict. FSD publishes them before serving
+//! with existing owner-write/session-read rights. They do not rotate, and
+//! the canonical ledger stays private.
 
 use alloc::vec::Vec;
 
@@ -39,6 +39,11 @@ pub const STAGING: &[u8] = b"/var/state.new";
 pub const LEDGER: &[u8] = b"/var/state/recovery";
 /// Fixed, session-readable copy of the charged ledger; the same v1 encoding.
 pub const PROJECTION: &str = "/var/log/network-recovery";
+/// Fixed boot verdict for health, independent of the rotating FSD log.
+pub const HEALTH_PROJECTION: &str = "/var/log/fsd-recovery";
+pub const HEALTH_BYTES: usize = 160;
+const HEALTH_PREFIX: &str = "absd-health-recovery v1 boot=";
+
 /// Present once the ledger was created on this disk: from then on a
 /// missing or unreadable ledger is lost state, not a first boot.
 pub const INIT: &[u8] = b"/var/state/recovery.init";
@@ -508,27 +513,65 @@ pub fn publish_projection<D: Device>(fs: &mut Fs<D>, ledger: &Ledger) -> Result<
     if bytes.len() != LEDGER_BYTES || ledger.seq == 0 || parse_ledger(&bytes) != Some(*ledger) {
         return Err(Error::Invalid);
     }
-    let path = PROJECTION.as_bytes();
+    publish_diagnostic(fs, PROJECTION.as_bytes(), &bytes)
+}
+
+fn health_projection(ledger: &Ledger, previous: Previous) -> Vec<u8> {
+    let boot = core::str::from_utf8(&ledger.boot).expect("boot identity is ASCII");
+    padded(
+        alloc::format!(
+            "{HEALTH_PREFIX}{boot} seq={} streak={} previous={}\n",
+            ledger.seq,
+            ledger.streak,
+            previous.name(),
+        )
+        .into_bytes(),
+        HEALTH_BYTES,
+    )
+}
+
+/// Publish the decision returned by charge before serving any requests.
+/// This diagnostic uses the session's existing read-only /var/log mount.
+pub fn publish_health_projection<D: Device>(
+    fs: &mut Fs<D>,
+    ledger: &Ledger,
+    previous: Previous,
+) -> Result<(), Error> {
+    publish_diagnostic(fs, HEALTH_PROJECTION.as_bytes(), &health_projection(ledger, previous))
+}
+
+pub fn parse_health_projection(bytes: &[u8]) -> Option<(Boot, crate::log::Generation)> {
+    if bytes.len() != HEALTH_BYTES {
+        return None;
+    }
+    let line = core::str::from_utf8(first_line(bytes)?).ok()?.strip_suffix('\n')?;
+    let (boot, outcome) = line.strip_prefix(HEALTH_PREFIX)?.split_once(' ')?;
+    let boot = boot_of(boot.as_bytes())?;
+    let generation = crate::log::parse_recovery(outcome)?;
+    (generation.seq != 0).then_some((boot, generation))
+}
+
+fn publish_diagnostic<D: Device>(fs: &mut Fs<D>, path: &[u8], bytes: &[u8]) -> Result<(), Error> {
     let result = (|| {
         match fs.stat(path) {
             Ok(attr) if attr.kind == absd_fs::Kind::Dir => {
                 fs.remove_tree(path, true)?;
-                create(fs, path, &bytes)?;
+                create(fs, path, bytes)?;
             }
             Ok(attr) => {
                 if attr.readonly {
                     fs.set_readonly_path(path, false)?;
                 }
-                if attr.size > LEDGER_BYTES as u64 {
+                if attr.size > bytes.len() as u64 {
                     let handle = fs.open(path, OpenFlags { write: true, ..OpenFlags::default() })?;
-                    let resized = fs.set_len(handle, LEDGER_BYTES as u64);
+                    let resized = fs.set_len(handle, bytes.len() as u64);
                     let closed = fs.close(handle);
                     resized?;
                     closed?;
                 }
-                overwrite(fs, path, &bytes)?;
+                overwrite(fs, path, bytes)?;
             }
-            Err(Error::NotFound) => create(fs, path, &bytes)?,
+            Err(Error::NotFound) => create(fs, path, bytes)?,
             Err(error) => return Err(error),
         }
         fs.sync()
@@ -671,6 +714,58 @@ mod tests {
         }
         assert_eq!(format_fact(&boot, Some("halt")),
                    include_bytes!("../../fixtures/storage-fence/recovery-v1-end.bin"));
+    }
+
+    #[test]
+    fn health_projection_retains_the_verdict_across_rotations_and_refreshes_on_boot() {
+        use crate::log::{Generation, LogFile, LIMIT, MAX_LINE};
+
+        let disk = image();
+        let mut fs = mount(&disk);
+        fs.mkdir(b"/var/log").unwrap();
+        let path = HEALTH_PROJECTION.as_bytes();
+        let log_path = b"/var/log/fsd";
+        let (first, previous) = charge(&mut fs, &boot(1)).unwrap();
+        publish_health_projection(&mut fs, &first, previous).unwrap();
+        let original = small_file(&mut fs, path, HEALTH_BYTES).unwrap().unwrap();
+        let mut log = LogFile::new(log_path, "fsd");
+        let mut start = crate::log::line(None, "fsd", &alloc::format!(
+            "started: boot {}, uptime 1 ms",
+            core::str::from_utf8(&first.boot).unwrap(),
+        ));
+        start.extend(crate::log::line(None, "fsd", "FSD RECOVERY seq=1 streak=0 previous=none"));
+        log.append(&mut fs, None, &start).unwrap();
+
+        for _ in 0..(LIMIT as usize / MAX_LINE) * 2 + 1 {
+            log.append(&mut fs, None, &[b'x'; MAX_LINE]).unwrap();
+        }
+        fs.sync().unwrap();
+        let rotated = crate::log::rotated(log_path);
+        let old = small_file(&mut fs, &rotated, LIMIT as usize).unwrap().unwrap();
+        let current = small_file(&mut fs, log_path, LIMIT as usize).unwrap().unwrap();
+        assert_eq!(
+            crate::log::generation(&old, &current, core::str::from_utf8(&first.boot).unwrap()),
+            Err(crate::log::Unknown::NoBootLine)
+        );
+
+        let mut fs = mount(&disk);
+        assert_eq!(small_file(&mut fs, path, HEALTH_BYTES).unwrap().unwrap(), original);
+        assert_eq!(
+            parse_health_projection(&original),
+            Some((first.boot, Generation { seq: 1, streak: 0, previous: "none" }))
+        );
+        let objects = fs.object_count();
+        let blocks = fs.free_blocks();
+        let (fresh, previous) = charge(&mut fs, &boot(2)).unwrap();
+        assert_eq!(previous, Previous::NotReady);
+        publish_health_projection(&mut fs, &fresh, previous).unwrap();
+        let bytes = small_file(&mut fs, path, HEALTH_BYTES).unwrap().unwrap();
+        assert_eq!(
+            parse_health_projection(&bytes),
+            Some((fresh.boot, Generation { seq: 2, streak: 0, previous: "not_ready" }))
+        );
+        assert_eq!(fs.object_count(), objects);
+        assert_eq!(fs.free_blocks(), blocks);
     }
 
     #[test]

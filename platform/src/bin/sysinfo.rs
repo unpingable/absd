@@ -40,15 +40,48 @@ fn frame_peak() -> i32 {
     0
 }
 
+fn memory() -> i32 {
+    match absd_runtime::frame_stats() {
+        Ok(frames) => {
+            println!(
+                "memory: {} KiB free, {} KiB allocated ({} + {} frames of {} bytes{})",
+                kib(frames.free_frames, frames.frame_bytes),
+                kib(frames.allocated_frames, frames.frame_bytes),
+                frames.free_frames,
+                frames.allocated_frames,
+                frames.frame_bytes,
+                match frames.allocation_limit {
+                    Some(limit) => format!(", allocation limit {limit}"),
+                    None => String::new(),
+                }
+            );
+            0
+        }
+        Err(code) => {
+            println!("memory: unknown (the kernel refused: {code})");
+            1
+        }
+    }
+}
+
 fn main() {
     absd_runtime::link_anchor();
     let mut arguments = std::env::args().skip(1);
-    if let Some(argument) = arguments.next() {
-        if argument == "--frame-peak" && arguments.next().is_none() {
-            std::process::exit(frame_peak());
+    const USAGE: &str = "usage: sysinfo [--memory | --frame-peak]";
+    match (arguments.next().as_deref(), arguments.next()) {
+        (None, None) => {}
+        (Some("--frame-peak"), None) => std::process::exit(frame_peak()),
+        (Some("--memory"), None) => std::process::exit(memory()),
+        (Some("--help"), None) => {
+            println!(
+                "{USAGE}\n--memory      report current allocator frames\n--frame-peak  report the allocator high-water observation"
+            );
+            return;
         }
-        eprintln!("sysinfo: usage: sysinfo [--frame-peak]");
-        std::process::exit(2);
+        _ => {
+            eprintln!("sysinfo: {USAGE}");
+            std::process::exit(2);
+        }
     }
     let mut status = 0;
 
@@ -90,24 +123,7 @@ fn main() {
         absd_runtime::ticks()
     );
 
-    match absd_runtime::frame_stats() {
-        Ok(frames) => println!(
-            "memory: {} KiB free, {} KiB allocated ({} + {} frames of {} bytes{})",
-            kib(frames.free_frames, frames.frame_bytes),
-            kib(frames.allocated_frames, frames.frame_bytes),
-            frames.free_frames,
-            frames.allocated_frames,
-            frames.frame_bytes,
-            match frames.allocation_limit {
-                Some(limit) => format!(", allocation limit {limit}"),
-                None => String::new(),
-            }
-        ),
-        Err(code) => {
-            status = 1;
-            println!("memory: unknown (the kernel refused: {code})");
-        }
-    }
+    status |= memory();
 
     match absd_runtime::resource_census() {
         Ok(census) => println!(

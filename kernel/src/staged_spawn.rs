@@ -10,6 +10,44 @@ pub enum Error {
 pub const CHUNK_BYTES: usize = crate::syscall::SPAWN_CHUNK_BYTES;
 pub const IMAGE_BYTES: usize = crate::syscall::MAX_SPAWN_IMAGE_BYTES as usize;
 
+/// Exact participants of one unpublished construction. Validation is made
+/// under scheduler serialization before every retained-stage operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConstructionIdentity {
+    pub constructor: crate::process::Identity,
+    pub child: crate::process::Identity,
+}
+impl ConstructionIdentity {
+    pub fn valid(&self, table: &crate::process::ProcessTable, current: usize) -> bool {
+        let Some(parent) = table.entries.get(current) else {
+            return false;
+        };
+        if self.constructor.pid == 0
+            || self.constructor.incarnation == 0
+            || self.child.pid == 0
+            || self.child.incarnation == 0
+            || parent.identity() != self.constructor
+            || parent.pending_end.is_some()
+            || parent.stop != crate::process::StopState::Active
+            || !matches!(
+                parent.state,
+                crate::process::ProcessState::Running
+                    | crate::process::ProcessState::Runnable
+                    | crate::process::ProcessState::Waiting
+            )
+        {
+            return false;
+        }
+        let Some(index) = table.slot_of(self.child.pid) else {
+            return false;
+        };
+        let child = &table.entries[index];
+        child.identity() == self.child
+            && child.parent == self.constructor.pid
+            && table.can_publish(self.child.pid)
+    }
+}
+
 pub struct Stage<T> {
     pub token: u64,
     pub resource: T,
@@ -54,11 +92,8 @@ impl<T> Slot<T> {
             .ok_or(Error::Invalid)
     }
     pub fn take(&mut self, token: u64) -> Result<Stage<T>, Error> {
-        let stage = self.0.take().ok_or(Error::Invalid)?;
-        if stage.token != token {
-            return Err(Error::Invalid);
-        }
-        Ok(stage)
+        self.get(token)?;
+        Ok(self.0.take().expect("validated stage disappeared"))
     }
 }
 impl<T> Default for Slot<T> {
@@ -67,6 +102,18 @@ impl<T> Default for Slot<T> {
     }
 }
 impl<T> Stage<T> {
+    pub fn declared(token: u64, length: usize, resource: T) -> Result<Self, Error> {
+        if token == 0 {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            token,
+            resource,
+            length,
+            next: 0,
+        })
+    }
+
     pub fn new(token: u64, length: usize, resource: T) -> Result<Self, Error> {
         if token == 0 || length == 0 || length > IMAGE_BYTES {
             return Err(Error::Invalid);
@@ -82,13 +129,13 @@ impl<T> Stage<T> {
         mut self,
         offset: usize,
         bytes: usize,
-        copy: impl FnOnce(&T) -> Result<(), Error>,
+        copy: impl FnOnce(&mut T) -> Result<(), Error>,
     ) -> Result<Self, Error> {
         let end = offset.checked_add(bytes).ok_or(Error::Invalid)?;
         if offset != self.next || bytes == 0 || bytes > CHUNK_BYTES || end > self.length {
             return Err(Error::Invalid);
         }
-        copy(&self.resource)?;
+        copy(&mut self.resource)?;
         self.next = end;
         Ok(self)
     }
@@ -174,6 +221,19 @@ mod tests {
         }
     }
     #[test]
+    fn declared_stage_may_have_no_content_and_still_requires_a_token() {
+        let live = Rc::new(Cell::new(0));
+        live.set(1);
+        let stage = Stage::declared(7, 0, Resource(live.clone())).unwrap();
+        assert!(stage.is_complete());
+        assert_eq!(live.get(), 1);
+        drop(stage);
+        assert_eq!(live.get(), 0);
+        live.set(1);
+        assert!(Stage::declared(0, 0, Resource(live.clone())).is_err());
+        assert_eq!(live.get(), 0);
+    }
+    #[test]
     fn second_begin_and_wrong_or_stale_token_clear_only_own_slot() {
         let live = Rc::new(Cell::new(0));
         let mut a = Slot::new();
@@ -184,6 +244,8 @@ mod tests {
         assert_eq!(live.get(), 1);
         assert!(a.take(7).is_err());
         assert!(b.take(8).is_err());
+        assert_eq!(live.get(), 1);
+        b.clear();
         assert_eq!(live.get(), 0);
         a.admit().unwrap();
         a.put(stage(10, &live));

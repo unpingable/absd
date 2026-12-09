@@ -7,6 +7,7 @@ import shutil
 import signal
 import time
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -101,5 +102,65 @@ sys.exit(3)
         for options in [('--local-only',),('--unknown',)]:
             with self.subTest(options=options):
                 result=self.run_launcher(*options);self.assertEqual(result.returncode,2,result.stderr);self.assertFalse(self.receipt.exists())
+
+class NativeSmokeWorkerOutput(unittest.TestCase):
+    def test_success_markers_require_worker_frames(self):
+        checker = ROOT / "docs/native-shell-return/check_worker_output.py"
+        with tempfile.TemporaryDirectory() as work:
+            serial = Path(work) / "serial.log"
+            for marker in ("FIXTURE IMPORT OK files=", "SSH LISTENING port="):
+                payload = marker.encode() + b"1\n"
+                first, second = payload[:8], payload[8:]
+                frames = (f"EXTERNAL OUTPUT CHUNK offset=0000000000000000 data={first.hex()}\n"
+                          f"EXTERNAL OUTPUT CHUNK offset=0000000000000008 data={second.hex()}\n").encode()
+                for case, raw, status in (
+                    ("framed only", frames, 0),
+                    ("absent", b"ABSD KERNEL BOOT\n", 1),
+                    ("plaintext only", payload, 1),
+                ):
+                    with self.subTest(marker=marker, case=case):
+                        serial.write_bytes(raw)
+                        result = subprocess.run(
+                            [sys.executable, "-B", "-I", str(checker), "--require", marker, str(serial)],
+                            capture_output=True,
+                        )
+                        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+
+    def test_invalid_streams_do_not_emit_a_success_marker(self):
+        checker = ROOT / "docs/native-shell-return/check_worker_output.py"
+        marker = "SSH LISTENING port="
+        payload = marker.encode() + b"22\n"
+
+        def frame(offset, hex_data):
+            return f"EXTERNAL OUTPUT CHUNK offset={offset:016x} data={hex_data}\n".encode()
+
+        valid = frame(0, payload.hex())
+        end = len(payload)
+        malformed = b"malformed worker output chunk"
+        cases = (
+            ("marker then malformed frame", valid + b"EXTERNAL OUTPUT CHUNK\n", malformed),
+            ("non-hex digit", valid + frame(end, "zz"), malformed),
+            ("odd-length hex", valid + frame(end, "a"), b"console_malformed"),
+            ("offset gap", valid + frame(end + 1, "00"), b"console_gap"),
+            ("offset overlap", valid + frame(end - 1, "00"), b"console_gap"),
+            ("truncated final line", valid + frame(end, "00")[:-1], malformed),
+            (
+                "marker split across boots",
+                frame(0, payload[:8].hex()) + frame(0, payload[8:].hex()),
+                b"missing framed marker",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as work:
+            serial = Path(work) / "serial.log"
+            for case, raw, diagnostic in cases:
+                with self.subTest(case=case):
+                    serial.write_bytes(raw)
+                    result = subprocess.run(
+                        [sys.executable, "-B", "-I", str(checker), "--require", marker, str(serial)],
+                        capture_output=True,
+                    )
+                    self.assertEqual((result.returncode, result.stdout), (1, b""), result.stderr)
+                    self.assertIn(diagnostic, result.stderr)
+
 
 if __name__=='__main__':unittest.main()

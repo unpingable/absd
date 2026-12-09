@@ -505,6 +505,14 @@ fn install_trampoline(page: u32, id: u8) {
     let length = end.checked_sub(start).expect("AP trampoline bounds");
     assert!(length > 0 && length <= PAGE_BYTES - TRAMPOLINE_STACK_RESERVE);
     let dst = page as usize as *mut u8;
+    // Writable and no-execute while it is copied and patched.
+    crate::kernel_map::trampoline_page(u64::from(page), false);
+    // The whole page becomes executable, so the whole page is written: the
+    // image, and `hlt` everywhere else, so a stray fetch stops that CPU.
+    // The only later write is the starting CPU's own, in real mode before
+    // it enables paging: the return word of its `callw`, in the stack
+    // reserve at the top of the page (ap_boot.S).
+    unsafe { core::ptr::write_bytes(dst, 0xf4, PAGE_BYTES) };
     unsafe { core::ptr::copy_nonoverlapping(start as *const u8, dst, length) };
     let gdtr = offset(core::ptr::addr_of!(ap_trampoline_gdtr), start, end);
     let gdt = offset(core::ptr::addr_of!(ap_trampoline_gdt), start, end);
@@ -520,6 +528,11 @@ fn install_trampoline(page: u32, id: u8) {
     patch_u32(page, cr3, boot_root as u32);
     patch_u64(page, stack, boot_stack_top(id));
     patch_u64(page, entry, ap_kernel_main as *const () as usize as u64);
+    // Read-only and executable from here until the starting CPU is online
+    // (`start_one`): it runs the page under the boot root with write
+    // protection on from its first paged instruction, and writes nothing
+    // there (its descriptors' accessed bits are set in the image).
+    crate::kernel_map::trampoline_page(u64::from(page), true);
     #[cfg(feature = "test-init")]
     if id == AP_ID {
         unsafe {
@@ -599,26 +612,38 @@ fn start_one(id: u8) {
         if !ONLINE[id as usize].load(Ordering::Acquire) {
             send_ipi_to(id, STARTUP | (TRAMPOLINE_PAGE >> 12));
         }
+    } else {
+        // No start-up IPI will be sent: nothing may execute the page.
+        crate::kernel_map::trampoline_page(u64::from(config.low_page), false);
     }
     let start = unsafe { core::arch::x86_64::_rdtsc() };
     while !ONLINE[id as usize].load(Ordering::Acquire) {
+        // May stop the kernel on a failure another CPU published; see
+        // `kernel_map::trampoline_page` for what a stopped kernel leaves.
         crate::smp_operator::check_bsp_failure(None);
-        if crate::smp_operator::enabled()
-            && (FAILED[id as usize].load(Ordering::Acquire)
-                || unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) >= START_TSC_BOUND)
-        {
-            crate::smp_operator::refuse("startup-timeout");
+        let failed = FAILED[id as usize].load(Ordering::Acquire);
+        let late = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) >= START_TSC_BOUND;
+        if failed || late {
+            if failed {
+                // Published from kernel code, so after that CPU retired
+                // the page: this write is ordered behind it.
+                crate::kernel_map::trampoline_page(u64::from(config.low_page), false);
+            }
+            // A start that never reported is abandoned and boot ends
+            // here. The page is left as it is: the CPU may still be
+            // executing it, and the bootstrap processor cannot confirm
+            // that it has stopped (`kernel_map::trampoline_page`).
+            if crate::smp_operator::enabled() {
+                crate::smp_operator::refuse("startup-timeout");
+            }
+            assert!(!failed, "controlled AP failed closed");
+            panic!("controlled AP did not enter kernel-only loop");
         }
-        assert!(
-            !FAILED[id as usize].load(Ordering::Acquire),
-            "controlled AP failed closed"
-        );
-        assert!(
-            unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) < START_TSC_BOUND,
-            "controlled AP did not enter kernel-only loop"
-        );
         core::hint::spin_loop();
     }
+    // ONLINE: the AP retired the low page before saying so. Drop this
+    // CPU's translation of it as well.
+    crate::kernel_map::trampoline_page(u64::from(config.low_page), false);
 }
 
 /// Queue one fixture. The BSP must have installed callbacks and must release
@@ -1089,10 +1114,16 @@ fn run_lock_probe() {
 #[unsafe(no_mangle)]
 extern "C" fn ap_kernel_main() -> ! {
     unsafe { asm!("cli", options(nomem, nostack)) };
+    // This CPU has left the low page for good: it is data again, here and
+    // in this CPU's TLB, before this CPU can report anything, online or
+    // failed. The bootstrap processor waits for that report before it
+    // touches the page.
+    crate::kernel_map::trampoline_page(u64::from(TRAMPOLINE_PAGE), false);
     let id = (core::arch::x86_64::__cpuid(1).ebx >> 24) as u8;
     if id == 0 || id as usize >= crate::cpu::count() {
         fail_closed();
     }
+    crate::kernel_map::protect_cpu();
     install_ap_descriptors();
     enable_ap_lapic();
     crate::modern_smp::capture_topology(id as usize);

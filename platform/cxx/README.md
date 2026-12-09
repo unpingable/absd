@@ -293,7 +293,7 @@ a declared patch to a build copy of LLVM, or a file under `cxx/glue/`.
 
 ```sh
 ABSD_CKIT=<kit> sh scripts/build-llvm-kit.sh     # every step; or name steps:
-#   source cxx posix tblgen configure support clang lld gate alternatives twin
+#   source cxx posix tblgen configure support clang lld gate alternatives native twin
 ```
 
 Output goes to `llvm-build/` beside the repository (`ABSD_LLVM_BUILD`):
@@ -421,6 +421,89 @@ hello 2,289,664 B, 500 lines 4,980,736 B; lld linking hello 5,931,008 B;
 no file was mapped. The -O0-only twin produces byte-identical objects and
 refuses -O2; the split pipeline (cc1-fe then llc) produces an object whose
 link passes the gate. Figures and the run in `llvm-build/twin/MEASURE`.
+
+## The native C tools, from source
+
+The three images the native C toolchain ships (`/share/absd-clang/bin/cc1-fe-o0`,
+`llc` and `lld`) are this build's `alternatives` and `lld` images. The `native`
+step collects them in the `relink/` layout of the native C materials, so
+their code is built from this recipe rather than from retained objects:
+
+```sh
+sh scripts/stage-llvm.sh && sh scripts/stage-library.sh && sh scripts/build-c-kit.sh
+ABSD_CKIT=<kit> sh scripts/build-llvm-kit.sh \
+    source cxx posix tblgen configure support clang lld gate alternatives native
+```
+
+Output: `$ABSD_LLVM_BUILD/native-c/relink/bin/{cc1-fe-o0,llc,lld}.stripped`
+with each image's `.map` and `.gate`, and `relink/BUILT-FROM`, which records
+the platform commit, the LLVM pin, the host tool versions, the kit and every
+input archive's sha256. It carries no paths. This output is not a
+materials directory `ABSD_NATIVE_C_TOOLCHAIN` accepts: `scripts/native_c.py`
+installs only the bytes its `PINS` name, and `PINS` include the pinned
+`relink/BUILT-FROM` (843332b1), the receipt of the 2026-11-10 relink, which
+this step's BUILT-FROM never equals, even when the three images do. Using
+rebuilt tools is a new candidate: new pins, notices regenerated from the new
+link maps (`scripts/native-c-llvm-notices.py`) and review.
+
+**Reproducing the pinned tools.** The pinned images were linked against the
+ABI 2 kit and POSIX adapter of platform 0258024f (their `BUILT-FROM` lists
+the archive digests). The compiled objects do not depend on the kit's
+archives, so name that kit and adapter for the final link:
+
+```sh
+ABSD_NATIVE_LINK_KIT=<ABI 2 kit> ABSD_NATIVE_LINK_POSIX=<its libabsd-posix.a> \
+    sh scripts/build-llvm-kit.sh native
+```
+
+From a release's source archive rather than a clone: the archive carries
+the platform twice, at the release commit and at 0258024f (its
+`SOURCE-MANIFEST.toml` names both), and neither tree has a `.git`. Without
+one, `scripts/c_kit_source.py` stamps a kit `commit none` and the preflight
+above refuses it. Make each tree a Git repository before building in it:
+
+```sh
+git init -q && git add -A && git -c user.name=local -c user.email=local@localhost commit -qm source
+```
+
+Give each tree its own kit output directory; both default to the same
+sibling `ckit-build`, and the second build would replace the first. Build
+the C kit and the POSIX adapter in the 0258024f tree with
+`ABSD_CKIT_BUILD=<dir A>` (`c/README.md`), and the release tree's own C kit
+with `ABSD_CKIT_BUILD=<dir B>`. Then, from the release tree, run the command
+above with `ABSD_CKIT=<dir B>/kit` (the kit `scripts/c_kit_source.py kit`
+checks), `ABSD_NATIVE_LINK_KIT=<dir A>/kit` and that tree's adapter. The kits
+then record your local commit, not 0258024f. That only labels the kit; the
+archive digests in `BUILT-FROM` are what to compare with the pinned
+receipt. That route was not run from a published archive; the byte-for-byte
+result below is from a clone.
+
+On 2026-12-03 a from-source build at 0d62ae28 (this recipe, the host tools
+below) relinked this way reproduced all three pinned images byte for byte
+(cc1-fe-o0 c1351d1f, llc b19a825b, lld 7823deb4), and its libc++.a and
+libc++abi.a equal the retained 907b4109 and 81796368. Everything in that
+result was compiled from source except the two link inputs named above: the
+ABI 2 kit (its `libabs.a` fed0b93f also ships in the share) and the adapter
+`libabsd-posix.a` 9f3f0440 were copied as built at 0258024f, not rebuilt. Linked against the
+current kit instead, the images differ, as expected: `libabs.a` and the
+adapter have changed since ABI 2.
+
+**Host tools (recorded in BUILT-FROM by their version strings; nothing
+refuses others, and the Ubuntu package revisions are not recorded).** Ubuntu noble
+`clang-18` 1:18.1.3-1ubuntu1 (compiles everything, including the host
+tablegens), `ld.lld-17` 1:17.0.6-9ubuntu1 (the kit link), `llvm-strip-18`,
+`ninja` 1.11.1 and `cmake` 3.28.3-1build7. Different host compilers give
+different object bytes.
+
+**Where it runs.** About 2,300 compile steps at `-Oz`: 30 minutes at 4 jobs
+on a 16-core Ryzen 5950X within a 16 GiB memory cap. On the shared build host, run it through
+the container route (`absd-run`) in a job root of its own. The route image
+has no cmake: install the noble `cmake`, `cmake-data`, `libarchive13t64`,
+`libjsoncpp25`, `librhash0` and `libuv1t64` packages by `dpkg-deb -x` into
+the job root, then put their `usr/bin` on `PATH` and their
+`usr/lib/x86_64-linux-gnu` on `LD_LIBRARY_PATH` for the whole job (cmake
+re-runs itself by its real path). Nothing here boots a guest, and the
+private native C image is never built there.
 
 ## Licences
 

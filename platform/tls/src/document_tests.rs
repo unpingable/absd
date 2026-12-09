@@ -130,6 +130,7 @@ fn document() -> DocumentSettings<'static> {
         name: "document.example",
         path: "/doc?edition=1",
         issuer_spki: [0; 32],
+        roots: None,
         time: Arc::new(
             AppTime::new(
                 Anchor {

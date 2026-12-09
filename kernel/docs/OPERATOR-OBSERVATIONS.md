@@ -45,7 +45,11 @@ binding" below). They were zero before, so the version stays 1 and earlier
 readers ignore them; word 20 is zero only from a kernel that does not report
 it, since incarnation 0 is never issued. They are visible to the same
 Diagnostics readers as the rest of the row and add no query or right.
-Remaining bytes are zero. No command arguments,
+Word 31 contains process attribute bits. Bit 0 is
+`u64::from(process.execute_memory)`: whether the process holds the spawn-time
+runtime executable-memory grant. All other attribute bits are zero in this
+build. Words 23–30 and the remaining bytes after word 31 are zero. These words
+were zero before, so the version stays 1 and earlier readers ignore them. No command arguments,
 fault addresses, kernel pointers or private buffers are exposed. A PID published
 after `SPAWN EXHAUSTION OK` is never reused in the boot (record contract 4;
 the kernel's self-test processes before that line are gone before any reader
@@ -518,9 +522,17 @@ These snapshots do not implement or prove live replacement or rollback.
 
 ## Authority event and summary records
 
-Authority queries use `768 + 32 * target_pid + ordinal`. The target PID is
-nonzero. Ordinal 0 returns a summary; ordinals 1 through 16 return retained
-events, oldest first, for that target. Other query encodings return
+Authority queries use `page << 48 | (768 + 32 * target_pid + ordinal)`. The
+target PID is nonzero and at most 2^43 - 25, so the low 48 bits hold it.
+Ordinal 0 returns a summary, on page 0 only. Ordinals 1 through 16 return
+the retained events of one page, oldest first, for that target. Page 0 is the newest 16 events and is the query word
+and answer of the first schema 1 kernels unchanged; page `p` (up to 4095)
+holds the 16 events before those of page `p - 1`, so the complete retained
+answer is read by taking pages from 0 until one holds fewer than 16 events
+and putting older pages in front. Pages count back from the newest event: a
+new matching event changes the summary's latest sequence, and an overwrite
+only removes the oldest events of the oldest page. Other query encodings
+(ordinals 17 to 31, a summary on another page, page 4096 or above) return
 `ERROR_INVALID`. A query requires Diagnostics READ and either targets the
 caller or requires the caller's Process WAIT handle for exactly that live
 target. The physical Console fallback is not accepted for these queries.
@@ -535,11 +547,38 @@ event remains, including after complete target-history overwrite. The drop
 count remains visible in that case. Producer completeness alone is not a
 consumer's proof of a complete selected window.
 
+Word 6 of a summary is the target incarnation's end: 1 once it is terminal
+(exited, faulted or killed) and its handle table is drained, else 0. Every
+end-of-incarnation closure is recorded while that table drains, and no event
+names an ended incarnation afterwards (only a delegation carries a related
+PID, and an ended process receives none), so an answer read with `ended = 1`
+and an unchanged latest sequence is the incarnation's whole answer. The value
+comes from the process table at query time, not from the ring, so it cannot
+be overwritten or refused. Word 7 is the answer floor: the ring's next
+sequence when the incarnation was claimed. No event of the incarnation has a
+lower sequence, and overwrite removes sequences from 1 upward, so a drop
+count below the floor proves that the incarnation's oldest event is still
+retained; a drop count at or above it proves nothing about the start. That
+proof holds only while the drop count counts evictions: after the exhaustion
+latch a refused event raises it without evicting the lowest sequence, so an
+exhausted ring reports floor zero for every target. Otherwise the floor is
+never zero for a claimed incarnation; zero means a kernel that does not
+report it, or an exhausted ring. Both words are facts, not judgments; a consumer decides
+completeness and settlement from them. The consumer's decoder (utils
+`authpath`) rejects word 6 above 1, any nonzero word from 8 on, and a floor
+above a nonzero latest sequence; it treats a retained event below the floor
+as a contradiction (incomplete). The kernel's own decoder, used by its tests,
+does not check the floor bound.
+
 An event has frame kind 1. Words 2 through 7 are sequence, drop count, ticks,
 subject PID, parent PID, and related PID. Words 8 through 11 are provider,
 lineage kind, operation, and object kind. Word 12 is object generation or
 UINT64_MAX. Words 13 and 14 are source and effective handles. Word 15 packs
-required, source, requested, and effective rights in successive bytes. Words
+required, source, requested, and effective rights: bytes 0 through 3 hold
+the low byte of each (rights bits 0-7) and bytes 4 through 7 the high byte
+of each (rights bits 8-15), in the same order. No traced object admits a
+right above bit 7 yet, so bytes 4 through 7 are zero in every frame the
+kernel writes today. Words
 16 through 18 are decision, reason, and component-reported outcome. Word 19 is
 the observed lineage edge sequence or zero. Bytes 160 through 175 hold the
 16-byte boot identity. The remaining words are reserved and zero.
@@ -599,26 +638,48 @@ unretained edge.
 
 `ERROR_BAD_HANDLE` (-9) after a successfully authorized ordinal query is the
 documented event-list exhaustion result. Other read errors are acquisition
-failures, not exhaustion. A consumer reads a trailing summary, requires its
+failures, not exhaustion; a kernel that predates paging refuses any page
+other than 0 with `ERROR_RIGHTS`, never with exhaustion, so a paged reader
+cannot mistake it for the end of an answer. A consumer reads a trailing summary, requires its
 latest sequence to match the sequence being captured, and, when latest is
 nonzero, requires a retained event carrying that sequence. Evidence is
 append-only and de-duplicated by event sequence across successful windows,
 failed windows and transition retries; errors carry no event payload to lose.
 Accumulated evidence outside a verified window renders only under UNKNOWN.
 Empty or truncated history with loss is incomplete. A stable `latest=0` shortcut must also check
-loss before returning an empty observation. At most 16 selected events are
-returned from the 16,384-entry global ring; global wrap can overwrite a
-target's entire retained history.
+loss before returning an empty observation. Each query returns one event;
+a consumer bounds the pages it reads and treats an answer longer than its
+bound as incomplete. Global wrap can overwrite a
+target's entire retained history. The ring retains 16,384 entries unless the
+kernel build sets `ABSD_TRACE_RING_EVENTS` (a decimal count from 64 to
+65,536; any other value fails the build). The count is a profile's memory
+choice only: frames, the paged answer, edge and closure rules and the
+exhaustion latch are the same at every size, and no record reports it, so a
+consumer must detect overwrite from the drop count, never from an assumed
+capacity. The word 19 lookup does not walk the ring: the kernel keeps, beside
+it, an index from each (PID, incarnation, handle) with a retained issue or
+revocation to its newest such entry, updated as entries are recorded and
+overwritten. It answers exactly as the newest-first walk would (the walk
+stays as its reference and as a latched fallback), costs four bytes per cell
+for at least two cells per ring entry (128 KiB at the default size) and
+changes no event, link, drop count or summary. If the index ever finds itself full or
+inconsistent (its bound makes that unreachable), it latches the walk for the rest of the boot and
+the kernel log records `AUTHORITY TRACE EDGE INDEX DEGRADED lookups=scan sequence=N` once
+(source `authority`, warning): answers are unchanged, only the lookup cost returns.
 
-`tests/fixtures/authority-event-v1.hex` and
-`tests/fixtures/authority-summary-v1.hex` bind the kernel encoders and the
+`tests/fixtures/authority-event-v1.hex`,
+`tests/fixtures/authority-summary-v1.hex` (words 6 and 7 zero, as a kernel
+without them reports) and `tests/fixtures/authority-summary-v1-ended.hex`
+(ended, floor 1) bind the kernel encoders and the
 platform's actual runtime decoders to identical bytes. These vectors establish
 wire interpretation only, not observation authority, scheduler behavior, or a
 terminal process snapshot. Captures start unsettled and finish incomplete by
-default. Only completed setup and observation followed by explicit settlement
-can produce COMPLETE. Child pre-reap cutoffs, cleanup refusal, reap failure and
-observation timeout therefore remain incomplete without per-exit completeness
-decisions. Consumers must not present them as complete execution traces.
+default. Only completed setup and observation followed by settlement
+can produce COMPLETE. A child capture settles only on a summary that reports
+`ended = 1` for a whole answer; the reader then leaves the reap to follow it.
+A capture that never read such a summary (cleanup refusal, reap failure,
+observation timeout, a kill, a failed query) remains incomplete without
+per-exit completeness decisions. Consumers must not present them as complete execution traces.
 
 
 ## Bounded physical Console input loss

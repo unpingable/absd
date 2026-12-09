@@ -70,7 +70,9 @@ class PayloadTests(unittest.TestCase):
             with image.open('wb') as f: f.truncate(3 << 30)
             link = pathlib.Path(work)/'link'; link.symlink_to(image)
             with self.assertRaises(layout.Refused): mod.pack(link, 'test', 'QEMU HARDDISK')
-            with self.assertRaises(layout.Refused): mod.pack(image, 'test', 'other')
+            for model in ('', ' lead', 'trail ', 'x'*41, 'tab\there'):
+                with self.assertRaises(layout.Refused): mod.pack(image, 'test', model)
+            self.assertEqual(mod.pack(image, 'test', 'GOFATOO 256GB SSD')[40:57], b'GOFATOO 256GB SSD')
 
 
     def test_builder_requires_clean_source_trees(self):
@@ -89,6 +91,122 @@ class PayloadTests(unittest.TestCase):
             subprocess.run(['git','-C',str(repo),'reset','--hard','-q','HEAD'], check=True)
             (repo/'untracked').write_text('new')
             with self.assertRaises(layout.Refused): mod.require_clean(repo)
+
+class ServedBuilderTests(unittest.TestCase):
+    """Igner install plan S2-S4: token mirror, boot lines, installer menu."""
+    def module(self):
+        return PayloadTests.module(self)
+
+    def test_shared_token_golden_values_match_the_kernel(self):
+        mod = self.module()
+        payload = bytes.fromhex((pathlib.Path(__file__).resolve().parent.parent/'tests/native-installer-v1.hex').read_text())
+        n = layout.MIN_SECTORS
+        zero = lambda lba, count: bytes(512*count)
+        installed = lambda lba, count: b''.join(b'\x5a'*512 if l in (0, n-1) else bytes(512) for l in range(lba, lba+count))
+        # kernel src/native_installer_tests.rs shared_token_golden_values_match_the_host_mirror
+        self.assertEqual(mod.token(zero, 'test', 'QEMU HARDDISK', n, payload), 0x73404ac2)
+        self.assertEqual(mod.token(installed, 'test', 'QEMU HARDDISK', n, payload), 0xb909168f)
+
+    def test_image_token_reads_only_head_and_tail(self):
+        mod = self.module()
+        payload = b'ABSDINS1' + bytes(120)
+        with tempfile.TemporaryDirectory() as work:
+            image = pathlib.Path(work)/'disk.img'
+            with image.open('wb') as f: f.truncate(layout.MIN_SECTORS*512 + 1024*512)
+            base = mod.image_token(image, 'test', 'M', payload)
+            def changed(lba):
+                with image.open('r+b') as f: f.seek(lba*512); old = f.read(1); f.seek(lba*512); f.write(b'\x01')
+                value = mod.image_token(image, 'test', 'M', payload)
+                with image.open('r+b') as f: f.seek(lba*512); f.write(old)
+                return value
+            size = layout.MIN_SECTORS + 1024
+            for lba in (0, 2047, size-33, size-1):
+                self.assertNotEqual(changed(lba), base)
+            for lba in (2048, layout.ABSD_FIRST, layout.ABSD_END, size-34):
+                self.assertEqual(changed(lba), base)
+            self.assertNotEqual(mod.image_token(image, 'test', 'N', payload), base)
+            self.assertNotEqual(mod.image_token(image, 'other', 'M', payload), base)
+            self.assertNotEqual(mod.image_token(image, 'test', 'M', payload + b'x'), base)
+
+    def test_boot_line_variants_differ_only_in_device_words(self):
+        mod = self.module()
+        physical, rehearsal = mod.installed_words('physical'), mod.installed_words('rehearsal')
+        self.assertEqual([w for w in physical if w not in ('dma-contain=ahci@05:00.1,rtl8125@01:00.0', 'net-rtl8125')], rehearsal)
+        self.assertIn('dma-contain=ahci@05:00.1,rtl8125@02:00.0', mod.installed_words('physical', '02:00.0'))
+        for words in (physical, rehearsal):
+            self.assertEqual(words[:4], ['durable=0', 'net', 'fsd', 'served'])
+            self.assertFalse([w for w in words if w.startswith(layout.OWNED_OPTIONS)])
+        with self.assertRaises(layout.Refused): mod.installed_words('other')
+        self.assertEqual(mod.installer_words('physical', 'S'),
+                         ['native-install', 'dma-contain=ahci@05:00.1', 'ahci-write=S', 'halt-on-exit'])
+        self.assertEqual(mod.installer_words('rehearsal', 'S'), ['native-install', 'ahci-write=S', 'halt-on-exit'])
+        with self.assertRaises(layout.Refused): mod.installer_words('other', 'S')
+
+    def test_installer_menu_defaults_to_inspect_and_gates_commit(self):
+        mod = self.module()
+        plan = {'kernel_source':'a'*40, 'platform_source':'b'*40, 'payload_sha256':'c'*64,
+                'model':'GOFATOO 256GB SSD', 'sectors':500118192, 'payload_crc32':'0badcafe'}
+        text = mod.served_config('physical', 'CCCC0000001462', plan)
+        self.assertIn('terminal_output gfxterm', text)
+        self.assertNotIn('serial', text.split('echo serial=')[0])
+        self.assertIn('set default=0', text)
+        entries = text.split('menuentry ')[1:]
+        self.assertEqual(len(entries), 2)
+        self.assertIn('INSPECT ONLY', entries[0])
+        self.assertNotIn('install-overwrite=', entries[0])
+        self.assertIn('install-overwrite=TYPETOKEN', entries[1])
+        self.assertNotIn('install-consent=', text)
+        for entry in entries:
+            self.assertIn('native-install dma-contain=ahci@05:00.1 ahci-write=CCCC0000001462 halt-on-exit install-payload=0badcafe', entry)
+            self.assertIn('module2 /boot/payload.bin absd-install-payload', entry)
+        commit = mod.commit_config('rehearsal', 'S', 0xab, '0badcafe')
+        self.assertIn('native-install ahci-write=S halt-on-exit install-payload=0badcafe install-overwrite=000000ab', commit)
+        rehearsal = mod.served_config('rehearsal', 'S', plan, default=1)
+        self.assertIn('set default=1\nset timeout=0', rehearsal)
+        self.assertIn('set default=0\nset timeout=30', text)
+
+    def test_physical_builds_refuse_rehearsal_credentials_and_private_files(self):
+        mod = self.module()
+        with tempfile.TemporaryDirectory() as work:
+            work = pathlib.Path(work)
+            keys = work/'keys'; keys.write_text('ssh-ed25519 AAAAoperator owner\n')
+            digest = hashlib.sha256(keys.read_bytes()).hexdigest()
+            state = {'authorized_keys_sha256': digest, 'local_login_sha256': None}
+            mod.check_physical_credentials(state, str(keys))
+            with self.assertRaisesRegex(layout.Refused, 'requires --authorized-keys'):
+                mod.check_physical_credentials(state, None)
+            with self.assertRaisesRegex(layout.Refused, 'is not --authorized-keys'):
+                mod.check_physical_credentials(dict(state, authorized_keys_sha256='0'*64), str(keys))
+            rehearsal = next(iter(mod.REHEARSAL_KEYS))
+            with mock.patch.object(mod.media, 'sha', return_value=rehearsal), \
+                    self.assertRaisesRegex(layout.Refused, 'rehearsal key'):
+                mod.check_physical_credentials(dict(state, authorized_keys_sha256=rehearsal), str(keys))
+            with self.assertRaisesRegex(layout.Refused, 'local-login verifier'):
+                mod.check_physical_credentials(dict(state, local_login_sha256=next(iter(mod.REHEARSAL_VERIFIERS))), str(keys))
+            image = work/'absd-operator.img'
+            with image.open('wb') as f: f.truncate(layout.ABSD_SECTORS*512)
+            base = 'file a /etc/network.conf\nfile b /ssh/authorized_keys\nfile c /absd/selected\n'
+            (work/'MANIFEST').write_text(base)
+            self.assertEqual(mod.operator_input(image)[1]['authorized_keys_sha256'], 'b')
+            for private in ('/ssh/host_ed25519_seed', '/home/operator/private.key', '/ssh/local-console-token'):
+                (work/'MANIFEST').write_text(base + f'file d {private}\n')
+                with self.assertRaisesRegex(layout.Refused, 'private material'):
+                    mod.operator_input(image)
+
+    def test_served_payload_carries_the_state_partition(self):
+        mod = self.module()
+        with tempfile.TemporaryDirectory() as work:
+            image = pathlib.Path(work)/'disk.img'
+            size = layout.MIN_SECTORS*512
+            with image.open('wb') as f: f.truncate(size)
+            with image.open('r+b') as f:
+                for at in (0, layout.ABSD_FIRST*512, (layout.ABSD_END-1)*512, size-512):
+                    f.seek(at); f.write(b'y'*512)
+            pilot = [lba for lba, _ in mod.records(mod.pack(image, 'test', 'M'))]
+            served = [lba for lba, _ in mod.records(mod.pack(image, 'test', 'M', state=True))]
+            self.assertEqual(pilot, [0, layout.MIN_SECTORS-1])
+            self.assertEqual(served, [0, layout.ABSD_FIRST, layout.ABSD_END-8, layout.MIN_SECTORS-1])
+
 
 class ApparatusTests(unittest.TestCase):
     def test_qemu_command_uses_shared_ram_policy(self):

@@ -1,6 +1,9 @@
 //! Inherited process-account admission. The scheduler serializes all access
 //! with the same lock as construction, publication and record reclamation.
-use super::{ClaimError, CpuClaim, Outcome, ProcessState, ProcessTable, StopState};
+use super::{
+    ClaimError, CpuClaim, CreationKind, CreationRight, KERNEL_PARENT, Outcome, ProcessState,
+    ProcessTable, StopState,
+};
 
 /// First-slice qualification envelope, including its account root record.
 pub const PARENT_BOUND_V1_LIMIT: u8 = 8;
@@ -112,7 +115,7 @@ impl ProcessTable {
         let child = &self.entries[self.slot_of(pid)?];
         let spawner_live = self.slot_of(child.parent).is_some_and(|slot| {
             let spawner = &self.entries[slot];
-            !spawner.is_terminal() && spawner.state != ProcessState::Terminating
+            !spawner.is_terminal() && !spawner.is_retiring()
         });
         Some(if spawner_live {
             SpawnAbort::Abandoned
@@ -124,7 +127,9 @@ impl ProcessTable {
     pub fn unpublished_retired_or_closing(&self, pid: u64) -> bool {
         self.slot_of(pid).is_none_or(|slot| {
             let p = &self.entries[slot];
-            p.state == ProcessState::Terminating && p.pending_end.is_some_and(|end| end.was_created)
+            p.state == ProcessState::RuntimeExitPending
+                || p.state == ProcessState::Terminating
+                    && p.pending_end.is_some_and(|end| end.was_created)
         })
     }
 
@@ -222,6 +227,16 @@ impl ProcessTable {
             } else {
                 EndCause::Subtree(origin)
             });
+            #[cfg(feature = "memory-object-experiment")]
+            let was_created = entry.state == ProcessState::Created
+                || (entry.runtime_exit_pending
+                    && entry.runtime_exit_state == ProcessState::Created);
+            #[cfg(not(feature = "memory-object-experiment"))]
+            let was_created = entry.state == ProcessState::Created;
+            #[cfg(feature = "memory-object-experiment")]
+            if was_created {
+                entry.runtime_abort = None;
+            }
             entry.pending_end = Some(PendingEnd {
                 outcome: if slot == index {
                     outcome
@@ -230,7 +245,7 @@ impl ProcessTable {
                 },
                 deadline,
                 phase: DrainPhase::Pending,
-                was_created: entry.state == ProcessState::Created,
+                was_created,
                 stop_claim: None,
             });
             entry.state = ProcessState::Terminating;
@@ -288,6 +303,29 @@ impl ProcessTable {
             return false;
         }
         end.phase = DrainPhase::Draining;
+        true
+    }
+
+    /// Returns a claimed drain to the retry queue after its resource callback
+    /// defers. The bound continuation retains sole ownership throughout.
+    pub fn defer_bound_drain(&mut self, pid: u64) -> bool {
+        let Some(index) = self.slot_of(pid) else {
+            return false;
+        };
+        let entry = &mut self.entries[index];
+        if entry.state != ProcessState::Terminating
+            || entry.cpu_owner.is_some()
+            || matches!(entry.stop, StopState::Requested | StopState::Observed)
+        {
+            return false;
+        }
+        let Some(end) = &mut entry.pending_end else {
+            return false;
+        };
+        if end.phase != DrainPhase::Draining {
+            return false;
+        }
+        end.phase = DrainPhase::Pending;
         true
     }
 
@@ -425,13 +463,41 @@ impl ProcessTable {
     /// envelope; unrelated claims may use only capacity outside reservations.
     /// Occupied records, including Created and unreaped terminal records, are
     /// the charges, so rollback/reaping cannot desynchronize a second counter.
-    pub fn claim_with_binding(
+    ///
+    /// The kernel's only claim: it consumes the [`CreationRight`] whose
+    /// policy decision named `parent`, so no route creates a process without
+    /// one (B2-F3; see `fsd_enrollment::legacy_creation`).
+    pub fn claim_created(
         &mut self,
-        parent: u64,
+        right: CreationRight,
         program: usize,
         max_pid: u64,
         binding: SpawnBinding,
     ) -> Result<usize, ClaimError> {
+        let parent = right.parent();
+        // The right must be spent for the creation it was issued for: a
+        // kernel right only for a kernel child; a user decision's right only
+        // while its parent is the same live incarnation it was issued to.
+        match right.kind() {
+            CreationKind::Kernel => {
+                if parent != KERNEL_PARENT {
+                    return Err(ClaimError::ParentClosing);
+                }
+            }
+            CreationKind::Legacy | CreationKind::Accounted => {
+                let live = self.slot_of(parent).is_some_and(|slot| {
+                    let entry = &self.entries[slot];
+                    entry.incarnation == right.incarnation()
+                        && !entry.is_terminal()
+                        && entry.state != ProcessState::Terminating
+                });
+                if parent == KERNEL_PARENT || !live {
+                    return Err(ClaimError::ParentClosing);
+                }
+            }
+            #[cfg(any(test, feature = "host-fixture"))]
+            CreationKind::Fixture => {}
+        }
         let inherited = self
             .slot_of(parent)
             .map_or(0, |index| self.entries[index].bound_account);

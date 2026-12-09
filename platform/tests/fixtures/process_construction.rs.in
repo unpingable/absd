@@ -53,6 +53,7 @@ const RIGHT_READ:u64=1;
 const RIGHT_WRITE:u64=2;
 fn diagnostics_handle()->u64{DIAGNOSTICS.load(Ordering::SeqCst)}
 fn ticks()->u64{0}
+fn sleep_ticks(_:u64){}
 unsafe fn syscall3(number:u64,a:u64,b:u64,c:u64)->i64 {
  EVENTS.lock().unwrap().push(number);
  if FAIL_OP.load(Ordering::SeqCst)==number && !(number==52 && a==0){return -12;}
@@ -100,6 +101,7 @@ mod fsd {
  pub fn planned_child_cwd_kind(_:&[u8])->Option<Result<super::Kind,i64>>{legacy().then(super::cwd_stat)}
  pub fn child_failed(_:&Plan){}pub fn child_started(_:&Plan,_:u64){}
  pub fn child_reaped(_:u64){}pub fn cancel_next_child(){}
+ pub fn next_child_policy()->Option<()>{None}pub fn restore_next_child(_:Option<()>){}
 }
 #[path="@CHILD_ENDPOINTS@"]pub mod child_endpoints;
 #[path="@SESSION@"]mod session;
@@ -126,6 +128,7 @@ mod storage {
  pub fn stat_kind(_:&[u8])->Option<Result<super::Kind,i64>>{Some(super::cwd_stat())}
 }
 #[path="@PROCESS@"]mod process;
+#[path="@PROCESS_PROFILE@"]mod process_profile;
 fn run(accounted:bool)->(i64,[u64;5],Vec<u64>){run_path(accounted,b"/bin/child")}
 fn run_path(accounted:bool,path:&[u8])->(i64,[u64;5],Vec<u64>){run_spawn(accounted,path,&[],&[])}
 fn run_spawn(accounted:bool,path:&[u8],args:&[&[u8]],env:&[&[u8]])->(i64,[u64;5],Vec<u64>){
@@ -247,12 +250,38 @@ fn run_spawn(accounted:bool,path:&[u8],args:&[&[u8]],env:&[&[u8]])->(i64,[u64;5]
  process::root_account_next_child(process::RootOrigin::Remote);process::cancel_root_next_child();let(result,_,events)=run(false);assert_eq!(result,0,"{events:?}");assert!(events.contains(&48));assert!(!events.contains(&59));assert_eq!(LEGACY_FLAGS.load(Ordering::SeqCst)&((1<<34)|(1<<35)|(1<<36)),0);
 }
 
-fn actual_sshd_root_spawn_policy(accounted:bool,shell:bool){
+// sshd's request kinds, as ssh/src/conn.rs declares them, for its actual
+// launch decision (ssh/src/launch.rs, absd-coord #288).
+#[allow(dead_code)]
+mod conn {
+    pub enum Command { Shell, Exec(String), Sftp }
+    #[path="@SSHD_SESSION_CONTEXT@"] mod session_context;
+    pub use session_context::RemoteSession;
+
+    pub fn ordinary_launch(command: &Command, profile: crate::launch::Profile) -> crate::launch::Launch {
+        use crate::{capacity::Class, launch::{self, Source}};
+        let owner = std::rc::Rc::new(session_context::ConnectionIncarnation::new());
+        let session = RemoteSession::new(Some(&owner), Some(Class::Ordinary), command);
+        launch::launch_policy(&Source::Remote(session), command, profile).unwrap()
+    }
+}
+mod capacity { pub enum Class { Ordinary, Management } }
+mod tty { pub struct Terminal; }
+#[path="@SSHD_LAUNCH@"] #[allow(dead_code)] mod launch;
+fn actual_sshd_root_spawn_policy(command:&conn::Command,accounted:bool,shell:bool){
+ let profile=launch::Profile{accounted,shell,..Default::default()};
+ let spawn=conn::ordinary_launch(command,profile).spawn;
  @SSHD_ROOT_SPAWN_POLICY@
 }
 #[test]fn direct_accounted_exec_preserves_spawn_ceiling_for_make_and_compiler_children(){
- actual_sshd_root_spawn_policy(true,false);let(result,_,events)=run(true);let flags=CONSTRUCT_FLAGS.load(Ordering::SeqCst);process::deny_spawn_to_children(false);assert_eq!(result,0,"{events:?}");assert_eq!(flags&process::SPAWN_NO_SPAWN,0,"direct accounted make must retain its inherited ceiling");
- actual_sshd_root_spawn_policy(false,false);let(result,_,events)=run(false);let flags=LEGACY_FLAGS.load(Ordering::SeqCst);process::deny_spawn_to_children(false);assert_eq!(result,0,"{events:?}");assert_ne!(flags&process::SPAWN_NO_SPAWN,0,"legacy direct-exec policy stays restricted");
+ let make=conn::Command::Exec("make".into());
+ actual_sshd_root_spawn_policy(&make,true,false);let(result,_,events)=run(true);let flags=CONSTRUCT_FLAGS.load(Ordering::SeqCst);process::deny_spawn_to_children(false);assert_eq!(result,0,"{events:?}");assert_eq!(flags&process::SPAWN_NO_SPAWN,0,"direct accounted make must retain its inherited ceiling");
+ actual_sshd_root_spawn_policy(&make,false,false);let(result,_,events)=run(false);let flags=LEGACY_FLAGS.load(Ordering::SeqCst);process::deny_spawn_to_children(false);assert_eq!(result,0,"{events:?}");assert_ne!(flags&process::SPAWN_NO_SPAWN,0,"legacy direct-exec policy stays restricted");
+}
+#[test]fn the_sftp_worker_is_constructed_without_the_spawn_right_in_both_profiles(){
+ actual_sshd_root_spawn_policy(&conn::Command::Sftp,true,false);let(result,_,events)=run(true);let flags=CONSTRUCT_FLAGS.load(Ordering::SeqCst);process::deny_spawn_to_children(false);assert_eq!(result,0,"{events:?}");assert_ne!(flags&process::SPAWN_NO_SPAWN,0,"the accounted sftp worker must be constructed with SPAWN_NO_SPAWN");
+ actual_sshd_root_spawn_policy(&conn::Command::Sftp,false,false);let(result,_,events)=run(false);let flags=LEGACY_FLAGS.load(Ordering::SeqCst);process::deny_spawn_to_children(false);assert_eq!(result,0,"{events:?}");assert_ne!(flags&process::SPAWN_NO_SPAWN,0,"the legacy sftp worker stays restricted");
+ actual_sshd_root_spawn_policy(&conn::Command::Shell,true,true);let(result,_,events)=run(true);let flags=CONSTRUCT_FLAGS.load(Ordering::SeqCst);process::deny_spawn_to_children(false);assert_eq!(result,0,"{events:?}");assert_eq!(flags&process::SPAWN_NO_SPAWN,0,"the accounted shell keeps its ceiling");
 }
 #[test]fn display_label_rides_the_actual_construct_and_begin_calls(){
  // Accounted: SPAWN_CONSTRUCT carries the basename record; attach keeps 0 (mock asserts).

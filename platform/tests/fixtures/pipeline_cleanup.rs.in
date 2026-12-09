@@ -3,7 +3,7 @@
 extern crate alloc;
 use std::{cell::{Cell,RefCell},collections::BTreeMap,io};
 use std::os::unix::process::ExitStatusExt as _;
-#[derive(Default)]struct KernelChild{ready_after:usize,observations:usize,reaped:bool,intent_error:i64,wait_error:i64}
+#[derive(Default)]struct KernelChild{ready_after:usize,observations:usize,reaped:bool,intent_error:i64,wait_error:i64,traced:bool,end_after:usize,summaries:usize}
 thread_local!{
  static EVENTS:RefCell<Vec<(char,u64)>>=const{RefCell::new(Vec::new())};
  static KERNEL:RefCell<BTreeMap<u64,KernelChild>>=const{RefCell::new(BTreeMap::new())};
@@ -29,9 +29,19 @@ mod process{
   })
  }
 }
-mod observation{pub fn read_with_handle(_:u64,_:u64)->Result<[u8;256],i64>{Err(-1001)}}
+// A traced child's authority answer: no events, floor 1, and the kernel's
+// end word set from its `end_after`+1-th summary read on ('S' before, 'E' from then).
+mod observation{pub fn read_with_handle(_:u64,word:u64)->Result<[u8;256],i64>{
+ let offset=(word&((1<<48)-1))-768;let(pid,ordinal)=(offset/32,offset%32);
+ super::KERNEL.with(|kernel|{let mut kernel=kernel.borrow_mut();let Some(child)=kernel.get_mut(&pid).filter(|child|child.traced)else{return Err(-1001)};
+  if ordinal!=0{return Err(-9);}assert!(!child.reaped,"query after reap");child.summaries+=1;let ended=child.summaries>child.end_after;
+  super::EVENTS.with(|e|e.borrow_mut().push((if ended{'E'}else{'S'},pid)));
+  let mut frame=[0u8;256];for(at,value)in[(0,1u64),(1,2),(2,pid),(3,0),(4,0),(5,1),(6,ended as u64),(7,1)]{frame[at*8..at*8+8].copy_from_slice(&value.to_le_bytes());}Ok(frame)
+ })
+}}
 mod absd_runtime{
  pub fn ticks()->u64{super::NOW.with(super::Cell::get)}
+ pub fn sleep_ticks(ticks:u64){super::NOW.with(|now|now.set(now.get()+ticks));}
  pub mod process{pub use crate::construction::{FailedStart,with_end_intents};}
  pub mod authority_trace {@AUTHORITY_BODY@}
 }
@@ -131,4 +141,42 @@ fn unresolved_captures()->Option<Vec<absd_runtime::authority_trace::Capture>>{So
  let(mut children,mut ran,mut failed)=setup(false);KERNEL.with(|k|k.borrow_mut().get_mut(&41).unwrap().ready_after=usize::MAX);
  let mut captures=unresolved_captures();assert!(!strict_end_children(&mut children,&mut ran,&mut failed,true,&mut captures));
  assert!(captures.unwrap().into_iter().map(|mut capture|capture.finish()).all(|capture|!capture.complete),"observation timeout returned complete-empty history");
+}
+
+// authpath-child-settlement: a traced child is reaped only after a capture
+// that read the kernel's end; that capture settles it (review F2).
+fn traced(end_after:usize)->Option<Vec<absd_runtime::authority_trace::Capture>>{
+ KERNEL.with(|k|{let mut k=k.borrow_mut();for handle in [41,42]{let child=k.get_mut(&handle).unwrap();child.traced=true;child.end_after=end_after;}});
+ Some(vec![absd_runtime::authority_trace::Capture::new(41),absd_runtime::authority_trace::Capture::new(42)])
+}
+fn reaped_only_after_end(pid:u64,end_after:usize){
+ let events=EVENTS.with(|e|e.borrow().clone());let mine:Vec<char>=events.iter().filter(|event|event.1==pid&&matches!(event.0,'S'|'E'|'W')).map(|event|event.0).collect();
+ let first_end=mine.iter().position(|c|*c=='E').expect("the kernel's end was never read");
+ assert_eq!(mine[..first_end].iter().filter(|c|**c=='S').count(),end_after,"{mine:?}");
+ assert!(!mine[..first_end].contains(&'W'),"reaped before the kernel's end was read: {mine:?}");
+ assert!(mine[first_end..].contains(&'W'),"never reaped: {mine:?}");
+}
+#[test]fn strict_cleanup_reaps_a_traced_child_only_after_its_end_and_settles_it(){
+ let(mut children,mut ran,mut failed)=setup(false);let mut captures=traced(2);
+ assert!(strict_end_children(&mut children,&mut ran,&mut failed,false,&mut captures));
+ reaped_only_after_end(41,2);reaped_only_after_end(42,2);
+ assert!(captures.unwrap().into_iter().map(|mut capture|capture.finish()).all(|observation|observation.complete),"an ended, whole answer was not settled");
+}
+#[test]fn no_control_capture_waits_for_the_end_before_the_blocking_reap(){
+ let(mut children,_ran,_failed)=setup(false);let mut captures=traced(3);
+ let mut child=children[0].take().unwrap();
+ capture_until_end(&mut captures,0,&child);
+ assert!(child.try_reap().unwrap().is_some());
+ reaped_only_after_end(41,3);
+ assert!(captures.unwrap().remove(0).finish().complete);
+}
+/// Review F3: a child ended by ^C (strict cleanup, `interrupted`) still
+/// settles once its end is read: the exit is Interrupted and the authority
+/// window is complete, because the kernel says it is the whole answer.
+#[test]fn an_interrupted_child_can_settle_with_a_complete_window(){
+ let(mut children,mut ran,mut failed)=setup(false);let mut captures=traced(1);
+ assert!(strict_end_children(&mut children,&mut ran,&mut failed,true,&mut captures));
+ assert!(ran[..2].iter().all(|ran|matches!(ran.exit,Ok(Exit::Interrupted))));
+ reaped_only_after_end(41,1);
+ assert!(captures.unwrap().into_iter().map(|mut capture|capture.finish()).all(|observation|observation.complete));
 }

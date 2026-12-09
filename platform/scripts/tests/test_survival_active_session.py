@@ -14,7 +14,7 @@ import fsd_capacity
 from test_fsd_capacity import CURRENT,BOOT
 
 def event(pid,argv='/bin/sshtest'):
-    return f'SSH SESSION CHILD pid={pid} spawn_right=false argv0={argv} fs_slot=1 spares=[2, 3] control=false\n'
+    return f'SSH SESSION CHILD pid={pid} spawn_right=false argv0={argv} fs_slot=1 spares=[2, 3] spawn_source=kernel control=false\n'
 
 class Clock:
     def __init__(self):self.tick=0

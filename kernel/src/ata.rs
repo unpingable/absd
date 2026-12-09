@@ -64,9 +64,15 @@ struct Dma {
 
 #[repr(C, align(4096))]
 struct Page([u8; 4096]);
+/// The DMA bounce buffer: the longest read (`block::MAX_READ_SECTORS`), in
+/// whole pages. Writes use its first page only.
+const BOUNCE_BYTES: usize = crate::block::MAX_READ_SECTORS * BLOCK_SECTOR_BYTES;
+const _: () = assert!(BOUNCE_BYTES == ata_dma::TABLE_ENTRIES * 4096);
+#[repr(C, align(4096))]
+struct Bounce([u8; BOUNCE_BYTES]);
 // Static identity-mapped kernel pages, never user addresses. The BSP device
-// lock serializes all requests; neither page is reused after a DMA failure.
-static mut BOUNCE: Page = Page([0; 4096]);
+// lock serializes all requests; none is reused after a DMA failure.
+static mut BOUNCE: Bounce = Bounce([0; BOUNCE_BYTES]);
 static mut PRDT: Page = Page([0; 4096]);
 static mut DMA_SEEN: u8 = 0;
 
@@ -90,7 +96,7 @@ fn dma_probe(identity: &[u16; 256]) -> Result<Option<Dma>, BlockError> {
     };
     let bounce = core::ptr::addr_of_mut!(BOUNCE) as u64;
     let table = core::ptr::addr_of_mut!(PRDT) as u64;
-    if ata_dma::descriptor(bounce, 4096).is_none()
+    if ata_dma::entries(bounce, BOUNCE_BYTES) != Some(ata_dma::TABLE_ENTRIES)
         || table & 0xfff != 0
         || table.checked_add(4096).is_none_or(|end| end > 1u64 << 32)
     {
@@ -136,8 +142,8 @@ unsafe fn outl(port: u16, value: u32) {
 }
 
 fn dma_transfer(dma: Dma, lba: u64, bytes: usize, read: bool) -> Result<(), BlockError> {
-    let descriptor = ata_dma::descriptor(core::ptr::addr_of_mut!(BOUNCE) as u64, bytes)
-        .ok_or(BlockError::OutOfRange)?;
+    let bounce = core::ptr::addr_of_mut!(BOUNCE) as u64;
+    let count = ata_dma::entries(bounce, bytes).ok_or(BlockError::OutOfRange)?;
     let table = core::ptr::addr_of_mut!(PRDT).cast::<u32>();
     let direction = if read { 8 } else { 0 };
     unsafe {
@@ -145,8 +151,15 @@ fn dma_transfer(dma: Dma, lba: u64, bytes: usize, read: bool) -> Result<(), Bloc
         // while preserving the software DMA-capability bits.
         outb(dma.base, direction);
         outb(dma.base + 2, (inb(dma.base + 2) & 0x60) | 6);
-        core::ptr::write_volatile(table, descriptor[0]);
-        core::ptr::write_volatile(table.add(1), descriptor[1]);
+        for index in 0..count {
+            // In range by `entries` above; a refusal here leaves an EOT-less
+            // table unprogrammed, so fail before the command instead.
+            let Some(entry) = ata_dma::entry(bounce, bytes, index) else {
+                return Err(BlockError::OutOfRange);
+            };
+            core::ptr::write_volatile(table.add(2 * index), entry[0]);
+            core::ptr::write_volatile(table.add(2 * index + 1), entry[1]);
+        }
         outl(dma.base + 4, table as u32);
     }
     select(lba);
@@ -192,14 +205,20 @@ fn dma_transfer(dma: Dma, lba: u64, bytes: usize, read: bool) -> Result<(), Bloc
     }
     fence(Ordering::SeqCst);
     if result.is_ok() {
-        let bit = if read { 1 } else { 2 };
+        let bit = if !read {
+            2
+        } else if bytes == BOUNCE_BYTES {
+            4
+        } else {
+            1
+        };
         unsafe {
             let seen = core::ptr::read(core::ptr::addr_of!(DMA_SEEN));
             if seen & bit == 0 {
-                crate::serial::write(if read {
-                    "ATA DMA first-complete read\n"
-                } else {
-                    "ATA DMA first-complete write\n"
+                crate::serial::write(match bit {
+                    1 => "ATA DMA first-complete read\n",
+                    2 => "ATA DMA first-complete write\n",
+                    _ => "ATA DMA first-complete read sectors=128\n",
                 });
                 core::ptr::write(core::ptr::addr_of_mut!(DMA_SEEN), seen | bit);
             }
@@ -212,6 +231,12 @@ fn dma_transfer(dma: Dma, lba: u64, bytes: usize, read: bool) -> Result<(), Bloc
 }
 
 static mut DEVICE: Option<Device> = None;
+
+/// True when a read longer than a page is one command here: bus-master
+/// DMA was admitted and has not failed.
+pub fn long_reads() -> bool {
+    device().is_some_and(|found| found.dma.is_some() && !found.failed)
+}
 
 fn device() -> Option<Device> {
     crate::kernel_lock::assert_bsp_device_access();
@@ -359,13 +384,20 @@ pub fn probe() -> Result<u64, BlockError> {
 }
 
 /// Checks that `sectors` consecutive sectors from `lba` lie on the device
-/// and fit one task-file count; returns the count.
-fn check_span(lba: u64, bytes: usize) -> Result<u8, BlockError> {
+/// and fit one task-file count and one request of this direction; returns
+/// the count.
+fn check_span(lba: u64, bytes: usize, read: bool) -> Result<u8, BlockError> {
     let device = device().ok_or(BlockError::Absent)?;
     if device.failed {
         return Err(BlockError::Device);
     }
-    let sectors = crate::block::transfer_sectors(bytes)?;
+    // Only a DMA read is longer than a page: PIO keeps the old bound, so
+    // its per-sector data phases and their recovery are as they were.
+    let sectors = if read && device.dma.is_some() {
+        crate::block::read_transfer_sectors(bytes, crate::block::MAX_READ_SECTORS)?
+    } else {
+        crate::block::transfer_sectors(bytes)?
+    };
     let end = lba
         .checked_add(sectors as u64)
         .ok_or(BlockError::OutOfRange)?;
@@ -383,7 +415,7 @@ pub fn read_sector(lba: u64, buffer: &mut [u8; BLOCK_SECTOR_BYTES]) -> Result<()
 /// Reads `buffer.len() / 512` consecutive sectors from `lba` with one `READ
 /// SECTORS` command: one data phase per sector, then one completion.
 pub fn read_sectors(lba: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
-    let sectors = check_span(lba, buffer.len())?;
+    let sectors = check_span(lba, buffer.len(), true)?;
     wait_not_busy()?;
     if crate::kernel_lock::current_stop_requested() {
         return Err(BlockError::Device);
@@ -431,7 +463,7 @@ pub fn write_sectors(lba: u64, buffer: &[u8]) -> Result<(), BlockError> {
     if !crate::block::WRITES_BUILT {
         return Err(BlockError::ReadOnly);
     }
-    let sectors = check_span(lba, buffer.len())?;
+    let sectors = check_span(lba, buffer.len(), false)?;
     wait_not_busy()?;
     if crate::kernel_lock::current_stop_requested() {
         return Err(BlockError::Device);

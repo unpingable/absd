@@ -10,7 +10,7 @@ spec.loader.exec_module(operator)
 STAMP = b'2026-11-15T17:31:17Z sshd: '
 LINES = [STAMP + b'conn 13: user "operator"\n',
          STAMP + b'conn 13: authenticated\n',
-         STAMP + b'SSH SESSION CHILD pid=17 spawn_right=false argv0=/bin/tail fs_slot=7 spares=[] control=false\n']
+         STAMP + b'SSH SESSION CHILD pid=17 spawn_right=false argv0=/bin/tail fs_slot=7 spares=[] spawn_source=kernel control=false\n']
 TAIL = b''.join(LINES)
 CHILDLESS = STAMP + b'conn 13: exec "tail -n 2 /var/log/sshd"\n' + STAMP + b'conn 13: other record\n'
 BOOT = '0' * 32
@@ -24,8 +24,13 @@ class OperatorTailLog(unittest.TestCase):
         if snapshot is None:
             snapshot = STAMP + b'older record\n' + TAIL + STAMP + b'later cat child\n'
         matrix = operator.OperatorMatrix.__new__(operator.OperatorMatrix)
-        matrix.projection_barrier = lambda targets: 1
         reads = []
+
+        def projection_barrier(targets, *, refresh=False):
+            self.assertTrue(refresh)
+            return 1
+
+        matrix.projection_barrier = projection_barrier
 
         def ssh(command, **kwargs):
             reads.append(command)
@@ -78,6 +83,61 @@ class OperatorTailLog(unittest.TestCase):
         fresh = STAMP + b'conn 14: from 10.0.2.2:1\n' + STAMP + b'later cat child\n'
         self.exercise(snapshot=fresh, rotated=STAMP + b'older record\n' + TAIL + own_end)
 
+    def test_rotation_inside_the_tail_connections_own_records(self):
+        # Second post-Preview 3 deck shape: tail read `user`, `authenticated`; the
+        # bound fell after its `session child exited`, so sshd.0 ends there and the
+        # new file starts with the rest of the same teardown.
+        child_exec = LINES[2] + STAMP + b'conn 13: exec "tail -n 2 /var/log/sshd"\n'
+        exited = STAMP + b'conn 13: session child exited: Code(0)\n'
+        release = STAMP + b'SSH FS RELEASE slot=7 spares=[] closed=0\n'
+        end = STAMP + b'conn 13: end: connection closed (defunct)\n'
+        after = (STAMP + b'SSH SESSION RECLAIMED children_started=13 reclaim_ms=2\n'
+                 + STAMP + b'SERVED CAPACITY boot=0 accepted_reclaimed=13\n'
+                 + STAMP + b'conn 14: from 10.0.2.2:1\n')
+        run = b''.join(LINES[:2])
+        older = STAMP + b'older record\n'
+        records = [child_exec, exited, release, end]
+        for cut in range(len(records) + 1):
+            with self.subTest(cut=cut):
+                self.exercise(tail=run, rotated=older + run + b''.join(records[:cut]),
+                              snapshot=b''.join(records[cut:]) + after)
+        self.exercise(rotated=older + TAIL + child_exec[len(LINES[2]):] + exited, snapshot=release + end + after)
+        other = STAMP + b'SSH FS RELEASE slot=3 spares=[] closed=0\n'
+        cases = {
+            'other_record_before_own_end_in_new_file': dict(snapshot=other + release + end + after),
+            'no_own_end_in_new_file': dict(snapshot=release + after),
+            'new_file_starts_after_another_connection': dict(snapshot=after + release + end),
+            'failed_rotated_read': dict(snapshot=release + end + after, rotated_rc=1),
+        }
+        for label, kwargs in cases.items():
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(AssertionError, "tail reads the end of sshd's log"):
+                    self.exercise(tail=run, rotated=older + run + child_exec + exited, **kwargs)
+
+    def test_one_line_tail_of_a_just_rotated_log(self):
+        first = STAMP + b'conn 13: authenticated\n'
+        own = (LINES[2] + STAMP + b'conn 13: exec "tail -n 2 /var/log/sshd"\n'
+               + STAMP + b'conn 13: session child exited: Code(0)\n'
+               + STAMP + b'conn 13: end: connection closed (defunct)\n')
+        later = STAMP + b'conn 14: from 10.0.2.2:1\n'
+        old = STAMP + b'older record\n' + LINES[0]
+        self.exercise(tail=first, snapshot=first + own + later, rotated=old)
+        cases = {
+            'no_rotation': dict(snapshot=first + own + later),
+            'failed_rotated_read': dict(snapshot=first + own + later, rotated=old, rotated_rc=1),
+            'not_the_first_line': dict(snapshot=LINES[0] + first + own + later, rotated=old),
+            'another_record_before_own_end': dict(snapshot=first + later + own, rotated=old),
+            'no_own_end': dict(snapshot=first + own[:-len(STAMP + b'conn 13: end: connection closed (defunct)\n')] + later,
+                               rotated=old),
+            'line_without_connection': dict(tail=STAMP + b'SERVED CAPACITY boot=0 accepted_reclaimed=12\n',
+                                            snapshot=STAMP + b'SERVED CAPACITY boot=0 accepted_reclaimed=12\n' + own,
+                                            rotated=old),
+        }
+        for label, kwargs in cases.items():
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(AssertionError, "tail reads the end of sshd's log"):
+                    self.exercise(**{'tail': first, **kwargs})
+
     def test_rotated_run_must_be_the_end_of_sshd0(self):
         fresh = STAMP + b'conn 14: from 10.0.2.2:1\n'
         end13 = STAMP + b'conn 13: end: connection closed (defunct)\n'
@@ -103,6 +163,42 @@ class OperatorTailLog(unittest.TestCase):
             with self.subTest(label=label):
                 with self.assertRaisesRegex(AssertionError, "tail reads the end of sshd's log"):
                     self.exercise(snapshot=fresh, **kwargs)
+
+    def test_child_in_run_must_be_the_tails(self):
+        # A run that holds a SESSION CHILD must hold the tail's child, followed by
+        # the connection's own tail exec; another session's child and exec, or a
+        # tail of another file, ending sshd.0 (or split by the bound) is refused.
+        older = STAMP + b'older record\n'
+        cat_child = STAMP + b'SSH SESSION CHILD pid=9 spawn_right=false argv0=/bin/cat fs_slot=3 spares=[] control=false\n'
+        tail_child = STAMP + b'SSH SESSION CHILD pid=9 spawn_right=false argv0=/bin/tail fs_slot=3 spares=[] control=false\n'
+        teardown = [STAMP + b'conn 12: session child exited: Code(0)\n',
+                    STAMP + b'SSH FS RELEASE slot=3 spares=[] closed=0\n',
+                    STAMP + b'SSH SESSION END pid=9 sent=0 exited=true forced=false ms=1 read=0\n',
+                    STAMP + b'conn 12: end: connection closed (defunct)\n']
+        fresh = STAMP + b'conn 13: from 10.0.2.2:1\n'
+        runs = {
+            'other_command': cat_child + STAMP + b'conn 12: exec "/bin/cat"\n',
+            'tail_of_another_file': tail_child + STAMP + b'conn 12: exec "tail -n 2 /var/log/sshd.0"\n',
+            'tail_child_other_exec': tail_child + STAMP + b'conn 12: exec "ls /"\n',
+        }
+        for label, run in runs.items():
+            for cut in (len(teardown), 1):
+                with self.subTest(label=label, cut=cut):
+                    with self.assertRaisesRegex(AssertionError, "tail reads the end of sshd's log"):
+                        self.exercise(tail=run, rotated=older + run + b''.join(teardown[:cut]),
+                                      snapshot=b''.join(teardown[cut:]) + fresh)
+        # The honest shapes stay accepted: the tail's child with its exec in the
+        # run, or its exec directly after the run.
+        own = tail_child + STAMP + b'conn 12: exec "tail -n 2 /var/log/sshd"\n'
+        for cut in (len(teardown), 1):
+            with self.subTest(label='own', cut=cut):
+                self.exercise(tail=own, rotated=older + own + b''.join(teardown[:cut]),
+                              snapshot=b''.join(teardown[cut:]) + fresh)
+        auth = STAMP + b'conn 12: authenticated\n' + tail_child
+        self.exercise(tail=auth, rotated=older + auth + STAMP + b'conn 12: exec "tail -n 2 /var/log/sshd"\n'
+                      + b''.join(teardown), snapshot=fresh)
+        with self.assertRaisesRegex(AssertionError, "tail reads the end of sshd's log"):
+            self.exercise(tail=auth, rotated=older + auth + b''.join(teardown), snapshot=fresh)
 
     def test_rejects_invalid_tail_or_failed_read(self):
         wrong = STAMP + b'conn 99: unrelated\n' + STAMP + b'other\n'

@@ -29,6 +29,17 @@ pub(super) unsafe fn translated(
             return Err(UserMemoryError::HugePage);
         }
         if level == 3 {
+            // Device and retained-DMA pages are never kernel copy targets.
+            if entry & crate::memory::ENTRY_FOREIGN != 0 {
+                return Err(UserMemoryError::Unmapped);
+            }
+            // Rule E1: the kernel never reads or writes through a mapping
+            // of a memory object, on any CPU: a peer can change those bytes
+            // at any time. (A tombstone is not present and stopped above.)
+            #[cfg(feature = "memory-object-experiment")]
+            if entry & crate::memory::ENTRY_SHARED != 0 && !cfg!(absd_mutant_memobj_copy_shared) {
+                return Err(UserMemoryError::Unmapped);
+            }
             return Ok((entry & ADDRESS_MASK) + (address & (PAGE_SIZE - 1)));
         }
         table = (entry & ADDRESS_MASK) as *const u64;

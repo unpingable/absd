@@ -211,7 +211,7 @@ pub fn generation(rotated: &[u8], current: &[u8], boot: &str) -> Result<Generati
     Err(if after_start { Unknown::NoRecoveryLine } else { Unknown::NoBootLine })
 }
 
-fn parse_recovery(rest: &str) -> Option<Generation> {
+pub(crate) fn parse_recovery(rest: &str) -> Option<Generation> {
     let mut words = rest.split(' ');
     let seq = words.next()?.strip_prefix("seq=")?;
     let streak = words.next()?.strip_prefix("streak=")?;

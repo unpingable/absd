@@ -1,0 +1,99 @@
+{
+  "events": [
+    {
+      "command": "cc /home/operator/c-proof-de097ab005a98824/replacement.c /home/operator/c-proof-de097ab005a98824/unit1.c /home/operator/c-proof-de097ab005a98824/unit2.c /home/operator/c-proof-de097ab005a98824/unit3.c /home/operator/c-proof-de097ab005a98824/unit4.c /home/operator/c-proof-de097ab005a98824/unit5.c /home/operator/c-proof-de097ab005a98824/unit6.c /home/operator/c-proof-de097ab005a98824/unit7.c /home/operator/c-proof-de097ab005a98824/unit8.c /home/operator/c-proof-de097ab005a98824/unit9.c /home/operator/c-proof-de097ab005a98824/unit10.c /home/operator/c-proof-de097ab005a98824/unit11.c /home/operator/c-proof-de097ab005a98824/unit12.c -o /home/operator/c-proof-de097ab005a98824/program && echo ABSD_C_DONE_de097ab005a98824",
+      "kind": "compile_sent",
+      "ns": 209609752735424
+    },
+    {
+      "begin_ns": 209798399371958,
+      "child": 440,
+      "end_ns": 209803385123065,
+      "incarnation": 504,
+      "kind": "live_before_readback",
+      "ns": 209803385123065,
+      "parent": 301,
+      "scratch_prepublication": true,
+      "state": "runnable"
+    },
+    {
+      "begin_ns": 209803385192967,
+      "elf_sha256": "4229a0ec4fb20bbbf62b5013b62a5038b7b456688f28f56d2fb5b812f8499437",
+      "end_ns": 209805695406954,
+      "kind": "old_readback",
+      "ns": 209805695406954
+    },
+    {
+      "begin_ns": 209805695812640,
+      "child": 440,
+      "end_ns": 209811217071226,
+      "incarnation": 504,
+      "kind": "live_after_readback",
+      "ns": 209811217071226,
+      "parent": 301,
+      "scratch_prepublication": true,
+      "state": "runnable"
+    },
+    {
+      "byte": 3,
+      "kind": "interrupt_sent",
+      "ns": 209811217209728
+    },
+    {
+      "foreground_prompt": true,
+      "kind": "interrupt_prompt",
+      "ns": 209811358620327
+    },
+    {
+      "child_absent_or_terminal": true,
+      "kind": "settled",
+      "ns": 209811926935181
+    },
+    {
+      "elf_sha256": "4229a0ec4fb20bbbf62b5013b62a5038b7b456688f28f56d2fb5b812f8499437",
+      "kind": "old_after",
+      "ns": 209816278029257,
+      "old_behavior": true
+    },
+    {
+      "elf_sha256": "971c1425ad9dcf87bdc8fa2d4086a983ca62b2451a2cb78fea5207e49ccac881",
+      "kind": "same_shell_build",
+      "new_behavior": true,
+      "ns": 210832652372653,
+      "rc": 0,
+      "shell_pid": 301
+    },
+    {
+      "elf_sha256": "971c1425ad9dcf87bdc8fa2d4086a983ca62b2451a2cb78fea5207e49ccac881",
+      "kind": "fresh_shell_build",
+      "new_behavior": true,
+      "ns": 212215751007611,
+      "rc": 0,
+      "shell_pid": 620
+    },
+    {
+      "disk_sha256": "35d7930d461188bb8a0c5534e7bcab9096175d0525b86e0b345d696db0320f57",
+      "kind": "powered_off",
+      "ns": 212358071191784,
+      "orderly": true
+    },
+    {
+      "distinct_boot": true,
+      "elf_sha256": "971c1425ad9dcf87bdc8fa2d4086a983ca62b2451a2cb78fea5207e49ccac881",
+      "kind": "reboot_state",
+      "ns": 212521515988540,
+      "preboot_disk_sha256": "35d7930d461188bb8a0c5534e7bcab9096175d0525b86e0b345d696db0320f57",
+      "source_and_toolchain_match": true
+    },
+    {
+      "elf_sha256": "971c1425ad9dcf87bdc8fa2d4086a983ca62b2451a2cb78fea5207e49ccac881",
+      "kind": "reboot_build",
+      "new_behavior": true,
+      "ns": 213397284471320,
+      "rc": 0
+    }
+  ],
+  "interrupted_fixture_elf_sha256": "971c1425ad9dcf87bdc8fa2d4086a983ca62b2451a2cb78fea5207e49ccac881",
+  "prior_elf_sha256": "4229a0ec4fb20bbbf62b5013b62a5038b7b456688f28f56d2fb5b812f8499437",
+  "shell_pid": 301
+}

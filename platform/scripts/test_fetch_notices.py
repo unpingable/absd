@@ -315,5 +315,101 @@ class FetchNotices(unittest.TestCase):
                 self.assertEqual(pv.main(argv), 2)
 
 
+
+class RootStoreDatasetException(unittest.TestCase):
+    """The owner's narrow acceptance (2026-11-29): CDLA-Permissive-2.0 for the
+    pinned webpki-roots dataset in https-fetch and for nothing else. Read from
+    this repository's own provenance/config.toml and judged by the gate's own
+    closure code."""
+    ROOT = Path(__file__).resolve().parent.parent
+    TERM = 'CDLA-Permissive-2.0'
+
+    class Gate:
+        """Records what the closure judge does with each row."""
+        def __init__(self):
+            self.calls, self.closure = [], {}
+
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: self.calls.append((name, args))
+
+    def setUp(self):
+        self.rec = pv.Records(self.ROOT)
+        self.policy = self.rec.config['licence_policy']
+        [self.exception] = [e for e in self.policy['exception'] if e['licence'] == self.TERM]
+
+    def judge(self, name, version, checksum, artifact='operator-image-fetch', licence=None):
+        gate = self.Gate()
+        exceptions, elections, accepted = pv.pre_identities(self.rec, self.policy, gate)
+        self.assertEqual([c for c in gate.calls if c[0] == 'unmet'], [], 'the policy entries name exact identities')
+        self.assertIn(self.exception, exceptions)
+        row = {'component': name, 'version': version, 'use': 'linked', 'origin': 'registry', 'source': checksum,
+               'license': licence or self.TERM, 'elected': licence or self.TERM}
+        rec = type('Rec', (), {'config': {'artifact': []}})()
+        pv.licence_closure(rec, self.policy, [({'name': artifact, 'component': []}, [row])], {}, exceptions,
+                           elections, accepted, gate, {})
+        verdicts = [c for c in gate.calls if c[0] in ('ok_entry', 'fail', 'unknown_input')]
+        self.assertEqual(len(verdicts), 1, gate.calls)
+        return verdicts[0]
+
+    def test_the_term_is_on_no_general_list(self):
+        for table in (self.policy['allowed'], self.rec.config['policy']['prefer'],
+                      [p['licence'] for p in self.policy.get('pending', [])],
+                      [a['licence'] for a in self.policy.get('accepted', [])]):
+            self.assertNotIn(self.TERM, table)
+        ok, taken, why = pv.judge_licence(self.TERM, self.policy, cargo=True)
+        self.assertEqual((ok, taken), (False, None))
+        self.assertIn('not on the allowed list', why)
+        self.assertEqual({k: v for k, v in self.rec.config['policy']['decisions'].items() if v == self.TERM},
+                         {'webpki-roots 1.0.12': self.TERM})
+
+    def test_the_pinned_dataset_passes_in_the_fetch_image_only(self):
+        e = self.exception
+        verdict, args = self.judge(e['component'], e['version'], e['source'])
+        self.assertEqual(verdict, 'ok_entry')
+        self.assertIn('exception webpki-roots-ccadb-dataset', args[3])
+        self.assertEqual((e['closure'], e['artifacts']), (True, ['operator-image-fetch']))
+
+    def test_any_other_input_under_the_term_is_refused(self):
+        e = self.exception
+        other = 'f' * 64
+        for label, name, version, checksum, artifact in (
+                ('a later version of the crate', e['component'], '1.0.13', e['source'], 'operator-image-fetch'),
+                ('an earlier version of the crate', e['component'], '1.0.9', e['source'], 'operator-image-fetch'),
+                ('the same version from another archive', e['component'], e['version'], other, 'operator-image-fetch'),
+                ('the same version with no checksum', e['component'], e['version'], '', 'operator-image-fetch'),
+                ('the sibling certificate crate', 'webpki-root-certs', e['version'], e['source'], 'operator-image-fetch'),
+                ('another dataset under the same term', 'some-other-dataset', '2.0.0', other, 'operator-image-fetch'),
+                ('the dataset in the base image', e['component'], e['version'], e['source'], 'operator-image'),
+                ('the dataset in another artifact', e['component'], e['version'], e['source'], 'workload-images')):
+            with self.subTest(label):
+                verdict, args = self.judge(name, version, checksum, artifact)
+                self.assertEqual(verdict, 'fail', label)
+                self.assertIn('not on the allowed list: ' + self.TERM, args[3])
+        # The exception does not carry a second term with it.
+        verdict, args = self.judge(e['component'], e['version'], e['source'], licence=self.TERM + ' AND LicenseRef-some-other-terms')
+        self.assertEqual(verdict, 'fail')
+
+    def test_the_identity_is_the_one_the_tree_pins(self):
+        e = self.exception
+        lock = (self.ROOT/'tls/Cargo.lock').read_text()
+        entry = lock.split('name = "webpki-roots"\n', 1)[1].split('[[package]]', 1)[0]
+        self.assertIn(f'version = "{e["version"]}"\n', entry)
+        self.assertIn(f'checksum = "{e["source"]}"\n', entry)
+        self.assertEqual(lock.count('name = "webpki-roots"'), 1)
+        [pin] = [p for p in json.loads((self.ROOT/'tls/PIN.json').read_text())['packages'] if p['name'] == 'webpki-roots']
+        self.assertEqual((pin['version'], pin['checksum'], pin['license']), (e['version'], e['source'], self.TERM))
+        self.assertIn(f'webpki-roots = {{ version = "={e["version"]}"', (self.ROOT/'tls/Cargo.toml').read_text())
+        self.assertTrue(e['upstream_archive'].endswith(f'/webpki-roots-{e["version"]}.crate'))
+        self.assertRegex(e['upstream_commit'], '^[0-9a-f]{40}$')
+        roots = (self.ROOT/'tls/src/roots.rs').read_text()
+        self.assertIn(f'pub const COUNT: usize = {e["store_anchors"]};', roots)
+        self.assertIn(f'pub const SHA256: &str = "{e["store_sha256"]}";', roots)
+        self.assertIn(f'webpki-roots {e["version"]} ', roots)
+        text = self.ROOT/e['licence_text']
+        self.assertEqual(digest(text.read_bytes()), e['licence_text_sha256'])
+        self.assertTrue(text.read_text().startswith('# Community Data License Agreement - Permissive - Version 2.0'))
+        self.assertEqual(self.rec.config['fetch_application']['unit']['features'], ['root-store'])
+
+
 if __name__ == '__main__':
     unittest.main()

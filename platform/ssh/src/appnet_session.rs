@@ -17,7 +17,9 @@
 //!   anything it sends; the shell's only message (`NET_RELEASE`) asks to be
 //!   told when sshd has *observed* the end, so it never reuses a channel
 //!   whose previous scope is still live;
-//! * the policy: `/etc/net-access.conf`, read when a scope begins;
+//! * the policy: the configuration owner's active `net-access` component
+//!   (`/etc/net-access.conf`), read when a scope begins. When that component
+//!   changes, every scope begun under the old one is retired;
 //! * the engine ([`Nic`]): sshd's `Stack`, minting exact-peer stream grants
 //!   and running one nonblocking DNS lookup at a time (random id and random
 //!   source port per query, refused without entropy).
@@ -34,6 +36,37 @@ use absd_net::datagram::{self, Address};
 use absd_net::{dns, stream};
 
 pub const POLICY_PATH: &str = "/etc/net-access.conf";
+/// What https-fetch(1) may be provisioned with: a pinned issuer profile and
+/// that issuer's certificate. The issuer states which of them exist
+/// (`appnet::TRUST`), because it reads the machine's own `/etc` and a
+/// command's view of `/etc` can be narrower.
+pub const TRUST_PROFILE_PATH: &str = "/etc/https-fetch.conf";
+pub const TRUST_ISSUER_PATH: &str = "/etc/https-issuer.der";
+/// Each file's limit in https-fetch; a larger one is not a usable profile.
+pub const TRUST_FILE_BYTES: usize = 4096;
+
+/// One provisioning file as the trust statement needs it: `Ok(None)` only
+/// for a file that does not exist, its SHA-256 when it is a usable size,
+/// and `Err` for anything else (unreadable, empty, oversized).
+pub fn trust_file(read: std::io::Result<Vec<u8>>) -> Result<Option<[u8; 32]>, ()> {
+    use sha2::Digest;
+    match read {
+        Ok(bytes) if !bytes.is_empty() && bytes.len() <= TRUST_FILE_BYTES => Ok(Some(sha2::Sha256::digest(&bytes).into())),
+        Ok(_) => Err(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// The statement from the two reads; `None` when it cannot be made.
+pub fn trust_of(profile: std::io::Result<Vec<u8>>, issuer: std::io::Result<Vec<u8>>) -> Option<appnet::Trust> {
+    appnet::Trust::of(trust_file(profile).ok()?, trust_file(issuer).ok()?)
+}
+
+/// The machine's own `/etc`, read by the issuer at each request.
+pub fn machine_trust() -> Option<appnet::Trust> {
+    trust_of(std::fs::read(TRUST_PROFILE_PATH), std::fs::read(TRUST_ISSUER_PATH))
+}
 /// Longest drain before an administrative fence.
 pub const DRAIN_MS: u64 = 2_000;
 /// Longest a configuration request is held for the drain and the engine's
@@ -126,6 +159,8 @@ where
 
 /// The issuer's ends of one request channel.
 pub trait Channel {
+    /// The request pipe's readiness handle, when this is a kernel channel.
+    fn readiness_handle(&self) -> Option<u64> { None }
     /// `pipe_info` of the request pipe: (bytes available, writers).
     fn requests(&self) -> Result<(u64, u64), i64>;
     /// Reads at most `bytes.len()` of what is available, without waiting.
@@ -143,6 +178,9 @@ pub struct KernelChannel {
 
 #[cfg(target_os = "absd")]
 impl Channel for KernelChannel {
+    fn readiness_handle(&self) -> Option<u64> {
+        Some(self.requests)
+    }
     fn requests(&self) -> Result<(u64, u64), i64> {
         absd_runtime::fsd::pipe_info(self.requests).map(|[available, _, _, writers]| (available, writers))
     }
@@ -205,6 +243,8 @@ struct NetChannel<C> {
     // serials disable correlation rather than reuse an earlier identity.
     scope_serial: Option<u64>,
     open_audited: bool,
+    /// This scope has had its one trust statement (`appnet::TRUST`).
+    trust_stated: bool,
 }
 
 impl<C: Channel> NetChannel<C> {
@@ -258,6 +298,11 @@ pub struct Issuer<C, S, D> {
     entropy: fn(&mut [u8]) -> Result<(), ()>,
     drain_until: Option<u64>,
     engine_busy: bool,
+    /// The configuration owner's count of policy changes, as last seen.
+    policy_epoch: Option<u64>,
+    policy_changed: bool,
+    /// Answers `appnet::TRUST`. `None`: no statement, the request is refused.
+    trust: fn() -> Option<appnet::Trust>,
 }
 
 /// One ordinary operator audit record per holder-derived scope's first OPEN.
@@ -287,7 +332,7 @@ impl<C: Channel, S, D> Lease<C, S, D> {
         state.next_lease += 1;
         let channels = channels
             .into_iter()
-            .map(|io| NetChannel { io, state: State::Idle, input: Vec::new(), output: Vec::new(), partial_since: None, resolving: false, scope_serial: Some(0), open_audited: false })
+            .map(|io| NetChannel { io, state: State::Idle, input: Vec::new(), output: Vec::new(), partial_since: None, resolving: false, scope_serial: Some(0), open_audited: false, trust_stated: false })
             .collect();
         state.leases.push(LeaseState { id, principal, channels, release: None, answer: None, hold: None });
         Lease { issuer: issuer.clone(), id }
@@ -295,6 +340,13 @@ impl<C: Channel, S, D> Lease<C, S, D> {
 
     /// Issuer-local identity for trusted operator audit correlation only.
     pub fn id(&self) -> u64 { self.id }
+
+    pub fn readiness_handles(&self) -> Vec<u64> {
+        let issuer = self.issuer.borrow();
+        issuer.leases.iter().find(|lease| lease.id == self.id).map_or_else(Vec::new, |lease| {
+            lease.channels.iter().filter_map(|channel| channel.io.readiness_handle()).collect()
+        })
+    }
 
     /// The shell asks to be told once sshd has seen channel `index` free.
     /// `false`: a request is already outstanding (out of turn).
@@ -355,21 +407,43 @@ pub fn administrative_drain(shutdown: bool, restart_requested: bool, owner_admit
     shutdown || restart_requested || !owner_admits
 }
 
-/// The served policy source: sshd's own read-only view of `/etc`. A small
-/// bounded read when a scope begins.
-pub fn read_policy() -> (Policy, String) {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    let read = std::fs::File::open(POLICY_PATH).and_then(|f| f.take(appnet::MAX_POLICY_BYTES as u64 + 1).read_to_end(&mut bytes));
-    match read {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            (Policy::deny_all(), format!("no {POLICY_PATH}: every request refused"))
-        }
-        Err(error) => (Policy::deny_all(), format!("{POLICY_PATH}: {error}: every request refused")),
-        Ok(_) => match Policy::parse(&bytes) {
-            Ok(policy) => (policy, String::new()),
-            Err(e) => (Policy::deny_all(), format!("{POLICY_PATH} line {}: invalid; every request refused", e.line)),
-        },
+/// The policy a scope begins under, from the configuration owner's active
+/// `net-access` component. Empty is absent: a machine whose configuration
+/// has no such component, or a peer that never sent one. Absent and invalid
+/// both deny everything; neither falls back to the interactive default,
+/// which exists only as a stored component (`Owner::open_interactive`).
+pub fn policy_of(component: &[u8]) -> (Policy, String) {
+    if component.is_empty() {
+        return (Policy::deny_all(), format!("no {POLICY_PATH}: every request refused"));
+    }
+    match Policy::parse(component) {
+        Ok(policy) => (policy, String::new()),
+        Err(e) => (Policy::deny_all(), format!("{POLICY_PATH} line {}: invalid; every request refused", e.line)),
+    }
+}
+
+/// What `net-status` says of that same component.
+pub fn policy_source(component: &[u8]) -> absd_fsd::net_status::AppPolicy {
+    use absd_fsd::net_status::AppPolicy;
+    if component.is_empty() {
+        AppPolicy::None
+    } else if Policy::parse(component).is_err() {
+        AppPolicy::Invalid
+    } else if appnet::is_interactive_default(component) {
+        AppPolicy::Default
+    } else {
+        AppPolicy::File
+    }
+}
+
+/// The issuer's standing for the status sample.
+pub fn standing(component: &[u8], generation: u64, observation: appnet::GrantObservation) -> absd_fsd::net_status::Appnet {
+    let bounded = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+    absd_fsd::net_status::Appnet {
+        policy: policy_source(component),
+        generation,
+        live: bounded(observation.live_grants),
+        capacity: bounded(observation.capacity),
     }
 }
 
@@ -391,7 +465,33 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
             entropy,
             drain_until: None,
             engine_busy: false,
+            policy_epoch: None,
+            policy_changed: false,
+            trust: || None,
         }
+    }
+
+    /// Where trust statements come from ([`machine_trust`] in the server).
+    /// Until this is set every `appnet::TRUST` request is refused.
+    pub fn set_trust_source(&mut self, trust: fn() -> Option<appnet::Trust>) {
+        self.trust = trust;
+    }
+
+    /// The configuration owner's count of application network policy changes
+    /// (`Owner::net_access_epoch`). The first value is the baseline; a later
+    /// different one retires every scope at the next pass.
+    pub fn set_policy_epoch(&mut self, epoch: u64) {
+        if self.policy_epoch.is_none() {
+            self.policy_epoch = Some(epoch);
+        } else if self.policy_epoch != Some(epoch) {
+            self.policy_epoch = Some(epoch);
+            self.policy_changed = true;
+        }
+    }
+
+    /// Live grants and the issuer's capacity at `now`, for the status sample.
+    pub fn observation(&self, now: u64) -> appnet::GrantObservation {
+        self.broker.observation(now)
     }
 
     /// Live application grants, all principals.
@@ -437,11 +537,19 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
         drain: bool,
         now: u64,
         policy: &dyn Fn() -> (Policy, String),
-    ) {
+    ) -> bool {
         let drain = drain || self.hold_requested();
+        let mut moved = !self.closing.is_empty();
         self.broker.set_local(nic.local());
         for principal in std::mem::take(&mut self.closing) {
             self.broker.close_principal(principal, &mut AsEngine(nic));
+        }
+        // Before any channel is served: a command that was running when the
+        // policy changed keeps nothing of the old one.
+        if std::mem::take(&mut self.policy_changed) {
+            moved = true;
+            self.broker.retire(&mut AsEngine(nic));
+            info!("APPNET FENCE reason=policy");
         }
         if !link_ok || !self.nic {
             if self.broker.holds_state() {
@@ -461,7 +569,7 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
         self.broker.expire(now, &mut AsEngine(nic));
         for at in 0..self.leases.len() {
             for index in 0..self.leases[at].channels.len() {
-                self.step_channel(nic, at, index, admit, now, policy);
+                moved |= self.step_channel(nic, at, index, admit, now, policy);
             }
             let lease = &mut self.leases[at];
             if let Some(index) = lease.release {
@@ -475,10 +583,13 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
                 if let Some(answer) = answer {
                     lease.release = None;
                     lease.answer = Some(answer);
+                    moved = true;
                 }
             }
         }
+        let lookup = self.lookup.is_some();
         self.step_lookup(nic, admit, now);
+        moved || lookup != self.lookup.is_some()
     }
 
     fn step_channel<N: Nic<Stream = S, Datagram = D>>(
@@ -489,12 +600,13 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
         admit: bool,
         now: u64,
         policy: &dyn Fn() -> (Policy, String),
-    ) {
+    ) -> bool {
         let principal = self.leases[at].principal;
         let lease_id = self.leases[at].id;
         let channel = &mut self.leases[at].channels[index];
+        let mut moved = false;
         if channel.state == State::Dead {
-            return;
+            return false;
         }
         // An unreadable channel counts as abandoned (no writers).
         let (available, writers) = channel.io.requests().unwrap_or_default();
@@ -505,7 +617,7 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
                     self.broker.end(scope, &mut AsEngine(nic));
                 }
                 channel.state = State::Dead;
-                return;
+                return true;
             }
             (State::Attached(_) | State::Poisoned, 1) => {
                 if let State::Attached(Some(scope)) = channel.state {
@@ -517,10 +629,13 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
                 channel.output.clear();
                 channel.partial_since = None;
                 channel.resolving = false;
+                moved = true;
             }
             (State::Idle, 2..) => {
+                moved = true;
                 channel.scope_serial = channel.scope_serial.and_then(|serial| serial.checked_add(1));
                 channel.open_audited = false;
+                channel.trust_stated = false;
                 let (policy, note) = policy();
                 let installed = policy.installed();
                 let scope = self.broker.begin(principal, policy, now);
@@ -547,17 +662,23 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
                     break;
                 }
                 match channel.io.read(&mut sink[..(left as usize).min(256)]) {
-                    Ok(n) if n > 0 => left = left.saturating_sub(n as u64),
+                    Ok(n) if n > 0 => {
+                        left = left.saturating_sub(n as u64);
+                        moved = true;
+                    }
                     _ => break,
                 }
             }
-            return;
+            return moved;
         }
-        if !channel.offer_output() {
-            return;
+        let output_before = channel.output.len();
+        let offered = channel.offer_output();
+        moved |= channel.output.len() < output_before;
+        if !offered {
+            return moved;
         }
         if channel.resolving {
-            return;
+            return moved;
         }
         // Consume one already queued frame before unrelated session work can
         // interrupt this issuer. Reading only its prefix would manufacture a
@@ -588,6 +709,7 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
                     channel.input.extend_from_slice(&buffer[..n]);
                     channel.partial_since.get_or_insert(now);
                     left = left.saturating_sub(n as u64);
+                    moved = true;
                 }
                 _ => break,
             }
@@ -606,16 +728,16 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
             channel.state = State::Poisoned;
             channel.input.clear();
             channel.partial_since = None;
-            return;
+            return true;
         }
         let complete = channel.input.len() > 2
             && channel.input.len() == 2 + u16::from_be_bytes([channel.input[0], channel.input[1]]) as usize;
         if !complete {
-            return;
+            return moved;
         }
         let frame: Vec<u8> = channel.input.drain(..).skip(2).collect();
         channel.partial_since = None;
-        let State::Attached(scope) = channel.state else { return };
+        let State::Attached(scope) = channel.state else { return true };
         let first_open = frame[1] == appnet::OPEN && !channel.open_audited;
         if first_open { channel.open_audited = true; }
         let audit_serial = if first_open { channel.scope_serial } else { None };
@@ -625,8 +747,31 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
             }
             let op = frame[1];
             frame_reply(&mut channel.output, &appnet::encode(appnet::Header { op, status: Refusal::Quota as u8, slot: 0, generation: 0 }, &[]));
-            return;
+            return true;
         };
+        // A trust statement is not an admission: it grants nothing, mints
+        // nothing and does not depend on the policy. It is answered here,
+        // from the issuer's own view of /etc, for a command that holds a scope.
+        if frame[1] == appnet::TRUST {
+            // One statement per scope, and /etc is read only for a request
+            // that is well formed: a command cannot make the server read
+            // files in a loop.
+            let asked = appnet::decode(&frame).is_some_and(|(_, payload)| payload == [appnet::TRUST_STATEMENT]);
+            let refused = |refusal: Refusal| appnet::encode(appnet::Header { op: appnet::TRUST, status: refusal as u8, slot: 0, generation: 0 }, &[]);
+            let reply = if !asked {
+                refused(Refusal::Malformed)
+            } else if std::mem::replace(&mut channel.trust_stated, true) {
+                refused(Refusal::Quota)
+            } else {
+                appnet::trust_reply(&[appnet::TRUST_STATEMENT], (self.trust)())
+            };
+            if let Some((h, _)) = appnet::decode(&reply).filter(|(h, _)| h.status != 0) {
+                info!("APPNET REFUSED op={} status={}", h.op, h.status);
+            }
+            frame_reply(&mut channel.output, &reply);
+            channel.offer_output();
+            return true;
+        }
         // Save the pure observation at the exact decision time. Logging follows
         // the actual reply, so a record joins predecision occupancy and outcome.
         let observation = audit_serial.map(|_| self.broker.observation(now));
@@ -648,6 +793,7 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
                 // wait. Still one bounded transfer; what does not fit waits
                 // for the next pass as before, ahead of any further request.
                 channel.offer_output();
+                return true;
             }
             Outcome::Resolve { scope, name, resolver } => {
                 // One outstanding lookup per command (its channel waits for the
@@ -664,6 +810,7 @@ impl<C: Channel, S, D: Copy> Issuer<C, S, D> {
                 }
             }
         }
+        true
     }
 
     fn deliver(&mut self, lease: u64, channel: usize, reply: Vec<u8>) {

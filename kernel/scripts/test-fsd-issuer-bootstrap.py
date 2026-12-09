@@ -45,6 +45,12 @@ source+='#[path='+json.dumps(str(ROOT/'abi/src/syscall.rs'))+']pub mod syscall;\
 source+='#[path='+json.dumps(str(ROOT/'abi/src/program.rs'))+']mod program;\nmod absd_abi{pub use crate::syscall;}\n'
 for name in ['FSD_CHANNELS','STANDBY_CHANNELS','STANDBY_CHANNEL','MAINTENANCE_CHANNELS','MAINTENANCE_CHANNEL','LOGD_CHANNEL_INDEX','FSD_TOTAL_CHANNELS','ACCOUNTED_CLIENT_ARGS']:
     source+=re.search(r'^const '+name+r'\s*:[^;]+;',init,re.M).group()+'\n'
+# The kernel's FsdControl quota and activation count are one constant; init's
+# control-class pipes must equal it, or accounted init fails at its third.
+kobject=(ROOT/'src/object.rs').read_text();kenroll=(ROOT/'src/fsd_enrollment.rs').read_text()
+assert kobject.count('PipeClass::FsdControl => FSD_CONTROL_PIPE_COUNT,')==1,'kernel FsdControl quota must use FSD_CONTROL_PIPE_COUNT'
+assert kenroll.count('pipes.charged(control) != crate::object::FSD_CONTROL_PIPE_COUNT')==1,'profile activation must use FSD_CONTROL_PIPE_COUNT'
+source+=re.search(r'^pub\(crate\) const FSD_CONTROL_PIPE_COUNT\s*:[^;]+;',kobject,re.M).group().removeprefix('pub(crate) ')+'\n'
 source+='mod fsd_escrow{'+item((a.platform/'runtime/src/fsd_escrow.rs').read_text(),'pub fn startup_issuer')+'}\n'
 for marker in ['fn accounted_bootstrap(','fn service_pipe(','fn split_pipe_class(']:source+=item(init,marker)+'\n'
 channels=item(init,'fn run_durable_fsd(')
@@ -64,7 +70,8 @@ source+='''fn main(){
  }
  CALLS.lock().unwrap().clear();QUERY.store(syscall::FSD_BOOTSTRAP_V1,Ordering::Relaxed);accounted_bootstrap(program::INIT_MODE_SERVED_FSD).unwrap();actual_channels(Console(77)).unwrap();
  {let calls=CALLS.lock().unwrap();let pipes:Vec<_>=calls.iter().filter(|call|call[0]==16).collect();assert_eq!(pipes.len(),2*FSD_TOTAL_CHANNELS);
-  if FSD_ACCOUNTED{assert_eq!(calls[0],[syscall::SYS_FSD_ISSUER_MINT,0,0,syscall::FSD_BOOTSTRAP_V1 as u64]);for(index,pipe)in pipes.iter().enumerate(){assert_eq!(pipe[1],77);assert_eq!(pipe[2],if index<4{1}else{0},"CONTROL and its standby are control-class");assert_eq!(pipe[3],syscall::FSD_BOOTSTRAP_V1 as u64);}}
+  if FSD_ACCOUNTED{assert_eq!(calls[0],[syscall::SYS_FSD_ISSUER_MINT,0,0,syscall::FSD_BOOTSTRAP_V1 as u64]);for(index,pipe)in pipes.iter().enumerate(){assert_eq!(pipe[1],77);assert_eq!(pipe[2],if index<4{1}else{0},"CONTROL and its standby are control-class");assert_eq!(pipe[3],syscall::FSD_BOOTSTRAP_V1 as u64);}
+   assert_eq!(pipes.iter().filter(|pipe|pipe[2]==1).count(),FSD_CONTROL_PIPE_COUNT,"init's control-class pipes equal the kernel FsdControl quota");}
   else{assert!(pipes.iter().all(|pipe|pipe[1..]==[0,0,0]));}
  }
  let mut roles=vec![(ROLE_BLOCK,1)];
@@ -87,13 +94,13 @@ source+='''fn main(){
  let n=logd_startup_record(&mut out).unwrap();assert_eq!(absd_broker::parse_startup(&out[..n],7).unwrap().args().count(),0);
  println!("actual init argv/record -> actual broker parser -> runtime issuer parser: six cases PASS");
 }'''
-files=[ROOT/'user/src/bin/init.rs',ROOT/'user/src/lib.rs',ROOT/'user/src/broker.rs',ROOT/'abi/src/syscall.rs',ROOT/'abi/src/program.rs',a.platform/'broker/src/lib.rs',a.platform/'runtime/src/fsd_escrow.rs',Path(__file__)]
+files=[ROOT/'src/object.rs',ROOT/'src/fsd_enrollment.rs',ROOT/'user/src/bin/init.rs',ROOT/'user/src/lib.rs',ROOT/'user/src/broker.rs',ROOT/'abi/src/syscall.rs',ROOT/'abi/src/program.rs',a.platform/'broker/src/lib.rs',a.platform/'runtime/src/fsd_escrow.rs',Path(__file__)]
 (a.work/'SOURCE.json').write_text(json.dumps({str(f):hashlib.sha256(f.read_bytes()).hexdigest()for f in files},indent=2)+'\n')
 rustc=str(Path.home()/'.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/bin/rustc')
 subprocess.run([rustc,'--edition=2024','--crate-name=absd_broker','--crate-type=rlib',str(a.platform/'broker/src/lib.rs'),'-o',str(a.work/'libabsd_broker.rlib')],check=True)
 variants=[(mode,source.replace('@ACCOUNTED@',mode),0)for mode in ['false','true']]
 if a.mutants:
-    for name,anchor,replacement in [('ignores-version','if version != absd_abi::syscall::FSD_BOOTSTRAP_V1','if false && version!=absd_abi::syscall::FSD_BOOTSTRAP_V1'),('unclassified-control','let class = if index == 0 || (STANDBY_CHANNELS == 1 && index == STANDBY_CHANNEL) {','let class = if false {'),('unclassified-standby','let class = if index == 0 || (STANDBY_CHANNELS == 1 && index == STANDBY_CHANNEL) {','let class = if index == 0 {'),('unnamed-standby','if STANDBY_CHANNELS == 1 {\n        let _ = write!(standby,','if false {\n        let _ = write!(standby,'),('preminted-bank','if FSD_ACCOUNTED {\n    1\n} else {\n    1 + program::FILE_SERVER_SLOTS\n}','if FSD_ACCOUNTED{1 + program::FILE_SERVER_SLOTS}else{1 + program::FILE_SERVER_SLOTS}')]:
+    for name,anchor,replacement in [('ignores-version','if version != absd_abi::syscall::FSD_BOOTSTRAP_V1','if false && version!=absd_abi::syscall::FSD_BOOTSTRAP_V1'),('unclassified-control','let class = if index == 0 || (STANDBY_CHANNELS == 1 && index == STANDBY_CHANNEL) {','let class = if false {'),('unclassified-standby','let class = if index == 0 || (STANDBY_CHANNELS == 1 && index == STANDBY_CHANNEL) {','let class = if index == 0 {'),('unnamed-standby','if STANDBY_CHANNELS == 1 {\n        let _ = write!(standby,','if false {\n        let _ = write!(standby,'),('kernel-control-quota','const FSD_CONTROL_PIPE_COUNT: usize = 4;','const FSD_CONTROL_PIPE_COUNT: usize = 2;'),('preminted-bank','if FSD_ACCOUNTED {\n    1\n} else {\n    1 + program::FILE_SERVER_SLOTS\n}','if FSD_ACCOUNTED{1 + program::FILE_SERVER_SLOTS}else{1 + program::FILE_SERVER_SLOTS}')]:
         assert source.count(anchor)==1,name
         variants.append((name,source.replace('@ACCOUNTED@','true').replace(anchor,replacement,1),101))
 for mode,code,expected in variants:

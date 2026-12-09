@@ -1,19 +1,12 @@
-#![feature(restricted_std)]
-//! `tail [-n LINES | -c BYTES] [FILE...]`: the last 10 lines (or the given
-//! count of lines or bytes) of each file, or of standard input when none
-//! is given. A file is read backwards from its end, so only its tail
-//! crosses the file server; standard input is read to its end. With
-//! several files each gets a `==> FILE <==` header. No `-f`: nothing
-//! reports that a file grew except reading it again. Exit 1 if a file
-//! cannot be read.
+#![cfg_attr(target_os = "absd", feature(restricted_std))]
+//! Print the last lines or bytes of files and streams.
 
+#[path = "../file_slice.rs"]
+mod file_slice;
+
+use file_slice::{Count, Options};
 use std::collections::VecDeque;
-use std::io::{Read, Seek, SeekFrom, Write};
-
-enum Count {
-    Lines(u64),
-    Bytes(u64),
-}
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 
 const CHUNK: u64 = 4096;
 
@@ -25,8 +18,6 @@ fn lines_start(file: &mut std::fs::File, length: u64, n: u64) -> std::io::Result
     let mut end = length;
     let mut newlines = 0;
     let mut buffer = vec![0u8; CHUNK as usize];
-    // A final newline ends the last line; it does not start another.
-    let mut skip_final = true;
     while end > 0 {
         let start = end.saturating_sub(CHUNK);
         let chunk = &mut buffer[..(end - start) as usize];
@@ -34,7 +25,8 @@ fn lines_start(file: &mut std::fs::File, length: u64, n: u64) -> std::io::Result
         file.read_exact(chunk)?;
         for (i, byte) in chunk.iter().enumerate().rev() {
             if *byte == b'\n' {
-                if skip_final && start + i as u64 == length - 1 {
+                // A closing newline does not start a new line.
+                if start + i as u64 == length - 1 {
                     continue;
                 }
                 newlines += 1;
@@ -43,86 +35,140 @@ fn lines_start(file: &mut std::fs::File, length: u64, n: u64) -> std::io::Result
                 }
             }
         }
-        skip_final = false;
         end = start;
     }
     Ok(0)
 }
 
-fn tail_file(path: &str, count: &Count, out: &mut impl Write) -> std::io::Result<()> {
+/// Where line `n` of `file`, counted from 1, begins; its end if it has fewer lines.
+fn line_offset(file: &mut std::fs::File, n: u64) -> std::io::Result<u64> {
+    let mut remaining = n.saturating_sub(1);
+    let mut offset = 0;
+    let mut buffer = vec![0u8; CHUNK as usize];
+    file.rewind()?;
+    while remaining > 0 {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        for (i, byte) in buffer[..read].iter().enumerate() {
+            if *byte == b'\n' {
+                remaining -= 1;
+                if remaining == 0 {
+                    return Ok(offset + i as u64 + 1);
+                }
+            }
+        }
+        offset += read as u64;
+    }
+    Ok(offset)
+}
+
+fn tail_file(
+    path: &str,
+    options: &Options,
+    header: &str,
+    mut out: &mut dyn Write,
+) -> io::Result<()> {
+    out.write_all(header.as_bytes())?;
     let mut file = std::fs::File::open(path)?;
-    let length = file.metadata()?.len();
-    let start = match *count {
+    let metadata = file.metadata()?;
+    if options.follow && !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "follow requires a regular file",
+        ));
+    }
+    let length = metadata.len();
+    let start = match options.count {
         Count::Bytes(n) => length.saturating_sub(n),
         Count::Lines(n) => lines_start(&mut file, length, n)?,
+        Count::BytesFrom(n) => n.saturating_sub(1).min(length),
+        Count::LinesFrom(n) => line_offset(&mut file, n)?,
     };
     file.seek(SeekFrom::Start(start))?;
-    std::io::copy(&mut file, out)?;
+    io::copy(&mut file, &mut out)?;
+    if options.follow {
+        follow(&mut file, out)?;
+    }
     Ok(())
 }
 
-fn tail_stream(mut input: impl Read, count: &Count, out: &mut impl Write) -> std::io::Result<()> {
-    let mut data = Vec::new();
-    input.read_to_end(&mut data)?;
-    let start = match *count {
-        Count::Bytes(n) => data.len().saturating_sub(n as usize),
-        Count::Lines(n) => {
-            let mut starts: VecDeque<usize> = VecDeque::new();
-            let mut at = 0;
-            while at < data.len() {
-                starts.push_back(at);
-                if starts.len() as u64 > n {
-                    starts.pop_front();
-                }
-                at = data[at..].iter().position(|b| *b == b'\n').map_or(data.len(), |i| at + i + 1);
-            }
-            if n == 0 { data.len() } else { starts.front().copied().unwrap_or(data.len()) }
+fn follow(file: &mut std::fs::File, mut out: &mut dyn Write) -> io::Result<()> {
+    loop {
+        out.flush()?;
+        #[cfg(target_os = "absd")]
+        absd_runtime::sleep_ticks(251);
+        #[cfg(not(target_os = "absd"))]
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let length = file.metadata()?.len();
+        let position = file.stream_position()?;
+        if length < position {
+            file.rewind()?;
         }
-    };
-    out.write_all(&data[start..])
+        if length != position {
+            io::copy(file, &mut out)?;
+        }
+    }
 }
 
-fn parse(args: &mut Vec<String>) -> Option<Count> {
-    let mut count = Count::Lines(10);
-    while let Some(flag) = args.first().cloned() {
-        let make: fn(u64) -> Count = match flag.as_str() {
-            "-n" => Count::Lines,
-            "-c" => Count::Bytes,
-            _ if flag.starts_with('-') && flag.len() > 1 => return None,
-            _ => break,
-        };
-        let value = args.get(1)?.parse().ok()?;
-        count = make(value);
-        args.drain(..2);
+fn tail_stream(input: &mut dyn BufRead, count: &Count, out: &mut dyn Write) -> io::Result<()> {
+    match *count {
+        Count::Bytes(n) => {
+            let limit = usize::try_from(n).unwrap_or(usize::MAX);
+            let mut tail = VecDeque::new();
+            loop {
+                let bytes = input.fill_buf()?;
+                if bytes.is_empty() {
+                    break;
+                }
+                let keep = bytes.len().min(limit);
+                let discard = tail.len().saturating_sub(limit - keep);
+                tail.drain(..discard);
+                tail.extend(&bytes[bytes.len() - keep..]);
+                let consumed = bytes.len();
+                input.consume(consumed);
+            }
+            let (first, second) = tail.as_slices();
+            out.write_all(first)?;
+            out.write_all(second)
+        }
+        Count::BytesFrom(n) => {
+            io::copy(
+                &mut (&mut *input).take(n.saturating_sub(1)),
+                &mut io::sink(),
+            )?;
+            io::copy(&mut &mut *input, &mut &mut *out).map(|_| ())
+        }
+        Count::LinesFrom(n) => {
+            for _ in 1..n {
+                if input.skip_until(b'\n')? == 0 {
+                    break;
+                }
+            }
+            io::copy(&mut &mut *input, &mut &mut *out).map(|_| ())
+        }
+        Count::Lines(0) => io::copy(&mut &mut *input, &mut io::sink()).map(|_| ()),
+        Count::Lines(n) => {
+            let mut lines = VecDeque::<Vec<u8>>::new();
+            while !input.fill_buf()?.is_empty() {
+                if lines.len() as u64 == n {
+                    lines.pop_front();
+                }
+                let mut line = Vec::new();
+                input.read_until(b'\n', &mut line)?;
+                lines.push_back(line);
+            }
+            for line in lines {
+                out.write_all(&line)?;
+            }
+            Ok(())
+        }
     }
-    Some(count)
 }
 
 fn main() {
+    #[cfg(target_os = "absd")]
     absd_runtime::link_anchor();
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(count) = parse(&mut args) else {
-        eprintln!("tail: usage: tail [-n LINES | -c BYTES] [FILE...]");
-        std::process::exit(2);
-    };
-    let mut out = std::io::stdout().lock();
-    let mut status = 0;
-    if args.is_empty() {
-        if tail_stream(std::io::stdin().lock(), &count, &mut out).is_err() {
-            status = 1;
-        }
-    }
-    let headers = args.len() > 1;
-    for (i, path) in args.iter().enumerate() {
-        if headers {
-            let _ = write!(out, "{}==> {path} <==\n", if i > 0 { "\n" } else { "" });
-        }
-        if let Err(error) = tail_file(path, &count, &mut out) {
-            let _ = out.flush();
-            eprintln!("tail: {path}: {error}");
-            status = 1;
-        }
-    }
-    let _ = out.flush();
-    std::process::exit(status);
+    std::process::exit(file_slice::run("tail", true, tail_file, tail_stream));
 }

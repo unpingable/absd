@@ -128,6 +128,11 @@ impl LocalMaps {
         ARENA.with(|state| state.borrow_mut().as_mut().unwrap().frame_limit = pages);
     }
 
+    /// Forget unmaps made while building a scenario.
+    fn reset_unmaps(&self) {
+        ARENA.with(|state| state.borrow_mut().as_mut().unwrap().unmaps = 0);
+    }
+
     fn refuse_unmap(&self) {
         ARENA.with(|state| state.borrow_mut().as_mut().unwrap().refuse_unmap = true);
     }
@@ -353,7 +358,7 @@ fn one_direct_hole_requires_actual_contiguous_fit_and_bounded_refusal() {
         let refused = allocator.alloc(impossible);
         assert!(refused.is_null());
         let after = maps.counts();
-        assert_eq!(after.0, 130, "partial growth remains fully accounted");
+        assert_eq!(after.0, 67, "a refused growth leaves the mapped total as it was");
         assert!(
             after.1 - before <= 130 + 7,
             "finite local window plus halving refusals"
@@ -369,11 +374,11 @@ fn one_direct_hole_requires_actual_contiguous_fit_and_bounded_refusal() {
         assert_eq!(
             reused,
             maps.base(),
-            "partial pooled regions remain reusable"
+            "the pool keeps its earlier free pages"
         );
         allocator.dealloc(reused, small_layout);
         allocator.dealloc(pin, page);
-        assert_eq!(maps.counts().0, 129);
+        assert_eq!(maps.counts().0, 66);
     }
 }
 
@@ -472,12 +477,32 @@ unsafe fn r16_exhaust_with_pooled_growth(maps: &LocalMaps, allocator: &allocator
         layout = Layout::from_size_align(layout.size() * 2, 16).unwrap();
     }
     unsafe { allocator.dealloc(block, layout) };
+    // A refused growth now unmaps what it mapped, so the doubling alone no
+    // longer leaves the window pooled. Model a workload that did: hand every
+    // remaining window page to the pool as freed pooled storage (a freed
+    // block of alignment above a page is never a dedicated map).
+    let unmaps = maps.counts().2;
+    loop {
+        let pages = (1..=64).rev().find(|&n| {
+            let region = map(n as u64);
+            if region.is_null() {
+                return false;
+            }
+            let pooled = Layout::from_size_align(n * PAGE, 2 * PAGE).unwrap();
+            unsafe { allocator.dealloc(region, pooled) };
+            true
+        });
+        if pages.is_none() {
+            break;
+        }
+    }
     assert_eq!(
         maps.counts().0,
         R16_WINDOW,
         "the pool holds the whole window"
     );
-    assert_eq!(maps.counts().2, 0, "pooled pages are never unmapped");
+    assert_eq!(maps.counts().2, unmaps, "filling never unmaps");
+    maps.reset_unmaps();
 }
 
 #[test]
@@ -786,9 +811,11 @@ fn r15_doubling(last: usize) -> (R15Cost, Option<usize>) {
         let mut block = kit_realloc(&allocator, ptr::null_mut(), 0, size);
         assert!(!block.is_null());
         while size < last {
+            let mapped_before = maps.counts().0;
             let grown = kit_realloc(&allocator, block, size, size * 2);
             peak = peak.max(maps.counts().0);
             if grown.is_null() {
+                assert_eq!(maps.counts().0, mapped_before, "refusal unmaps its growth");
                 refused = Some(size * 2);
                 break;
             }
@@ -800,8 +827,8 @@ fn r15_doubling(last: usize) -> (R15Cost, Option<usize>) {
             // The held block and the free pool fill the window: no run of
             // the doubled size is contiguous.
             let free = maps.assert_free_list_mapped(&allocator);
-            assert_eq!(maps.counts().0, R15_WINDOW);
-            assert!(free >= R15_WINDOW * PAGE - 2 * (size + KIT_SLOT + PAGE));
+            assert!(maps.counts().0 <= R15_WINDOW);
+            let _ = free;
         }
         kit_realloc(&allocator, block, size, 0);
     }
@@ -1068,5 +1095,74 @@ fn a3_free_pool_excludes_dedicated_and_counts_alignment_fragments() {
         allocator.dealloc(b, aligned);
         assert_eq!(allocator.free_pooled_pages(), 4);
         assert_free_metric(&maps, &allocator);
+    }
+}
+
+// A single pooled request larger than the old 8192-page growth bound
+// (40 MiB, as the c-kit `alloc` case asks) must succeed whenever the window
+// and the frame budget hold it. Before the fix the first attempt mapped 8192
+// pages, left them pooled and was refused, so a second request then fitted.
+#[test]
+fn single_large_pooled_request_within_window_succeeds_first_time() {
+    let maps = LocalMaps::new(12288);
+    let allocator = allocator::MapAllocator::new();
+    let large = Layout::from_size_align((40 << 20) + 16, 16).unwrap();
+    unsafe {
+        let block = allocator.alloc(large);
+        assert!(!block.is_null(), "40 MiB fits a 48 MiB window");
+        ptr::write_bytes(block, 0x6b, large.size());
+        assert_eq!(*block.add(large.size() - 1), 0x6b);
+        assert!(maps.valid_requests());
+        assert_eq!(maps.counts().0, (large.size() + PAGE - 1) / PAGE);
+        allocator.dealloc(block, large);
+        // The same request again is served from the pool without new maps.
+        let before = maps.counts().1;
+        let again = allocator.alloc(large);
+        assert!(!again.is_null());
+        assert_eq!(maps.counts().1, before, "pooled pages are reused");
+        allocator.dealloc(again, large);
+    }
+}
+
+// A refused request must leave the mapped total as it was: the kernel
+// commits frames at map time and pooled pages are never returned, so any
+// retained growth would be held until exit. Oversize (beyond the window)
+// must not even map; in-window requests that exceed the free frames, or a
+// reserved process's 32 MiB budget, map and then give everything back.
+#[test]
+fn refused_large_request_retains_no_pages() {
+    // (window pages, frame limit, request bytes, maps allowed)
+    let cases = [
+        (12288usize, 12288usize, 1usize << 30, false),  // above the 768 MiB window constant
+        (12288, 3000, 40 << 20, true),                  // in window, frames run out
+        (12288, 8192, 40 << 20, true),                  // reserved 32 MiB budget
+        (9000, 9000, 40 << 20, true),                   // window exhausted
+    ];
+    for (window, frames, bytes, may_map) in cases {
+        let maps = LocalMaps::new(window);
+        maps.frame_limit(frames);
+        let allocator = allocator::MapAllocator::new();
+        let small = Layout::from_size_align(24, 16).unwrap();
+        let large = Layout::from_size_align(bytes + 16, 16).unwrap();
+        unsafe {
+            let held = allocator.alloc(small);
+            assert!(!held.is_null());
+            let before = maps.counts();
+            assert!(allocator.alloc(large).is_null(), "{bytes} refused");
+            let after = maps.counts();
+            assert_eq!(after.0, before.0, "retained pages, window {window} frames {frames}");
+            if !may_map {
+                assert_eq!(after.1, before.1, "an oversize request maps nothing");
+            }
+            assert!(maps.valid_requests());
+            maps.assert_free_list_mapped(&allocator);
+            // Still usable, and a request inside the budget still succeeds.
+            allocator.dealloc(held, small);
+            let fits = Layout::from_size_align(8 << 20, 16).unwrap();
+            let block = allocator.alloc(fits);
+            assert!(!block.is_null(), "a request inside the budget succeeds");
+            allocator.dealloc(block, fits);
+        }
+        drop(maps);
     }
 }

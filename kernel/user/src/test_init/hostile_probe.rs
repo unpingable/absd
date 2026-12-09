@@ -12,11 +12,11 @@
 #![no_std]
 #![no_main]
 
-use absd_abi::layout::{USER_ADDRESS_LIMIT, USER_HEAP_BASE, USER_STACK_TOP};
+use absd_abi::layout::{USER_ADDRESS_LIMIT, USER_HEAP_BASE, USER_HEAP_PAGES, USER_STACK_TOP};
 use absd_abi::syscall::{
     ERROR_BAD_HANDLE, ERROR_FAULT, ERROR_INVALID, ERROR_NOT_IMPLEMENTED, ERROR_RIGHTS,
-    ERROR_TOO_MANY_HANDLES, SYS_DUPLICATE, SYS_INFO, SYS_KILL, SYS_MAP, SYS_READ, SYS_SPAWN,
-    SYS_TRANSFER, SYS_UNMAP, SYS_WRITE, SpawnImageRequest, TRANSFER_READ,
+    ERROR_TOO_MANY_HANDLES, MAX_MAP_PAGES, SYS_DUPLICATE, SYS_INFO, SYS_KILL, SYS_MAP, SYS_READ,
+    SYS_SPAWN, SYS_TRANSFER, SYS_UNMAP, SYS_WRITE, SpawnImageRequest, TRANSFER_READ,
 };
 use absd_user::{
     Cell, Child, Console, Error, Outcome, Pipe, SpawnHandleCopy, Start, close, duplicate,
@@ -510,6 +510,15 @@ fn state_handles(console: Console) -> i32 {
     if duplicate(reissued.raw(), 1 << 7) != Err(Error::Rights) {
         return 38;
     }
+    // Allocated but held by no handle (8, 9), then undefined; each alone
+    // and beside a held right, which a narrowing cast would have issued.
+    for bit in [8, 9, 10, 31, 32, 63] {
+        for rights in [1u64 << bit, 1u64 << bit | absd_user::RIGHT_READ] {
+            if duplicate(reissued.raw(), rights) != Err(Error::Rights) {
+                return 38;
+            }
+        }
+    }
     let readonly = match duplicate(reissued.raw(), absd_user::RIGHT_READ) {
         Ok(handle) => handle,
         Err(_) => return 38,
@@ -549,6 +558,18 @@ fn state_handles(console: Console) -> i32 {
     match spawn_many_copy(program::EXIT7, &records) {
         Err(Error::BadHandle) => {}
         _ => return 43,
+    }
+    // A copy record's rights word is refused whole for any bit that is
+    // undefined (10 and up) or never copied (8, 9), with a held right
+    // beside it or not; nothing is spawned.
+    for bit in [8, 9, 10, 31, 32, 63] {
+        for rights in [1u64 << bit, 1u64 << bit | absd_user::RIGHT_READ] {
+            let records = [SpawnHandleCopy::new(reissued.raw(), rights)];
+            match spawn_many_copy(program::EXIT7, &records) {
+                Err(Error::Rights) => {}
+                _ => return 43,
+            }
+        }
     }
     let child = match spawn_with(program::EXIT7, 0, 0) {
         Ok(child) => child,
@@ -708,9 +729,14 @@ fn fork_bomb(console: Console) -> i32 {
     0
 }
 
+/// One guard page per 64-page run of the ordinary heap window. Static, so
+/// the enlarged window's guard list stays off the user stack.
+const VM_CHURN_RUNS: usize = (USER_HEAP_PAGES / MAX_MAP_PAGES) as usize;
+static mut VM_CHURN_GUARDS: [*mut u8; VM_CHURN_RUNS] = [core::ptr::null_mut(); VM_CHURN_RUNS];
+
 /// Case 16: map/unmap churn with sentinels, refused operations that must
-/// not disturb live mappings, lowest-free-run reuse, and a complete fill
-/// of the 8192-page heap window that fails closed and recovers.
+/// not disturb live mappings, lowest-free-run reuse, and an exhaustion of
+/// every 64-page run of the heap window that fails closed and recovers.
 fn vm_churn(console: Console) -> i32 {
     let _ = console.write_str("hostile: case vm-churn\n");
     // The warmup allocates this window's page tables; unmap returns only
@@ -809,40 +835,38 @@ fn vm_churn(console: Console) -> i32 {
         return 66;
     }
 
-    // Fill the whole heap window: 128 runs of 64 pages. The 129th map and
-    // even a one-page map must fail closed with the window full.
-    let mut regions = [core::ptr::null_mut::<u8>(); 128];
+    // Exhaust the whole heap window: every 64-page run keeps one backed
+    // guard page, so no 64-page run remains without backing the window with
+    // frames the guest may not have. A further 64-page map must fail closed.
+    let guards = unsafe { &mut *core::ptr::addr_of_mut!(VM_CHURN_GUARDS) };
     let mut filled = 0usize;
     loop {
-        match map(64) {
-            Ok(region) => {
-                regions[filled] = region;
+        match map(MAX_MAP_PAGES) {
+            Ok(run) => {
+                if filled == VM_CHURN_RUNS || unmap(run, MAX_MAP_PAGES - 1).is_err() {
+                    return 67;
+                }
+                let guard = unsafe { run.add((MAX_MAP_PAGES as usize - 1) * 4096) };
+                unsafe { core::ptr::write_volatile(guard, 0x11) };
+                guards[filled] = guard;
                 filled += 1;
             }
             Err(Error::NoMemory) => break,
             Err(_) => return 67,
         }
-        if filled > 128 {
-            return 67;
-        }
     }
-    if filled != 128 {
+    if filled != VM_CHURN_RUNS {
         return 68;
     }
-    match map(1) {
+    match map(MAX_MAP_PAGES) {
         Err(Error::NoMemory) => {}
         _ => return 68,
     }
-    for &region in &regions {
-        unsafe {
-            core::ptr::write_volatile(region, 0x11);
-            if core::ptr::read_volatile(region) != 0x11 {
-                return 69;
-            }
+    for guard in guards.iter() {
+        if unsafe { core::ptr::read_volatile(*guard) } != 0x11 {
+            return 69;
         }
-    }
-    for &region in &regions {
-        if unmap(region, 64).is_err() {
+        if unmap(*guard, 1).is_err() {
             return 69;
         }
     }
@@ -856,7 +880,7 @@ fn vm_churn(console: Console) -> i32 {
     }
     let _ = console.line(format_args!(
         "hostile: heap window filled pages={}\n",
-        128 * 64
+        VM_CHURN_RUNS as u64 * MAX_MAP_PAGES
     ));
     let _ = console.write_str("hostile: vm churn cycles=512\n");
     0

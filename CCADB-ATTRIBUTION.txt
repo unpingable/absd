@@ -1,0 +1,1 @@
+The root store data comes from the Common CA Database (CCADB) and is used under CDLA-Permissive-2.0 and the CCADB Data Usage Terms. Its use implies no endorsement by the CCADB or its contributors.

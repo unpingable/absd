@@ -27,6 +27,7 @@ would change").
 | Engine secrets | Opens only with platform entropy (RDRAND); without it `ConfigError::Entropy`, so sshd's network does not start | Opens with a seed of boot id XOR clock (or MAC XOR clock) | refusal | `netstack/src/secret.rs`; `tests::secret` |
 | TCP initial sequence numbers | RFC 6528: SipHash-2-4 keyed per family (two independent 128-bit keys) over the connection tuple, plus a 4 µs clock | smoltcp's single PCG32 stream from the seed, not keyed by the tuple | stricter | `netstack/src/tcp.rs`, `secret.rs`; the smoltcp side is the SECURITY lane's (lane/smoltcp-isn-20261121) |
 | TCP `send` on a connection still opening (serve) | `Ok(0)`: nothing queued yet | `Err(Closed)` | toward truth | `netstack/src/adapter.rs` module doc |
+| TCP receive burst per NIC backend (#263) | `open_net` and `reconfigure_ipv4` size the receive buffer to the backend's burst: at most 11,680 bytes (eight segments) on the e1000 and virtio-net, 1,460 (one) on the RTL8125, the I219 and an unknown backend. The window never exceeds free buffer, so that is what a connection can invite. `open_with` takes its `Limits` as given: the netstack probes ask for 65,535 bytes on any NIC and are not for a held backend | Keeps the configured buffer (up to 65,535 bytes) and clamps the advertised window to the same burst | less room | `netstack/src/adapter.rs` `net_rx_buffer`; `tests::tcp_loop::open_net_holds_each_peer_to_the_backends_receive_burst` |
 | TCP retransmission timer | 1 s initial, 200 ms minimum (RFC 6298 2.4 says SHOULD 1 s), 60 s maximum RTO | smoltcp's own timers | own | `netstack/src/tcp.rs` (`INITIAL_RTO_MS`, `MIN_RTO_MS`, `MAX_RTO_MS`) |
 | IPv4 datagram from a wrong source | Discarded at ingress; never occupies the grant's queue | Queued by the socket, then filtered on receive | refusal | `adapter.rs` module doc; `tests::contract` |
 | IPv4 path MTU | No ceiling learned: `PathMtu` is never returned (`FragmentationNeeded` is still reported to the grant) | Learns and reports `PathMtu` | less | `adapter.rs` module doc |
@@ -79,8 +80,8 @@ row here is a defect of this table.
 | `tests/contract6.rs:136`, `stream6_contract.rs:349`, `server6_contract.rs:135` | the differential settles past the engine's DAD first | IPv6 address after `configure_ipv6` |
 | `tests/server6_contract.rs:155` | a retired slot's reuse differs | Retired stream grant |
 
-The secret, ISN, echo-without-grant, route-slot, routed-unsolicited and
-counter rows are declared in their own modules' prose (`secret.rs`,
+The secret, ISN, receive-burst, echo-without-grant, route-slot,
+routed-unsolicited and counter rows are declared in their own modules' prose (`secret.rs`,
 `tcp.rs`, `engine/v6.rs` `icmp6_in` and `next_hop`, `adapter/v6.rs`,
 `lib.rs`) rather than by a marker word; they are listed above with those
 sites.

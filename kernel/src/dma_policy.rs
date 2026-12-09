@@ -460,6 +460,19 @@ pub const VIRTIO_BLK: Declaration = Declaration {
     witness: Witness::VmEnvelopeObserved,
 };
 
+/// The #218 user-space device owner (`udev-experiment` builds only): the
+/// one PCI function a `udev=` boot word names, driven by one process.
+/// Trusted as RTL8125 is: only inside the observed KVM/q35 envelope (a
+/// [`VmEnvelopeObserved`] token), with the host IOMMU's confinement a
+/// declared assumption, not ABSD enforcement. Not in [`DECLARATIONS`]: it
+/// is an experiment's path, absent from every supported build.
+pub const UDEV: Declaration = Declaration {
+    owner: "udev",
+    state: State::Assumed(Assumption::VmTrusted),
+    environments: "qemu larry-vfio gojira-vfio",
+    witness: Witness::VmEnvelopeObserved,
+};
+
 pub const DECLARATIONS: [&Declaration; 10] = [
     &E1000,
     &VIRTIO_SOUND,

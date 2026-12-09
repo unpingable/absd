@@ -23,6 +23,20 @@ At
 type the enrolled 32-character token and Enter.
 Input is not echoed.
 Missing or malformed enrollment disables shell login; there is no default secret.
+.Pp
+A local login does not wait behind remote SSH logins.
+If another session's start is in progress when the token is accepted, the
+console prints
+.Dq Another session is starting; this console's session starts next.
+and its shell starts as soon as that one start finishes, ahead of every
+remote start still waiting; Ctrl-C gives the start up.
+In the default (accounted) profile that wait is at most one session start
+(10000 ticks), plus the retirement of a start refused meanwhile.
+The exception is a held server: when the file server has not answered an
+earlier start, or its channel failed, local logins are refused too, with
+.Dq Session unavailable:
+and the reason, until that is resolved (see
+.Xr sshd.conf 5 ) .
 The local identity has the same filesystem and session-control rights as the SSH operator.
 The verifier and SSH keys under
 .Pa /ssh

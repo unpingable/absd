@@ -1,0 +1,68 @@
+.Dd November 7, 2026
+.Dt NETSTAT 1
+.Os ABSD
+.Sh NAME
+.Nm netstat
+.Nd inspect selected-interface identity and raw frame counters
+.Sh SYNOPSIS
+.Nm
+.Fl i
+.Op Fl n
+.Nm
+.Fl Fl help
+.Sh DESCRIPTION
+Only the read-only interface view is implemented.
+.Fl i
+is required;
+.Fl n
+may accompany it as
+.Fl in ,
+.Fl ni ,
+.Fl i Fl n
+or
+.Fl n Fl i .
+Names are not resolved, so
+.Fl n
+does not change the observation.
+.Fl Fl help
+prints usage without querying.
+.Pp
+The view reports the selected interface's driver, PCI function, MAC address,
+carrier and available raw receive/transmit frame counters.
+The label
+.Dq selected
+is scoped to the current boot's selection; it is not a stable general
+interface index. Independently enumerated inactive PCI
+Ethernet hardware is not an inventory of admitted interfaces.
+Unavailable counters or carrier are unknown, not measured zero or a retained
+up indication. Carrier alone does not establish packet exchange or peer
+reachability. Counter names describe raw frames, not a general BSD packet,
+error, drop or collision accounting interface.
+.Pp
+No route or socket table is available. Administrative up/down state, MTU,
+speed, duplex and physical jack mapping are not measured, and BSD flags are
+not fabricated. Invocation without arguments, route/socket options,
+interface-name filters and mutation forms are refused before querying.
+For separately labeled retained address configuration, see
+.Xr ifconfig 8
+and
+.Xr net-status 1 .
+Supported configuration changes belong to
+.Xr config 8 ;
+.Nm
+has no mutation path or configuration administration authority.
+.Sh EXIT STATUS
+.Bl -tag -width Ds
+.It 0
+An interface snapshot was acquired, possibly with explicitly unavailable
+fields, or help was requested. This does not establish interface health.
+.It 1
+Required observation acquisition failed.
+.It 2
+Invalid, unsupported or mutation arguments; no observation was requested.
+.El
+.Sh SEE ALSO
+.Xr interfaces 1 ,
+.Xr net-status 1 ,
+.Xr ifconfig 8 ,
+.Xr config 8

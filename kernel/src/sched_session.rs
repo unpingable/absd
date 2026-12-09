@@ -11,18 +11,21 @@ impl Effects for KernelEffects {
         unsafe { table() }
     }
 
-    fn drain_resources(&mut self, slot: usize, pid: u64) {
+    fn drain_resources(&mut self, slot: usize, pid: u64) -> bool {
         unsafe {
             assert_eq!(table().entries[slot].pid, pid);
             let claim = table().entries[slot]
                 .pending_end
                 .expect("bound drain without end")
                 .stop_claim;
-            let drained = drain_process_resources(slot);
+            let Some(drained) = drain_process_resources(slot) else {
+                return false;
+            };
             assert_eq!(drained.0, pid);
             if let Some(claim) = claim {
                 crate::smp_user::reclaimed(slot, pid, claim);
             }
+            true
         }
     }
 
@@ -103,6 +106,13 @@ pub(crate) unsafe fn begin_bound_end(index: usize, outcome: Outcome) -> bool {
     if !unsafe { table() }.begin_bound_end(pid, outcome, until) {
         return false;
     }
+    #[cfg(feature = "linux-l1")]
+    absd_kernel::foreign::write_bound_supervisor_losses(
+        unsafe { table() },
+        index,
+        &existed,
+        serial::write,
+    );
     for (slot, existed) in existed.into_iter().enumerate() {
         let (pid, ending, self_owned) = unsafe {
             let p = &table().entries[slot];

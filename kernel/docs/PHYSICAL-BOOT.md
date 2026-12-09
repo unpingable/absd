@@ -1,15 +1,29 @@
 # First physical boot checklist
 
-Preparation for booting ABSD on a ThinkPad. Nothing here has been run on
-physical hardware; the ISO below has only been booted under QEMU (SeaBIOS
-and OVMF) by `make physical-iso-test`, `make physical-iso-gate`, and the
-laptop-shaped machine of `make laptop-test`. The pins, the exact expected
-screen, the failure table, and the USB and rollback steps are in
-docs/PHYSICAL-BOOT-PACKAGE.md. A new machine's first boot uses the
+Preparation for booting ABSD on a ThinkPad. The pinned ISO has only been
+booted under QEMU (SeaBIOS and OVMF) by `make physical-iso-test`,
+`make physical-iso-gate`, and the laptop-shaped machine of `make laptop-test`.
+The pins, the exact expected screen, the failure table, and the USB and
+rollback steps are in docs/PHYSICAL-BOOT-PACKAGE.md. A new machine's first boot uses the
 separate survey ISO instead (identity by reads only, no controller
 started): docs/hardware/HP-Z2-MINI-G3-FIRST-BOOT.md; the second named
 candidate, with its storage-safety rules, is a development record that is
 not part of a source release.
+
+ABSD was **demonstrated in development** on two bare-metal machines using
+separate images.
+
+- HP Z2 Mini G3 (servo), 2026-10-05: a read-only survey, bootstrap-processor
+  (BSP) process suites, and one NVMe LBA 0 read. See
+  [HP Z2 Mini G3 first boot](hardware/HP-Z2-MINI-G3-FIRST-BOOT.md).
+- Igner, 2026-11-04: census, AMD-Vi deny-by-default, AHCI I/O, and one
+  kernel-observed, address-attributed forbidden-DMA denial on AHCI.
+  Igner, 2026-11-07: RTL8125 raw Ethernet exchange with a Linux peer.
+  Igner, 2026-11-08: SSH workloads served from RAM. See
+  [Igner containment](hardware/IGNER-CONTAINMENT.md).
+
+These are bounded development observations. Hardware SMP and qualification
+remain unestablished. The `larry-native` runs used QEMU/KVM guests.
 
 ## Artifact
 

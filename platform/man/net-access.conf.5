@@ -1,0 +1,172 @@
+.\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
+.Dd November 28, 2026
+.Dt NET-ACCESS.CONF 5
+.Os ABSD
+.Sh NAME
+.Nm net-access.conf
+.Nd what commands may reach on the network
+.Sh SYNOPSIS
+.Pa /etc/net-access.conf
+.Sh DESCRIPTION
+A command reaches the network only when the operator starts it with the
+shell's
+.Ic net
+prefix
+.Pq Xr absd-sh 1 ,
+and then only through requests the SSH server decides one at a time.
+.Nm
+is the policy it decides them by.
+It is the
+.Cm net-access
+component of the machine's configuration: read it with
+.Ql config show net-access
+and replace it with
+.Ql config apply ;
+see
+.Xr config 8 .
+The policy holds no authority of its own, and a command cannot widen it.
+.Pp
+The first line is
+.Li absd-net-access/1 .
+Each further line is a keyword and its values, separated by single spaces.
+Blank lines and lines beginning with
+.Ql #
+are ignored.
+Any line that is unknown, repeated or out of range refuses the whole file.
+.Bl -tag -width "allow target port ..."
+.It Cm allow Ar target port ...
+Up to eight ports of one target, at most 32 rules.
+.Ar target
+is a lowercase host name, an IPv4 address, or the word
+.Cm any .
+A name is matched exactly: allowing
+.Li example.org
+does not allow
+.Li www.example.org .
+.Cm any
+stands for every name and never for a literal address.
+A host that is itself called
+.Li any
+cannot be named.
+A rule that names a host replaces
+.Cm any
+for that host in the contexts the rule serves; in a context it does not
+serve,
+.Cm any
+still decides.
+After the ports a rule may say
+.Cm in Ar network/prefix
+(names only, not
+.Cm any ) :
+answers for the name must lie in that range and may be private there; and
+.Cm for remote
+or
+.Cm for local ,
+which limits the rule to SSH sessions or to the local console.
+A rule without
+.Cm for
+serves every context, which will include services and boot components once
+those can ask; name the context unless that is meant.
+.It Cm resolver Ar address Ns Op : Ns Ar port
+The DNS server that answers lookups; port 53 unless given.
+Without it no name can be resolved.
+.It Cm private-answers Cm yes | no
+Whether a name may resolve to a private or special-purpose address.
+The default is
+.Cm no .
+.It Cm connections , opens , bytes , lifetime-ms , scope-ms , lookups
+Bounds for one command: connections at once (default 2, at most 4),
+connections in total (16, 64), bytes (1048576, 67108864), the life of one
+connection (30000, 60000), the time from the command's start (120000,
+600000), and name lookups (8, 32).
+.It Cm principal-opens , principal-bytes , principal-lookups , lookup-rate
+Bounds for one session across its commands, the last per minute.
+.El
+.Pp
+Every answer to a name lookup is filtered.
+Loopback, link-local, multicast and reserved addresses are never
+destinations.
+Private and special-purpose ranges, and the machine's own network, are
+refused as answers unless the rule's
+.Cm in
+range names them or
+.Cm private-answers
+is
+.Cm yes .
+A literal address in a rule may be private.
+.Sh THE INTERACTIVE DEFAULT
+A machine whose image brings no policy starts with this one, written into
+its configuration when that is first created:
+.Bd -literal -offset indent
+absd-net-access/1
+resolver 10.0.2.3
+allow any 80 443 for remote
+allow any 80 443 for local
+bytes 67108864
+.Ed
+.Pp
+An operator's SSH and local-console sessions may open ports 80 and 443 of
+any public name.
+The grant is for outbound connections only; no policy line lets anything
+listen.
+Port 80 is plain HTTP: what travels over it is unauthenticated, and
+.Xr fetch 1
+labels it so.
+Port 443 is for
+.Xr https-fetch 1 ,
+which authenticates the server against its built-in root store unless the
+machine provisions a pinned issuer.
+Every other port, literal addresses and private answers are not in the
+default.
+Services and boot components are not sessions and get nothing from it;
+they will need rules naming them when they can ask at all.
+The
+.Cm resolver
+line is written only when the machine's address is the built-in one of
+QEMU's user network, whose resolver that is.
+On any other network the default has no resolver, lookups are refused with
+.Dq no resolver configured ,
+and the operator applies a policy that names one.
+.Pp
+The default is not a fallback.
+A machine with no policy, or with one that does not parse, refuses every
+request.
+An installation older than this component is not given the default by an
+upgrade; its operator installs it with
+.Ql config migrate REV net-access ,
+which works only where there is no policy at all and never replaces one,
+not even one that refuses everything.
+.Sh REVOCATION
+Applying a policy that no longer allows something ends every live
+application connection within about two seconds and refuses the rest.
+Revocation prevents effects that have not yet been accepted.
+It cannot undo what was already done: bytes a command sent or received
+before the fence, and whatever a remote server did with them, stay as they
+are.
+.Sh EXAMPLES
+HTTPS only, without plain HTTP:
+.Bd -literal -offset indent
+absd-net-access/1
+resolver 10.0.2.3
+allow any 443 for remote
+allow any 443 for local
+bytes 67108864
+.Ed
+.Pp
+A restricted machine that reaches one mirror and nothing else:
+.Bd -literal -offset indent
+absd-net-access/1
+resolver 192.0.2.53
+allow mirror.example 443 for remote
+.Ed
+.Pp
+Refuse everything:
+.Bd -literal -offset indent
+absd-net-access/1
+.Ed
+.Sh SEE ALSO
+.Xr absd-sh 1 ,
+.Xr fetch 1 ,
+.Xr https-fetch 1 ,
+.Xr net-status 1 ,
+.Xr config 8

@@ -146,7 +146,7 @@ impl Client {
     /// Consume this child's endpoint and the owner's attested Hello.
     /// Neither environment variables nor terminal dimensions attest provenance.
     pub fn connect() -> Result<Self, Error> {
-        let (events, requests) = channel().ok_or(Error::Unavailable)?;
+        if let Some(client) = PROBED.0.take() { return Ok(client); } let (events, requests) = channel().ok_or(Error::Unavailable)?;
         OWN.0.set([0, 0]);
         let mut client = Self {
             events,
@@ -170,7 +170,7 @@ impl Client {
         }
         client.child_id = hello.child_id;
         client.provenance = Provenance::decode(hello.payload()).map_err(|e| client.protocol(e))?;
-        Ok(client)
+        SEEN.0.set(Some(Ok(client.provenance.stdin))); Ok(client)
     }
     pub fn provenance(&self) -> Provenance {
         self.provenance
@@ -397,4 +397,52 @@ impl Drop for Client {
         close(self.events);
         close(self.requests);
     }
+}
+
+// Appended after every earlier line so no panic location above moves (the
+// C kit links this file's spawn hand-off code; see lib.rs `c-entry`).
+struct Seen(Cell<Option<Result<InputKind, Error>>>);
+unsafe impl Sync for Seen {}
+/// The stdin provenance of the Hello this process has read, or the error
+/// `stdin_kind`'s own connection failed with, so every later ask agrees.
+static SEEN: Seen = Seen(Cell::new(None));
+struct Probed(Cell<Option<Client>>);
+unsafe impl Sync for Probed {}
+/// The client `stdin_kind` connected, kept for the process's own `connect`.
+static PROBED: Probed = Probed(Cell::new(None));
+/// What the owner's attested Hello says this process's standard input is:
+/// `Ok(Some(kind))` from the Hello; `Ok(None)` when this process holds no
+/// endpoint, which attests nothing (a spawner that is not an owner, such as
+/// the C `env`, passes a terminal stdin on without arming one; an owner arms
+/// one only for a child with a terminal stream, and its arm can fail).
+/// Reading the Hello consumes the endpoint; the connected client is kept,
+/// and the next `Client::connect` returns it, so a program that asks first
+/// and connects later sees one ordinary connection. A failed Hello is the
+/// connection's error (its endpoint is closed), and stays the answer.
+pub fn stdin_kind() -> Result<Option<InputKind>, Error> {
+    if let Some(seen) = SEEN.0.get() {
+        return seen.map(Some);
+    }
+    if channel().is_none() {
+        return Ok(None);
+    }
+    match Client::connect() {
+        Ok(client) => {
+            let kind = client.provenance.stdin;
+            PROBED.0.set(Some(client));
+            Ok(Some(kind))
+        }
+        Err(error) => {
+            SEEN.0.set(Some(Err(error)));
+            Err(error)
+        }
+    }
+}
+/// Host tests only (runtime/foreground-tests.rs): forget a previous case's
+/// Hello and probed client. The crate's own test target has no caller.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn forget_probe() {
+    SEEN.0.set(None);
+    drop(PROBED.0.take());
 }

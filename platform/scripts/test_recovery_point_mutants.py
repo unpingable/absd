@@ -25,6 +25,25 @@ sys.path.insert(0, str(HERE))
 import test_recovery_point as controls
 
 BASE = "03479a3e090e847ccdfa647dce44e7b16d035988"
+# scripts/release.py as committed in BASE ("Refresh the pinned SSH manifest
+# for the regeneration feature"), carried in-tree so that a clone without
+# that history (shallow, a source release) runs the base cases. Identity is
+# pinned: a missing or altered copy fails, never compares against another.
+BASE_RELEASE = HERE / "fixtures" / "release-03479a3e.txt"
+BASE_RELEASE_SHA256 = "dff688c98dd2c251d6921cfc6d39b0813010846e2acb4997541e267f711ec946"
+BASE_RELEASE_BLOB = "068b7736e919aadd9ad6055d3119be25f38b5b19"
+
+
+def base_release_source():
+    """The frozen BASE release.py, after its sha256 and git blob id."""
+    if not BASE_RELEASE.is_file():
+        raise RuntimeError(f"frozen base reference missing: {BASE_RELEASE}")
+    data = BASE_RELEASE.read_bytes()
+    if hashlib.sha256(data).hexdigest() != BASE_RELEASE_SHA256:
+        raise RuntimeError(f"frozen base reference altered: {BASE_RELEASE} (sha256)")
+    if hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() != BASE_RELEASE_BLOB:
+        raise RuntimeError(f"frozen base reference is not the {BASE[:8]} release.py blob: {BASE_RELEASE}")
+    return data
 CASES = {
     "test_managed_recovery_point_preserves_reader_fence_and_authority_bytes": "corrupt_publication",
     "test_point_creation_pins_clean_state_and_iso": "creation_schema",
@@ -153,7 +172,7 @@ def install_mutant(name):
             return rp.Snapshot(meta, {}, args.expected_release, image, iso, args.recovery_point_sha256)
         rel.recovery_snapshot = unsafe
     elif name == "base":
-        source = subprocess.check_output(['git', '-C', str(HERE.parent), 'show', BASE + ':scripts/release.py'])
+        source = base_release_source()
         module = types.ModuleType("baseline_release_tool")
         module.__file__ = str(HERE / "release.py")
         exec(compile(source, f"<base {BASE}:release.py>", "exec"), module.__dict__)
@@ -181,6 +200,9 @@ def main():
     args = ap.parse_args()
     if args.mutant:
         return child(args.mutant, args.test)
+    # Before any control: an absent or altered base reference is this run's
+    # failure by name, not a base case that merely did not kill.
+    base_release_source()
     names = set(unittest.defaultTestLoader.getTestCaseNames(controls.RecoveryControls))
     if set(CASES) - names:
         raise RuntimeError("a declared weakening names a missing recovery control")

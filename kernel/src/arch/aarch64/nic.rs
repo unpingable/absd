@@ -73,6 +73,7 @@ pub fn info() -> Option<NicInfo> {
         tx_frames: unsafe { COUNTS[3] },
         tx_refused: unsafe { COUNTS[4] },
         tx_errors: unsafe { COUNTS[5] },
+        backend: absd_kernel::nic::NIC_BACKEND_VIRTIO_NET,
     })
 }
 pub fn send(length: u64, copy: impl FnOnce(&mut [u8]) -> bool) -> Result<(), SendError> {

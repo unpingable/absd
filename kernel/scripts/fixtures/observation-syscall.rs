@@ -35,6 +35,7 @@ mod process {
     #[derive(PartialEq)]
     pub enum ProcessState { Empty, Running }
     pub type ProcessTable = super::Table;
+    pub type Process = super::Process;
 }
 mod sched { pub fn now() -> u64 { 900 } }
 pub mod observation {
@@ -80,9 +81,12 @@ pub mod user_memory {
         Ok(())
     }
 }
-struct Process {
-    pid: u64, incarnation: u64, parent: u64, program: usize, address_space: (), handles: handle::HandleTable,
+pub struct Process {
+    pid: u64, incarnation: u64, trace_floor: u64, parent: u64, program: usize, address_space: (), handles: handle::HandleTable,
     state: process::ProcessState,
+}
+impl Process {
+    fn is_terminal(&self) -> bool { false }
 }
 pub struct Table { entries: [Process; process::MAX_PROCESSES] }
 impl Table {
@@ -106,7 +110,7 @@ fn main() {
     let grant = handles.insert(handle::Object::Diagnostics, handle::RIGHT_READ).unwrap();
     assert!(!handles.has_bsp_authority(), "read-only grant must not pin every operator child");
     unsafe { TABLE = Some(Table { entries: std::array::from_fn(|_| Process {
-        pid: 9, incarnation: 3, parent: 1, program: program::IMAGE as usize, address_space: (), handles,
+        pid: 9, incarnation: 3, trace_floor: 5, parent: 1, program: program::IMAGE as usize, address_space: (), handles,
         state: process::ProcessState::Running,
     }) }); }
     let mut out = [0u8; 256];
@@ -141,13 +145,13 @@ fn main() {
     }
     assert_eq!(FRAME_READS.load(Ordering::Relaxed), 2);
     let narrowed = unsafe { table().entries[0].handles.duplicate(grant, 0).unwrap().0 };
-    let before = authority_trace::Summary::decode(&authority_trace::query_authorized(unsafe { table() }, 0, 9, 0).unwrap()).unwrap().latest_sequence;
+    let before = authority_trace::Summary::decode(&authority_trace::query_authorized(unsafe { table() }, 0, 9, 0, 0).unwrap()).unwrap().latest_sequence;
     assert_eq!(unsafe { observation_call::read(0, narrowed, out.as_mut_ptr() as u64, 257) }, syscall::ERROR_RIGHTS);
-    let after = authority_trace::Summary::decode(&authority_trace::query_authorized(unsafe { table() }, 0, 9, 0).unwrap()).unwrap().latest_sequence;
+    let after = authority_trace::Summary::decode(&authority_trace::query_authorized(unsafe { table() }, 0, 9, 0, 0).unwrap()).unwrap().latest_sequence;
     assert!(after > before);
     let mut denied = false;
     for ordinal in 1..=authority_trace::MAX_EVENTS as u64 {
-        if let Ok(frame) = authority_trace::query_authorized(unsafe { table() }, 0, 9, ordinal) {
+        if let Ok(frame) = authority_trace::query_authorized(unsafe { table() }, 0, 9, 0, ordinal) {
             let event = authority_trace::Event::decode(&frame).unwrap();
             if event.operation == authority_trace::OP_OBSERVE
                 && event.decision == authority_trace::DECISION_DENIED
@@ -167,7 +171,7 @@ fn main() {
     unsafe { table().entries[0].handles.close(replacement).unwrap(); }
     let mut stale = false;
     for ordinal in 1..=authority_trace::MAX_EVENTS as u64 {
-        if let Ok(frame) = authority_trace::query_authorized(unsafe { table() }, 0, 9, ordinal) {
+        if let Ok(frame) = authority_trace::query_authorized(unsafe { table() }, 0, 9, 0, ordinal) {
             let event = authority_trace::Event::decode(&frame).unwrap();
             if event.operation == authority_trace::OP_OBSERVE
                 && event.decision == authority_trace::DECISION_INVALID
@@ -180,6 +184,29 @@ fn main() {
         }
     }
     assert!(stale, "a closed handle must produce an invalid-or-stale-handle event");
+    // #161: paged authority queries through the real syscall decode. PID 9
+    // reads its own answer. A decoded authority query is never itself
+    // recorded; any other encoding is an ordinary, recorded read.
+    let own = authority_trace::QUERY_BASE + authority_trace::QUERY_STRIDE * 9;
+    let page = |page: u64| page << authority_trace::QUERY_PAGE_SHIFT;
+    let latest = || authority_trace::Summary::decode(&authority_trace::query_authorized(unsafe { table() }, 0, 9, 0, 0).unwrap()).unwrap().latest_sequence;
+    let settled = latest();
+    assert_eq!(unsafe { observation_call::read(0, 0, out.as_mut_ptr() as u64, own) }, 0);
+    assert_eq!(authority_trace::Summary::decode(&out).unwrap().latest_sequence, settled);
+    // authpath-child-settlement / authpath-answer-start: the summary read
+    // through the syscall carries the entry's floor and its live state.
+    let own_summary = authority_trace::Summary::decode(&out).unwrap();
+    assert_eq!((own_summary.answer_floor, own_summary.ended), (5, false));
+    assert_eq!(unsafe { observation_call::read(0, 0, out.as_mut_ptr() as u64, own + 1) }, 0);
+    assert_eq!(authority_trace::Event::decode(&out).unwrap().subject_pid, 9);
+    let far = page(authority_trace::MAX_PAGES as u64 - 1) | (own + 1);
+    assert_eq!(unsafe { observation_call::read(0, 0, out.as_mut_ptr() as u64, far) }, syscall::ERROR_INVALID);
+    assert_eq!(latest(), settled, "an authority query, paged or exhausted, is not itself recorded");
+    for other in [page(1) | own, page(authority_trace::MAX_PAGES as u64) | (own + 1), own + 17] {
+        let before = latest();
+        assert_eq!(unsafe { observation_call::read(0, 0, out.as_mut_ptr() as u64, other) }, syscall::ERROR_INVALID);
+        assert_eq!(latest(), before + 1, "query {other:#x} is not an authority query");
+    }
     unsafe { table().entries[0].handles.close(grant).unwrap(); }
     CPU.store(1, Ordering::Relaxed);
     assert_eq!(unsafe { observation_call::read(0, 0, out.as_mut_ptr() as u64, 256) }, syscall::ERROR_RIGHTS);

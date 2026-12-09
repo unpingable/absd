@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def item(source, marker):
     start = source.index(marker)
-    at = source.index('{', start)
+    at = source.index('{', start + len(marker) - 1)
     depth, end = 1, at + 1
     while depth:
         depth += (source[end] == '{') - (source[end] == '}')
@@ -53,17 +53,21 @@ production += '\n' + '\n'.join(item(init, 'fn ' + name + '(') for name in
                                ('external_line', 'external_chunk', 'external_split_notice', 'external_worker_chunk', 'external_worker_startup', 'external_output_end'))
 production += '\n' + init[init.index('static mut FSD_LOG_READERS:'):init.index('fn finish_fsd_logs(')]
 production += '\n' + item(init, 'fn finish_fsd_logs(')
-# Execute the unchanged terminal error arm from main. Only the served-mode
+# Execute the terminal error arm from main. Only the served-mode
 # observation is substituted; recovery branches stay present but are not entered.
 main_source = item(init, 'fn main(')
-assert main_source.count('        Err(step) => {') == 1
-failure_arm = item(main_source, '        Err(step) => {')
+failure_marker = '        Err(InitFailure { step, generation }) => {'
+assert main_source.count(failure_marker) == 1
+failure_arm = item(main_source, failure_marker)
 production += "\nmod program { pub use absd_abi::program::{served_failure_route, ServedFailureRoute}; }\n"
 production += "static mut SERVED_REQUEST: Option<u64> = None; static mut SERVED_END_DECIDED: bool = true;\n"
 production += "fn served() -> bool { false }\n"
-production += "fn recover_served(_:Console,_:&str) -> i32 { panic!(\"unexpected served recovery\") }\n"
+production += f'#[path = "{ROOT}/user/src/init_failure.rs"] mod init_failure;\n'
+production += "impl Console {" + item(user, "pub fn line(self, arguments:") + "}\n"
+production += "fn recover_served(_:Console,_:&str,_:Option<u64>) -> i32 { panic!(\"unexpected served recovery\") }\n"
 production += "fn end_served(_:Console,_:u64,_:u64,_:bool) { panic!(\"unexpected served end\") }\n"
-production += "fn actual_terminal_init_failure(console:Console, step:&str) -> i32 " + failure_arm[failure_arm.index('{'):] + "\n"
+production += ("fn actual_terminal_init_failure(console:Console, step:&str, generation:Option<u64>, mode:u64) -> i32 "
+               + failure_arm[len(failure_marker) - 1:] + "\n")
 
 prefix = (ROOT / 'scripts/fixtures/local-console-startup.rs').read_text().split('fn main() {', 1)[0]
 fixture = prefix.replace('@ROOT@', str(ROOT)).replace('@PRODUCTION@', production)
@@ -127,7 +131,7 @@ try:
                 assert storage_fence_resume.readiness(serial, '0123456789abcdef0123456789abcdef')[0] == 'ready'
         results.append({'mode': mode, 'pass': True, 'serial_sha256': hashlib.sha256(serial).hexdigest(), 'payload_bytes': len(decoded)})
     (out / 'RESULT.json').write_text(json.dumps({'scope': __doc__, 'platform_readers': len(readers), 'platform_identity': platform_identity, 'cases': results,
-        'source_sha256': {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in ['user/src/bin/init.rs', 'user/src/worker_console.rs', 'user/src/local_console.rs', 'user/src/console_startup.rs', 'user/src/console_lines.rs']},
+        'source_sha256': {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in ['user/src/bin/init.rs', 'user/src/init_failure.rs', 'user/src/worker_console.rs', 'user/src/local_console.rs', 'user/src/console_startup.rs', 'user/src/console_lines.rs']},
         'fixture_sha256': hashlib.sha256(fixture.encode()).hexdigest()}, indent=2) + '\n')
     print(f'worker console actual-path host cases: {len(results)} PASS; unchanged platform readers={len(readers)}')
 finally:

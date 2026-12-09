@@ -73,6 +73,20 @@ fail() {
     exit 1
 }
 
+# 0 when the dotted field is present, 1 when only it (or a table on its path)
+# is absent, 2 when the manifest cannot be read at all.
+has_field() {
+    python3 -I -c '
+import sys, tomllib
+try:
+    doc = tomllib.load(open(sys.argv[1], "rb"))
+except Exception:
+    sys.exit(2)
+for part in sys.argv[2].split("."):
+    if not isinstance(doc, dict) or part not in doc:
+        sys.exit(1)
+    doc = doc[part]' "$manifest" "$1"
+}
 field() {
     python3 -I -c '
 import sys, tomllib
@@ -148,13 +162,27 @@ logd_fault=$(field build.kernel_image.LOGD_FAULT) || fail "manifest lacks logger
 test "$logger" = absd-logd.elf || fail "unsupported logger artifact"
 test "$logd_fault" = 0 || fail "release reconstruction refuses diagnostic logger fault injection"
 wait_ticks=$(field build.kernel_image.NET_WAIT_TICKS)
-features=$(field build.kernel_image.EXTERNAL_KERNEL_FEATURES 2>/dev/null) || \
-    fail "manifest lacks build.kernel_image.EXTERNAL_KERNEL_FEATURES; the kernel feature selection must be recorded"
+features=$(python3 -I "$root/scripts/release_manifest.py" kernel-features --manifest "$manifest") || \
+    fail "invalid recorded kernel feature selection"
 local_console=$(field build.kernel_image.ABSD_LOCAL_CONSOLE 2>/dev/null) || \
     fail "manifest lacks build.kernel_image.ABSD_LOCAL_CONSOLE; reconstruct with the recorded platform revision or record the console policy"
 case $local_console in
     0|1) ;;
     *) fail "build.kernel_image.ABSD_LOCAL_CONSOLE must be recorded as 0 or 1" ;;
+esac
+# The FSD profile (scripts/served_kernel.py): manifests written before the
+# accounted default recorded none and were built with the legacy profile.
+# Only a genuinely absent field means that; any other read failure stops.
+if has_field build.kernel_image.ABSD_FSD_ACCOUNTED; then
+    fsd_accounted=$(field build.kernel_image.ABSD_FSD_ACCOUNTED) || fail "cannot read build.kernel_image.ABSD_FSD_ACCOUNTED"
+else
+    has_rc=$?
+    [ "$has_rc" -eq 1 ] || fail "cannot read the manifest for build.kernel_image.ABSD_FSD_ACCOUNTED"
+    fsd_accounted=0
+fi
+case $fsd_accounted in
+    0|1) ;;
+    *) fail "build.kernel_image.ABSD_FSD_ACCOUNTED must be recorded as 0 or 1" ;;
 esac
 test -z "$(field build.kernel_image.EXTERNAL_READER_ELF)" || fail "a reader ELF in the boot image is not reconstructed"
 # The maintenance inspector slot: empty in every release image so far; a
@@ -235,7 +263,8 @@ input=$workdir/empty-input.bin
 make --no-print-directory -C "$kernel_dir" durable-iso DURABLE_STEP="$step" EXTERNAL_KERNEL_FEATURES="$features" \
     EXTERNAL_USER_ELF="$platform/$worker" EXTERNAL_INPUT="$input" EXTERNAL_READER_ELF= \
     EXTERNAL_READER_INPUT= DURABLE_OPTIONS="$options" FILE_SERVER_ELF="$platform/$server" MAINTENANCE_INSPECTOR_ELF="$inspector" \
-    NET_WAIT_TICKS="$wait_ticks" ABSD_LOCAL_CONSOLE="$local_console" LOGD_ELF="$platform/$logger" LOGD_FAULT="$logd_fault" >"$workdir/kernel-build.log" 2>&1 || \
+    NET_WAIT_TICKS="$wait_ticks" ABSD_LOCAL_CONSOLE="$local_console" LOGD_ELF="$platform/$logger" LOGD_FAULT="$logd_fault" \
+    ABSD_FSD_ACCOUNTED="$fsd_accounted" >"$workdir/kernel-build.log" 2>&1 || \
     { tail -20 "$workdir/kernel-build.log" >&2; fail "the kernel build failed ($workdir/kernel-build.log)"; }
 iso=$kernel_dir/build/durable/absd-durable-$step.iso
 

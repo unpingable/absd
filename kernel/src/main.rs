@@ -7,6 +7,10 @@ compile_error!("SMP_SERIALIZATION_LIFECYCLE refuses generic AP startup");
 #[cfg(feature = "ap-userspace")]
 compile_error!("SMP_SERIALIZATION_LIFECYCLE refuses AP userspace");
 
+// B2-F3: the kernel claims processes only with a CreationRight.
+#[cfg(feature = "host-fixture")]
+compile_error!("host-fixture (bare-parent process claims) is for host fixtures only");
+
 mod acpi_boot;
 mod ahci;
 mod ahci_block;
@@ -18,14 +22,19 @@ mod ap;
 mod arch_runtime;
 mod ata;
 mod block;
+#[cfg(all(feature = "console-retry-fixture", target_arch = "x86_64"))]
+mod console_retry_fixture;
 mod cpu;
 mod device_wait;
 mod dma;
 mod e1000;
 mod early_boot;
+#[cfg(feature = "entry-ac-check")]
+mod entry_ac;
 mod framebuffer;
 mod i219_device;
 mod kernel_lock;
+mod kernel_map;
 mod mmio;
 mod modern_smp;
 mod native_install;
@@ -34,6 +43,8 @@ mod nvme;
 mod nvme_check;
 mod partition_check;
 mod pci;
+#[cfg(feature = "regions-measurement")]
+mod region_measurement;
 mod rtl8125_device;
 mod sched;
 mod serial;
@@ -53,6 +64,7 @@ mod stack_growth_audit;
 mod suite;
 mod survey;
 mod syscalls;
+mod user_frames;
 mod virtio_blk_pci;
 #[cfg(feature = "native-pcm-experiment")]
 mod virtio_sound;
@@ -63,7 +75,7 @@ mod xhci_interrupt;
 
 use absd_kernel::interrupt_vector as vectors;
 
-use absd_kernel::arch::{DOUBLE_FAULT_IST, interrupt_gate_options};
+use absd_kernel::arch::{DOUBLE_FAULT_IST, MACHINE_CHECK_IST, NMI_IST, interrupt_gate_options};
 use absd_kernel::memory::{
     ENTRY_PRESENT, ENTRY_WRITABLE, Frame, FrameAllocator, FrameError, FrameOwner, FrameState, Page,
     PageTableEntry, TinyHeap,
@@ -75,10 +87,30 @@ use core::fmt::Write;
 use core::panic::PanicInfo;
 use serial::{Serial, write as serial_write};
 
+// The return-path macros boot.S uses: a direct root load and `iretq`, or the
+// split-root forms on a low-region kernel (split_root.S).
+#[cfg(feature = "low-region")]
+macro_rules! split_root_prelude {
+    () => {
+        include_str!("split_root.S")
+    };
+}
+#[cfg(not(feature = "low-region"))]
+macro_rules! split_root_prelude {
+    () => {
+        include_str!("split_root_off.S")
+    };
+}
+#[cfg(all(feature = "low-region", feature = "udev-experiment"))]
+compile_error!("low-region: the udev interrupt stub has no split-root return");
+#[cfg(all(feature = "low-region", not(target_arch = "x86_64")))]
+compile_error!("low-region is x86_64 only");
+
 core::arch::global_asm!(
     include_str!("cpu_identity.S"),
     include_str!("smp_epoch.S"),
     include_str!("boot_nx.S"),
+    split_root_prelude!(),
     include_str!("boot.S"),
     cpu_local_bytes = const crate::cpu::LOCAL_BYTES,
     cpu_gdt = const crate::cpu::GDT_OFFSET,
@@ -90,11 +122,14 @@ core::arch::global_asm!(
     cpu_page_fault_seen = const cpu::PAGE_FAULT_SEEN_OFFSET,
     cpu_double_fault_seen = const cpu::DOUBLE_FAULT_SEEN_OFFSET,
     cpu_kernel_fault_expected = const cpu::KERNEL_FAULT_EXPECTED_OFFSET,
+    cpu_fault_stack_probe = const cpu::FAULT_STACK_PROBE_OFFSET,
+    cpu_fault_stack_probe_rsp = const cpu::FAULT_STACK_PROBE_RSP_OFFSET,
     cpu_tss_rsp0 = const cpu::TSS_RSP0_OFFSET,
     cpu_entry_stack_top = const cpu::ENTRY_STACK_TOP_OFFSET,
     cpu_report_stack_top = const cpu::REPORT_STACK_TOP_OFFSET,
     cpu_transition_stack_top = const cpu::TRANSITION_STACK_TOP_OFFSET,
     cpu_return_frame = const cpu::RETURN_FRAME_OFFSET,
+    cpu_linux_user_rsp = const cpu::LINUX_USER_RSP_OFFSET,
     cpu_crash_frame = const cpu::CRASH_FRAME_OFFSET,
     options(att_syntax)
 );
@@ -262,7 +297,17 @@ pub extern "C" fn kernel_main(multiboot_info: *const u8) -> ! {
     if !cpu::is_bootstrap_processor() {
         cpu::refuse_application_processor();
     }
-    enable_write_protect();
+    // B2-F3: the one authority to create kernel children, taken once on the
+    // bootstrap processor and lent only to the boot code below that creates
+    // them; no syscall path can obtain it.
+    let kernel_creator = absd_kernel::process::KernelCreator::take()
+        .expect("the kernel creator is taken once per boot");
+    // Final permissions for the kernel's own map, then the CPU protections,
+    // before anything is allocated or any other CPU runs.
+    // Write protection first, so read-only binds the moment `protect`
+    // loads the final permissions.
+    kernel_map::protect_cpu();
+    kernel_map::protect();
     serial::init();
     serial::write("KLOG early retention active (Rust console start; boot scoped)\n");
     let total_size = match early_boot::map_info(multiboot_info) {
@@ -1012,10 +1057,13 @@ pub extern "C" fn kernel_main(multiboot_info: *const u8) -> ! {
     let contain_word = contain_value(multiboot_info, total_size as usize).map(|value| {
         let line = (multiboot_info, total_size as usize);
         match absd_kernel::dma_contain::parse(value).and_then(|word| {
-absd_kernel::dma_contain::check_options(
+            absd_kernel::dma_contain::check_boot(
                 &word,
                 |name| boot_word_present(line.0, line.1, name),
                 |name| boot_word_selected(line.0, line.1, name),
+                boot_words(line.0, line.1)
+                    .filter(|word| word.starts_with(b"ahci-write="))
+                    .count(),
             )
             .map(|()| word)
         }) {
@@ -1030,12 +1078,20 @@ absd_kernel::dma_contain::check_options(
             }
         }
     });
+    // Before any descriptor table is named through the alias.
+    #[cfg(feature = "low-region")]
+    install_kernel_alias();
     cpu::install_tss_and_gdt();
+    #[cfg(feature = "linux-l1")]
+    unsafe {
+        absd_kernel::arch::linux_syscall::configure();
+    }
     if !exercise_idt() {
         serial_write("IDT TEST FAILED\n");
         exit_qemu(1);
     }
     serial_write("IDT BREAKPOINT OK\n");
+    serial_write("IDT FAULT STACKS OK nmi=ist3 machine-check=ist4 probe=hostile-rsp\n");
     if survey {
         survey::cpu();
     }
@@ -1116,6 +1172,10 @@ absd_kernel::dma_contain::check_options(
         exit_qemu(1);
     }
     serial_write("PAGE MAP OK\n");
+    // The allocator and paging work: check the kernel's mappings against
+    // the allocator before any boot mode branches away.
+    kernel_map::report(frames);
+    user_frames::init(boot_info_bytes(multiboot_info, total_size as usize));
     if amdvi_boot {
         whole_ram::release_page_test_window(frames, page_test_window);
         // #111 increment 6: the AMD-Vi boots go straight to discovery and
@@ -1168,6 +1228,8 @@ absd_kernel::dma_contain::check_options(
         exit_qemu(1);
     }
     serial_write("HEAP OK\n");
+    // After the boot self-tests, which hold the allocator to a baseline.
+    smp_user::allocate_shared(frames);
     whole_ram::release_page_test_window(frames, page_test_window);
     if contain::census() {
         contain::run_census(census_seconds(multiboot_info, total_size as usize));
@@ -1188,9 +1250,20 @@ absd_kernel::dma_contain::check_options(
         serial_write("\n");
         serial_write("WHOLE RAM TEST OK\n");
     }
+    // Again after the heap, direct-map and whole-RAM diagnostics.
+    kernel_map::verify(frames);
+    #[cfg(feature = "test-init")]
+    kernel_map::probe(frames, arch_runtime::kernel_table());
     if has_option(multiboot_info, total_size as usize, b"dma-report") {
         dma::report_arms();
     }
+    #[cfg(feature = "udev-experiment")]
+    syscalls::udev::configure(
+        option_value(multiboot_info, total_size as usize, b"udev="),
+        calibration.as_ref().ok().map(|c| c.tsc_per_tick),
+        frames,
+        boot_info_bytes(multiboot_info, total_size as usize),
+    );
     // ACPI is read only when asked for (docs/x86-acpi-20261015/RESULT.md),
     // on the BSP, before any AP start or `mmio::freeze`.
     let acpi_test = has_command_line(multiboot_info, total_size as usize, b"acpi-test");
@@ -1392,7 +1465,7 @@ absd_kernel::dma_contain::check_options(
         );
         unsafe {
             sched::init();
-            assert!(sched::exhaustion_test(INIT_PROGRAM));
+            assert!(sched::exhaustion_test(&kernel_creator, INIT_PROGRAM));
         }
         if multicore_startup {
             serial_write(
@@ -1400,7 +1473,7 @@ absd_kernel::dma_contain::check_options(
             );
         }
         start_kernel_only_ap(multiboot_info, total_size as usize);
-        Some((smp_startup::begin(), mmio::snapshot()))
+        Some((smp_startup::begin(&kernel_creator), mmio::snapshot()))
     } else {
         None
     };
@@ -1744,12 +1817,85 @@ absd_kernel::dma_contain::check_options(
         );
         kernel_lock::activate_on_bsp();
     }
+    if has_option(multiboot_info, total_size as usize, b"batch-import") {
+        let info = boot_info_bytes(multiboot_info, total_size as usize);
+        let owned = absd_kernel::ram_block::BootOwned {
+            kernel: kernel_image_range(),
+            boot_info: (
+                multiboot_info as u64,
+                (multiboot_info as u64).saturating_add(u64::from(total_size)),
+            ),
+            table: whole_ram.block,
+        };
+        if !matches!(
+            mode_word(multiboot_info, total_size as usize),
+            Some(b"durable=1" | b"durable=2" | b"durable=3" | b"durable=6")
+        ) || options(multiboot_info, total_size as usize).any(|word| {
+            word != b"batch-import"
+                && !word.starts_with(b"nvme-write=")
+                && !word.starts_with(b"ahci-write=")
+        }) {
+            serial_write("BATCH INPUT REFUSED boot options\n");
+            exit_qemu(1);
+        }
+        let payload = absd_kernel::ram_block::find_named(
+            info,
+            absd_kernel::ram_block::BATCH_INPUT_MODULE_NAME,
+            false,
+            |page| whole_ram::overlaps_direct_map(page, page + absd_kernel::ram_plan::TWO_MIB),
+        )
+        .and_then(|module| absd_kernel::ram_block::admit(module, info, &owned).map(|()| module));
+        match payload {
+            Ok(module) if module.end - module.start <= 256 << 20 => unsafe {
+                // Validated, reserved boot memory. Only root init reads it.
+                syscalls::install_batch_input(core::slice::from_raw_parts(
+                    module.start as *const u8,
+                    (module.end - module.start) as usize,
+                ));
+            },
+            _ => {
+                serial_write("BATCH INPUT REFUSED boot module\n");
+                exit_qemu(1);
+            }
+        }
+    }
     if has_command_line(multiboot_info, total_size as usize, b"native-install") {
-        native_install::run(option_value(
-            multiboot_info,
-            total_size as usize,
-            b"install-consent=",
-        ));
+        // The payload is the Multiboot2 module `absd-install-payload`
+        // (Igner install plan S3), checked like the RAM block module.
+        let info = boot_info_bytes(multiboot_info, total_size as usize);
+        let owned = absd_kernel::ram_block::BootOwned {
+            kernel: kernel_image_range(),
+            boot_info: (
+                multiboot_info as u64,
+                (multiboot_info as u64).saturating_add(u64::from(total_size)),
+            ),
+            table: whole_ram.block,
+        };
+        let payload = absd_kernel::ram_block::find_named(
+            info,
+            native_install::PAYLOAD_MODULE,
+            false,
+            |page| whole_ram::overlaps_direct_map(page, page + absd_kernel::ram_plan::TWO_MIB),
+        )
+        .and_then(|module| absd_kernel::ram_block::admit(module, info, &owned).map(|()| module))
+        .map(|module| unsafe {
+            // find/admit proved every byte is mapped, usable, reserved RAM
+            // disjoint from kernel and boot state; nothing writes it.
+            core::slice::from_raw_parts(
+                module.start as *const u8,
+                (module.end - module.start) as usize,
+            )
+        })
+        .map_err(|refusal| refusal.name());
+        native_install::run(
+            payload,
+            native_install::Words {
+                consent: option_value(multiboot_info, total_size as usize, b"install-consent="),
+                overwrite: option_value(multiboot_info, total_size as usize, b"install-overwrite="),
+                write: option_value(multiboot_info, total_size as usize, b"ahci-write="),
+                payload: option_value(multiboot_info, total_size as usize, b"install-payload="),
+            },
+        );
     }
     if has_command_line(multiboot_info, total_size as usize, b"nvme-qualify-write") {
         nvme_check::run(nvme_check::Phase::Write);
@@ -1858,6 +2004,15 @@ absd_kernel::dma_contain::check_options(
     ) {
         serial_write("KERNEL STACK OVERFLOW FIXTURE armed\n");
         sched::arm_kernel_stack_overflow_test();
+    }
+    #[cfg(feature = "runtime-memory-smp-test")]
+    if has_option(
+        multiboot_info,
+        total_size as usize,
+        b"runtime-memory-missing-ack",
+    ) {
+        serial_write("RUNTIME MEMORY TEST missing-ack=once\n");
+        crate::syscalls::memory_object::induce_missing_ack_once();
     }
     let pcm_mode = if cfg!(feature = "native-pcm-experiment") {
         [
@@ -2124,7 +2279,7 @@ absd_kernel::dma_contain::check_options(
             sched::init();
         }
         let target_before_probe = block::maintenance_target_live();
-        if !startup_pressure && !sched::exhaustion_test(INIT_PROGRAM) {
+        if !startup_pressure && !sched::exhaustion_test(&kernel_creator, INIT_PROGRAM) {
             exit_qemu(1);
         }
         serial_write("SPAWN EXHAUSTION OK\n");
@@ -2174,7 +2329,7 @@ absd_kernel::dma_contain::check_options(
             } else {
                 INIT_PROGRAM
             },
-            absd_kernel::process::KERNEL_PARENT,
+            kernel_creator.child_right(),
             None,
             if user_test {
                 smp_user::controller_role()
@@ -2207,10 +2362,12 @@ absd_kernel::dma_contain::check_options(
         if !user_test {
             sched::table().register_keyboard_init(init_pid);
         }
+        let init_index = sched::table().slot_of(init_pid).expect("constructed init");
+        sched::table().grant_bootstrap_execute_memory(init_index);
         sched::activate_spawn(init_pid);
         #[cfg(feature = "test-init")]
         if sched::boot_mode() == sched::BootMode::SmpLifecycle {
-            smp_fixture::stopped_pipe_wake_control();
+            smp_fixture::stopped_pipe_wake_control(&kernel_creator);
         }
         serial_write("PROCESS MODEL OK\n");
         if user_pressure {
@@ -2218,7 +2375,7 @@ absd_kernel::dma_contain::check_options(
                 for role in 200..200 + smp_app_pressure::reservation() {
                     sched::spawn_with_arg(
                         absd_kernel::program::SMP_USER as usize,
-                        absd_kernel::process::KERNEL_PARENT,
+                        kernel_creator.child_right(),
                         role,
                         absd_kernel::init_entry::RootGrants::Withheld,
                     )
@@ -2227,7 +2384,7 @@ absd_kernel::dma_contain::check_options(
             } else {
                 sched::spawn_with_arg(
                     absd_kernel::program::SMP_USER as usize,
-                    absd_kernel::process::KERNEL_PARENT,
+                    kernel_creator.child_right(),
                     31,
                     absd_kernel::init_entry::RootGrants::Withheld,
                 )
@@ -2235,7 +2392,7 @@ absd_kernel::dma_contain::check_options(
                 if ap_preempt {
                     sched::spawn_with_arg(
                         absd_kernel::program::SMP_USER as usize,
-                        absd_kernel::process::KERNEL_PARENT,
+                        kernel_creator.child_right(),
                         45,
                         absd_kernel::init_entry::RootGrants::Withheld,
                     )
@@ -2388,6 +2545,8 @@ fn validated_ap_page(info: *const u8, total_size: usize) -> Option<ap::Validated
 /// and admits no later shared page-table edit in the controlled VM.
 fn start_kernel_only_ap(info: *const u8, total_size: usize) {
     kernel_lock::assert_held(kernel_lock::BSP);
+    #[cfg(feature = "memory-object-experiment")]
+    crate::syscalls::memory_object::application_processor_admitted();
     let Some(page) = validated_ap_page(info, total_size) else {
         serial_write("SMP AP LOW PAGE REFUSED\n");
         exit_qemu(1);
@@ -2419,6 +2578,8 @@ fn start_kernel_only_ap(info: *const u8, total_size: usize) {
     mmio::freeze();
     ap::configure(page, virt);
     ap::start_kernel_only();
+    // Every AP is online and has retired the trampoline page.
+    kernel_map::after_ap_start(unsafe { vm::frames() });
     modern_smp::topology_online();
     serial_write("SMP AP KERNEL ONLY ONLINE\n");
     if !smp_operator::enabled() {
@@ -2459,6 +2620,9 @@ use vm::{ADDRESS_MASK, PAGE_TABLE_ENTRIES};
 const HUGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
 const HUGE_PAGE: u64 = 1 << 7;
 const HUGE_ADDRESS_MASK: u64 = 0x000f_ffff_ffe0_0000;
+/// A page of the two boot paging diagnostics: writable data, never
+/// executable, like the leaf it temporarily replaces.
+const DIAGNOSTIC_PAGE: u64 = ENTRY_PRESENT | ENTRY_WRITABLE | (1 << 63);
 const PAGE_TEST_ADDRESS: u64 = 0x2000_0000;
 const PAGE_TEST_VALUE: u64 = 0x4153_4244_5041_4745;
 const HEAP_TEST_ADDRESS: u64 = 0x2020_0000;
@@ -2497,19 +2661,21 @@ fn page_map_roundtrip(frames: &mut FrameAllocator, backing: Frame) -> bool {
         for index in 0..PAGE_TABLE_ENTRIES {
             core::ptr::write_volatile(
                 table.add(index),
-                (huge_base + index as u64 * 4096) | ENTRY_PRESENT | ENTRY_WRITABLE,
+                (huge_base + index as u64 * 4096) | DIAGNOSTIC_PAGE,
             );
         }
         let page_index = ((PAGE_TEST_ADDRESS & (HUGE_PAGE_SIZE - 1)) / 4096) as usize;
         core::ptr::write_volatile(
             table.add(page_index),
-            backing.start_address() | ENTRY_PRESENT | ENTRY_WRITABLE,
+            backing.start_address() | DIAGNOSTIC_PAGE,
         );
         core::ptr::write_volatile(
             pd.add(pd_index),
             table_frame.start_address() | ENTRY_PRESENT | ENTRY_WRITABLE,
         );
         invalidate_page(PAGE_TEST_ADDRESS);
+        // The alias rule holds while the diagnostic mapping is installed.
+        kernel_map::verify(frames);
         core::ptr::write_volatile(PAGE_TEST_ADDRESS as *mut u64, PAGE_TEST_VALUE);
         let read_back = core::ptr::read_volatile(PAGE_TEST_ADDRESS as *const u64);
         core::ptr::write_volatile(table.add(page_index), 0);
@@ -2560,19 +2726,20 @@ fn heap_roundtrip(frames: &mut FrameAllocator) -> bool {
         for index in 0..PAGE_TABLE_ENTRIES {
             core::ptr::write_volatile(
                 table.add(index),
-                (huge_base + index as u64 * 4096) | ENTRY_PRESENT | ENTRY_WRITABLE,
+                (huge_base + index as u64 * 4096) | DIAGNOSTIC_PAGE,
             );
         }
         let page_index = ((HEAP_TEST_ADDRESS & (HUGE_PAGE_SIZE - 1)) / 4096) as usize;
         core::ptr::write_volatile(
             table.add(page_index),
-            backing.start_address() | ENTRY_PRESENT | ENTRY_WRITABLE,
+            backing.start_address() | DIAGNOSTIC_PAGE,
         );
         core::ptr::write_volatile(
             pd.add(pd_index),
             table_frame.start_address() | ENTRY_PRESENT | ENTRY_WRITABLE,
         );
         invalidate_page(HEAP_TEST_ADDRESS);
+        kernel_map::verify(frames);
         let mut heap = TinyHeap::new(HEAP_TEST_ADDRESS as usize, 4096);
         let success = match heap.allocate(64, 16) {
             Some(first) => {
@@ -2604,6 +2771,23 @@ pub(crate) unsafe fn set_kernel_stack(stack_top: u64) {
 pub(crate) fn invalidate_page(address: u64) {
     unsafe {
         asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
+    }
+}
+
+/// Orders the instruction stream after runtime code/permission changes.
+/// x86-64 needs no explicit cache clean for coherent data/instruction caches.
+#[cfg(feature = "memory-object-experiment")]
+pub(crate) fn synchronize_instructions() {
+    unsafe {
+        asm!(
+            "push rbx",
+            "xor eax, eax",
+            "cpuid",
+            "pop rbx",
+            out("eax") _,
+            out("ecx") _,
+            out("edx") _,
+        );
     }
 }
 
@@ -2654,11 +2838,40 @@ struct Idtr {
 }
 static mut IDT: [IdtEntry; 256] = [IdtEntry::EMPTY; 256];
 
+/// Maps the kernel's PML4 entry 0 a second time, supervisor-only, at the
+/// alias slot of the boot root. Both entries name the one boot PDPT, so later
+/// direct-map and MMIO additions appear under the alias without further work.
+/// `vm::create` and `vm::create_low` give every process root the same slot.
+#[cfg(feature = "low-region")]
+fn install_kernel_alias() {
+    unsafe extern "C" {
+        static mut boot_pml4: [u64; 512];
+    }
+    unsafe {
+        // A global or PCID-tagged kernel translation would outlive the root
+        // switch and be used for a low-base process's own addresses.
+        let cr4: u64;
+        asm!("mov {}, cr4", out(reg) cr4, options(nostack, preserves_flags));
+        assert!(cr4 & (1 << 7 | 1 << 17) == 0, "CR4.PGE or CR4.PCIDE set");
+        let root = core::ptr::addr_of_mut!(boot_pml4);
+        let kernel = core::ptr::read_volatile(root.cast::<u64>());
+        assert!(kernel & 1 != 0 && kernel & 4 == 0, "boot PML4 entry 0");
+        core::ptr::write_volatile(
+            root.cast::<u64>()
+                .add(absd_kernel::layout::KERNEL_ALIAS_SLOT),
+            kernel,
+        );
+        asm!("mov {0}, cr3", "mov cr3, {0}", out(reg) _, options(nostack, preserves_flags));
+    }
+}
+
 fn exercise_idt() -> bool {
     unsafe extern "C" {
         static breakpoint_stub: u8;
         static page_fault_stub: u8;
         static double_fault_stub: u8;
+        static nmi_stub: u8;
+        static machine_check_stub: u8;
         static timer_stub: u8;
         static syscall_stub: u8;
         static exception_stub_table: [u64; 32];
@@ -2694,6 +2907,18 @@ fn exercise_idt() -> bool {
                 DOUBLE_FAULT_IST,
             ),
         );
+        // Neither honours the interrupt flag, so neither may trust RSP.
+        core::ptr::write(
+            (*idt).get_unchecked_mut(2),
+            IdtEntry::handler(core::ptr::addr_of!(nmi_stub) as u64, NMI_IST),
+        );
+        core::ptr::write(
+            (*idt).get_unchecked_mut(18),
+            IdtEntry::handler(
+                core::ptr::addr_of!(machine_check_stub) as u64,
+                MACHINE_CHECK_IST,
+            ),
+        );
         core::ptr::write(
             (*idt).get_unchecked_mut(usize::from(vectors::PIT)),
             IdtEntry::handler(core::ptr::addr_of!(timer_stub) as u64, 0),
@@ -2709,6 +2934,11 @@ fn exercise_idt() -> bool {
         core::ptr::write(
             (*idt).get_unchecked_mut(usize::from(vectors::USB)),
             IdtEntry::handler(core::ptr::addr_of!(xhci_interrupt_stub) as u64, 0),
+        );
+        #[cfg(feature = "udev-experiment")]
+        core::ptr::write(
+            (*idt).get_unchecked_mut(usize::from(vectors::UDEV)),
+            IdtEntry::handler(syscalls::udev::interrupt_stub_address(), 0),
         );
         core::ptr::write(
             (*idt).get_unchecked_mut(usize::from(vectors::BSP_ACK)),
@@ -2732,14 +2962,48 @@ fn exercise_idt() -> bool {
             (*idt).get_unchecked_mut(usize::from(vectors::SYSCALL)),
             IdtEntry::user_handler(core::ptr::addr_of!(syscall_stub) as u64),
         );
+        // Low-region kernel: every gate goes through its alias thunk, and
+        // the table itself is named through the alias.
+        #[cfg(feature = "low-region")]
+        let base = {
+            unsafe extern "C" {
+                static split_entry_thunks: u8;
+                static mut split_entry_targets: [u64; 256];
+            }
+            let alias = absd_kernel::layout::KERNEL_ALIAS_BASE;
+            let thunks = core::ptr::addr_of!(split_entry_thunks) as u64;
+            let targets = core::ptr::addr_of_mut!(split_entry_targets);
+            for vector in 0..256 {
+                let entry = (*idt).get_unchecked_mut(vector);
+                if entry.selector == 0 {
+                    continue;
+                }
+                (*targets)[vector] = u64::from(entry.low)
+                    | u64::from(entry.middle) << 16
+                    | u64::from(entry.high) << 32;
+                // NMI and machine check keep their own IST entries
+                // (`cpu::install_tss_and_gdt` names those stacks through
+                // the alias), so one arriving in the instructions after
+                // SYSCALL, where RSP is still the process's, has a stack.
+                let thunk = thunks + 64 * vector as u64 + alias;
+                entry.low = thunk as u16;
+                entry.middle = (thunk >> 16) as u16;
+                entry.high = (thunk >> 32) as u32;
+            }
+            idt as u64 + alias
+        };
+        #[cfg(not(feature = "low-region"))]
+        let base = idt as u64;
         let descriptor = Idtr {
             limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
-            base: idt as u64,
+            base,
         };
         asm!("lidt [{}]", in(reg) &raw const descriptor, options(readonly, nostack, preserves_flags));
         cpu::clear_breakpoint_seen();
         asm!("int3", options(preserves_flags));
         cpu::breakpoint_seen()
+            && cpu::probe_fault_stack(cpu::FaultStack::Nmi)
+            && cpu::probe_fault_stack(cpu::FaultStack::MachineCheck)
     }
 }
 
@@ -3145,10 +3409,10 @@ fn boot_word_present(info: *const u8, total_size: usize, name: &[u8]) -> bool {
     }
 }
 
-/// Whether `name` is where the code that uses it reads it: `net-probe` is a
-/// mode, the others options, and neither kind reads the other's position.
+/// Whether `name` is where the code that uses it reads it: `net-probe` and
+/// `native-install` are modes, the others options, and neither kind reads the other's position.
 fn boot_word_selected(info: *const u8, total_size: usize, name: &[u8]) -> bool {
-    if name == b"net-probe" {
+    if name == b"net-probe" || name == b"native-install" {
         has_command_line(info, total_size, name)
     } else if name.ends_with(b"=") {
         option_value(info, total_size, name).is_some()
@@ -3176,7 +3440,7 @@ fn has_command_line(info: *const u8, total_size: usize, expected: &[u8]) -> bool
 }
 
 fn has_option(info: *const u8, total_size: usize, name: &[u8]) -> bool {
-    options(info, total_size).any(|word| word == name)
+    absd_kernel::boot_line::has_option(command_line(info, total_size).unwrap_or(&[]), name)
 }
 
 /// The value of the first `prefix`VALUE option word.
@@ -3394,6 +3658,17 @@ fn debug_exit(code: u32) {
 /// `halt-on-exit`: skip the debug-exit device and halt instead, as a
 /// machine without one would, so the host can inspect the final screen.
 static mut HALT_ON_EXIT: bool = false;
+
+/// Ends a boot whose last record is a verdict an operator must read off the
+/// screen (the contained native installer: Igner has no UART). The debug-exit
+/// device is never written, whatever the boot line says, so the machine
+/// halts with the verdict as the final framebuffer line.
+pub(crate) fn halt_with_verdict(code: u32, verdict: &str) -> ! {
+    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!(HALT_ON_EXIT), true) };
+    serial::flush_screen();
+    framebuffer::notice(verdict, u64::from(code));
+    exit_qemu(code)
+}
 
 /// Ends the boot. The framebuffer alone gets a final `ABSD HALT` line (in
 /// the failure colours for a nonzero code); serial output is unchanged.

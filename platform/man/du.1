@@ -1,0 +1,53 @@
+.Dd December 2, 2026
+.Dt DU 1
+.Os ABSD
+.Sh NAME
+.Nm du
+.Nd report apparent file sizes by directory
+.Sh SYNOPSIS
+.Nm
+.Op Fl A
+.Op Fl a | Fl s
+.Op Fl b | Fl h | Fl k
+.Op Fl -
+.Op Ar path ...
+.Sh DESCRIPTION
+Sum the logical byte lengths of regular files visible in each operand's
+directory tree, or print the size of a file operand.
+The default operand is the current directory.
+Report each directory after its contents.
+.Fl a
+also reports individual files;
+.Fl s
+reports only the operand totals.
+Space is shown in 1024-byte units rounded up unless
+.Fl b
+requests exact bytes.
+.Fl h
+shows apparent sizes in powers of 1024.
+.Fl k
+selects the default unit explicitly.
+.Fl A
+selects apparent size, which is the only available measure.
+.Pp
+Directory overhead is excluded.
+Within each operand, a regular file with multiple links is counted once,
+using its filesystem and object identity.
+Read failures make the enclosing totals unavailable and other accessible
+operands are still processed.
+The filesystem can change during traversal.
+Use
+.Xr df 1
+for filesystem-wide allocation.
+.Sh EXIT STATUS
+0 for complete reports, 1 for traversal or output failures, and 2 for
+invalid options.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+du -s /home/operator
+du -ab .
+.Ed
+.Sh SEE ALSO
+.Xr df 1 ,
+.Xr stat 1 ,
+.Xr filesystem 7

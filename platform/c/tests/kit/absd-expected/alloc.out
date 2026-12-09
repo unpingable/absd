@@ -1,4 +1,4 @@
-malloc(908673) failed at 4733 live=32650518
-kept=3564 sum=4085259631
+malloc(1034066) failed at 21433 live=119216169
+kept=16097 sum=14614522202
 40MiB: refused
 realloc huge: refused, original intact

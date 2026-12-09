@@ -229,7 +229,7 @@ BINDINGS = [
 )] + [
     ("MAX_SPAWN_IMAGE_BYTES", "le", "runtime/src/staged_image.rs", r"pub\(crate\) const MAX_IMAGE_BYTES: u64 = (\d+ << \d+);", 1, 1),
     ("MAX_MAP_PAGES", "le", "runtime/src/allocator.rs", r"const MAX_MAP_PAGES: usize = (\d+);", 1, 1),
-    ("USER_HEAP_PAGES", "le", "runtime/src/allocator.rs", r"const MAX_GROW_PAGES: usize = (\d+);", 1, 1),
+    ("USER_HEAP_PAGES", "eq", "runtime/src/allocator.rs", r"const MAX_GROW_PAGES: usize = (\d+);", 1, 1),
     ("USER_HEAP_PAGES", "eq", "docs/C-INTERFACE.md", _DOC_HEAP, 1, _MIB // PAGE),
     ("MAX_MAP_PAGES", "eq", "docs/C-INTERFACE.md", _DOC_HEAP, 2, 1),
     ("MAX_MAP_PAGES", "eq", "docs/C-INTERFACE.md", _DOC_HEAP, 3, ("div", PAGE // _KIB)),

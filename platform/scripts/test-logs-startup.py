@@ -23,7 +23,8 @@ def main():
     source = (ROOT/'runtime/src/lib.rs').read_text()
     start = source.index('    // A client of a file server asks')
     end = source.index('    #[cfg(not(feature = "c-entry"))]', start)
-    private_start=source.index('    // Kernel account association selects')
+    # Private transport selection uses the marker consumed from startup words.
+    private_start=source.index('    let fsd_client_marker =')
     private_end=source.index('    let mut argv:',private_start)
     (work/'src/crt.rs').write_text('fn actual_crt(name: &[u8]) {\n'+source[start:end]+'}\nfn actual_private_client(named:bool,name:&[u8],words:&mut Vec<Vec<u8>>){\n'+source[private_start:private_end]+'}\n')
     logs = (ROOT/'src/bin/logs.rs').read_text().replace('#![cfg_attr(target_os = "absd", feature(restricted_std))]\n', '')

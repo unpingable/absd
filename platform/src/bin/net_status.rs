@@ -97,6 +97,12 @@ fn run() -> Result<i32, &'static str> {
             Listener::Draining => "draining",
         }
     );
+    // Version 3 only. `config show net-access` prints the policy itself.
+    if let Some(lines) = read::application_lines(&record) {
+        for line in lines {
+            println!("{line}");
+        }
+    }
     // Preserve the status of an admitted v1 requested-only observation.
     // Only v2 can explicitly report an unknown engine sample.
     Ok(

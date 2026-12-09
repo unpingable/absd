@@ -1,0 +1,6 @@
+component	version	origin	use	license	elected	texts	units	source
+AG	21c8da0	owner-project	included	Apache-2.0	Apache-2.0	Apache-2.0.txt	image	the owner's project, Apache-2.0, no NOTICE file; built with patches/ag-*.patch
+NQ	8057441	owner-project	included	Apache-2.0	Apache-2.0	Apache-2.0.txt	image	the owner's project, Apache-2.0, no NOTICE file; built with patches/nq-absd.patch
+Nightshift	e2675dd	owner-project	included	Apache-2.0	Apache-2.0	nightshift.NOTICE,Apache-2.0.txt	image	the owner's project, Apache-2.0 with a NOTICE file; built with patches/nightshiftd-absd.patch
+Pulse (constellation-monitor)	public cut at 81c2354	owner-project	included	Apache-2.0	Apache-2.0	pulse.NOTICE,Apache-2.0.txt	image	the owner's project, published under Apache-2.0 with a NOTICE file; built with patches/pulse-*.patch
+getrandom RDRAND mechanism (runtime source reuse)	0.4.3	adapted	compiler-input	MIT OR Apache-2.0	MIT	LICENSE-MIT,LICENSE-APACHE	image	vendor/getrandom-rdrand and runtime/src/random.rs; getrandom 0.4.3 archive SHA256 300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099; module paths and cfg syntax adapted, algorithm preserved; compiled into runtime, not a per-ELF membership claim

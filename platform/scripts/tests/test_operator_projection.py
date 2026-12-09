@@ -127,7 +127,7 @@ class OperatorJournalReadiness(unittest.TestCase):
 
 
 class OperatorLogConsumers(unittest.TestCase):
-    def exercise(self, consumer, projected=True, read_rc=0):
+    def exercise(self, consumer, projected=True, read_rc=0, restart=False):
         spec=importlib.util.spec_from_file_location('operator_tail_oracle',ROOT/'scripts/operator-matrix.py')
         operator=importlib.util.module_from_spec(spec);spec.loader.exec_module(operator)
         original=bool(os.environ.get('PROJECTION_OLD_CONSUMER'))
@@ -142,22 +142,33 @@ class OperatorLogConsumers(unittest.TestCase):
             fn.body=fn.body[start:]
         scope={};exec(compile(ast.Module(body=[fn],type_ignores=[]),'<actual-log-consumer>','exec'),vars(operator),scope)
         with tempfile.TemporaryDirectory() as tmp:
-            boot='a'*32;now=[0.0];state={'ack':False,'legacy':0,'tail':0}
+            boot='a'*32;now=[0.0];state={'ack':False,'legacy':0,'tail':0,'restarted':False,'replacement_covered':False}
             capacity=f'FSD CAPACITY boot={boot} settled_releases=0 fs_objects=1 rotated_logs=0 bound=0 opens=0 logger_opens=0 draining=0 heap_pages_peak=1 heap_free_pages=0\n'
             lines=['sshd: conn 1: end: authentication timeout','sshd: conn 2: end: idle timeout','sshd: conn 3: end: 4 authentication failures']
             export=''.join(f'J1 {boot} {i} 0 6 service.sshd 0 0 pid=5 stream=stdout {line}\\x0a\n' for i,line in enumerate(lines,1)).encode()
+            replacement = f'J1 {boot} 5 0 6 service.sshd 0 0 pid=5 stream=stdout sshd: conn 4: end: exit\\x0a\n'.encode()
             legacy=''.join('2026-11-14T00:00:00Z '+line+'\n' for line in lines).encode()
             fsd=(f'2026-11-14T00:00:00Z fsd: started: boot {boot}, uptime 0 ms\n2026-11-14T00:00:00Z fsd: FSD BIND slot=1\n2026-11-14T00:00:00Z fsd: FSD READY\n').encode()
             matrix=operator.OperatorMatrix.__new__(operator.OperatorMatrix);matrix.work=Path(tmp);matrix.checks=0;matrix.passed=[]
             matrix.boot=SimpleNamespace(text=lambda:capacity+(f'LOGD COLLECTED boot={boot} written=3 flushed=3\n' if state['ack'] else ''),proc=SimpleNamespace(pid=1,poll=lambda:None))
             def ssh(command,**kwargs):
-                if '-u logd ' in command:return 0,completion(boot,through=3 if state['ack'] else 0),b''
-                if ' --export' in command:return 0,export,b''
+                if '-u logd ' in command:
+                    if restart and state['legacy'] and not state['tail']:
+                        if not state['restarted']:
+                            state['restarted'] = True
+                            return 0, completion(boot, after=3, through=4, pid=4), b''
+                        state['replacement_covered'] = True
+                        return 0, completion(boot, after=3, through=5, pid=4), b''
+                    return 0, completion(boot, through=3 if state['ack'] else 0), b''
+                if ' --export' in command:
+                    return 0, export + replacement if state['restarted'] else export, b''
                 if command=='ls /var/log':return 0,b' '.join(operator.VAR_LOG),b''
                 if command=='cat /var/log/network-status':return 0,b'0'*512,b''
                 if command=='cat /var/log/fsd':return 0,fsd,b''
                 if command in ('cat /var/log/sshd','tail -n 2 /var/log/sshd'):
                     self.assertTrue(state['ack'],'projection read before covering collector ack')
+                    if restart and command.startswith('tail'):
+                        self.assertTrue(state['replacement_covered'], 'tail ran before replacement coverage')
                     key='tail' if command.startswith('tail') else 'legacy';state[key]+=1
                     data=legacy if projected or state[key]>1 else b''
                     return read_rc if key=='legacy' else 0,b''.join(data.splitlines(keepends=True)[-2:]) if key=='tail' else data,b'read failed' if read_rc else b''
@@ -172,10 +183,17 @@ class OperatorLogConsumers(unittest.TestCase):
             expected_reads = 2 if consumer == 'logs' and projected and read_rc == 0 and not original else 1
             self.assertEqual(state['legacy'], expected_reads)
             if consumer=='logs' and projected:self.assertEqual(state['tail'],1)
+            if restart:
+                self.assertIn([f'boot={boot} target_sequence={n}' for n in (3, 5)],
+                              [p.read_text().splitlines() for p in matrix.work.glob('projection-target-*.identity')
+                               if p.name.count('-') == 2])
     def test_configuration_projection_waits_for_ack(self):self.exercise('etc_config')
     def test_configuration_nonzero_read_with_valid_contents_fails_once(self):self.exercise('etc_config',True,1)
     def test_configuration_bad_projection_fails_once(self):self.exercise('etc_config',False)
     def test_post_reboot_logs_and_tail_wait_for_ack(self):self.exercise('logs')
+    def test_post_reboot_tail_reacquires_a_connection_after_collector_restart(self):
+        self.exercise('logs', restart=True)
+
     def test_post_reboot_bad_projection_fails_once(self):self.exercise('logs',False)
 
 if __name__=='__main__':unittest.main()

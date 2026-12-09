@@ -5,10 +5,12 @@ use alloc::{format, vec::Vec};
 #[allow(dead_code)]
 #[path = "../../target/absd-utils-source/src/authpath.rs"]
 pub mod authpath;
-use authpath::{Event, FRAME_BYTES, KIND_DELEGATION, MAX_EVENTS, OP_SPAWN, Observation, Summary};
+use authpath::{
+    Event, FRAME_BYTES, MAX_EVENTS, MAX_PAGES, MAX_WINDOW_EVENTS, Observation, Summary,
+    prepend_page, query_word,
+};
 
-pub const QUERY_BASE: u64 = 768;
-pub const QUERY_STRIDE: u64 = 32;
+pub use authpath::{QUERY_BASE, QUERY_STRIDE};
 #[allow(dead_code)]
 pub const CAPACITY: u64 = 16_384;
 pub const MAX_QUERIES: u16 = 4096;
@@ -16,9 +18,11 @@ pub const ERROR_TRANSITION: i64 = -1001;
 pub const EVENT_EXHAUSTED: i64 = -9;
 const MAX_SNAPSHOT_ATTEMPTS: u8 = 3;
 
+/// Evidence stays in sequence order: pages arrive newest first.
 fn append_unique(evidence: &mut Vec<Event>, event: Event) {
     if !evidence.iter().any(|existing| existing.sequence == event.sequence) {
-        evidence.push(event);
+        let at = evidence.partition_point(|existing| existing.sequence < event.sequence);
+        evidence.insert(at, event);
     }
 }
 
@@ -27,18 +31,15 @@ fn evidence_matches_window(evidence: &[Event], window: &[Event]) -> bool {
         && evidence.iter().all(|event| window.iter().any(|candidate| candidate.sequence == event.sequence))
 }
 
-pub fn query_address(pid: u64, ordinal: u64) -> Result<u64, i64> {
-    pid.checked_mul(QUERY_STRIDE)
-        .and_then(|base| base.checked_add(QUERY_BASE))
-        .and_then(|base| base.checked_add(ordinal))
-        .ok_or(-22)
+pub fn query_address(pid: u64, page: u64, ordinal: u64) -> Result<u64, i64> {
+    query_word(pid, page, ordinal).ok_or(-22)
 }
 
 pub fn summary_with(
     pid: u64,
-    read: impl FnOnce(u64) -> Result<[u8; FRAME_BYTES], i64>,
+    read: impl FnOnce(u64, u64) -> Result<[u8; FRAME_BYTES], i64>,
 ) -> Result<Summary, i64> {
-    let summary = Summary::decode(&read(0)?).map_err(|_| -22)?;
+    let summary = Summary::decode(&read(0, 0)?).map_err(|_| -22)?;
     if summary.target_pid != pid {
         return Err(-22);
     }
@@ -48,7 +49,7 @@ pub fn summary_with(
 pub fn events_with(
     pid: u64,
     latest: u64,
-    read: impl FnMut(u64) -> Result<[u8; FRAME_BYTES], i64>,
+    read: impl FnMut(u64, u64) -> Result<[u8; FRAME_BYTES], i64>,
 ) -> Result<(Summary, Vec<Event>), i64> {
     let mut evidence = Vec::new();
     events_accumulate(pid, latest, read, &mut evidence)
@@ -57,27 +58,51 @@ pub fn events_with(
 pub fn events_accumulate(
     pid: u64,
     latest: u64,
-    mut read: impl FnMut(u64) -> Result<[u8; FRAME_BYTES], i64>,
+    mut read: impl FnMut(u64, u64) -> Result<[u8; FRAME_BYTES], i64>,
     evidence: &mut Vec<Event>,
 ) -> Result<(Summary, Vec<Event>), i64> {
+    // `read(page, ordinal)`: page 0 is the newest `MAX_EVENTS` events, each
+    // next page the ones before. Only exhaustion ends a page; any other
+    // error, a frame that does not decode, or pages that do not join into
+    // one ascending window fail the whole read. Pages stop joining when the
+    // target records an event between two of them, so that case is left to
+    // the trailing summary, which reports it as a transition. At most
+    // `MAX_PAGES` pages are taken, so a longer answer comes back as a full
+    // window, which `answer_complete` refuses and `window_complete` accepts
+    // only from a baseline taken before it filled.
     let mut events = Vec::new();
-    for ordinal in 1..=MAX_EVENTS as u64 {
-        match read(ordinal) {
-            Ok(frame) => {
-                let event = Event::decode(&frame).map_err(|_| -22)?;
-                append_unique(evidence, event);
-                events.push(event);
+    let mut joined = true;
+    for page in 0..MAX_PAGES as u64 {
+        let mut held = Vec::new();
+        for ordinal in 1..=MAX_EVENTS as u64 {
+            match read(page, ordinal) {
+                Ok(frame) => {
+                    let event = Event::decode(&frame).map_err(|_| -22)?;
+                    append_unique(evidence, event);
+                    held.push(event);
+                }
+                Err(EVENT_EXHAUSTED) => break,
+                Err(code) => return Err(code),
             }
-            Err(EVENT_EXHAUSTED) => break,
-            Err(code) => return Err(code),
+        }
+        match prepend_page(&mut events, held) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(_) => {
+                joined = false;
+                break;
+            }
         }
     }
-    let summary = Summary::decode(&read(0)?).map_err(|_| -22)?;
+    let summary = Summary::decode(&read(0, 0)?).map_err(|_| -22)?;
     if summary.target_pid != pid {
         return Err(-22);
     }
     if summary.latest_sequence != latest {
         return Err(ERROR_TRANSITION);
+    }
+    if !joined {
+        return Err(-22);
     }
     if summary.latest_sequence != 0
         && events.last().map(|event| event.sequence) != Some(summary.latest_sequence)
@@ -88,18 +113,18 @@ pub fn events_accumulate(
 }
 
 #[allow(dead_code)]
-fn query(pid: u64, ordinal: u64) -> Result<[u8; FRAME_BYTES], i64> {
-    crate::observation::read_with_handle(0, query_address(pid, ordinal)?)
+fn query(pid: u64, page: u64, ordinal: u64) -> Result<[u8; FRAME_BYTES], i64> {
+    crate::observation::read_with_handle(0, query_address(pid, page, ordinal)?)
 }
 
 #[allow(dead_code)]
 pub fn summary(pid: u64) -> Result<Summary, i64> {
-    summary_with(pid, |ordinal| query(pid, ordinal))
+    summary_with(pid, |page, ordinal| query(pid, page, ordinal))
 }
 
 #[allow(dead_code)]
 pub fn events(pid: u64, latest: u64, evidence: &mut Vec<Event>) -> Result<(Summary, Vec<Event>), i64> {
-    events_accumulate(pid, latest, |ordinal| query(pid, ordinal), evidence)
+    events_accumulate(pid, latest, |page, ordinal| query(pid, page, ordinal), evidence)
 }
 
 fn stable_events_with<S, E>(
@@ -131,6 +156,21 @@ where
     unreachable!()
 }
 
+/// Whether `events`, read with the trailing summary `end`, is the target's
+/// whole retained answer from its start, with no baseline taken before the
+/// target ran. The kernel's answer floor says where the answer begins: no
+/// event of the incarnation has a lower sequence, and overwrite removes
+/// sequences from 1 upward, so a drop count below the floor proves the
+/// first event is still held. A kernel that does not report a floor (zero:
+/// no drop count is below it), a drop count at or above it, a window at the
+/// reader bound, or an event below the floor (a contradiction) is never
+/// complete.
+pub fn answer_complete(end: &Summary, events: &[Event]) -> bool {
+    end.dropped < end.answer_floor
+        && events.len() < MAX_WINDOW_EVENTS
+        && events.first().is_none_or(|first| first.sequence >= end.answer_floor)
+}
+
 pub fn inspect_with<S, E>(pid: u64, mut summary: S, events: E) -> Observation
 where
     S: FnMut(u64) -> Result<Summary, i64>,
@@ -149,16 +189,7 @@ where
     let mut evidence = Vec::new();
     match stable_events_with(pid, &first, summary, events, &mut evidence) {
         Ok((summary, events)) => {
-            let anchor = events.iter().find(|event| {
-                event.related_pid == pid
-                    && event.kind == KIND_DELEGATION
-                    && event.operation == OP_SPAWN
-            });
-            let (baseline_latest, baseline_dropped) = match anchor {
-                Some(event) => (event.sequence.saturating_sub(1), event.dropped),
-                None => (0, first.dropped),
-            };
-            let complete = window_complete(baseline_latest, baseline_dropped, &summary, &events)
+            let complete = answer_complete(&summary, &events)
                 && evidence_matches_window(&evidence, &events);
             Observation {
                 events: evidence,
@@ -186,15 +217,23 @@ pub fn window_complete(
     if end.dropped > baseline_latest || end.dropped >= first.sequence {
         return false;
     }
-    events.len() < MAX_EVENTS || first.sequence <= baseline_latest.saturating_add(1)
+    events.len() < MAX_WINDOW_EVENTS || first.sequence <= baseline_latest.saturating_add(1)
 }
 
 pub struct Capture {
     observation: Observation,
     latest: u64,
-    baseline_latest: Option<u64>,
-    baseline_dropped: Option<u64>,
+    /// A stable answer was read (or the target had none yet).
+    read: bool,
+    /// The last capture read the kernel's answer without error.
+    answered: bool,
+    /// `with_baseline`: the summary taken before the operation. Without it
+    /// the kernel's answer floor proves the start (`answer_complete`).
+    baseline: Option<(u64, u64)>,
     observed_complete: bool,
+    /// What the kernel said about the target's end in the last successful
+    /// read; `None` before one, and after a failed or refused capture.
+    ended: Option<bool>,
     settled: bool,
     finished: bool,
     pub queries: u16,
@@ -210,9 +249,11 @@ impl Capture {
                 reason: Some("authority observation not settled".into()),
             },
             latest: 0,
-            baseline_latest: None,
-            baseline_dropped: None,
+            read: false,
+            answered: false,
+            baseline: None,
             observed_complete: false,
+            ended: None,
             settled: false,
             finished: false,
             queries: 0,
@@ -221,9 +262,46 @@ impl Capture {
 
     pub fn with_baseline(pid: u64, summary: &Summary) -> Self {
         let mut capture = Self::new(pid);
-        capture.baseline_latest = Some(summary.latest_sequence);
-        capture.baseline_dropped = Some(summary.dropped);
+        capture.baseline = Some((summary.latest_sequence, summary.dropped));
         capture
+    }
+
+    fn complete_for(&self, end: &Summary, events: &[Event]) -> bool {
+        match self.baseline {
+            Some((latest, dropped)) => window_complete(latest, dropped, end, events),
+            None => answer_complete(end, events),
+        }
+    }
+
+    /// A successful read: the kernel's end word for the answer just held.
+    /// The answer is final once the kernel says the incarnation has ended,
+    /// so the capture is settled; nothing else settles a child capture. A
+    /// kernel that reports no answer floor does not report the end either
+    /// (both words are zero there), so it is never waited on.
+    fn note_end(&mut self, end: &Summary) {
+        self.answered = true;
+        let reported = end.answer_floor != 0;
+        self.ended = reported.then_some(end.ended);
+        if reported && end.ended {
+            self.settled = true;
+        }
+    }
+
+    fn fail(&mut self, reason: alloc::string::String) -> Observation {
+        self.observed_complete = false;
+        self.answered = false;
+        self.ended = None;
+        self.observation.complete = false;
+        self.observation.reason = Some(reason);
+        self.observation.clone()
+    }
+
+    /// True while the last capture read the kernel's answer and the kernel
+    /// said the target has not ended. A caller that wants a settled
+    /// observation does not reap the target while this holds; any failed
+    /// capture, the query cap, or the kernel's end clears it.
+    pub fn awaiting_end(&self) -> bool {
+        !self.finished && self.ended == Some(false)
     }
 
     pub fn capture_with<S, E>(&mut self, pid: u64, mut summary: S, events: E) -> Observation
@@ -232,79 +310,58 @@ impl Capture {
         E: FnMut(u64, u64, &mut Vec<Event>) -> Result<(Summary, Vec<Event>), i64>,
     {
         if self.finished {
-            self.observed_complete = false;
-            self.observation.complete = false;
-            self.observation.reason = Some("query after reap refused".into());
-            return self.observation.clone();
+            return self.fail("query after reap refused".into());
         }
         if self.queries >= MAX_QUERIES {
-            self.observed_complete = false;
-            self.observation.complete = false;
-            self.observation.reason = Some("observation query limit reached".into());
-            return self.observation.clone();
+            return self.fail("observation query limit reached".into());
         }
         self.queries += 1;
         let first = match summary(pid) {
             Ok(summary) => summary,
-            Err(code) => {
-                self.observed_complete = false;
-                self.observation.complete = false;
-                self.observation.reason = Some(format!("observation refused ({code})"));
-                return self.observation.clone();
-            }
+            Err(code) => return self.fail(format!("observation refused ({code})")),
         };
-        if first.latest_sequence == self.latest {
-            let empty_loss = first.latest_sequence == 0 && first.dropped != 0;
-            let new_loss = first.dropped > self.baseline_dropped.unwrap_or(0);
-            if self.observation.events.is_empty() && (empty_loss || new_loss) {
-                self.observed_complete = false;
-                self.observation.reason = Some("authority event window incomplete".into());
-            } else if self.observation.reason.as_deref().is_none_or(|reason| reason == "authority observation not settled") {
-                self.observed_complete = true;
-                self.observation.reason = None;
-            }
+        let unchanged = first.latest_sequence == self.latest
+            && if self.read {
+                self.answered
+            } else {
+                first.latest_sequence == 0
+            };
+        if unchanged {
+            // Nothing new since the answer last read successfully (or none
+            // exists yet): it is still the whole answer, judged again
+            // against this summary's drop count and end. A capture after a
+            // failed one reads the answer again instead.
+            let held = self.observed_complete || !self.read;
+            self.read = true;
+            self.observed_complete = held && self.complete_for(&first, &self.observation.events);
+            self.note_end(&first);
             self.observation.complete = false;
+            self.observation.reason = (!self.observed_complete)
+                .then(|| "authority event window incomplete".into());
             return self.observation.clone();
         }
         match stable_events_with(pid, &first, summary, events, &mut self.observation.events) {
             Ok((summary, events)) => {
-                if self.baseline_latest.is_none() {
-                    let anchor = events.iter().find(|event| {
-                        event.related_pid == pid
-                            && event.kind == KIND_DELEGATION
-                            && event.operation == OP_SPAWN
-                    });
-                    let (latest, dropped) = match anchor {
-                        Some(event) => (event.sequence.saturating_sub(1), event.dropped),
-                        None => (0, first.dropped),
-                    };
-                    self.baseline_latest = Some(latest);
-                    self.baseline_dropped = Some(dropped);
-                }
+                self.read = true;
                 self.latest = summary.latest_sequence;
-                self.observed_complete = window_complete(
-                    self.baseline_latest.expect("capture baseline"),
-                    self.baseline_dropped.expect("capture drop baseline"),
-                    &summary,
-                    &events,
-                ) && evidence_matches_window(&self.observation.events, &events);
+                self.observed_complete = self.complete_for(&summary, &events)
+                    && evidence_matches_window(&self.observation.events, &events);
+                self.note_end(&summary);
                 self.observation.complete = false;
                 self.observation.reason = (!self.observed_complete)
                     .then(|| "authority event window incomplete".into());
+                self.observation.clone()
             }
-            Err(code) => {
-                self.observed_complete = false;
-                self.observation.complete = false;
-                self.observation.reason = Some(if code == ERROR_TRANSITION {
-                    "authority observation changed during capture".into()
-                } else {
-                    format!("authority event query failed ({code})")
-                });
-            }
+            Err(code) => self.fail(if code == ERROR_TRANSITION {
+                "authority observation changed during capture".into()
+            } else {
+                format!("authority event query failed ({code})")
+            }),
         }
-        self.observation.clone()
     }
 
+    /// Settlement by the caller, for a target that is not a child: `check`
+    /// settles its own fixture once its operations are done.
     pub fn settle(&mut self) {
         self.settled = true;
     }
@@ -319,10 +376,16 @@ impl Capture {
     }
 }
 
+/// One step of `check`. Ordinary: a capture. Loss: summaries only. The
+/// first loss step records the target's latest sequence, the fixture's own
+/// first event (the operation just made recorded it); the step is true once
+/// the ring's drop count reaches it, so that event itself was overwritten.
+/// An earlier rise of the drop count overwrote only older events and is not
+/// reported as the fixture's loss (review F1).
 pub fn capture_after_operation<S, E>(
     loss: bool,
     pid: u64,
-    baseline_dropped: u64,
+    fixture_first: &mut u64,
     capture: &mut Capture,
     mut summary: S,
     events: E,
@@ -332,7 +395,11 @@ where
     E: FnMut(u64, u64, &mut Vec<Event>) -> Result<(Summary, Vec<Event>), i64>,
 {
     if loss {
-        Ok(summary(pid)?.dropped > baseline_dropped)
+        let now = summary(pid)?;
+        if *fixture_first == 0 {
+            *fixture_first = now.latest_sequence;
+        }
+        Ok(*fixture_first != 0 && now.dropped >= *fixture_first)
     } else {
         capture.capture_with(pid, summary, events);
         Ok(false)

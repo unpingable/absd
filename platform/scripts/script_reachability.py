@@ -1,7 +1,7 @@
 """Static potential callers of platform tests/oracles; never run analyzed code."""
 import argparse
 import ast
-from collections import deque
+from collections import Counter, deque
 import hashlib
 import json
 from pathlib import Path
@@ -22,6 +22,11 @@ def analyze(worktree, deck_template, inventory, baseline):
         relative = p.relative_to(root)
         if p.is_file() and not any(part.startswith('.') for part in relative.parts):
             files[str(relative)] = p
+    # Port recipes: scripts/ports-collection.py runs cports/<port>/build.sh, which
+    # runs the port's recipe tests. They are parsed as callers, never candidates.
+    for p in root.glob('cports/*/build.sh'):
+        if p.is_file():
+            files[str(p.relative_to(root))] = p
     graph = {name: set() for name in files}
     unknown = set()
 
@@ -114,10 +119,37 @@ def analyze(worktree, deck_template, inventory, baseline):
                         return base.with_name(args[0])
         return UNKNOWN
 
+    SPAWN = ('run', 'Popen', 'check_call', 'check_output', 'call')
+
     def python(caller, text, depth=0):
         if depth > 4:
             unknown.add((caller, 'nested inline Python depth')); return
         tree = ast.parse(text, filename=caller)
+        # Module-level wrappers `def run(argv, ...): subprocess.run(argv, ...)`:
+        # a call of the wrapper is a subprocess call with the same argv. Only a
+        # first parameter passed unchanged as the subprocess argv qualifies.
+        wrappers = set()
+        for node in tree.body:
+            if not isinstance(node, ast.FunctionDef) or not node.args.args:
+                continue
+            first = node.args.args[0].arg
+            rebound = any(isinstance(n, ast.Name) and n.id == first and isinstance(n.ctx, (ast.Store, ast.Del))
+                          for n in ast.walk(node))
+            passes = any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                         and isinstance(n.func.value, ast.Name) and n.func.value.id == 'subprocess'
+                         and n.func.attr in SPAWN and n.args and isinstance(n.args[0], ast.Name)
+                         and n.args[0].id == first for n in ast.walk(node))
+            if passes and not rebound:
+                wrappers.add(node.name)
+
+        def spawn(node, env):
+            argv = value(node.args[0], env)
+            if isinstance(argv, list):
+                command(caller, ['<dynamic>' if x is UNKNOWN else str(x) for x in argv], depth)
+            elif isinstance(argv, str):
+                shell(caller, argv)
+            else:
+                unknown.add((caller, f'line {node.lineno}: dynamic subprocess argv'))
 
         def statements(nodes, env):
             for node in nodes:
@@ -167,14 +199,10 @@ def analyze(worktree, deck_template, inventory, baseline):
                     else:
                         unknown.add((caller, f'line {node.lineno}: dynamic {label}'))
                 if (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
-                        and node.func.value.id == 'subprocess' and label in ('run', 'Popen', 'check_call', 'check_output', 'call') and node.args):
-                    argv = value(node.args[0], env)
-                    if isinstance(argv, list):
-                        command(caller, ['<dynamic>' if x is UNKNOWN else str(x) for x in argv], depth)
-                    elif isinstance(argv, str):
-                        shell(caller, argv)
-                    else:
-                        unknown.add((caller, f'line {node.lineno}: dynamic subprocess argv'))
+                        and node.func.value.id == 'subprocess' and label in SPAWN and node.args):
+                    spawn(node, env)
+                elif isinstance(node.func, ast.Name) and node.func.id in wrappers and node.args:
+                    spawn(node, env)
             for child in ast.iter_child_nodes(node):
                 visit(child, env)
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -225,6 +253,24 @@ def analyze(worktree, deck_template, inventory, baseline):
             unknown.add((caller, 'unresolved shell/argv expansion'))
 
 
+    def shell_commands(text):
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=';&|()\n')
+        lexer.wordchars += '{}:$'
+        lexer.whitespace = ' \t\r'
+        lexer.commenters = '#'
+        words = []
+        for token in lexer:
+            if token in ('{', '}') or token and all(c in ';&|()\n' for c in token):
+                if words:
+                    yield words
+                words = []
+            elif token in ('then','do','else','elif','if','while','until','!') and not words:
+                continue
+            else:
+                words.append(token)
+        if words:
+            yield words
+
     def shell(caller, text):
         for function in re.findall(r'^\s*([A-Za-z_]\w*)\s*\(\)\s*\{', text, re.M):
             if not (caller == 'scripts/check-all.sh' and function == 'extended'):
@@ -245,18 +291,93 @@ def analyze(worktree, deck_template, inventory, baseline):
                 clean.append(line[:match.start()]+'\n')
             else:
                 clean.append(line)
-        lexer = shlex.shlex(''.join(clean).replace('\\\n',''), posix=True, punctuation_chars=';&|()\n')
-        lexer.wordchars += '${}:'
-        lexer.whitespace = ' \t\r'; lexer.commenters = '#'
-        words = []
-        for token in lexer:
-            if token in ('{', '}') or token and all(c in ';&|()\n' for c in token):
-                command(caller, words); words=[]
-            elif token in ('then','do','else','elif','if','while','until','!') and not words:
-                continue
-            else:
-                words.append(token)
-        command(caller, words)
+        # `VAR=$(CDPATH= cd -- "$(dirname "$0")" && pwd)` names the script's own
+        # directory. A closed case allowlist constrains a single binding
+        # after the guard. Neither shape models general shell control flow.
+        text = ''.join(clean).replace('\\\n', '')
+        here = re.compile(r'^[ \t]*([A-Za-z_]\w*)=\$\(CDPATH= cd -- "\$\(dirname "\$0"\)" && pwd\)[ \t]*$', re.M)
+        aliases = {m[1]: m.end() for m in here.finditer(text)} if caller in files else {}
+        guards = list(re.finditer(
+            r'^[ \t]*case "\$([A-Za-z_]\w*)" in[ \t]*\n[ \t]*([\w.-]+(?:\|[\w.-]+)*)\)[ \t]*;;[ \t]*\n'
+            r'[ \t]*\*\)[ \t]*exit [1-9]\d*[ \t]*;;[ \t]*\n[ \t]*esac[ \t]*$', text, re.M))
+        names = set(aliases) | {m[1] for m in guards}
+        if not names:
+            for words in shell_commands(text):
+                command(caller, words)
+            return
+
+        # Split only at the physical line ends of admitted assignment/guard
+        # shapes. If a split cuts a quoted token, withhold all such expansion.
+        stops = sorted({0, len(text), *aliases.values(), *(m.end() for m in guards)})
+        try:
+            segments = [(start, list(shell_commands(text[start:end]))) for start, end in zip(stops, stops[1:])]
+        except ValueError:
+            segments = [(0, list(shell_commands(text)))]
+            aliases = {}
+            guards = []
+
+        assignments = Counter()
+        rebound = set()
+        resets_positional = False
+        assignment = re.compile(r'^([A-Za-z_]\w*)=')
+        for _, commands in segments:
+            for words in commands:
+                for word in words:
+                    if match := assignment.match(word):
+                        assignments[match[1]] += 1
+                head = next((i for i, word in enumerate(words) if not assignment.match(word)), len(words))
+                operation, *operands = (words[head:] or [''])
+                if operation == 'command':
+                    if operands[:1] == ['-p']:
+                        operands = operands[1:]
+                    if operands[:1] == ['--']:
+                        operands = operands[1:]
+                if operation in ('command', 'builtin') and operands:
+                    operation, *operands = operands
+                if operation == 'for':
+                    rebound.update(operands[:1])
+                if operation in ('read', 'unset'):
+                    rebound.update(operands)
+                # Treat operands conservatively, including an explicit
+                # positional reset to an empty list. Option-only set is fine.
+                if operation == 'set' and (
+                        '--' in operands or any(word in ('-', '+') for word in operands[:-1])
+                        or any(not word.startswith(('-', '+')) for word in operands)):
+                    resets_positional = True
+        activation = {}
+        for name, offset in aliases.items():
+            if assignments[name] == 1 and name not in rebound:
+                activation.setdefault(offset, {})[name] = [str(files[caller].parent)]
+        guard_counts = Counter(m[1] for m in guards)
+        for guard in guards:
+            name = guard[1]
+            if (guard_counts[name] == assignments[name] == 1 and name not in aliases
+                    and name not in rebound and not resets_positional
+                    and re.search(r'^[ \t]*' + name + r'=', text[:guard.start()], re.M)):
+                activation.setdefault(guard.end(), {})[name] = guard[2].split('|')
+
+        patterns = {name: re.compile(r'\$(?:\{' + name + r'\}|' + name + r'(?!\w))') for name in sorted(names)}
+        active = {}
+
+        def substitute(words):
+            expanded = [words]
+            for name, pattern in patterns.items():
+                if not any(pattern.search(word) for word in words):
+                    continue
+                # Withhold expansion before the activation or after detecting
+                # an ambiguous binding, even for names with a local fallback.
+                expanded = [
+                    [pattern.sub(lambda _: replacement, word) for word in arguments]
+                    for arguments in expanded
+                    for replacement in active.get(name, ('$__reachability_unresolved',))
+                ]
+            for arguments in expanded:
+                command(caller, arguments)
+
+        for offset, commands in segments:
+            active.update(activation.get(offset, {}))
+            for words in commands:
+                substitute(words)
 
     candidates = set()
     sources_sha256 = {}

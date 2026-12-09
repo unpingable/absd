@@ -72,10 +72,10 @@ Rules that hold for every step:
   holders of the recovery point's own image, not the absent fresh target.
   For the other operations the halt is the operator's to
   ensure (section 11).
-- **One operation per kernel copy at a time.** Every importer boot builds
-  its ISO inside the kernel copy at `build/durable/absd-durable-<step>.iso`
-  (scripts/operator_image.py:108-115), so two operations on one copy
-  overwrite each other's image. `install`, `stage` and `migrate` each also
+- **One operation per kernel copy at a time.** The tool builds importer ISOs
+  inside the kernel copy at `build/durable/absd-durable-<step>.iso`, so two
+  operations on one copy can overwrite each other's image. A batch-capable
+  install or stage normally builds one importer ISO and boots it once. `install`, `stage` and `migrate` each also
   build one more image there, the release's step-4 selection image for the
   cache (release.py:344-356), so each takes one `make durable-iso` longer
   than its importer boots alone. A rollback from the selection cache uses
@@ -83,6 +83,22 @@ Rules that hold for every step:
 - **At most two release trees on the disk** (release.py:68;
   RELEASE.md:163-164). Make room for a third by removing a retired one
   (section 5, "Make room").
+
+### Host prerequisites for recovery
+
+Run `scripts/release.py` with Python 3.11 or later (`tomllib`).
+Backups of machines with an SSH host key and `restore --clone` also require
+the Python `cryptography` package for Ed25519 host identity. Install it in
+the Python environment that runs the tool and check it with that interpreter:
+
+```sh
+python3 -I -c 'from cryptography.hazmat.primitives.asymmetric import ed25519'
+```
+
+If the package cannot be imported, the tool exits 1 with
+`release: refused: host Python requires the 'cryptography' package`.
+The backup destination or clone image has yet to be written. After
+installing the package, rerun the command with the same interpreter.
 
 ## 1. Prepare a kernel copy for a release
 
@@ -139,8 +155,7 @@ python3 -I scripts/release.py install --release A --kernel KA --target OUT --tar
 
 What it does: writes a blank 128 MiB image, installs A's tree, the site
 defaults (`/etc`, `/ssh/authorized_keys`), `/absd/selected`, and fresh writable
-guard/resume files, one
-importer boot per plan step, reads every file back with the host reader,
+guard/resume files. It reads every file back with the host reader,
 checks the disk's format against A's record, and copies A's boot image
 into place (release.py:556-585; RELEASE.md:201-207). Before it touches the
 disk it builds A's selection cache in a temporary directory under `OUT`
@@ -151,28 +166,58 @@ to the install command: these create a 512 MiB device with a 256 MiB
 filesystem region, or a 2 GiB device with a 1 GiB region. The default
 `128m` profile has a 64 MiB filesystem region. Metadata and installed files
 consume part of that space. This does not resize an existing image.
-The first format-import boot has a fixed ten-minute init deadline, selected
-by `ABSD_FORMAT_IMPORT=1` when building its kernel image; later importer boots
-retain the ordinary two-minute deadline. Formatting scans the whole device
-before writing, so a lost descriptor cannot turn surviving data into a blank
-filesystem. The existing 900-second host boot timeout still applies. Build
+The first-stage batch importer has a 30-minute init deadline and a
+31-minute host timeout. On the legacy route, the format-import boot has a
+fixed ten-minute init deadline, later boots have the ordinary two-minute
+deadline, and each boot has a 900-second host timeout. Formatting scans the
+whole device before writing, so a lost descriptor cannot turn surviving data
+into a blank filesystem. Build
 with a kernel supporting this dedicated format profile; an older kernel
 retains its shorter deadline and can fail the 2 GiB scan.
 
 ### Private native C development image
 
 This image adds a resident compiler (`/bin/cc`, cc(1)) so that C programs
-are edited, compiled, run and rebuilt on ABSD itself. It is private
-development material, not a published toolchain: the Picolibc #121
-distribution HOLD remains in force, and the image carries
-`/share/absd-clang/NOT-FOR-PUBLICATION`.
+are edited, compiled, run and rebuilt on ABSD itself. Built from this
+section it is private development material: the image carries
+`/share/absd-clang/NOT-FOR-PUBLICATION`, and it must not be published.
+
+**Release eligibility (owner 2026-12-09).** Only one release may publish the
+toolchain: the release named by `provenance/native-c-release-eligible.tsv`.
+That list names every native C file with its sha256, the source attachments
+that carry its corresponding source and the shipped notices that cover it
+(`scripts/native_c_release.py`, generated from the pinned materials by
+explicit rules, never from an image; a change to it is a reviewed diff).
+An image built with `ABSD_RELEASE_ID` equal to that release, from materials
+whose every file is on the list byte for byte, carries
+`/share/absd-clang/RELEASE-ELIGIBLE` instead; any other build stays private.
+The release publishes only when `scripts/native-c-image-audit.py` reads
+`#121 PUBLICATION: ELIGIBLE` on the release image with `--source-bundle`
+naming the release's source attachments, `--release-source` giving the
+assembled source archive's sha256, and `--install-manifest` naming the
+kit route's `STOCK-PLAN.json` (checks P1-P5). P2 does not trust that plan:
+it must name exactly the files reviewed source at the release commit and the
+eligibility list authorize, and the disk must equal it. The release ships
+the corresponding sources and the build route below; it does not claim that
+an independent user can rebuild the shipped binaries byte for byte (two link
+inputs of the tools were copied as built at platform 0258024f, not rebuilt,
+and the Picolibc member table corresponds to sources by member name only).
 
 **Inputs.** A directory holding exactly the pinned
 `relink/BUILT-FROM`, `relink/bin/{cc1-fe-o0,llc,lld}.stripped` and
 `guest/share.tar` (KERNEL_ABI 2 builds; older materials are refused).
 `scripts/native_c.py` verifies every file against its pinned hash before
 adding it to `system_files`; nothing is extracted on the host. There is no
-public download of these materials.
+public download of these materials outside an eligible release. The pinned `guest/share.tar` is the
+KERNEL_ABI 2 share without Picolibc's rand48 family (owner decision
+2026-11-12): `scripts/native_c_rand48.py build OLD NEW` derives it
+byte-for-byte, and `scripts/test_native_c_rand48.py MATERIALS OLD` checks it.
+
+**Licence records.** `/share/absd-clang/NOTICE` names what ships and what is
+still open; its licence record is the held artifact `native-c-toolchain` in
+`provenance/config.toml`. With `ABSD_NATIVE_C_TOOLCHAIN` set,
+`scripts/provenance.py check` reports the variant as one whose closure it
+does not resolve (O2, report-only): no gate result covers this image.
 
 **Obtain and check the matching set before an image build.** Native C
 compilation works in the project's development environment. The five pinned
@@ -181,13 +226,17 @@ authorized external developer requests the files named by **their checked-out**
 `scripts/native_c.py` from the project maintainer through an approved private
 transfer method. Ask for the matching provenance record with the files, then
 run the preflight below to verify every pinned digest. Do not substitute a
-different kit. Do not publish the private image or materials; #121's
-HOLD remains in force.
+different kit. Do not publish a private image or the materials outside the
+eligible release.
 
-An independent public newcomer cannot currently reproduce native C compilation
-from public downloads alone. Public distribution and reproducibility of the
-required materials remain an open objective. The private request path does
-not complete that objective.
+The eligible release's public downloads carry the built toolchain on its
+disk image, with the corresponding sources and the build route. Rebuilding
+the pinned materials from them is documented (cxx/README.md, c/README.md)
+but was not shown to reproduce every shipped binary from public downloads
+alone; that remains part of the open reproducibility objective. The route from the
+release's source archive, which carries the platform at the release commit
+and at the kit commit 0258024f, starts by making each unpacked tree a Git
+repository (cxx/README.md, "Reproducing the pinned tools").
 
 From the platform source directory, run this preflight on the build host (no
 QEMU, image build or host extraction):
@@ -225,26 +274,29 @@ it only chooses the fresh disk size. Use either route:
 # Direct operator image (platform already built: ABSD_SKIP_BUILD=1)
 ABSD_NATIVE_C_TOOLCHAIN=/absolute/path/to/native-c-materials \
 ABSD_KERNEL_RUN=/absolute/path/to/disposable-paired-kernel ABSD_SKIP_BUILD=1 \
-    scripts/build-operator-image.sh --disk-profile 512m \
+    scripts/build-operator-image.sh --disk-profile 2g \
     --authorized-keys /absolute/path/to/operator-key.pub /absolute/path/to/OUT
 # The importer boots run plain qemu-system-x86_64 (TCG) unless ABSD_QEMU says
 # otherwise; on a KVM host add ABSD_QEMU="qemu-system-x86_64 -accel kvm"
-# (the 512m native import took 61 minutes with KVM on 2026-11-11).
+# (a 512m native import took 61 minutes with KVM on 2026-11-11).
 
 # Release route: the variable on build, the profile on install
 ABSD_NATIVE_C_TOOLCHAIN=/absolute/path/to/native-c-materials \
     python3 -I scripts/release.py build --kernel KA --id dev --authorized-keys KEY.pub A
 ```
 
-then `python3 -I scripts/release.py install --release A --kernel KA --target OUT --target-identity lab-1 --disk-profile 512m`.
+then `python3 -I scripts/release.py install --release A --kernel KA --target OUT --target-identity lab-1 --disk-profile 2g`.
 
-**Disk profile.** The composition needs `--disk-profile 512m` or `2g`; the
-128 MiB default cannot hold it (the toolchain is about 80 MB; the 128m
-filesystem region is 64 MiB). Both larger profiles
-have built with the toolchain and passed the import and successor-headroom
-checks. All added bytes participate in the existing import, digest, manifest
-and headroom checks. Without the variable the image is unchanged, including
-its manual and `whatis` entry (no cc(1)).
+**Disk profile.** A native C image needs `--disk-profile 2g`. The image
+build and `release.py install` refuse a smaller profile before the disk is
+written; `release.py stage` refuses a native C release on a disk smaller
+than 2 GiB, and `release.py migrate` (which always makes a 128 MiB disk)
+refuses one outright: the filesystem region in
+the default 128 MiB disk is 64 MiB, smaller than the compiler payload alone,
+and the audited payload on a 512 MiB disk falls 2,769 blocks short of
+successor headroom (#121 audit D2). All added bytes participate in the existing import, digest,
+manifest and headroom checks. The default image omits the compiler and
+its cc(1) manual and `whatis` entry.
 
 **Guest RAM.** The launcher default, `-m 256M`, is a boot floor
 (RELEASE.md); the launcher refuses less. On 2026-11-11 (kernel c26b955,
@@ -471,10 +523,19 @@ authenticated as spawn events (see `ps(1)`). At this release they read:
 
 - `sshd: conn N: authenticated`
 - `sshd: conn N: exec "TEXT"`, or `sshd: conn N: exec "TEXT" refused: ERROR`
-- `SSH SESSION CHILD pid=P spawn_right=... argv0=PATH fs_mode=accounted spares=[] control=...`
+- `SSH SESSION CHILD pid=P spawn_right=... argv0=PATH fs_mode=accounted spares=[] spawn_source=... control=...`
   in the accounted profile, or
-  `SSH SESSION CHILD pid=P spawn_right=... argv0=PATH fs_slot=S spares=[...] control=...`
+  `SSH SESSION CHILD pid=P spawn_right=... argv0=PATH fs_slot=S spares=[...] spawn_source=... control=...`
   otherwise
+  (`spawn_source=kernel`: `spawn_right` is the kernel's own record of whether
+  that process may start programs, read by sshd after the child is
+  published; sshd can read it wherever it holds a diagnostics grant, every
+  served boot. `spawn_source=decided`: nothing could be read, and
+  `spawn_right` is the right sshd asked the kernel for. On a boot with a
+  grant a failed read is logged as
+  `sshd: session child pid=P: kernel spawn right not read (...)`, and a
+  difference between the two as
+  `sshd: session child pid=P has kernel spawn right ... but sshd decided ...`.)
 - `sshd: conn N: session child exited: Code(K)`, `Fault(vector V)` or `Abnormal`
 - `sshd: conn N: end: REASON`
 
@@ -582,9 +643,15 @@ What it does: boots `OUT/absd-operator.iso` against the disk, waits for
 runs `/bin/release` and requires `release=<selected>` (release.py:732-735),
 writes `/home/operator/.accept` and reads it back (release.py:736-743),
 asks for `shutdown` and requires `going down for halt` (release.py:744-746),
-requires QEMU status 3 and no `SERVED SHUTDOWN ESCALATED` or
-`SERVED RECOVERY` line on the console (release.py:747-751), and reads the
-marker from the committed image with the host reader (release.py:754-756).
+requires the orderly end the ISO's GRUB line declares (release.py
+`declared_end`). An `acpi-poweroff` ISO such as build-operator-image.sh's
+default requires QEMU status 0 and a complete final `ACPI S5 POWEROFF`
+console line from that shutdown, with no intervening boot. A halt-only ISO
+such as release.py build's requires debug-exit status 3 and a console
+without an S5 attempt or fallback. The console must also be free of
+`SERVED SHUTDOWN ESCALATED`, `SERVED RECOVERY`, `RELEASE REFUSED`,
+`ABSD PANIC`, and `KERNEL FAULT vector=` markers. The host reader then
+reads the marker from the committed image.
 This is the `ACCEPTED` state (RELEASE.md:280).
 
 Success prints `RELEASE ACCEPTED id=<id> receipt=<name>` (release.py:765).
@@ -598,11 +665,11 @@ Refusals (each leaves the release a candidate, state `FAILED`,
 RELEASE.md:281):
 
 - `no_selected_release` (release.py:721-722); `no_release_tree` or a record malformation (release.py:723, 253-258)
-- `<OUT>/absd-operator.iso: no boot image` (release.py:724-725)
+- `<OUT>/absd-operator.iso: no boot image` (release.py:724-725); `boot_image_undeclared:` when the ISO's GRUB line is not a canonical operator line, before any boot
 - `the boot ended with QEMU status <n> before readiness:` followed by the console's refusal lines (release.py:476-478, 482-490)
 - `no served readiness within 300s:` (release.py:465, 480)
 - `release command: rc=…` (release.py:734-735); `write: rc=…` (release.py:738-739); `read back: rc=…` (release.py:741-742); `shutdown: rc=…` (release.py:745-746)
-- `the halt was not orderly (status <n>):` (release.py:750-751); `the machine did not end in time` (release.py:495-500)
+- `the halt was not orderly` with the reason and QEMU status. Inspect the acceptance console for a mismatched end, missing terminal S5 evidence, fallback, or a refusal marker. `the machine did not end in time` reports a timeout.
 - `the acceptance marker is not in the committed image` (release.py:755-756)
 
 ## 5. Stage an update
@@ -610,20 +677,35 @@ RELEASE.md:281):
 With A selected and accepted:
 
 ```sh
-python3 -I scripts/release.py stage --release B --kernel KB --target OUT
+python3 -I scripts/release.py stage --release B --target OUT
 ```
 
 What it does: B's importer writes B's tree into `/releases/<B>/`; it never
 touches `/releases/<A>/` or `/absd/selected`; the host reader verifies
 every file; B's boot image is kept as `OUT/releases/<B>/absd-operator.iso`
-and B's selection cache, built before the importer boots, in
-`OUT/releases/<B>/` (release.py:603-630; RELEASE.md:209-216). This is `STAGED`
-(RELEASE.md:276).
+and publishes B's selection cache in `OUT/releases/<B>/`. B's release
+package supplies the importer and selection media and digests. Stage
+verifies private copies and uses xorriso to attach the payload before the
+importer boots. The update host needs QEMU and xorriso. An optional
+`--kernel KB` checks the checkout against B's manifest.
 
 Success prints `RELEASE STAGED id=<B> selected=<A> trees=<A>,<B>`
 (release.py:638). Receipt: `receipts/stage-<B>-<time>.toml` with
 `selected_before`, `selected_after`, `state = "STAGED"` and the
 `[select_cache]` table (release.py:631-636). Ledger: `staged <B>` (release.py:637).
+
+If the tool prints `release: stage work=OUT/.stage-import-<B>`, B is being
+constructed in a private image. After an interruption, ensure the importer
+has stopped, then repeat the same stage command while the original image
+is unchanged. The host verifies the completed file prefix and resumes it,
+or rebuilds an inconsistent private candidate from the original after the
+image probe clears. Reuse and publication require the original image's
+exact length and unchanged bytes outside the filesystem. If the
+tool reports that the private work belongs to different inputs, retain it
+for inspection and move that exact halted private directory aside before
+restarting. It contains a copy of the operator disk. Use the usual
+operator-image custody for both files. Inspect `status` before selecting B
+if the interruption occurred during publication.
 
 Staging outcomes are `REFUSED` before its importer call, or `INDETERMINATE`
 once that call began or a later step failed. The latter can contain committed
@@ -639,7 +721,7 @@ Refusals (before any write unless noted):
 - `the disk is format <n>; release <B> reads format <m>: migrate first (release.py migrate)` (release.py:608-611)
 - `release <B> is already on the disk; remove it first (release.py remove)` (release.py:615-616)
 - `the disk holds 2 releases (<x>, <y>); at most 2: remove one that is neither selected (<s>) nor the last accepted` (release.py:617-619)
-- `importer boot …` (release.py:483-490): selection is expected unchanged but must be confirmed with `status`; the failed importer can leave `/var/recovery.guard` dirty (WRITABLE-ENTRY.md:225-233), so A's boot refuses pre-ready (`RECOVERY WRITABLE REFUSED reason=storage_fence …`) and `stage`, `select` and `rollback` refuse `writable guard: unclean image; offline reconstruction required`; keep the receipt and failed image, and restore a backup into a fresh operator directory (section 8)
+- `importer boot …` on the legacy route: selection is expected unchanged but must be confirmed with `status`; the failed importer can leave `/var/recovery.guard` dirty (WRITABLE-ENTRY.md:225-233), so A's boot refuses pre-ready (`RECOVERY WRITABLE REFUSED reason=storage_fence …`) and `stage`, `select` and `rollback` refuse `writable guard: unclean image; offline reconstruction required`; keep the receipt and failed image, and restore a backup into a fresh operator directory (section 8)
 - `the host reader sees different bytes at <path>` (release.py:618), after a partial write: the outcome is INDETERMINATE; inspect the actual halted state rather than assuming A still boots, and a later `select B` refuses (RELEASE.md:153)
 - `staging changed the selection; this must not happen` (release.py:626-627)
 - `<KB>: no scripts/durable-boot.sh to keep with the selection image`, before any write (release.py:348-349)
@@ -725,25 +807,41 @@ Refusals after the importer boot that are not a clean no-op:
 python3 -I scripts/release.py select --release B --kernel KB --target OUT
 ```
 
-What it does: checks B's tree and record on the disk, rewrites
-`/absd/selected` whole in one importer step 4 commit, checks the
-selection took, and copies B's boot image to `OUT/absd-operator.iso`
-(release.py:641-666; RELEASE.md:215-216, 375). This is `BOOT_SELECTED`
-(RELEASE.md:277).
+The tool verifies B's staged tree and serving ISO against its manifest,
+checks the install or stage manifest receipt when present, and refreshes B's
+selection cache. It records an intent before the step-4 importer commits the
+new `/absd/selected`. It then publishes B's serving ISO, receipt and ledger
+entry. `staged_digest_mismatch` means the staged inputs differ from the
+verified release. Inspect the slot and release artifacts before retrying.
 
 Success prints `RELEASE SELECTED id=<B> from=<A>: boot <OUT>/absd-operator.iso`
-(release.py:666). Receipt: `receipts/selected-<B>-<time>.toml` with
-`selected_before`, `state = "BOOT_SELECTED"` and `source = "kernel"`
-(release.py:662-664, 646). Ledger: `selected <B> from=<A>` (release.py:665).
+and records `receipts/selected-<B>-<attempt>.toml` with
+`selected_before`, `state = "BOOT_SELECTED"` and `source = "kernel"`.
+The ledger records `selected <B> from=<A>`.
 
-Refusals: `release <B> has no tree on the disk` (release.py:651-652); a
-malformed or missing record on the disk, by the file server's reason name
-(release.py:653, 253-258); `the selection did not take` (release.py:657-658);
-every refusal of section 1.
+Then boot and verify B as in section 3, halt it, and accept it as in
+section 4. Until B is accepted, A remains the known-good release.
 
-Then boot and verify B as in section 3 (`BOOTING`, `SERVED_READY`,
-RELEASE.md:278-279), halt it, and accept it as in section 4. Until B is
-accepted, A remains the known-good release (RELEASE.md:284-286).
+### Reconcile an interrupted switch
+
+If `status` or the launcher reports `selection_pending`, ensure the target
+and any importer have halted. Then run:
+
+```sh
+python3 -I scripts/release.py reconcile-selection --target OUT
+```
+
+`RELEASE SELECTION RECONCILED id=<id> guard=<state>` identifies the committed
+selection and the separate writable guard. The command can be repeated after
+an interruption. `RELEASE SELECTION NO PENDING SWITCH` means there is no intent
+to reconcile. With a fresh or clean guard, proceed through the normal boot
+checks. For a dirty guard follow [operator-authorized resume](#9a-recover-a-writable-machine-after-an-unclean-stop-operator-act).
+
+On `selection_unreconciled`, preserve the image, `OUT/SELECTING`, and
+the release artifacts for inspection. Use the same tool revision for recovery
+and the [supported launcher](#3-boot-and-verify-readiness-over-ssh) for
+booting. The launcher and mutating commands intentionally refuse while the
+intent exists.
 
 ## 7. Roll back to the previous pair
 
@@ -754,38 +852,27 @@ when the previous release was installed or staged.
 python3 -I scripts/release.py rollback --target OUT
 ```
 
-What it does: finds the ledger's last `accepted` release other than the
-selected one, requires its tree on the disk and its format equal to the
-disk's (release.py:677-697; RELEASE.md:288-293). It then checks that
-release's selection cache: `select.toml` must name that release, step 4
-and the digest of its selection, and `select.iso` and `durable-boot.sh`
-must have the digests it records. The release's boot image must also be
-in `OUT/releases/<A>/` (release.py:378-408, 704). Before either form
-writes, it refuses an image that any process holds open, by the check
-`backup` uses (release.py:699, 789-827): a B left running, or a QEMU
-paused by a guest restart, must be stopped first. The cached boot script
-attaches the disk as `ata` (the default) or `nvme` only; with
-`ABSD_BLOCK_ATTACH=laptop` the cached form refuses by name (use the
-`--kernel` form there). Then it boots
-`select.iso` under the cached `durable-boot.sh`, one importer step 4
-commit, and checks the selection took, as `select` does (release.py:411-417,
-649-666, 705-709). No kernel copy, release directory or `make` is used.
-State created under B stays on the disk (RELEASE.md:291-293).
+The tool finds the ledger's last `accepted` release other than the selected
+one and requires its tree and matching filesystem format on disk.
+`select.toml` must bind the exact selection, the step-4 ISO and boot script,
+the staged tree and the serving ISO. Halt B before either form. The cached
+boot script supports `ata` (default) or `nvme`. Use the explicit form for
+`ABSD_BLOCK_ATTACH=laptop`. The importer changes the selection in one
+commit. The current site data stays on disk, including state written under B.
 
-The explicit alternative, for a release staged before the cache existed
-or a cache refused below, builds the selection from the release's
-importer under its kernel, as `select` does (release.py:710-713):
+The explicit form refreshes the cache using the matching release and kernel.
+Use it if an older cache lacks the staged digests or the reader fence changed.
 
 ```sh
 python3 -I scripts/release.py rollback --release A --kernel KA --target OUT
 ```
 
 Success prints `RELEASE ROLLED_BACK id=<A> from=<B>: boot <OUT>/absd-operator.iso`
-(release.py:666). Receipt: `receipts/rolled_back-<A>-<time>.toml` with
+and records `receipts/rolled_back-<A>-<attempt>.toml` with
 `source = "cache"` and the digests of the cached image and boot script and
-the kernel commit it was built from, or `source = "kernel"`
-(release.py:662-664, 706-708, 646). Ledger: `rolled_back <A> from=<B>`
-(release.py:665).
+the kernel commit it was built from, or `source = "kernel"`. The ledger
+records `rolled_back <A> from=<B>`. If rollback is interrupted, use the
+[same reconciliation procedure](#reconcile-an-interrupted-switch).
 
 Then boot A as in section 3 and accept it as in section 4. `ROLLED_BACK`
 holds when A's image boots to `SERVED_READY` (RELEASE.md:282).
@@ -799,10 +886,11 @@ Refusals (each before any write):
 - `removal_unreconciled: <OUT>/REMOVING records an interrupted removal of <X>; …` (release.py:682, 1107-1111; section 5, "Make room")
 - without `--kernel`, with `ABSD_BLOCK_ATTACH` other than `ata` or `nvme`: `select_cache_laptop_unsupported: …` (release.py:383-386)
 - without `--kernel`: `select_cache_missing: <OUT>/releases/<A>/select.toml: no cached selection image for <A>; give --release <the directory of <A>> and --kernel <a kernel checkout at its commit> to select it by an importer boot instead` (release.py:381-390). The same name covers a missing `select.iso` or `durable-boot.sh` (release.py:402-403) or a missing boot image (release.py:406-407).
-- without `--kernel`: `select_cache_mismatch: …` when `select.toml` is malformed (release.py:391-396), names another release, step or selection (release.py:397-399), or when `select.iso` or `durable-boot.sh` differs from the digest it records (release.py:404-405). The tool never builds a replacement: use the `--kernel` form.
+- without `--kernel`: `select_cache_mismatch` for malformed or stale cache metadata, missing staged digest bindings, or a digest mismatch in a step-4 artifact. Use the explicit form to refresh it.
+- `staged_digest_mismatch` when the staged release tree or serving ISO differs from its expected digest. Preserve the inputs and inspect the mismatch.
 - without `--kernel`, with `--release` naming another release: `give --release <the directory of <A>> or no --release (…)` (release.py:701-703)
 - with `--kernel`: `give --release <the directory of <A>> (its importer writes the selection)` (release.py:710-711), and every refusal of section 1 for A and `KA` (release.py:712)
-- `importer boot 1 (step 4): QEMU status <n>` from either boot (release.py:303-304), or `importer boot 1 (step 4): durable-boot.sh exited <n>: …` when the boot script itself fails (release.py:297-301); `the selection did not take` (release.py:657-658)
+- `importer boot 1 (step 4)` errors can leave `OUT/SELECTING`. Reconcile the switch before booting or attempting another switch.
 
 ## 8. Back up and restore the halted image
 
@@ -997,8 +1085,8 @@ evidence. Do not infer a complete past failure history from the journal.
 | `FSD PROTOCOL REFUSED` | file-server protocol differs (RELEASE.md:114-120) | program status 104; pre-ready | as above |
 | `init: FAILED at no block device` | no disk (RELEASE.md:149) | halted | attach the disk |
 | `SERVED RECOVERY REFUSED generation_not_ready` | a service failed before readiness in the headless profile (RELEASE.md:94-95) | 7, no reset; local-enabled images can hold read-only maintenance instead | read the preceding evidence; see LOCAL-CONSOLE.md |
-| `RECOVERY WRITABLE REFUSED reason=storage_fence previous=failed\|not_ready fence=none` | the previous generation stopped uncleanly; the guard is dirty and no authorization record is on the disk (WRITABLE-ENTRY.md) | headless: 7; local-enabled: read-only maintenance; filesystem entry refuses writes | section 9a: back up, `release.py recover`, boot, `--wait-ready` |
-| `RECOVERY STATE REFUSED reason=resume_mismatch\|resume_corrupt` | an authorization record is on the disk but names another state, or the slot is corrupt | headless: 7; local-enabled: read-only maintenance; filesystem entry refuses writes | `release.py recover --revoke`, then decide (section 9a) |
+| `RECOVERY WRITABLE REFUSED reason=storage_fence previous=failed\|not_ready\|ended fence=none` | the previous generation stopped uncleanly; the guard is dirty and no authorization record is on the disk (WRITABLE-ENTRY.md) | headless: 7; local-enabled: read-only maintenance, banner `ABSD LOCAL MAINTENANCE: service failure: storage fence refused writable entry`; filesystem entry refuses writes | `previous=failed` or `not_ready`: section 9a: back up, `release.py recover`, boot, `--wait-ready`. `previous=ended` (a legacy in-place importer or selection boot interrupted after the last clean served generation: the host marked the guard dirty before the boot): `recover` refuses `previous_not_recoverable`; restore the backup taken before the update into a fresh operator directory (section 8) |
+| `RECOVERY STATE REFUSED reason=resume_mismatch\|resume_corrupt` | an authorization record is on the disk but names another state, or the slot is corrupt | headless: 7; local-enabled: read-only maintenance, banner `ABSD LOCAL MAINTENANCE: service failure: recovery state refused writable entry`; filesystem entry refuses writes | `release.py recover --revoke`, then decide (section 9a) |
 
 A pre-ready failure does not authorize an automatic reset. A local-enabled
 image keeps init's read-only kernel maintenance available; a headless image
@@ -1607,7 +1695,7 @@ is outside the scope of the transport transition.
 
 Authorized keys, hostname and non-port SSH authentication/admission policy are
 Apply-only. Use `config apply REV COMPONENT FILE [COMPONENT FILE ...]` with
-one through four distinct components; every input and the complete profile must
+one through five distinct components; every input and the complete profile must
 validate before persistence. Apply selects a confirmed generation immediately;
 it has no confirmation deadline or automatic rollback. Existing authenticated
 sessions, their children and admitted effects retain their authority for
@@ -1626,7 +1714,7 @@ observed runtime and storage fields in
 `config show`; persisted selection alone does not prove working networking.
 
 With no NIC or malformed startup network settings, token-authenticated local
-login can explicitly Apply one through four replacements for NEXT BOOT. The
+login can explicitly Apply one through five replacements for NEXT BOOT. The
 owner records `explicit-local-next-boot` and still reports observed runtime
 unavailable. This durable Apply needs no Confirm and has no timed rollback. Then
 use the ordinary authenticated `reboot` command, except that the no-NIC emulator

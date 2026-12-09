@@ -30,7 +30,8 @@ class SelectionArtifacts(unittest.TestCase):
                 source.mkdir()
                 (source / 'fixture-import.elf').write_bytes(b'importer')
                 selected = SimpleNamespace(id=label, path=source, fields={'fsd_protocol': 3},
-                                          kernel_commit=lambda: 'a' * 40)
+                                           kernel_commit=lambda: 'a' * 40, verified_tree_files=lambda: [],
+                                           artifact_digests=lambda: {release.ISO: 'a' * 64})
                 selected.verified_copy = lambda name, dest, source=source: Path(shutil.copyfile(source / name, dest))
                 work = root / ('work-' + label)
                 work.mkdir()
@@ -70,7 +71,9 @@ class SelectionArtifacts(unittest.TestCase):
                 self.assertEqual(fields['kernel_debug_sha256'], expected['sha256'])
                 self.assertEqual(fields['kernel_correspondence_sha256'], release.sha256_file(cached_manifest))
                 target.release_iso = lambda _, cache=cache: cache
-                with patch.object(release, 'configuration_selection', return_value=release.rr.selected_bytes(label)):
+                target.tree = lambda: {}
+                with patch.object(release, 'configuration_selection', return_value=release.rr.selected_bytes(label)), \
+                        patch.object(release, 'check_staged_slot'):
                     release.select_cache(target, label)
                     saved = root / 'temporarily-missing.debug'
                     cached_debug.rename(saved)

@@ -157,7 +157,50 @@ fn abort_controls(
     Ok(())
 }
 
+/// SPAWN_ACCOUNTED_ONLY through the production syscalls: the same probe
+/// child, spawned once without and once with the flag, reports what its
+/// first syscalls returned. Narrowed, every legacy spawn (0x7ff1 included)
+/// is ERROR_RIGHTS; the control gets each call's own refusal of bit 41.
+fn spawn_gate_probe(start: MultiStart<'_>) -> Result<(), &'static str> {
+    use absd_abi::syscall::{RIGHT_READ, SPAWN_ACCOUNTED_ONLY};
+    let cell = Cell::create(0).map_err(|_| "gate cell")?;
+    let copies = [
+        SpawnHandleCopy::new(cell.raw(), RIGHT_READ),
+        SpawnHandleCopy::new(cell.raw(), RIGHT_READ),
+    ];
+    let mut seen = [[0i64; 3]; 2];
+    for (row, flags) in [0, SPAWN_ACCOUNTED_ONLY].into_iter().enumerate() {
+        let child = absd_user::spawn_many_copy(program::OWNER_1 | flags, &copies)
+            .map_err(|_| "gate spawn")?;
+        let Outcome::Exited(code) = wait_timeout(Some(child), 1000).map_err(|_| "gate wait")?
+        else {
+            return Err("gate outcome");
+        };
+        if code < 64 {
+            return Err("gate child created a process");
+        }
+        seen[row] = [
+            -(code as i64 / 4096),
+            -(code as i64 / 64 % 64),
+            -(code as i64 % 64),
+        ];
+    }
+    close(cell.raw()).map_err(|_| "gate close")?;
+    let [control, narrowed] = seen;
+    cprintln!(
+        start.console,
+        "SPAWN GATE control experimental={} spawn={} spawn_image={} accounted_only experimental={} spawn={} spawn_image={}",
+        control[0], control[1], control[2], narrowed[0], narrowed[1], narrowed[2]
+    )
+    .map_err(|_| "gate output")?;
+    if narrowed != [-1; 3] || control.contains(&-1) {
+        return Err("spawn gate");
+    }
+    Ok(())
+}
+
 fn run(start: MultiStart<'_>) -> Result<(), &'static str> {
+    spawn_gate_probe(start)?;
     let warm = map(1).map_err(|_| "warm")?;
     unmap(warm, 1).map_err(|_| "warm unmap")?;
     let mut samples = [0u64; 32];

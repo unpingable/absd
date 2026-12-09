@@ -141,6 +141,97 @@ class Consumer(unittest.TestCase):
                 x.run()
             self.assertEqual(seen[0],('warmup',{'warmup':True}))
 
+    def settled(self, readings):
+        x=self.m.KitMatrix.__new__(self.m.KitMatrix)
+        it=iter(readings); calls=[]
+        x.warm_capacity=lambda: next(it)
+        x.alive=lambda label: calls.append(label)
+        with patch.object(self.m.time,'sleep',lambda s: calls.append(s)), \
+                patch('builtins.print',lambda *a,**k: calls.append('print')):
+            return x.warm_settled(),calls
+
+    def test_warm_reading_is_confirmed_by_the_next(self):
+        got,calls=self.settled([sample(1),sample(2)])
+        self.assertEqual(got,sample(2))
+        self.assertEqual(calls,[1,'C kit warm confirmation'])
+        # In flight at the quiescent line: the reading after it settles, and stands.
+        got,calls=self.settled([sample(1,frames=105),sample(2),sample(3)])
+        self.assertEqual(got,sample(3))
+        self.assertEqual(calls.count('C kit warm confirmation'),2)
+        self.assertEqual(calls.count('print'),1)
+        got,_=self.settled([sample(1),sample(2,frames=105),sample(3,frames=105)])
+        self.assertEqual(got,sample(3,frames=105))
+        # Growth that stays is confirmed as growth, and the plateau still refuses it.
+        got,_=self.settled([sample(1,frames=105),sample(2,frames=105)])
+        self.assertEqual(got,sample(2,frames=105))
+        events=[]
+        b=w.WarmBaseline(sample(),['a'],events.append)
+        groups=iter([[sample(1),sample(2)],[sample(3,frames=105),sample(4,frames=105)],
+                     [sample(5,frames=110),sample(6,frames=110)]])
+        with self.assertRaisesRegex(w.BaselineError,'did not plateau'):
+            b.establish(lambda _: ['a'],lambda: self.settled(next(groups))[0])
+        # Second post-Preview 3 deck: the second group's first reading alone is 921.
+        b=w.WarmBaseline(sample(),['a'],events.append)
+        groups=iter([[sample(54,frames=916),sample(55,frames=916)],
+                     [sample(106,frames=921),sample(107,frames=916),sample(108,frames=916)]])
+        self.assertEqual(b.establish(lambda _: ['a'],lambda: self.settled(next(groups))[0]),sample(108,frames=916))
+        # Readings that never agree are refused, not resolved by the last one
+        # (the per-run transient bound refuses them first).
+        frames=iter(range(100,200))
+        with self.assertRaisesRegex(w.BaselineError,'TRANSIENT BOUND'):
+            self.settled([sample(n,frames=next(frames)) for n in range(1,8)])
+        with self.assertRaisesRegex(w.BaselineError,'TRANSIENT BOUND'):
+            self.settled([sample(n,frames=100+n%2) for n in range(1,7)])
+        # Without the bound in the way, five further readings without agreement fail.
+        it=iter([sample(n,frames=100+n%2) for n in range(1,7)])
+        with patch.object(w.time,'sleep',lambda s: None):
+            c=w.Confirmed(lambda: next(it),lambda: None,lambda r: None,'X',bound=10)
+            with self.assertRaisesRegex(w.BaselineError,'X CAPACITY UNSETTLED'):
+                c()
+            self.assertEqual(c.transients,5)
+
+    def run_settled(self, groups):
+        """One KitMatrix for the whole run: the transient count is the run's."""
+        x=self.m.KitMatrix.__new__(self.m.KitMatrix)
+        it=iter([r for g in groups for r in g]); out=[]
+        x.warm_capacity=lambda: next(it)
+        x.alive=lambda label: None
+        with patch.object(self.m.time,'sleep',lambda s: None), \
+                patch('builtins.print',lambda *a,**k: out.append(' '.join(map(str,a)))):
+            try:
+                return [x.warm_settled() for _ in groups],x,out
+            except w.BaselineError as e:
+                return e,x,out
+
+    def test_warm_transients_are_counted_and_bounded_per_run(self):
+        hi,lo=dict(frames=105),dict(frames=100)
+        # Each group settles on its own, but the run as a whole saw three readings
+        # the next line contradicted: above the bound, refused.
+        five=[[sample(3*g+1,**hi),sample(3*g+2,**lo),sample(3*g+3,**lo)] for g in range(5)]
+        got,x,out=self.run_settled(five)
+        self.assertIsInstance(got,w.BaselineError)
+        self.assertIn('C KIT WARM TRANSIENT BOUND: 5 readings',str(got))
+        self.assertEqual(x.warm_confirm.transients,5)
+        self.assertEqual(sum(o.startswith('C KIT WARM TRANSIENT ') for o in out),5)
+        # A high confirming reading costs two transients (it differs from both
+        # neighbours): two such and one more are refused as well.
+        mid=[sample(1,**lo),sample(2,**hi),sample(3,**lo),sample(4,**lo)]
+        got,_,_=self.run_settled([mid,mid,five[0]])
+        self.assertIsInstance(got,w.BaselineError)
+        # At the bound the run passes and the count is the run's.
+        got,x,out=self.run_settled(five[:4]+[[sample(13,**lo),sample(14,**lo)]])
+        self.assertEqual([g[0]['accepted_reclaimed'] for g in got],[3,6,9,12,14])
+        self.assertEqual(x.warm_confirm.transients,4)
+        self.assertIn('"transients": 4',out[-1])
+        # The second deck's shape (one high second-group reading) is one transient.
+        got,x,_=self.run_settled([[sample(54,frames=916),sample(55,frames=916)],
+                                  [sample(106,frames=921),sample(107,frames=916),sample(108,frames=916)],
+                                  [sample(160,frames=916),sample(161,frames=916)]])
+        self.assertEqual(x.warm_confirm.transients,1)
+        # The count is printed in the OK line.
+        src=(pathlib.Path(__file__).parent/'c-kit-matrix.py').read_text()
+        self.assertIn('C KIT MATRIX OK seconds={time.monotonic() - started:.0f} warm_transients={transients}',src)
+
     def test_exact_resource_check_not_relaxed(self):
         x=self.m.KitMatrix.__new__(self.m.KitMatrix)
         x.check=lambda name,ok,*args:self.assertTrue(ok,name)

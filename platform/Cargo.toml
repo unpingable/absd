@@ -132,6 +132,11 @@ path = "src/bin/dhcp_service_probe.rs"
 required-features = ["native-dhcpv4-probe"]
 
 [[bin]]
+name = "dhcp_lifecycle_probe"
+path = "src/bin/dhcp_lifecycle_probe.rs"
+required-features = ["native-dhcpv4-probe"]
+
+[[bin]]
 name = "dhcp_dns_client"
 path = "src/bin/dhcp_dns_client.rs"
 required-features = ["native-dhcpv4-probe"]

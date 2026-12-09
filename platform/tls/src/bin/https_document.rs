@@ -341,6 +341,7 @@ fn fetch(args: &[String]) -> Result<PathBuf, &'static str> {
             name: &cfg.name,
             path: &cfg.path,
             issuer_spki: cfg.issuer_spki,
+            roots: None,
             time: time.clone(),
         },
     );

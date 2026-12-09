@@ -165,13 +165,20 @@ pub fn decode_rows(reader: &mut Reader) -> Result<Vec<CustodyRow>, i64> {
         .collect()
 }
 
-/// `REBIND{old_gen}` request frame (unstamped).
-pub fn rebind_request(old_gen: u64) -> Vec<u8> {
-    Frame::request(proto::op::REBIND).u64(old_gen).finish()
+/// Builds a `REBIND{old_gen}` request for the transport to stamp.
+pub fn rebind_frame(old_gen: u64) -> Frame {
+    Frame::request(proto::op::REBIND).u64(old_gen)
 }
-/// `RECYCLE{retiring_gen}` request frame (unstamped).
+pub fn rebind_request(old_gen: u64) -> Vec<u8> {
+    rebind_frame(old_gen).finish()
+}
+
+/// Builds a `RECYCLE{retiring_gen}` request for the transport to stamp.
+pub fn recycle_frame(generation: u64) -> Frame {
+    Frame::request(proto::op::RECYCLE).u64(generation)
+}
 pub fn recycle_request(generation: u64) -> Vec<u8> {
-    Frame::request(proto::op::RECYCLE).u64(generation).finish()
+    recycle_frame(generation).finish()
 }
 
 /// The logical CONTROL record's transport custody.

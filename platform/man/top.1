@@ -1,26 +1,61 @@
-.Dd November 23, 2026
+.Dd December 2, 2026
 .Dt TOP 1
 .Os ABSD
 .Sh NAME
 .Nm top
-.Nd find native process and resource snapshots
-.Sh STATUS
-Not provided as an ABSD executable.
-ABSD has no interactive process monitor under this name.
-.Sh CURRENTLY AVAILABLE
-.Bl -tag -width "sysinfo"
-.It Xr ps 1 Fl A
-Read the kernel process table once, one slot at a time.
-Each record includes a process identity, state, and handle count.
-The CPU column is a kernel CPU claim. It does not measure utilization.
-.It Xr sysinfo 1
-Read system-wide object counts and allocator frame totals.
-.It Xr uptime 1
-Read boot identity and elapsed boot time.
-.El
+.Nd refresh process and allocator observations
+.Sh SYNOPSIS
+.Nm
+.Op Fl b
+.Op Fl n Ar count
+.Op Fl d Ar seconds
+.Op Fl o Cm pid | handles
+.Nm
+.Fl -memory
+.Op Fl n Ar count
+.Op Fl d Ar seconds
+.Sh DESCRIPTION
+Print successive read-only process tables and allocator frame counts.
+Each snapshot appends to the output stream.
+.Fl b
+selects this batch display explicitly.
+Use Ctrl-C in a foreground shell to end continuous reporting.
+.Fl n
+stops after a positive number of snapshots.
+.Fl d
+sets the interval between snapshots in whole seconds, from 1 to 3600
+with a default of 2.
+Intervals use the ABSD boot clock.
+.Fl o Cm pid
+sorts by ascending PID, the default.
+.Fl o Cm handles
+sorts by descending handle count with PID as the tie-breaker.
 .Pp
-These commands do not show per-process CPU percentages or resident
-memory, and they do not provide load averages or an interactive display.
+Process rows use the same reads and scope as
+.Xr ps 1 .
+The capacity query requires its existing Diagnostics read right.
+With
+.Fl -memory ,
+sample allocator frames only, without requesting process capacity or
+rows. This mode can run when the process query is refused.
+The observations are taken one slot at a time and can span process changes.
+The CPU column is the kernel's CPU assignment.
+CPU time, utilization, load average, and per-process resident memory
+are unavailable.
+Allocator frames are system-wide counts as in
+.Xr sysinfo 1 .
+The current display is line-oriented.
+.Sh EXIT STATUS
+0 after all requested snapshots succeed,
+1 for a refused or malformed observation or an output failure,
+and 2 for invalid options.
+An incomplete process census is diagnosed without displaying a partial
+process table for that refresh.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+top -b -n 3 -d 2 -o handles
+top --memory -n 3
+.Ed
 .Sh SEE ALSO
 .Xr ps 1 ,
 .Xr sysinfo 1 ,

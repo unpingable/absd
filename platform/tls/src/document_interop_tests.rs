@@ -384,6 +384,7 @@ fn exercise(mode: &str, control: u8, name: &str, wrong_issuer: bool) -> (Report,
         name,
         path: "/document.bin?edition=1",
         issuer_spki: pin,
+        roots: None,
         time,
     };
     let ledger = Rc::new(RefCell::new(Ledger::default()));

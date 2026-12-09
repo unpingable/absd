@@ -471,7 +471,7 @@ reason = "one reviewed test comment saying why the real device trees are not in 
 peer_required = true
 
 [shared_tools.sha256]
-"scripts/provenance.py" = "57f03edafd49f10e605d7756c9e9c815699c87c247a55ede578b53547086caa2"
+"scripts/provenance.py" = "05cf88f15ec389188ff020de6c075cdfda3f7aa6ae660dbeb8f1de847626c8d1"
 "scripts/spdx-check.py" = "c2f2d8e1d7d6af4b1bc0fe6cad0ce2b361a0e53186c087b85cbb6cc746211c93"
 "scripts/provenance-counterexamples.toml" = "39a72947d8a004595bd8892345c9a23fccc327a87ffafcf846639b4c0a1c9f34"
-"scripts/test_provenance.py" = "1562e7459665949bf800e6a5d27cd00d4fb91f75656ff82540b4266a0bf42000"
+"scripts/test_provenance.py" = "8dbae21cf4d97c6ded01f9920ff82a17729ed60c96d79fb7444a495068179e23"

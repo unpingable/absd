@@ -34,8 +34,23 @@ class Producer(unittest.TestCase):
         subprocess.run(['rustc','--edition=2024',str(ROOT/'src/bin/sysinfo.rs'),'--extern','absd_runtime='+str(runtime),'--extern','absd_release='+str(library),'-o',str(cls.work/'sysinfo')],env=env,check=True)
     @classmethod
     def tearDownClass(cls):cls.temp.cleanup()
-    def run_cli(self,scenario):
-        return subprocess.run([str(self.work/'sysinfo')],env=dict(os.environ,SYSINFO_MOCK=scenario),capture_output=True,check=False)
+    def run_cli(self,scenario,*args):
+        return subprocess.run([str(self.work/'sysinfo'),*args],env=dict(os.environ,SYSINFO_MOCK=scenario),capture_output=True,check=False)
+    def test_memory_only_and_help(self):
+        snapshot = self.run_cli('granted')
+        memory = next(line for line in snapshot.stdout.splitlines() if line.startswith(b'memory:'))
+        for scenario in ('granted', 'denied', 'nofs'):
+            result = self.run_cli(scenario, '--memory')
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (0, memory + b'\n', b''))
+        result = self.run_cli('memory-refused', '--memory')
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (1, b'memory: unknown (the kernel refused: -13)\n', b''))
+        result = self.run_cli('granted', '--help')
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(b'--memory', result.stdout)
+        self.assertEqual(self.run_cli('granted', '--memory', '--frame-peak').returncode, 2)
+
     def test_real_granted_and_net_fsd_refused(self):
         for scenario,status in [('granted',0),('denied',1)]:
             p=self.run_cli(scenario)

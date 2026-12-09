@@ -1371,7 +1371,7 @@ def full(rec, out_dir, peer=None):
 DOCUMENT_PROC_MACRO_DECLARATION = {
     "manifest_sha256": "7aba4b48b58473181856588046a32222b420c17e257cfcb7813b218f2958f9ee",
     # The staged std identity scripts/staged_std.py pins (test_fetch_notices.py holds the two equal).
-    "std_sha256": "97a1d995639ac6c51b8163d3251f161768f6c239962285eef0930106c28e085d",
+    "std_sha256": "c63c72b0c98b56b534f331bacb76cfc84ce0c351042aa34dc70066f5923e4285",
     "rustc_sha256": "bff349e72704ff70bc08a234a3847338e797065bbedde5e556808bc87b7bf7c6",
     "copyright_sha256": "90567e2718bf7fd65a71a3a43c5596488e80e5f51ed02bfea6fec54458b5f3d1",
 }
@@ -2868,11 +2868,27 @@ def licence_gate(rec, full=False, peer=None, release=None, nested=False):
     # Owner requirements the gate does not verify stay OPEN on every run:
     # reporting an obligation never waives them.
     tables_here = {t.get("path"): t.get("artifact") for t in policy.get("member_table", [])}
+    # With [licence_policy] acknowledgements_document, the release
+    # documentation is read: each required acknowledgement must be a line of
+    # it, exactly, or the distribution fails. Without one it stays OPEN.
+    document = policy.get("acknowledgements_document")
+    lines = None
+    if document:
+        path = rec.root / document
+        lines = ({line.strip() for line in path.read_text(errors="replace").splitlines()}
+                 if path.is_file() and document in tracked(rec) else set())
     for a in (policy.get("accepted") or []):
         if a.get("acknowledgement") and tables_here.get(a.get("member_table")) in gate.artifacts:
-            gate.open.append(("release-document acknowledgements",
-                              f"release documentation must carry \"{a['acknowledgement']}\" ({a['licence']}; owner "
-                              "decision, provenance/obligations.toml LIC-PICOLIBC-NOTICES); not verified by the gate"))
+            if lines is None:
+                gate.open.append(("release-document acknowledgements",
+                                  f"release documentation must carry \"{a['acknowledgement']}\" ({a['licence']}; owner "
+                                  "decision, provenance/obligations.toml LIC-PICOLIBC-NOTICES); not verified by the gate"))
+            elif a["acknowledgement"].strip() in lines:
+                gate.ok_entry(document, f"release-document acknowledgement ({a['licence']})", a["licence"],
+                              f"carries \"{a['acknowledgement']}\"")
+            else:
+                gate.fail(document, f"release-document acknowledgement ({a['licence']})", a["licence"],
+                          f"the release documentation (a tracked file, one line) must carry \"{a['acknowledgement']}\"")
     if not policy.get("allowed") or not policy.get("denied"):
         gate.unmet("O1", "provenance/config.toml", "licence policy", "no [licence_policy] with allowed and denied lists")
         return gate
@@ -3481,6 +3497,9 @@ def licence_gate_markers(rec, policy, exceptions, elections, files, gate, exempt
     allowed terms, and a named exception's exact paths for the wording
     families it lists."""
     used = set()
+    readings = {(r["path"], int(r["line_number"])): r for r in policy_entries(
+        policy, gate, "tag_reading", ("path", "line_number", "line", "tag", "read_as", "reason", "decision"))}
+    used_readings = set()
     allowed_ids = {leaf for term in policy["allowed"] + [e["licence"] for e in exceptions]
                    for leaf in re.findall(r"[A-Za-z0-9.+-]+", term) if leaf not in ("WITH", "AND", "OR")}
     tables = [p["path"] for p in policy.get("pin", []) + policy.get("member_table", [])]
@@ -3509,6 +3528,26 @@ def licence_gate_markers(rec, policy, exceptions, elections, files, gate, exempt
         for n, line in enumerate(lines, 1):
             tag = LICENCE_TAG.search(line) if path != "REUSE.toml" else None
             if tag:
+                # A quoted upstream tag whose deprecated identifier the SPDX
+                # library would read as other terms: judged as the reading the
+                # record names for this exact line and the words it reviewed.
+                reading = readings.get((path, n))
+                if reading is not None:
+                    used_readings.add((path, n))
+                    if line.strip() != reading["line"].strip() or tag.group(1) != reading["tag"]:
+                        # Changed: the tag as written is judged, as without a reading.
+                        gate.unmet("O3", f"{path}:{n}", f"tag_reading {path}:{n}", "the reviewed tag line changed: "
+                                   "review its text again and record the reading")
+                        reading = None
+                if reading is not None:
+                    ok, taken, why = judge_licence(reading["read_as"], policy)
+                    if not ok:
+                        gate.fail(f"{path}:{n}", f"file recorded as {recorded}", reading["read_as"],
+                                  f"licence tag {reading['tag']} read as {reading['read_as']}: " + why)
+                    else:
+                        gate.report("tag-reading", f"{path}:{n}", f"file recorded as {recorded}", reading["tag"],
+                                    f"read as {reading['read_as']}: {reading['reason']}")
+                    continue
                 ok, taken, why = judge_licence(tag.group(1), policy, [e["licence"] for e in covering])
                 if not ok:
                     gate.fail(f"{path}:{n}", f"file recorded as {recorded}", tag.group(1), "licence tag: " + why)
@@ -3535,6 +3574,9 @@ def licence_gate_markers(rec, policy, exceptions, elections, files, gate, exempt
                         gate.fail(f"{path}:{n}", f"file recorded as {recorded}", f"{family} wording: "
                                   f"\"{line.strip()[:110]}\"", "copyleft licence marker outside the named exceptions")
                     break
+    for where in sorted(set(readings) - used_readings):
+        gate.unmet("O3", f"{where[0]}:{where[1]}", f"tag_reading {where[0]}:{where[1]}",
+                   "names no licence tag on that line of a tracked file")
     for i, e in enumerate(exempt):
         if i not in used:
             gate.add("distribution", "note", "provenance/config.toml", f"marker_exempt {e['path']}", "",

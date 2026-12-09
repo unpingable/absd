@@ -154,7 +154,7 @@ def qemu_profile(profile, vm_root, control_port):
     return binary, args
 
 
-def staging_host_ssh_argv(command, streamed):
+def servo_ssh_argv(command, streamed):
     target = os.environ.get('ABSD_APP_A_SSH_TARGET', '')
     identity = os.environ.get('ABSD_APP_A_SSH_IDENTITY', '')
     if not target or not identity:
@@ -473,7 +473,7 @@ class StagedExecutor:
             '--admission', str(admission), '--admission-sha256', digest(admission),
             '--guest-argv', str(self.occurrence / 'private-client/APP-GUEST-ARGV.json'),
             '--output', str(self.public / 'clock' / mode),
-            '--proof-script', str(self.occurrence / 'source/staging_host-clock-proof.py'),
+            '--proof-script', str(self.occurrence / 'source/servo-clock-proof.py'),
             '--clock-helper', str(self.occurrence / 'staging/input-tree/lifecycle/files/0188'),
             '--mode', mode,
         ]
@@ -522,7 +522,7 @@ class StagedExecutor:
             machine_id_sha256=machine['stripped_identity_sha256'],
             machine_id_file_sha256=machine['raw_file_sha256'],
             parent_network_namespace_inode=machine['parent_netns_inode'],
-            clock_attestor='staging_host CLOCK_REALTIME via KVM PTP/chrony PHC; guest bound remains guest-to-staging_host',
+            clock_attestor='servo CLOCK_REALTIME via KVM PTP/chrony PHC; guest bound remains guest-to-servo',
         )
         runtime['qemu'] = {'path': '/usr/bin/qemu-system-x86_64', 'sha256': self.remote_sha256('/usr/bin/qemu-system-x86_64')}
         runtime['network_namespace'].update(device=namespace['device'], inode=namespace['inode'])
@@ -1111,14 +1111,14 @@ def validate_admission(admission, output_root, run, control_port, now=None):
         raise ValueError('admission launch window is closed')
     if abs(now - admission['sample_unix_s']) >= 150:
         raise ValueError('admission resource sample is stale')
-    staging_host = admission['staging_host']
-    if not staging_host.get('qemu_absent') or {control_port, 24133} & set(staging_host['host_listen_ports']):
+    servo = admission['servo']
+    if not servo.get('qemu_absent') or {control_port, 24133} & set(servo['host_listen_ports']):
         raise ValueError('admission QEMU or control-port gate failed')
     for path in ('/', '/data'):
-        capacity = staging_host['capacity'][path]
+        capacity = servo['capacity'][path]
         if capacity['free_bytes'] < 64424509440 + 20 * 1024**3 or capacity['free_inodes'] < 100000:
             raise ValueError('admission storage reserve failed: ' + path)
-    if staging_host['memory']['MemAvailable'] < 20 * 10**9 or staging_host['load'][0] >= 10:
+    if servo['memory']['MemAvailable'] < 20 * 10**9 or servo['load'][0] >= 10:
         raise ValueError('admission memory or load gate failed')
     return admission
 
@@ -1129,12 +1129,12 @@ class RemoteStager:
         self.run = run
         self.qemu_python = Path(qemu_python)
         self.harness_revision = harness_revision
-        self.root = '/data/absd-p15-staging_host-vm-' + run
+        self.root = '/build-root/absd-p15-vm-' + run
         self.vm = self.root + '/vm'
 
     def remote(self, command, data=None, timeout=7200, check=True):
         result = subprocess.run(
-            staging_host_ssh_argv(command, streamed=data is not None),
+            servo_ssh_argv(command, streamed=data is not None),
             input=data, stdin=None if data is not None else subprocess.DEVNULL,
             capture_output=True, timeout=timeout, check=False,
         )
@@ -1147,7 +1147,7 @@ class RemoteStager:
                 'stderr': result.stderr.decode(errors='replace'),
             }, sort_keys=True) + '\n')
         if check and result.returncode != 0:
-            raise ValueError('staging_host staging command failed: ' + (result.stderr + result.stdout).decode(errors='replace')[-1000:])
+            raise ValueError('servo staging command failed: ' + (result.stderr + result.stdout).decode(errors='replace')[-1000:])
         return result
 
     def send(self, local, remote):
@@ -1155,13 +1155,13 @@ class RemoteStager:
         self.remote('umask 077; set -C; cat > ' + shlex.quote(str(remote)), data=raw, timeout=600)
         actual = self.remote('sha256sum ' + shlex.quote(str(remote)), timeout=60).stdout.decode().split()[0]
         if actual != sha_bytes(raw):
-            raise ValueError('staging_host staging readback differs: ' + str(remote))
+            raise ValueError('servo staging readback differs: ' + str(remote))
 
     def stream_tree(self, source, member, destination):
         source = Path(source)
         producer = subprocess.Popen(['tar', '-C', str(source), '-cf', '-', member], stdout=subprocess.PIPE)
         consumer = subprocess.Popen(
-            staging_host_ssh_argv('tar -C ' + shlex.quote(str(destination)) + ' -xf -', streamed=True),
+            servo_ssh_argv('tar -C ' + shlex.quote(str(destination)) + ' -xf -', streamed=True),
             stdin=producer.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         producer.stdout.close()
@@ -1215,7 +1215,7 @@ class RemoteStager:
         for path in ('/', '/data'):
             free_bytes, free_inodes = capacity[path]
             if free_bytes < 64424509440 + 20 * 1024**3 or free_inodes < 100000:
-                raise ValueError('staging_host storage reserve failed before allocation: ' + path)
+                raise ValueError('servo storage reserve failed before allocation: ' + path)
         return capacity
 
     def stage(self, base_image=None, control_port=24131):

@@ -75,12 +75,52 @@ In an SSH session the tree is:
 starts the session's shell (or, for
 .Ql ssh host command ,
 that command); the shell starts the commands you type.
-The shell keeps the spawn right; the commands it starts do not, so they
+.Pp
+In the default (accounted) profile every process of the session is charged
+to the session's account and keeps the spawn right, so a program started
+from the session can start programs of its own (make, a compiler driver, a
+test runner), and those can too.
+This holds for a shell and for
+.Ql ssh host command ,
+with or without a terminal.
+The file-transfer worker
+.Xr absd-sftp 8
+is charged to its session's account too, but has no spawn right in either
+profile.
+The account has fixed ceilings, the same for every session: 8 processes,
+counting the session's shell; 8 file-server leases, one per process with
+file access; 24 pipes for program input and output; and one program start
+in progress at a time (a start that finds another in progress waits for it,
+up to about 2 seconds, before it is refused).
+At most 6 sessions hold an account at once (2 local, 4 remote).
+A start refused at a ceiling fails with a message naming it, for example
+.Dq this session is at its limit of 8 processes, counting its shell: wait for one to end (see process(7)) ;
+a program that ends, or is killed, returns what it held, and the next start
+in the same session succeeds.
+When the session ends its account is retired with everything charged to
+it.
+.Pp
+In the legacy profile (an image built with
+.Ev ABSD_FSD_ACCOUNTED=0 )
+the shell keeps the spawn right and the commands it starts do not, so they
 cannot start programs, and a
 .Ql ssh host command
 without shell syntax gets none either.
-The tree is at most two deep: the SSH server holds a kill right on the
+A program started that way that tries to start another (a Rust
+.Ql std::process::Command ,
+for example) is refused with a permission error that says
+.Dq this process has no spawn right: it was started without one (see process(7)) .
+Run the inner command from the shell instead; scripts and
+.Ql sh -c
+text are interpreted by the shell itself and can start programs.
+That tree is at most two deep: the SSH server holds a kill right on the
 shell, the shell on each of its commands.
+.Pp
+In either profile
+.Ql ssh host name
+for a program that is not installed reports
+.Dq sshd: name: not found
+with status 127.
 .Pp
 A silent foreground command does not consume the session's idle timeout.
 The idle clock restarts when its exit is observed or the shell returns to

@@ -26,6 +26,7 @@ FSD_REFUSALS = {
     ("malformed", "malformed"), ("malformed", "protocol_mismatch"),
     ("malformed", "release_mismatch"),
 }
+RECOVERY_PROJECTION = "fsd_boot_recovery_projection"
 FACT_REFUSALS = {
     "boot.id": {("unavailable", "boot_id_refused")},
     "boot.ticks": set(),
@@ -107,7 +108,10 @@ def validate(raw):
         fid = fact["id"]
         require(type(fid) is str and fid in FACTS and fid not in seen, "unique known fact")
         seen.add(fid)
-        require(tuple(fact[k] for k in ("owner", "subject", "source", "loss")) == FACTS[fid],
+        from_projection = fid == "fsd.recovery" and fact["source"] == RECOVERY_PROJECTION
+        owner, subject, source, loss = FACTS[fid]
+        require((fact["owner"], fact["subject"], fact["loss"]) == (owner, subject, loss)
+                and (fact["source"] == source or from_projection),
                 "owner/source/subject/loss correspondence")
         require(fact["implementation_ref"] is None, "unknown owner executable identity")
         availability = fact["availability"]
@@ -119,7 +123,9 @@ def validate(raw):
             complete = False
             require(value is None and fact["reason"] in REASONS and fact["freshness"] == "unknown",
                     "explicit unavailable fact")
-            require((availability, fact["reason"]) in FACT_REFUSALS[fid],
+            require((availability, fact["reason"]) in FACT_REFUSALS[fid]
+                    or (from_projection and boot is not None
+                        and (availability, fact["reason"]) == ("unavailable", "wrong_boot")),
                     "fact/availability/reason correspondence")
             if fact["reason"] == "boot_id_unavailable":
                 require(boot is None, "boot unavailable reason requires unknown boot")

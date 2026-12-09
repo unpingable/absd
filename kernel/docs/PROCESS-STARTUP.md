@@ -69,6 +69,18 @@ handle before publishing through the ordinary scheduler path. Incomplete
 commit returns `-22`. `spawn_abort(token, 0, 0)` destroys the staging and
 returns zero. It remains usable after authority withdrawal.
 
+For calls 48–51, the dispatcher first requires a zero third argument except
+for BEGIN, where that argument can point to a display label. It then checks
+the spawn right except for ABORT, before validating the remaining arguments
+or reading the BEGIN label. In COMMIT the right check precedes the reserved
+second argument check and token lookup.
+
+With an empty staging slot, `spawn_commit(0, 1, 0)` queries the spawn right.
+It returns `ERROR_RIGHTS` (`-1`) without the right and `ERROR_INVALID`
+(`-22`) with it. Both refusals leave an empty slot empty and return before
+looking up a token or publishing a child. The runtime uses the query after
+a legacy BEGIN refusal has already cleared its stage.
+
 One staging is allowed per caller. A second begin returns `-11` and destroys
 the old staging. Independent callers can stage concurrently within ordinary
 process/frame limits. Every refusal in this family destroys the caller's own
@@ -94,8 +106,11 @@ process receives a process handle or becomes runnable.
 | 24 | `handle_count` | 0 to 64 |
 
 `flags` accepts `SPAWN_NO_SPAWN` (bit 33), which removes the child's spawn
-right, and `SPAWN_PARENT_BOUND_V1` (bit 34), described below. The third
-argument is reserved and must be zero.
+right, and `SPAWN_PARENT_BOUND_V1` (bit 34), described below. With the opt-in
+`linux-l1` build, call 31 alone also accepts `SPAWN_LINUX` (bit 40), selecting
+the userspace Linux personality and issuing the parent the child's FOREIGN
+supervision right; every other spawn route rejects that bit. The third argument
+is reserved and must be zero. See `docs/LINUX-L1.md`.
 
 The kernel checks, in this order, and refuses with nothing changed:
 
@@ -1130,7 +1145,8 @@ Their six boundary refusals therefore count as handle refusals, with zero global
 pipe refusals. The exact ledger lives beside `smoke_handle_refusals` in
 `src/suite.rs`; it expands the former opaque baseline into named workload terms.
 The served escrow profile additionally enforces physical class and account bounds;
-its 412 assigned entries do not authorize use of the 100 unassigned entries.
+its 414 assigned entries include four FSD control pipes. The 98 unassigned
+entries remain inaccessible to this profile.
 Unclassified bootstrap objects prevent profile activation. Full slice1 capacity
 still requires the separate native census and consumer integration.
 
@@ -1292,10 +1308,14 @@ mistake live file payload for framing. The unsafe blanket resync repair was
 withdrawn. A narrower refusal or explicit handoff design is required before
 claiming automatic lending recovery. No guest evidence is claimed here.
 
-## Opt-in accounted FSD bootstrap
+## Accounted FSD bootstrap
 
-The experimental served profile is selected explicitly when building init with
-`ABSD_FSD_ACCOUNTED=1`; the default is `0`. It admits only the existing served
+The accounted served profile is selected when building init with
+`ABSD_FSD_ACCOUNTED=1`; this kernel's own build default is `0`. The platform's
+durable-ISO policy (`scripts/served_kernel.py`) selects `1` for every served
+image unless `ABSD_FSD_ACCOUNTED=0` is given, and `0` for every other image
+(owner GO 2026-11-29: accounted is the default for interactive operator SSH
+sessions; the legacy restricted profile stays selectable). It admits only the existing served
 FSD startup modes. Before creating pipes, init requires the exact result
 `FSD_BOOTSTRAP_V1` (`0x465342310001`) from
 `fsd_issuer_mint(0, 0, FSD_BOOTSTRAP_V1)`. An unsupported or different result
@@ -1304,15 +1324,17 @@ refuses the boot before bootstrap allocation.
 In this profile `pipe_create(console, class, FSD_BOOTSTRAP_V1)` creates a
 classified physical pipe. Only the actual root init with its writable Console
 can use it: class 0 is Baseline, class 1 is FsdControl, and no caller can select
-an account or retag an existing object. Init constructs only CONTROL and the
-existing optional maintenance/logger channels, then supplies
+an account or retag an existing object. Init constructs the primary CONTROL
+and its standby channel, plus the existing optional maintenance and logger
+channels, then supplies
 `--fsd-leases=v1` to FSD and `--fsd-client=v1` to each fixed client. There is no
 preminted application-channel bank. Init's ordinary service/startup/stdio and
 local-console pipes use Baseline; its 32-object class quota applies at creation.
 
 `fsd_issuer_mint(console, child, FSD_BOOTSTRAP_V1)` requires the real owned FSD
-child, exactly two FsdControl physical pipes, complete classification, at most
-16 live baseline/service process records, and no existing account associations.
+child, exactly four FsdControl physical pipes (two per channel), complete
+classification, at most 16 live baseline/service process records, and no
+existing account associations.
 It installs the issuer and enables the physical profile in one serialized
 kernel turn. Anonymous pipe creation then refuses; the checked init Baseline
 constructor remains available for service lifecycle work. CONTROL cannot be
@@ -1346,9 +1368,18 @@ NoFs completion remains available. These guards precede legacy allocation and
 copying; they add no new authority. Actual constructor/root/descendant checks
 and the profile bootstrap remain distinct from host verification.
 
-A non-query construct takes a four-word little-endian record `[prefix_address, prefix_bytes, image_bytes, ordinary_count]`, spawn flags, and a zero reserved word. It reserves/maps the actual Created target and its account record, reserves two unusable receiver-table positions, and allocates the final `ordinary_count + 2` startup vector. Ordinary count includes one final console and must be 1 through 62. No ordinary transfer handles are needed yet. A busy new construct refuses without clearing the existing stage.
+A non-query construct ordinarily keeps its four-word little-endian record `[prefix_address, prefix_bytes, image_bytes, ordinary_count]`, spawn flags, and an optional display label. With `SPAWN_CONSTRUCT_EXECUTE_MEMORY` (bit 44) it takes a fifth word, `rights`, making the record 40 bytes; `rights` is zero or exactly `RIGHT_EXECUTE_MEMORY` (bit 9). The caller must hold that process grant to request it, and the choice is validated before the Created target or its account is charged. It reserves/maps the actual Created target and its account record, reserves two unusable receiver-table positions, and allocates the final `ordinary_count + 2` startup vector. Ordinary count includes one final console and must be 1 through 62. No ordinary transfer handles are needed yet. A busy new construct refuses without clearing the existing stage.
 
-After the caller constructs its pipes, `spawn_attach(token, request, 0)` (syscall 53) takes two little-endian words `[copies_address, count]`. Count must equal the declared ordinary count; one console must be last. It attaches exactly once, leaving two unusable zero positions immediately before the final console. Only after successful table insertion and startup-vector write are the ordinary object references retained. Refusal removes only this batch, restores the original console and preserves the receiver reservation, without rewinding issue tags. Invalid/stale/foreign attach requests never discard the live Slot; the caller retains the obligation to abort its exact target after a construction failure.
+After the caller constructs its pipes, `spawn_attach(token, request, 0)` (syscall 53) takes two little-endian words `[copies_address, count]`. Count must equal the declared ordinary count; one console must be last. It attaches exactly once, leaving two unusable zero positions immediately before the final console. Only after successful table insertion and startup-vector write are the ordinary object references retained. Refusal removes only this batch, restores the original console and preserves the receiver reservation, without rewinding issue tags. Invalid/stale/foreign attach requests never discard the live Slot; the caller retains the obligation to abort its exact target after a construction failure. Process-rights records are refused here: accounted construction's grant is fixed by CONSTRUCT's rights word and cannot be introduced after resources exist.
+
+For `spawn_many_copy`, `spawn_image`, and legacy `SPAWN_BEGIN`, a record `[0, RIGHT_EXECUTE_MEMORY, SPAWN_HANDLE_COPY_PROCESS_RIGHTS]` requests the same grant without producing a handle. It may appear once, anywhere in the copy vector, and is removed before the child startup vector is built. Ordinary handle records retain their existing order and checks. Boot init holds the grant; each child needs an explicit request from a holder, and no child acquires it later. Ordinary spawner-declared RX image pages need no grant.
+
+The runtime can distinguish a missing spawn right from another `-1` refusal
+in accounted construction or attachment using `spawn_attach(0, request, 0)`
+with a readable `[0, 0]` request. ATTACH checks the right before reading the
+request and rejects a zero count before reading copies or looking up a token.
+The query returns `ERROR_RIGHTS` (`-1`) without the right and `ERROR_INVALID`
+(`-22`) with it, preserving any live stage in either case.
 
 For an enrolled root constructor, construct requires `SPAWN_PARENT_BOUND_V1` and exactly one origin flag, `SPAWN_FSD_ROOT_LOCAL` (bit 35) or `SPAWN_FSD_ROOT_REMOTE` (bit 36). Descendants inherit the actual full account generation and cannot select a new origin. Readonly admission precedes mapping; the real Created record is associated before ordinary resources. An accounted stage refuses ordinary copies of FSD/CONTROL pipes, unclassified pipes and another account generation's pipes. This does not activate the served physical profile by itself.
 
@@ -1357,6 +1388,8 @@ The installed issuer may call `fsd_target(issuer, request, 0)` (syscall 57), whe
 LOAD refuses an unattached constructed target. Ordinary COMMIT refuses a constructed target whose FSD pair has not been redeemed; a child cannot run with the zero positions. Complete escrow redemption, per-class pipe charging, issuer/source gates, runtime lazy construction and native acceptance remain separate implementation obligations. No native success is claimed by these primitives.
 
 `fsd_account_mode(0, 0, 0)` (syscall 58) reports only the current process's kernel-owned association: zero for no association, exactly `FSD_ACCOUNT_V1` (`0x465344410001`) for a live full account generation, and an error for stale/closing or inconsistent state. It allocates nothing and advertises neither a lease nor complete escrow availability. The runtime uses this distinction to select strict pipeline cleanup; a closing association must not select the legacy path.
+
+`fsd_account_mode(address, FSD_ACCOUNT_USAGE_V1, 0)` (`FSD_ACCOUNT_USAGE_V1` = `0x465341550001`) applies the same association checks and, for a live member, writes `FSD_ACCOUNT_USAGE_BYTES` (80) at `address` and returns `FSD_ACCOUNT_V1`. The record is ten LE words: live process records bound to the caller's account (root included) and the root's record limit (`PARENT_BOUND_V1_LIMIT`, 8); unretired lease rows of the account and `LEASES_PER_ACCOUNT` (8); then live charged pipes and the per-account quota of the Ordinary (24), Fsd (16) and Startup (1) classes. Without an association it returns zero and writes nothing; a closing or stale association returns the plain call's error; an unwritable address returns `ERROR_FAULT`. It accepts no PID, account or class, so a caller sees only its own account; the counts are instantaneous and reserve, grant or extend nothing. The runtime reads it once after an accounted construction refuses `ERROR_AGAIN` (the record and lease ceilings share that code) or a construction pipe refuses `ERROR_NO_MEMORY`, to name the ceiling the refusal hit.
 
 For an associated shell, pipeline construction stops at the first failed start. A post-publication startup failure stays in the runtime's one failed-start obligation with its original process handle. Cleanup closes builder ends, submits every remaining owned bound-child intent, and only then observes/reaps children. The ABSD `std::os::absd::process::ChildExt` methods `request_end` and `try_reap` avoid the stream pump/EOF drain of ordinary `Child::wait` and `try_wait`; captured stream objects retain their existing ownership. Strict foreground errors defer termination to this same batch owner. Unsupported/refused intents have no synchronous fallback. A single 5,000 guest-tick observation budget ends with visible unresolved state rather than declaring a pending child reaped; this is not a physical scheduling bound. Failed reaps retain custody, and these runtime construction states must be drained or explicitly transferred before replacement.
 

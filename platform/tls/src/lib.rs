@@ -15,6 +15,7 @@ pub mod fixture_cases;
 pub mod http;
 pub mod ipv6_fixture;
 pub mod link_observer;
+pub mod roots;
 pub mod time;
 #[cfg(test)]
 mod time_observation_tests;

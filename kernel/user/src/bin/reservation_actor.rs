@@ -9,6 +9,27 @@ use fixture::*;
 absd_user::multi_entry!(main);
 
 fn main(start: MultiStart<'_>) -> i32 {
+    // Spawn-gate probe (two copies of one cell): before any other syscall,
+    // try three legacy spawns, each with bit 41 so that an unbarred caller
+    // gets its decoder's refusal and never a child. The exit status packs
+    // the three negated results; any non-negative result is a created child.
+    if let [_, _] = start.handles {
+        let flag = absd_abi::syscall::SPAWN_ACCOUNTED_ONLY;
+        let results = [
+            call(SPAWN, absd_abi::program::OWNER_1 | flag, 64, 0),
+            call(
+                absd_abi::syscall::SYS_SPAWN,
+                absd_abi::program::OWNER_1 | flag,
+                0,
+                0,
+            ),
+            call(absd_abi::syscall::SYS_SPAWN_IMAGE, 0, flag, 0),
+        ];
+        if results.iter().any(|&r| !(-63..0).contains(&r)) {
+            return 1;
+        }
+        return results.iter().fold(0, |code, &r| code * 64 + (-r) as i32);
+    }
     // Exact vector used by the preactivation-abort qualification. A normal
     // activation must change the witness even with duplicate/console copies.
     if let [raw, duplicate, console] = start.handles {

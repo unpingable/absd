@@ -1,5 +1,7 @@
 //! Single atomic pipe attempts for a shared service loop. No wait or retry.
-pub const MAX_BYTES: usize = 256;
+/// The kernel's largest pipe transfer (`MAX_TRANSFER`); a caller that wants
+/// smaller attempts passes a shorter slice.
+pub const MAX_BYTES: usize = 1_024;
 const SYS_TRANSFER: u64 = 21;
 
 /// Refuse kernels that cannot provide the non-waiting transfer contract.

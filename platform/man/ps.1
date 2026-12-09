@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 19, 2026
+.Dd November 29, 2026
 .Dt PS 1
 .Os ABSD
 .Sh NAME
@@ -9,6 +9,9 @@
 .Nm
 .Op Fl A Op Fl -json
 .Sh DESCRIPTION
+To see which processes are present across the machine, including services
+and processes outside the current shell session, run
+.Ic ps Fl A .
 .Fl A
 runs the shipped
 .Pa /bin/ps
@@ -137,6 +140,8 @@ The session builtin returns 0 when its service answered, or 1 when its
 session control channel is absent or the service did not answer.
 The kernel-view program returns 0 after reading the process snapshots,
 or 1 when a snapshot is unavailable.
+Check the command's exit status before using its output as a census.
+If a slot read fails, earlier rows may already have been printed.
 Unsupported arguments return 2; the supported kernel-view options are
 .Fl A
 and
@@ -158,6 +163,8 @@ absd$ ps -A --json
 .Ed
 .Sh SEE ALSO
 .Xr absd-sh 1 ,
+.Xr sysinfo 1 ,
+.Xr top 1 ,
 .Xr process 7
 .Sh CAVEATS
 The counts are of handles, not processes: one leftover process that holds

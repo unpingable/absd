@@ -54,7 +54,14 @@ pub fn configure(restore_mutant: bool, cancel_mutant: bool, terminal_mutant: boo
     RESTORE_MUTANT.store(restore_mutant, Ordering::Release);
     CANCEL_MUTANT.store(cancel_mutant, Ordering::Release);
     TERMINAL_MUTANT.store(terminal_mutant, Ordering::Release);
-    SMP_NWAY_EPOCH_PTR.store(crate::smp_user::nway_epoch_pointer(), Ordering::Release);
+}
+/// Called once the fixture page exists (after the allocator works; this
+/// mode is configured before it). The entry stubs skip a zero pointer and
+/// no ring-3 entry precedes this.
+pub fn publish_epoch_pointer() {
+    if enabled() {
+        SMP_NWAY_EPOCH_PTR.store(crate::smp_user::nway_epoch_pointer(), Ordering::Release);
+    }
 }
 pub fn overlap(slot: usize) -> i64 {
     crate::kernel_lock::assert_current_owner();

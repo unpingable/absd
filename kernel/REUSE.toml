@@ -9,6 +9,29 @@ version = 1
 path = "**"
 SPDX-License-Identifier = "Apache-2.0"
 
+# An unmodified FreeBSD executable, used only as a test input
+# (docs/FREEBSD.md). It statically links FreeBSD's libc, libmd, C start-up
+# code and compiler runtime; see provenance.toml for what that implies.
+[[annotations]]
+path = ["tests/fixtures/freebsd/sha256", "tests/fixtures/freebsd/COPYRIGHT.freebsd"]
+SPDX-FileCopyrightText = "Copyright (c) 1992-2026 The FreeBSD Project and contributors"
+SPDX-License-Identifier = "BSD-2-Clause"
+
+[[annotations]]
+path = "tests/fixtures/freebsd/NOTICE.jemalloc"
+SPDX-FileCopyrightText = ["Copyright (C) 2002-present Jason Evans <jasone@canonware.com>", "Copyright (C) 2007-2012 Mozilla Foundation", "Copyright (C) 2009-present Facebook, Inc."]
+SPDX-License-Identifier = "BSD-2-Clause"
+
+[[annotations]]
+path = "tests/fixtures/freebsd/NOTICE.gdtoa"
+SPDX-FileCopyrightText = ["Copyright (C) 1998-2001 by Lucent Technologies", "Copyright (c) 2004-2008 David Schultz <das@FreeBSD.ORG>"]
+SPDX-License-Identifier = "BSD-2-Clause"
+
+[[annotations]]
+path = "tests/fixtures/freebsd/NOTICE.compiler-rt"
+SPDX-FileCopyrightText = "Copyright (c) 2009-2019 by the contributors listed in CREDITS.TXT"
+SPDX-License-Identifier = "Apache-2.0 WITH LLVM-exception"
+
 [[annotations]]
 path = "provenance/boot-font/unifont-15.1.01.NOTICE"
 SPDX-FileCopyrightText = "1998-2023 Roman Czyborra, Paul Hardy, Qianqian Fang, Andrew Miller, Johnnie Weaver, David Corbett, Nils Moskopp, Rebecca Bettencourt, Minseo Lee, Ho-Seok Ee, et al."

@@ -529,6 +529,9 @@ impl absd_net::Link for FilteredNativeEnd {
     fn mac(&self) -> [u8; 6] {
         self.inner.mac()
     }
+    fn backend(&self) -> absd_net::NicBackend {
+        self.inner.backend()
+    }
     fn send(&mut self, frame: &[u8]) -> Result<(), i64> {
         self.filter
             .borrow_mut()
@@ -654,4 +657,121 @@ fn filtered_native_time_wait_acknowledges_an_ordinary_duplicate_fin() {
     let ack = smoltcp_tcp(captured.last().unwrap()).expect("peer received a valid TCP frame");
     assert_eq!((ack.sport, ack.dport, ack.ack), (SERVER_PORT, CLIENT_PORT, Some(expected_ack)));
     assert!(!ack.fin && !ack.rst && !ack.syn && ack.payload.is_empty());
+}
+
+/// The most TCP payload one bulk sender had in a `open_net` server's NIC
+/// queue at once, with data always queued and a reader that takes
+/// everything on every pass. Both ends ask for 64 KiB buffers, as
+/// `Config::qemu_user`. The first quarter of the transfer is not measured.
+fn native_receive_burst(backend: absd_net::NicBackend) -> usize {
+    const TOTAL: usize = 256 * 1024;
+    let wire = wire();
+    wire.borrow_mut().backend = backend;
+    let config = |ip: [u8; 4]| absd_net::Config {
+        address: Ipv4Address::from(ip),
+        prefix_len: 24,
+        gateway: None,
+        rx_buffer: 64 * 1024,
+        tx_buffer: 64 * 1024,
+    };
+    let end = |side, mac| End {
+        wire: wire.clone(),
+        side,
+        mac,
+    };
+    let mut server = NativeStack::open_net_with(
+        end(0, SERVER_MAC),
+        config(SERVER_IP),
+        crate::Secret::from_test_seed(0x0156_0263),
+    )
+    .unwrap();
+    assert_eq!(
+        Host::config(&server).rx_buffer,
+        backend.rx_burst_frames() * 1460
+    );
+    assert_eq!(
+        server.receive_burst(),
+        (backend, backend.rx_burst_frames())
+    );
+    let mut client = absd_net::Stack::open(end(1, CLIENT_MAC), config(CLIENT_IP)).unwrap();
+    let listener = server.listen(SERVER_PORT, 1).unwrap();
+    let connection = client.dial(SERVER_IP, SERVER_PORT, CLIENT_PORT);
+    let chunk = [0x5au8; 4096];
+    let mut out = [0u8; 4096];
+    let (mut accepted, mut sent, mut received, mut burst) = (None, 0usize, 0usize, 0usize);
+    let started = wire.borrow().now_ms;
+    while received < TOTAL {
+        assert!(wire.borrow().now_ms - started < 600_000, "stalled at {received}");
+        while sent < TOTAL {
+            match client.send(connection, &chunk[..(TOTAL - sent).min(chunk.len())]) {
+                Ok(n @ 1..) => sent += n,
+                _ => break,
+            }
+        }
+        client.poll();
+        if received >= TOTAL / 4 {
+            let queued = wire.borrow().queues[0]
+                .iter()
+                .map(|frame| frame.len().saturating_sub(54))
+                .sum();
+            burst = burst.max(queued);
+        }
+        server.poll();
+        wire.borrow_mut().now_ms += 1;
+        if accepted.is_none() {
+            accepted = server.accept(listener);
+        }
+        if let Some(accepted) = accepted {
+            while let Ok(n @ 1..) = server.recv(accepted, &mut out) {
+                received += n;
+            }
+        }
+    }
+    burst
+}
+
+/// #263 on this engine: a sshd opened through `open_net` invites no more
+/// than the backend's burst. On the RTL8125, the I219 and an unknown
+/// backend a bulk sender never has more than one segment in the NIC queue;
+/// on the e1000 it has more than one frame and at most eight segments.
+/// Before the bound the 64 KiB buffer invited 45 frames into a 32-slot ring.
+#[test]
+fn open_net_holds_each_peer_to_the_backends_receive_burst() {
+    use absd_net::NicBackend;
+    for backend in [NicBackend::Rtl8125, NicBackend::I219, NicBackend::Unknown] {
+        let burst = native_receive_burst(backend);
+        assert!((1..=1460).contains(&burst), "{backend:?}: {burst}");
+    }
+    let burst = native_receive_burst(NicBackend::E1000);
+    assert!(burst > absd_net::FRAME_MAX, "held to one frame: {burst}");
+    assert!(burst <= absd_net::RX_BURST_FRAMES * 1460, "burst {burst}");
+}
+
+/// The bound is the smaller of the request and the burst, never under the
+/// engine's 536-byte floor, and `reconfigure_ipv4` applies it again.
+#[test]
+fn net_rx_buffer_is_the_request_within_the_burst() {
+    use crate::adapter::net_rx_buffer;
+    use absd_net::NicBackend;
+    assert_eq!(net_rx_buffer(NicBackend::E1000, 65_536), 8 * 1460);
+    assert_eq!(net_rx_buffer(NicBackend::VirtioNet, 1 << 20), 8 * 1460);
+    assert_eq!(net_rx_buffer(NicBackend::E1000, 8192), 8192);
+    assert_eq!(net_rx_buffer(NicBackend::E1000, 100), 536);
+    for backend in [NicBackend::Rtl8125, NicBackend::I219, NicBackend::Unknown] {
+        assert_eq!(net_rx_buffer(backend, 65_536), 1460, "{backend:?}");
+        assert_eq!(net_rx_buffer(backend, 100), 536, "{backend:?}");
+    }
+    let wire = wire();
+    wire.borrow_mut().backend = NicBackend::Rtl8125;
+    let mut stack = native_at(&wire, 0, OUR_MAC, OUR_IP);
+    let opened = Host::config(&stack);
+    assert_eq!(opened.rx_buffer, 16_384, "open_with takes its limits as given");
+    assert_eq!(stack.receive_burst(), (NicBackend::Rtl8125, 12));
+    stack
+        .reconfigure_ipv4(absd_net::Config {
+            rx_buffer: 65_536,
+            ..opened
+        })
+        .unwrap();
+    assert_eq!(Host::config(&stack).rx_buffer, 1460);
 }

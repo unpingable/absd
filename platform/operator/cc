@@ -3,7 +3,7 @@
 refuse() {
     echo "cc: $1" >&2
     echo 'usage: cc [-Idir | -I dir] [-Dname[=val] | -D name[=val]] -c SOURCE.c [-o OBJECT.o]' >&2
-    echo '       cc [-Idir | -I dir] [-Dname[=val] | -D name[=val]] INPUT.c|INPUT.o ... -o PROGRAM' >&2
+    echo '       cc [-Idir | -I dir] [-Dname[=val] | -D name[=val]] INPUT.c|INPUT.o|INPUT.a ... -o PROGRAM' >&2
     exit 2
 }
 validate_definition() {
@@ -38,8 +38,8 @@ for arg in "$@"; do
         -D?*) validate_definition "$(printf '%s\n' "$arg" | sed 's/^-D//')" ;;
         -*) refuse "unsupported option: $arg" ;;
         *.c) inputs=$((inputs + 1)); sources=$((sources + 1)); only_source=$arg ;;
-        *.o) inputs=$((inputs + 1)) ;;
-        *) refuse "expected .c or .o input: $arg" ;;
+        *.o|*.a) inputs=$((inputs + 1)) ;;
+        *) refuse "expected .c, .o or .a input: $arg" ;;
     esac
 done
 if test -n "$need"; then refuse "missing argument for $need"; fi
@@ -155,7 +155,7 @@ index=0
 need=
 for input in "$@"; do
     if test -n "$need"; then need=; continue; fi
-    case "$input" in -o|-I|-D) need=yes; continue ;; -c|-I?*|-D?*|*.o) continue ;; esac
+    case "$input" in -o|-I|-D) need=yes; continue ;; -c|-I?*|-D?*|*.o|*.a) continue ;; esac
     case "$input" in /*|./*|../*) ;; *) input=./$input ;; esac
     index=$((index + 1))
     if compile_one "$@"; then :; else status=$?; break; fi
@@ -172,7 +172,7 @@ if test "$status" -eq 0; then
             case "$input" in -o|-I|-D) need=yes; continue ;; -c|-I?*|-D?*) continue ;; esac
             case "$input" in
                 *.c) index=$((index + 1)); set -- "$@" "$work/$index.o" ;;
-                *.o)
+                *.o|*.a)
                     case "$input" in /*|./*|../*) ;; *) input=./$input ;; esac
                     set -- "$@" "$input" ;;
             esac

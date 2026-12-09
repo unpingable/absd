@@ -13,6 +13,14 @@ case ${ABSD_NATIVE_PCM_EXPERIMENT:-0} in
     1) set -- --features native-pcm-experiment ;;
     *) echo "ABSD_NATIVE_PCM_EXPERIMENT must be 0 or 1" >&2; exit 2 ;;
 esac
+case ${ABSD_C_FOREGROUND:-0} in
+    0) ;;
+    1)
+        : "${ABSD_CKIT_BUILD:?set a separate build directory for the C foreground kit}"
+        set -- "$@" --features c-foreground
+        ;;
+    *) echo "ABSD_C_FOREGROUND must be 0 or 1" >&2; exit 2 ;;
+esac
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 camp=$(dirname "$root")
 toolchain=${ABSD_RUST_TOOLCHAIN:-$HOME/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu}
@@ -132,6 +140,7 @@ digest() { sha256sum "$1" | cut -d' ' -f1; }
     [ -z "$dirty_paths" ] || printf 'dirty-paths %s\n' "$dirty_paths"
     # Only the opt-in kit carries this line; the default receipt is unchanged.
     [ "${ABSD_NATIVE_PCM_EXPERIMENT:-0}" = 0 ] || printf 'native-pcm-experiment 1\n'
+    [ "${ABSD_C_FOREGROUND:-0}" = 0 ] || printf 'c-foreground 1\n'
     printf 'source %s\n' "$root"     # the one path-dependent line; nothing in lib/ carries it
     printf 'rustc %s\n' "$("$toolchain/bin/rustc" --version)"
     printf 'cargo %s\n' "$(cargo +1.95.0 --version)"

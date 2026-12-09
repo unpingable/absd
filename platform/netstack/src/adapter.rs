@@ -1123,11 +1123,29 @@ impl<L: Link> st::Service for NativeStack<L> {
 
 // ---- Observation and configuration (absd_net::serve::Host) ---------------
 
+/// The TCP receive buffer `open_net` and `reconfigure_ipv4` give each
+/// connection: what was asked for, at most 65,535 bytes (no window
+/// scaling), and at most the NIC backend's receive burst in full segments
+/// (`absd_net::NicBackend::rx_burst_frames`). The engine never advertises
+/// more window than the buffer has free, so this is what one connection's
+/// window can invite: eight segments on an admitted backend, one on the
+/// RTL8125 or an unknown one, whose ring must not be invited to run out.
+/// Unlike the reference, which clamps the window and keeps its buffer, this
+/// bounds the buffer itself. Never under the 536 bytes `Limits` requires.
+pub fn net_rx_buffer(backend: absd_net::NicBackend, requested: usize) -> usize {
+    let burst = backend.rx_burst_frames() * usize::from(crate::tcp::LOCAL_MSS);
+    requested.min(65_535).min(burst).max(536)
+}
+
 impl<L: Link> NativeStack<L> {
     /// Opens the engine from the reference's configuration type: address,
-    /// prefix and gateway; the TCP buffers from `rx_buffer`/`tx_buffer`
-    /// (receive at most 65,535 bytes: no window scaling). Secrets come from
-    /// the platform entropy source, as `open`.
+    /// prefix and gateway; the TCP buffers from `rx_buffer`/`tx_buffer`.
+    /// The receive buffer is also held to the link's backend's receive
+    /// burst ([`net_rx_buffer`]). Secrets come from the platform entropy
+    /// source, as `open`. `open_with` takes its `Limits` as given and
+    /// applies no such bound: its callers are host tests and the netstack
+    /// probes, which ask for 65,535 bytes whatever the NIC, so a probe is
+    /// not for a backend that is held.
     pub fn open_net(link: L, config: absd_net::Config) -> Result<Self, ConfigError> {
         Self::open_net_with(link, config, Secret::platform()?)
     }
@@ -1135,7 +1153,7 @@ impl<L: Link> NativeStack<L> {
     /// `open_net` with explicit secrets (host tests).
     pub fn open_net_with(link: L, config: absd_net::Config, secret: Secret) -> Result<Self, ConfigError> {
         let limits = Limits {
-            tcp_rx_buffer: config.rx_buffer.min(65_535),
+            tcp_rx_buffer: net_rx_buffer(link.backend(), config.rx_buffer),
             tcp_tx_buffer: config.tx_buffer.min(1 << 20),
             ..Limits::standard()
         };
@@ -1167,6 +1185,14 @@ impl<L: Link> serve::Host for NativeStack<L> {
     }
     fn no_carrier(&self) -> u64 {
         self.stats.no_carrier
+    }
+    /// Segments, from the receive buffer: the window is its free space.
+    fn receive_burst(&self) -> (absd_net::NicBackend, usize) {
+        let segment = usize::from(crate::tcp::LOCAL_MSS);
+        (
+            self.link.backend(),
+            self.engine.limits().tcp_rx_buffer.div_ceil(segment),
+        )
     }
     fn config(&self) -> absd_net::Config {
         let config = self.engine.config();
@@ -1208,7 +1234,7 @@ impl<L: Link> serve::Host for NativeStack<L> {
         }
         // The new configuration's buffers, as `open_net` takes them.
         let limits = Limits {
-            tcp_rx_buffer: config.rx_buffer.min(65_535),
+            tcp_rx_buffer: net_rx_buffer(self.link.backend(), config.rx_buffer),
             tcp_tx_buffer: config.tx_buffer.min(1 << 20),
             ..self.engine.limits()
         };

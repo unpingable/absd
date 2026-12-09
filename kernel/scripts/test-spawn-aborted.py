@@ -5,14 +5,15 @@ Obligation: a `Created` child retired by the bound-end continuation gets one
 `SPAWN ABORTED reason=bound-end` and never `BOUND END TERMINAL`; the abort
 path (`discard_unpublished` -> `abort_spawn`) writes one record with a
 spawner-derived reason and stays out of a child bound retirement owns; each
-construction refusal in spawn_from_budget writes one `reason=abandoned` through
-`ProcessTable::refuse_construction` after the child's handles are gone. Every
-record is written only after the child's handles and frames are returned.
-The base run is the real host tests (session_retirement, refuse_construction),
-the fsd-end-fence fixture, which runs the real abort_spawn, and a source
-check that the four refusal sites route through refuse_construction. Each mutant runs on a copy of the
-tree and must turn one of them RED. The serial bytes themselves are a native
-observation (larry interrupted-build witness), not established here.
+construction refusal in spawn_from_budget reaches the same writer, either
+immediately or after the scheduler retries memory teardown. A bound end can
+take over a deferred abort and then owns its only record. A pending attempt
+writes nothing. Completion writes after handles and frames are gone and before
+release of the slot. The host tests exercise the real shared transitions in
+both feature configurations, and the fsd-end-fence fixture runs the scheduler's
+synchronous abort effect. Source checks tie the refusal and retry paths to
+those transitions and to the sole serial writer. Serial execution and actual
+CPU acknowledgement are native observations.
 """
 import argparse
 import os
@@ -24,8 +25,13 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 LIB = ['cargo', 'test', '--lib', '--offline', '-q', '--', 'session_retirement',
-       'a_construction_refusal_records_once', 'a_published_process_is_never_refused']
+       'a_construction_refusal_records_once', 'a_published_process_is_never_refused',
+       'spawn_transition']
 FENCE = [sys.executable, '-I', 'scripts/test-fsd-end-fence.py', '--work']
+
+REFUSAL = ('table.refuse_construction(index, |child| write_spawn_aborted('
+           'child, frames.frames_owned_by(pid as u32), SpawnAbort::Abandoned));')
+DEFERRED_REFUSAL = 'absd_kernel::spawn_transition::refuse(&mut KernelAbort(SpawnAbort::Abandoned), pid);'
 
 MUTANTS = [
     # Drop or double the bound-end record, or also publish a terminal for it.
@@ -49,8 +55,8 @@ MUTANTS = [
       (r'(unsafe \{ crate::syscalls::fence_fsd_process\(index\) \};\n)',
        r'\1            unsafe { record_spawn_aborted(index, self.0) };\n')],
      None, 'fence'),
-    # A construction refusal: no record, a record before its handles are
-    # gone, or a refusal site giving the claim back without one.
+    # A construction refusal with no record or a record before its handles
+    # are gone.
     ('refusal-drops-record', 'src/process.rs',
      r'        record\(&self\.entries\[index\]\);\n', '', 'lib'),
     ('refusal-records-before-release', 'src/process.rs',
@@ -58,18 +64,38 @@ MUTANTS = [
       (r'(        while self\.entries\[index\]\.handles\.take_any\(\)\.is_some\(\) \{\}\n)',
        r'        record(&self.entries[index]);\n\1')],
      None, 'lib'),
-    # Each resource-holding refusal site without its release, or releasing
-    # after the record: the structure check must fail (no fixture builds
-    # spawn_from_budget; natively the writer's frame assertion would panic).
-    ('refusal-load-error-skips-release', 'src/sched.rs', [(r"(?m)^[ ]*unsafe \{ release_resources\(frames, process, &mut table\.keyboard\) \};\n", '', 1)], None, 'structure'),
-    ('refusal-nohandles-skips-release', 'src/sched.rs', [(r"(?m)^[ ]*unsafe \{ release_resources\(frames, process, &mut table\.keyboard\) \};\n", '', 2)], None, 'structure'),
-    ('refusal-vector-copy-skips-release', 'src/sched.rs', [(r"(?m)^[ ]*unsafe \{ release_resources\(frames, process, &mut table\.keyboard\) \};\n", '', 3)], None, 'structure'),
-    ('refusal-nohandles-releases-after-record', 'src/sched.rs',
-     [(r"(        unsafe \{ release_resources\(frames, process, &mut table\.keyboard\) \};\n)(        table\.refuse_construction\(index, [^\n]*\n)(        return Err\(SpawnError::NoHandles\);)",
-       r"\2\1\3", 1)], None, 'structure'),
+    # Drop a refusal's route to shared cleanup, or put its immediate record
+    # ahead of resource release in the shared transition.
+    ('refusal-load-error-skips-release', 'src/sched.rs',
+     r'(    if let Err\(error\) = unsafe \{ load_process[^\n]+\n)\s*' + re.escape(DEFERRED_REFUSAL),
+     r'\1', 'structure'),
+    ('refusal-nohandles-skips-release', 'src/sched.rs',
+     r'(?m)^(        )(' + re.escape(DEFERRED_REFUSAL) + r')(?=\n        return Err\(SpawnError::NoHandles\);)',
+     r'\1// \2', 'structure'),
+    ('refusal-vector-copy-skips-release', 'src/sched.rs',
+     re.escape(DEFERRED_REFUSAL) + r'\n(            return Err\(SpawnError::BadImage\);)',
+     r'\n\1', 'structure'),
+    ('refusal-releases-after-record', 'src/spawn_transition.rs',
+     r'(?ms)^(pub fn refuse\([^\n]+\n    let index = [^\n]+\n)'
+     r'(    if effects\.release_resources\(index\) \{\n.*?^    \}\n)(    effects\.refuse_construction\(index\);\n)',
+     r'\1\3\2', 'structure'),
+    # Failures of deferred completion itself, and loss of the scheduler
+    # bridge that reaches it outside the host library tests.
+    ('deferred-abort-skips-record', 'src/spawn_transition.rs',
+     r'(?m)^        effects\.spawn_aborted\(index\);\n', '', 'runtime'),
+    ('deferred-abort-records-twice', 'src/spawn_transition.rs',
+     r'(?m)^(        effects\.spawn_aborted\(index\);\n)', r'\1\1', 'runtime'),
+    ('deferred-abort-never-completes', 'src/spawn_transition.rs',
+     r'(?m)^        if effects\.release_resources\(index\) \{',
+     '        if effects.release_resources(index) || true {', 'runtime'),
+    ('deferred-construction-keeps-unretained-handles', 'src/spawn_transition.rs',
+     r'            while child\.handles\.take_any\(\)\.is_some\(\) \{\}\n', '', 'runtime'),
+    ('scheduler-skips-deferred-abort-retry', 'src/sched.rs',
+     r'                    retry_deferred_spawn_abort\(current\);\n', '', 'structure'),
     ('refusal-admission-after-load', 'src/sched.rs',
-     [(r"(    #\[cfg\(feature = \"frame-admission-core\"\)\]\n    if let Some\(total\) = budget\n[\s\S]*?return Err\(SpawnError::NoMemory\);\n    \}\n)([\s\S]*?return Err\(error\);\n    \}\n)",
-       r"\2\1", 1)], None, 'structure'),
+     r'(    #\[cfg\(feature = "frame-admission-core"\)\]\n    if let Some\(total\) = budget\n'
+     r'[\s\S]*?return Err\(SpawnError::NoMemory\);\n    \}\n)([\s\S]*?return Err\(error\);\n    \}\n)',
+     r'\2\1', 'structure'),
     # binding-observe: the one writer follows each SPAWN ABORTED with that
     # child's SPAWN BINDING (its incarnation, since its pid may be reused).
     ('abort-record-without-binding', 'src/sched.rs',
@@ -103,25 +129,27 @@ def copy_tree(dest):
 
 
 def run(tree, kind, work, label, target=None):
-    env = dict(os.environ, CARGO_TARGET_DIR=target or str(work / 'target'))
+    own_target = work / f'{label}-target'
+    env = dict(os.environ, CARGO_TARGET_DIR=target or str(own_target))
     if kind == 'structure':
         try:
             structure(tree)
-        except AssertionError as error:
+        except (AssertionError, ValueError) as error:
             (work / f'{label}.log').write_text(f'structure: {error}\n')
             return 1
         (work / f'{label}.log').write_text('structure: ok\n')
         return 0
     if kind == 'lib':
         command = LIB
+    elif kind == 'runtime':
+        command = LIB[:2] + ['--features', 'memory-object-experiment'] + LIB[2:]
     else:
         command = FENCE + [str(work / f'fence-{label}')]
     result = subprocess.run(command, cwd=tree, env=env, capture_output=True, text=True)
     (work / f'{label}.log').write_text(result.stdout + result.stderr)
+    if target is None:
+        shutil.rmtree(own_target, ignore_errors=True)
     return result.returncode
-
-
-REFUSAL = 'table.refuse_construction(index, |child| write_spawn_aborted('
 
 
 def branch_before(body, call):
@@ -134,8 +162,17 @@ def branch_before(body, call):
         position = body.rindex('\n', 0, position - 1) + 1
         line = body[position:body.index('\n', position)]
         if line.rstrip().endswith('{') and len(line) - len(line.lstrip(' ')) == indent - 4:
+            if line.strip() == '{':
+                # A multiline if places its opening brace on a separate line.
+                last_condition = body.rindex('\n', 0, position - 1) + 1
+                position = body.rindex('\n', 0, last_condition - 1) + 1
             return body[position:call]
     return ''
+
+
+def item(source, marker):
+    start = source.index(marker)
+    return source[start:source.index('\n}\n', start) + 2]
 
 
 def structure(tree):
@@ -153,28 +190,73 @@ def structure(tree):
     assert callers == [Path('src/sched.rs')], callers
     sched = (tree / 'src/sched.rs').read_text()
     assert sched.count('kernel_record::spawn_aborted(') == 1
-    writer = sched[sched.index('fn write_spawn_aborted('):]
-    writer = writer[:writer.index('\n}\n')]
-    assert re.search(r'kernel_record::spawn_aborted\([^;]*;\n    serial::log_only\(\s*absd_kernel::kernel_record::spawn_binding\('
-                     r'process\.identity\(\), process\.bound_root\(\)\)\s*\.as_str\(\),?\s*\);$', writer), \
+    writer = item(sched, 'fn write_spawn_aborted(')
+    assert re.search(r'serial::write\(\s*absd_kernel::kernel_record::spawn_aborted\([^;]*;\n'
+                     r'    serial::log_only\(\s*absd_kernel::kernel_record::spawn_binding\('
+                     r'process\.identity\(\), process\.bound_root\(\)\)\s*\.as_str\(\),?\s*\);\n\}$', writer), \
         'SPAWN ABORTED is not followed at once by its own SPAWN BINDING'
     session = (tree / 'src/sched_session.rs').read_text()
     assert re.search(r'fn spawn_aborted\(&mut self, slot: usize, pid: u64\) \{[^}]*'
                      r'record_spawn_aborted\(slot, absd_kernel::process::SpawnAbort::BoundEnd\)', session)
-    start = sched.index('unsafe fn spawn_from_budget<')
-    body = sched[start:sched.index('\n}\n', start)]
-    refusals = body.count('table.refuse_construction(index, |child| write_spawn_aborted(')
-    assert refusals == 4, f'{refusals} construction refusals record SPAWN ABORTED, want 4'
-    assert 'table.unclaim(index)' not in body, 'a construction refusal gives its claim back unrecorded'
-    # Kimi (range 8e3c2e70): each refusal that holds resources returns them in
-    # its own branch before the record; the frame-admission refusal precedes
-    # any load, so it holds none.
-    calls = [m.start() for m in re.finditer(re.escape(REFUSAL), body)]
-    release = 'unsafe { release_resources(frames, process, &mut table.keyboard) };'
-    first_load = body.index('load_process(frames, process')
-    assert calls[0] < first_load, 'frame-admission refusal is no longer before the load'
-    for site, call in zip(('load_process error', 'NoHandles', 'vector-copy error'), calls[1:]):
-        assert release in branch_before(body, call), f'{site} refusal records before returning its resources'
+    # Inventory errors after claim: errors before claim have no child to
+    # journal. Associate each return with its guard and cleanup route.
+    construction = item(sched, 'unsafe fn spawn_from_budget<')
+    claimed = construction[construction.index('let process = &mut table.entries[index];'):]
+    expected = {
+        'SpawnError::NoMemory': ('frames.admit(', REFUSAL),
+        'error': ('load_process(', DEFERRED_REFUSAL),
+        'SpawnError::NoHandles': ('spawn_startup::install(', DEFERRED_REFUSAL),
+        'SpawnError::BadImage': ('copy_to_user(', DEFERRED_REFUSAL),
+    }
+    exits = list(re.finditer(r'(?m)^ +(return Err\(([^;\n]+)\);)', claimed))
+    assert sorted(refusal.group(2) for refusal in exits) == sorted(expected), \
+        'the post-claim construction refusal paths changed'
+    routes = re.compile(f'{re.escape(REFUSAL)}|{re.escape(DEFERRED_REFUSAL)}')
+    for refusal in exits:
+        guard, route = expected[refusal.group(2)]
+        branch = branch_before(claimed, refusal.start(1))
+        indent = ' ' * (refusal.start(1) - refusal.start())
+        route_line = re.escape(indent + route)
+        assert guard in branch and routes.findall(branch) == [route] \
+            and re.search(rf'(?m)^{route_line}$', branch), \
+            f'{refusal.group(2)} refusal loses its guarded SPAWN ABORTED route'
+    assert 'table.unclaim(index)' not in claimed, 'a construction refusal gives its claim back unrecorded'
+    assert claimed.index(REFUSAL) < claimed.index('load_process(frames, process'), \
+        'frame-admission refusal is no longer before the load'
+
+    effects = item(sched, 'impl absd_kernel::spawn_transition::AbortEffects for KernelAbort')
+    assert 'release_resources(vm::frames(), table(), index)' in effects \
+        and re.search(r'table\.refuse_construction\(index, \|child\| \{\s*'
+                      r'write_spawn_aborted\(child, frames\.frames_owned_by\(pid as u32\), reason\)', effects) \
+        and 'unsafe { record_spawn_aborted(index, self.0) };' in effects, \
+        'the abort effects do not release the child and use the shared writer'
+    assert 'write_spawn_aborted(process, owned, reason);' in item(sched, 'unsafe fn record_spawn_aborted('), \
+        'the abort effect no longer reaches the shared writer'
+    shared = (tree / 'src/spawn_transition.rs').read_text()
+    refuse = item(shared, 'pub fn refuse(')
+    assert re.search(r'if effects\.release_resources\(index\) \{[\s\S]*?'
+                     r'\n        return;\n    \}\n    effects\.refuse_construction\(index\);\n\}$', refuse) \
+        and refuse.index('effects.release_resources(index)') < refuse.index('effects.refuse_construction(index)'), \
+        'shared construction refusal must release resources before recording or defer'
+
+    # The shared transition is exercised by the feature-enabled host tests.
+    # Bind it to the scheduler scan and require pending_end to retain priority.
+    assert re.search(r'for current in 0\.\.MAX_PROCESSES \{\s*'
+                     r'if table\(\)\.entries\[current\]\.runtime_exit_pending\s*'
+                     r'&& table\(\)\.entries\[current\]\.pending_end\.is_none\(\)\s*\{\s*'
+                     r'terminate\(current\);', item(sched, 'unsafe fn prepare_runnable(')), \
+        'scheduler no longer revisits the pending abort slot'
+    assert re.search(r'if table\(\)\.entries\[current\]\.runtime_exit_pending \{\s*'
+                     r'if table\(\)\.entries\[current\]\.pending_end\.is_some\(\) \{\s*'
+                     r'progress_bound_ends\(\);\s*\} else if '
+                     r'table\(\)\.entries\[current\]\.runtime_abort\.is_some\(\) \{\s*'
+                     r'retry_deferred_spawn_abort\(current\);', item(sched, 'unsafe fn terminate(')), \
+        'scheduler no longer routes a pending abort to retry after checking bound ownership'
+    retry = item(sched, 'unsafe fn retry_deferred_spawn_abort(')
+    assert re.search(r'let pid = table\.entries\[current\]\.pid;\s*'
+                     r'let reason = table\.entries\[current\]\s*\.runtime_abort\s*\.expect\([^;]+;\s*'
+                     r'absd_kernel::spawn_transition::retry_deferred_abort\(&mut KernelAbort\(reason\), pid\);',
+                     retry), 'scheduler retry lost the pending child or its saved reason'
 
 
 def run_in_place(kind, work, label):
@@ -193,33 +275,38 @@ def main():
     if args.base_only:
         # The tree itself, with the caller's own CARGO_TARGET_DIR when set
         # (a warm cache); the mutants, which need copies, are skipped.
-        for kind in ('structure', 'lib', 'fence'):
+        for kind in ('structure', 'lib', 'runtime', 'fence'):
             if run_in_place(kind, work, f'base-{kind}'):
                 raise SystemExit(f'base {kind} run failed; see {work}/base-{kind}.log')
-        print('PASS base-only: refusal-site structure, host tests and fsd-end-fence fixture', flush=True)
+        print('PASS base-only: abort paths, default and memory-object host tests, fsd-end-fence fixture', flush=True)
         return
     base = work / 'base'
     copy_tree(base)
-    for kind in ('structure', 'lib', 'fence'):
+    for kind in ('structure', 'lib', 'runtime', 'fence'):
         if run(base, kind, work, f'base-{kind}'):
             raise SystemExit(f'base {kind} run failed; see {work}/base-{kind}.log')
-    print('PASS base: refusal-site structure, host tests and fsd-end-fence fixture', flush=True)
+    print('PASS base: abort paths, default and memory-object host tests, fsd-end-fence fixture', flush=True)
     for name, path, pattern, replacement, kind in MUTANTS:
         tree = work / name
         copy_tree(tree)
         source = (tree / path).read_text()
         edits = pattern if isinstance(pattern, list) else [(pattern, replacement)]
-        for edit in edits:
-            old, new, nth = (*edit, 1) if len(edit) == 2 else edit
+        for old, new in edits:
             found = list(re.finditer(old, source))
-            if len(found) < nth:
-                raise SystemExit(f'mutant {name} no longer matches {path}: {old}')
-            match = found[nth - 1]
+            if len(found) != 1:
+                raise SystemExit(f'mutant {name} matches {len(found)} times in {path}: {old}')
+            match = found[0]
             source = source[:match.start()] + match.expand(new) + source[match.end():]
         (tree / path).write_text(source)
         if run(tree, kind, work, name) == 0:
             raise SystemExit(f'mutant survived: {name}')
-        print(f'RED {name}', flush=True)
+        log = work / f'{name}.log'
+        output = log.read_text()
+        signal = {'structure': 'structure: ', 'lib': 'test result: FAILED.',
+                  'runtime': 'test result: FAILED.', 'fence': 'panicked at'}[kind]
+        if signal not in output:
+            raise SystemExit(f'mutant {name} did not reach its check; see {log}')
+        print(f'RED {name}: {next(line for line in output.splitlines() if signal in line)}', flush=True)
         shutil.rmtree(tree)
     print(f'SPAWN ABORTED EXCLUSIVITY AND {len(MUTANTS)} MUTANTS OK', flush=True)
 

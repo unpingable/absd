@@ -8,8 +8,8 @@
 //! the NIC): a function has at most one kernel owner for the whole boot.
 //! A driver `claim`s the function before it maps a BAR or enables bus
 //! mastering, and a second claim of the same function is refused by name.
-//! DMA is bus-mastering into static, identity-mapped kernel memory only:
-//! no IOMMU is programmed, so no driver ever hands a device a user address.
+//! DMA is bus-mastering into static, identity-mapped kernel memory only.
+//! Only a `dma-contain` boot programs an IOMMU (AMD-Vi, `amdvi_hw/contain.rs`).
 //! Bus mastering is set only through `dma::arm` (src/dma.rs), which records
 //! each driver's declared containment state. That is structural for safe
 //! Rust: the configuration ports are reached only through the private

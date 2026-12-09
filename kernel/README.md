@@ -126,7 +126,7 @@ and writes, flush, info), the NIC, the wall clock, `frame_stats`,
 authoritative list; HANDOFF.md has the semantics). The optional
 `frame-admission-v0` feature adds bootstrap-only calls 45/46; its
 [implementation status](docs/FRAME-ADMISSION-V0-IMPLEMENTATION.md) records
-build separation, host checks and the remaining RAM/guest qualification gates. Kernel objects are reached only through opaque
+build separation, host checks and the remaining RAM/guest qualification gates. The separate opt-in `linux-l1` feature adds foreign request/reply calls 68/69 for a userspace Linux personality; it is not part of the native execution contract ([scope and current limits](docs/LINUX-L1.md)). Kernel objects are reached only through opaque
 per-process handles: the console at entry, child processes from `spawn`,
 cells, and pipes; stale, guessed, or wrong-kind handles fail. A pipe is a
 bounded byte stream with blocking `read` and `write`, end of file when the

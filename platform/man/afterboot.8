@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 11, 2026
+.Dd November 29, 2026
 .Dt AFTERBOOT 8
 .Os ABSD
 .Sh NAME
@@ -18,7 +18,11 @@ see
 Exact-image qualification and hardware limitations are separate from the
 facilities described here (see
 .Xr intro 1 ,
-.Sx QUALIFICATION ) .
+.Sx ENGINEERING SCOPE ) .
+A developer preview booted with
+.Pa absd-try.py
+is already built and running; start at
+.Sx Look around .
 .Ss Build the image
 The operator image is built on a Linux host from the ABSD platform
 repository and a disposable checkout of the ABSD kernel at the commit paired
@@ -516,8 +520,12 @@ bounded configured unauthenticated network estimate; see
 .Xr clock 1
 and
 .Xr time.conf 5 .
-Corrections do not write the RTC, survive reboot, alter monotonic deadlines,
-or establish TLS validation trust.
+Corrections do not write the RTC, survive reboot or alter monotonic deadlines.
+An operator's
+.Ic clock set
+is also the time
+.Xr https-fetch 1
+checks certificates against; a network estimate is not.
 .Xr uptime 1
 counts kernel ticks since boot and names the boot.
 A file records one time, its modification time
@@ -681,8 +689,8 @@ serial QEMU operation does not establish physical console usability.
 The seed in
 .Pa /ssh
 is an ordinary file to anyone with the image.
-Building needs the platform and kernel sources and their pinned
-toolchains; there is no prebuilt release.
+Building from source needs the platform and kernel sources and their pinned
+toolchains. A developer preview kit already includes boot media and a disk.
 .Sh CONFIGURATION RECOVERY
 Use
 .Xr config 8

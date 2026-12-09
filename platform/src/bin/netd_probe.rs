@@ -131,8 +131,8 @@ fn frames(link: NicLink) -> Result<(), String> {
 /// Booted with the kernel's `nic-ring-fault` injection: the stack opens
 /// (the fault is found at the first ring access), the first poll disables
 /// the NIC, and from then on the poll/wait loop must run at the idle
-/// cadence: with no sockets each `wait(10)` pauses the full 10 ms bound,
-/// so two seconds make about 200 passes. A window of 5..=20 ms per pass
+/// cadence: with no sockets each `wait_inputs(&[], 10)` pauses the full
+/// 10 ms bound, so two seconds make about 200 passes. A window of 5..=20 ms per pass
 /// refuses both a spin and a loop that stalls, with the failure counted
 /// and the device reported disabled.
 fn dead_nic(link: NicLink) -> Result<(), String> {
@@ -151,7 +151,7 @@ fn dead_nic(link: NicLink) -> Result<(), String> {
     loop {
         passes += 1;
         stack.poll();
-        stack.wait(10);
+        stack.wait_inputs(&[], 10);
         if absd_runtime::boot_millis().saturating_sub(start) >= DEAD_NIC_MS {
             break;
         }

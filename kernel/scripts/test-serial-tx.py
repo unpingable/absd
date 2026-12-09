@@ -115,12 +115,37 @@ pub use absd_abi::{program, syscall};
 #[path = "FSD_ESCROW"] pub mod fsd_escrow;
 #[path = "KERNEL_LOG"] pub mod kernel_log;
 #[path = "SERIAL_TX"] pub mod serial_tx;
+#[path = "SERIAL_PACE"] pub mod serial_pace;
 #[path = "DEFER_LOG"] pub mod defer_log;
 #[path = "PRESENTATION"] pub mod console_presentation;
 mod process { pub const KERNEL_PARENT: u64 = 0; }
 // Hardware containment is outside this host presentation fixture.
 mod contain { pub fn fatal() {} }
-mod sched { pub fn now() -> u64 { 42 } }
+mod sched {
+    // Fixed at 42 except in the pacing cases, which move it to calibrate.
+    pub static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(42);
+    pub fn now() -> u64 { NOW.load(std::sync::atomic::Ordering::Relaxed) }
+}
+/// B3 pacing cases: calibrate the TSC over 256 fixture ticks and enter
+/// managed presentation, so console writes are paced.
+/// `calibrate_ms`: real time across the 256 fixture ticks; it sets the TSC
+/// cycles per tick and so the savings cap (a tiny cap lets a backlog build).
+fn paced(handles: &mut handle::HandleTable, calibrate_ms: u64) -> u64 {
+    use std::sync::atomic::Ordering;
+    sched::NOW.store(0, Ordering::Relaxed);
+    serial::pump();
+    std::thread::sleep(std::time::Duration::from_millis(calibrate_ms));
+    sched::NOW.store(256, Ordering::Relaxed);
+    serial::pump();
+    let console = handles.insert(handle::Object::Console, handle::RIGHT_WRITE).unwrap();
+    serial::presentation_request(1, 0, 0, handles, console, 1, 0).unwrap();
+    console
+}
+fn tick(now: u64) {
+    sched::NOW.store(now, std::sync::atomic::Ordering::Relaxed);
+    // Let the TSC move so the pacing balance refills.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+}
 mod serial;
 mod smp_user { pub fn enabled() -> bool { false } }
 mod kernel_lock {
@@ -456,6 +481,80 @@ fn main() {
             let want: Vec<_> = want.iter().map(|(s, t)| (s.to_string(), t.to_string(), 6)).collect();
             assert_eq!(entries, want, "the kernel log does not hold SPAWN BINDING in order");
         }
+        "pacing-entry-backpressure" => {
+            // A backlog queued unpaced while COM1 is busy survives entry to
+            // pacing; writes are held back until COM1 has been seen busy for
+            // the whole stall limit, never on a stale timestamp.
+            for _ in 0..3000 { serial::display_byte_out(b'u'); }
+            let mut handles = handle::HandleTable::new(1);
+            paced(&mut handles, 256); // a realistic cap: every pump tries COM1
+            let line = [b'p'; 256];
+            tick(1_000);
+            assert_eq!(serial::console_write(&line), None, "stalled on entry to pacing");
+            tick(1_100);
+            assert_eq!(serial::console_write(&line), None, "stalled before the limit");
+            tick(1_101);
+            assert_eq!(serial::console_write(&line), Some(256), "the stall rule after the limit");
+            assert!(ports::BYTES.lock().unwrap().is_empty(), "a busy COM1 took bytes");
+        }
+        "release-reclaim-stall" => {
+            // A managed release and reclaim between pumps, with COM1 busy and
+            // its queue over the limit after a genuine stall: the first write
+            // after reclaim must start a fresh busy interval, not reuse the
+            // expired one.
+            for _ in 0..3000 { serial::display_byte_out(b'u'); }
+            let mut handles = handle::HandleTable::new(1);
+            let console = paced(&mut handles, 256); // a realistic cap: every pump tries COM1
+            let line = [b'p'; 256];
+            tick(1_000);
+            assert_eq!(serial::console_write(&line), None);
+            tick(1_101);
+            assert_eq!(serial::console_write(&line), Some(256), "a genuine stall");
+            serial::presentation_request(1, 0, 0, &handles, console, 0, 0).unwrap();
+            serial::presentation_request(1, 0, 0, &handles, console, 1, 0).unwrap();
+            tick(1_102);
+            assert_eq!(serial::console_write(&line), None, "reclaim reused the expired interval");
+            tick(1_202);
+            assert_eq!(serial::console_write(&line), None, "stalled before a fresh limit");
+            tick(1_203);
+            assert_eq!(serial::console_write(&line), Some(256), "the stall rule after a fresh limit");
+        }
+        "button-fallback-screen" => {
+            // The ACPI power-button fallback's terminal record with a paced
+            // screen backlog: no queued UI byte is drawn before or inside it,
+            // and COM1 carries everything in order.
+            ports::READY.store(true, Ordering::Relaxed);
+            let mut handles = handle::HandleTable::new(1);
+            paced(&mut handles, 0);
+            tick(1_000);
+            let mut queued = 0;
+            while serial::console_write(&[b'q'; 256]) == Some(256) { queued += 256; }
+            let drawn = framebuffer::BYTES.lock().unwrap().len();
+            assert!(queued > drawn + 1024, "no screen backlog: queued {queued}, drawn {drawn}");
+            let line = "ACPI POWER BUTTON outcome=unclean reason=lifecycle-timeout fallback=stop\n";
+            serial::emergency_line(line);
+            let screen = framebuffer::BYTES.lock().unwrap().clone();
+            assert_eq!(screen.len(), drawn + line.len(), "old screen bytes drawn with the record");
+            assert!(screen.ends_with(line.as_bytes()));
+            serial::finish_output();
+            let com1 = ports::BYTES.lock().unwrap().clone();
+            assert!(com1.ends_with(line.as_bytes()));
+            assert_eq!(com1.len(), queued + line.len(), "COM1 lost or reordered bytes");
+            assert_eq!(serial::tx_dropped(), 0);
+        }
+        "repeat-claim-noop" => {
+            // A managed-presentation request while already managed renders
+            // nothing outside the pacing balance.
+            ports::READY.store(true, Ordering::Relaxed);
+            let mut handles = handle::HandleTable::new(1);
+            let console = paced(&mut handles, 0);
+            tick(1_000);
+            while serial::console_write(&[b'r'; 256]) == Some(256) {}
+            let before = (ports::BYTES.lock().unwrap().len(), framebuffer::BYTES.lock().unwrap().len());
+            serial::presentation_request(1, 0, 0, &handles, console, 1, 0).unwrap();
+            let after = (ports::BYTES.lock().unwrap().len(), framebuffer::BYTES.lock().unwrap().len());
+            assert_eq!(before, after, "a repeated claim rendered outside the balance");
+        }
         other => panic!("unknown case: {other}"),
     }
 }
@@ -464,7 +563,7 @@ fn main() {
         # Control binding-on-console: the boot writer's old console print.
         fixture = fixture.replace("BINDING_WRITER", "serial::write" if control == "binding-on-console" else "serial::log_only")
         for marker, path in [("KEYBOARD_STATE", "src/keyboard.rs"), ("KEYBOARD_CONTROL", "src/keyboard_control_types.rs"), ("USB_KEYBOARD", "src/usb_keyboard.rs"), ("XHCI_RING", "src/xhci_ring.rs"), ("HANDLE", "src/handle.rs"), ("OBJECT", "src/object.rs"), ("FSD_ESCROW", "src/fsd_escrow.rs"),
-                             ("KERNEL_LOG", "src/kernel_log.rs"), ("SERIAL_TX", "src/serial_tx.rs"), ("DEFER_LOG", "src/defer_log.rs"), ("PRESENTATION", "src/console_presentation.rs")]:
+                             ("KERNEL_LOG", "src/kernel_log.rs"), ("SERIAL_TX", "src/serial_tx.rs"), ("SERIAL_PACE", "src/serial_pace.rs"), ("DEFER_LOG", "src/defer_log.rs"), ("PRESENTATION", "src/console_presentation.rs")]:
             fixture = fixture.replace(marker, str(ROOT / path))
         (work / "fixture.rs").write_text(fixture)
         subprocess.run(["rustc", "--edition=2024", "--crate-name", "absd_abi", "--crate-type=rlib",
@@ -476,7 +575,7 @@ fn main() {
         cases = ["transient", "scheduler-pump", "terminal-ready", "nonterminal-keeps-pending", "terminal-stalled", "orderly-stalled", "fatal-not-lowered", "running-no-wait", "fatal-budget-shared", "overflow",
                  "absent-status", "digest-boundary", "wrap", "managed-output", "managed-authority",
                  "managed-emergency", "presenter-ended", "managed-pending-prefix", "panic-detail", "kernel-fault-detail", "keyboard-purge",
-                 "record-log-only"]
+                 "record-log-only", "pacing-entry-backpressure", "button-fallback-screen", "repeat-claim-noop", "release-reclaim-stall"]
         if chosen:=os.environ.get("ABSD_SERIAL_CASE"):
             assert chosen in cases
             cases=[chosen]

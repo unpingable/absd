@@ -160,10 +160,10 @@ def j1(events, size=23, first=50):
 
 CATS = [
     ("stdout", "sshd: conn 5: from 10.0.2.2:46654\nSSH SESSION CHILD pid=9 spawn_right=false argv0=/bin/cat "
-               "fs_slot=7 spares=[] control=false\nsshd: conn 5: exec \"/bin/cat\"\n"),
-    ("stdout", "SSH SESSION CHILD pid=10 spawn_right=false argv0=/bin/cat fs_slot=8 spares=[] control=false\n"
+               "fs_slot=7 spares=[] spawn_source=kernel control=false\nsshd: conn 5: exec \"/bin/cat\"\n"),
+    ("stdout", "SSH SESSION CHILD pid=10 spawn_right=false argv0=/bin/cat fs_slot=8 spares=[] spawn_source=kernel control=false\n"
                "sshd: conn 6: exec \"/bin/cat\"\n"),
-    ("stdout", "SSH SESSION CHILD pid=11 spawn_right=false argv0=/bin/cat fs_slot=9 spares=[] control=false\n"
+    ("stdout", "SSH SESSION CHILD pid=11 spawn_right=false argv0=/bin/cat fs_slot=9 spares=[] spawn_source=kernel control=false\n"
                "sshd: conn 7: exec \"/bin/cat\"\n"),
 ]
 REFUSED = ("stderr", "SSH GLOBAL REFUSED source=Some((10.0.2.2, 46684)) limit=3 slots=3 pool=3\n")
@@ -175,10 +175,10 @@ CAT_END = ("stdout", "sshd: conn 5: session child exited: Code(0)\nSSH FS RELEAS
                      "sshd: conn 5: end: connection closed (defunct)\n")
 UPLOAD = [
     ("stdout", "sshd: conn 20: authenticated\nSSH SESSION CHILD pid=30 spawn_right=true argv0=/bin/absd-sh fs_slot=7 "
-               "spares=[8, 9] control=true\nsshd: conn 20: exec \"cat > /home/operator/cut\"\n"),
+               "spares=[8, 9] spawn_source=kernel control=true\nsshd: conn 20: exec \"cat > /home/operator/cut\"\n"),
     ("stdout", "SSH SESSION END pid=30 sent=1 exited=true forced=false ms=12 read=4\n"
                "SSH FS RELEASE slot=7 spares=[8, 9] closed=0\nsshd: conn 20: end: connection closed (defunct)\n"),
-    ("stdout", "SSH SESSION CHILD pid=31 spawn_right=true argv0=/bin/absd-sh fs_slot=7 spares=[8, 9] control=true\n"
+    ("stdout", "SSH SESSION CHILD pid=31 spawn_right=true argv0=/bin/absd-sh fs_slot=7 spares=[8, 9] spawn_source=kernel control=true\n"
                "sshd: conn 21: exec \"ls / | wc -l\"\nsshd: conn 21: session child exited: Code(0)\n"),
 ]
 
@@ -220,17 +220,56 @@ class JournalJudges(unittest.TestCase):
             with self.subTest(name), self.assertRaises(ValueError):
                 fixture.sshd_lines(export)
 
+    def cap_judge(self, lines, after, *, before_refusal=(True, True, True), after_refusal=(True, True, True)):
+        return fixture.cap_judge(lines, after, before_refusal=before_refusal, after_refusal=after_refusal)
+
     def test_cap_judge_accepts_the_held_three_and_one_refusal(self):
-        ok, detail = fixture.cap_judge(self.lines([*CATS, REFUSED, CAT_END]), 0)
+        ok, detail = self.cap_judge(self.lines([*CATS, REFUSED, CAT_END]), 0)
         self.assertTrue(ok, detail)
 
-    def test_cap_judge_accepts_234s_post_auth_capacity_refusal(self):
-        ok, detail = fixture.cap_judge(self.lines([*CATS, *REFUSED_POSTAUTH, CAT_END]), 0)
+    def test_cap_judge_accepts_gojira_interleaved_streams(self):
+        # Canonical parsed record order from Gojira's seventh operator cell.
+        lines = [
+            (520, "stdout", 'sshd: conn 15: exec "/bin/cat"'),
+            (523, "stdout", 'sshd: conn 16: exec "/bin/cat"'),
+            (525, "stderr", "sshd: conn 18: capacity refusal class=Ordinary"),
+            (529, "stdout", 'sshd: conn 17: exec "/bin/cat"'),
+            (536, "stdout", "sshd: conn 15: session child exited: Code(0)"),
+            (537, "stdout", "sshd: conn 15: end: connection closed (defunct)"),
+        ]
+        ok, detail = self.cap_judge(lines, 484)
         self.assertTrue(ok, detail)
+
+    def test_cap_judge_rejects_same_stream_refusal_before_third_start(self):
+        events = [*CATS[:2], ("stdout", REFUSED[1]), CATS[2], CAT_END]
+        self.assertFalse(self.cap_judge(self.lines(events), 0)[0])
+
+    def test_cap_judge_requires_three_distinct_connections(self):
+        duplicate = [CATS[0], CATS[1], CATS[1], REFUSED, CAT_END]
+        self.assertFalse(self.cap_judge(self.lines(duplicate), 0)[0])
+
+    def test_cap_judge_requires_each_client_on_both_sides_of_refusal(self):
+        lines = self.lines([*CATS, *REFUSED_POSTAUTH, CAT_END])
+        for name in ("before_refusal", "after_refusal"):
+            for reports in ((True, False, True), (True, True)):
+                with self.subTest(name=name, reports=reports):
+                    self.assertFalse(self.cap_judge(lines, 0, **{name: reports})[0])
+
+    def test_cap_judge_accepts_234s_post_auth_capacity_refusal(self):
+        ok, detail = self.cap_judge(self.lines([*CATS, *REFUSED_POSTAUTH, CAT_END]), 0)
+        self.assertTrue(ok, detail)
+
+    def test_child_record_must_state_the_kernels_spawn_right(self):
+        # #288: on a served boot spawn_right is read from the kernel; a line
+        # that only states sshd's decision, or names no source, is not accepted.
+        line = "SSH SESSION CHILD pid=9 spawn_right=true argv0=/bin/absd-sh fs_mode=accounted spares=[] {}control=true"
+        self.assertIsNotNone(fixture.CHILD.fullmatch(line.format("spawn_source=kernel ")))
+        self.assertIsNone(fixture.CHILD.fullmatch(line.format("spawn_source=decided ")))
+        self.assertIsNone(fixture.CHILD.fullmatch(line.format("")))
 
     def test_cap_judge_refuses_departures_of_the_post_auth_form(self):
         ran = ("stdout", "SSH SESSION CHILD pid=12 spawn_right=false argv0=/bin/cat fs_slot=10 spares=[] "
-                         "control=false\nsshd: conn 8: exec \"echo fourth\"\n")
+                         "spawn_source=kernel control=false\nsshd: conn 8: exec \"echo fourth\"\n")
         for name, events in (
                 ("the over-limit connection runs a command", [*CATS, *REFUSED_POSTAUTH, ran, CAT_END]),
                 ("both forms for one arrival", [*CATS, REFUSED, *REFUSED_POSTAUTH, CAT_END]),
@@ -243,17 +282,17 @@ class JournalJudges(unittest.TestCase):
                 ("sshd listening again", [*CATS, *REFUSED_POSTAUTH,
                                           ("stdout", "SSH LISTENING port=22 authorized_keys=1 preauth_per_source=2\n"),
                                           CAT_END]),
-                ("refused after one ended", [*CATS, CAT_END, *REFUSED_POSTAUTH]),
+                ("stderr refusal after a stderr end", [*CATS, ("stderr", CAT_END[1]), *REFUSED_POSTAUTH]),
                 ("no refusal at all: the fourth succeeds", [*CATS, ran, CAT_END])):
             with self.subTest(name):
-                self.assertFalse(fixture.cap_judge(self.lines(events), 0)[0])
+                self.assertFalse(self.cap_judge(self.lines(events), 0)[0])
 
     def test_cap_client_contract_follows_the_refusal_form(self):
         text = fixture.CAPACITY_TEXT
         self.assertEqual(text, b"sshd: ordinary session capacity is full (3); end a session, or use a management key "
                                b"for recovery\n")
-        pre = fixture.cap_judge(self.lines([*CATS, REFUSED, CAT_END]), 0)
-        post = fixture.cap_judge(self.lines([*CATS, *REFUSED_POSTAUTH, CAT_END]), 0)
+        pre = self.cap_judge(self.lines([*CATS, REFUSED, CAT_END]), 0)
+        post = self.cap_judge(self.lines([*CATS, *REFUSED_POSTAUTH, CAT_END]), 0)
         self.assertTrue(pre[1].startswith("form=pre ") and post[1].startswith("form=post "), (pre, post))
         form = lambda judged: judged[1].split(" ", 1)[0].split("=", 1)[1]
         self.assertTrue(fixture.cap_client_ok(255, b"", b"", form(pre)))
@@ -276,12 +315,11 @@ class JournalJudges(unittest.TestCase):
                 ("two refusals", [*CATS, REFUSED, REFUSED, CAT_END], 0),
                 ("another limit", [*CATS, (REFUSED[0], REFUSED[1].replace("limit=3", "limit=4")), CAT_END], 0),
                 ("only two held", [*CATS[:2], REFUSED, CAT_END], 0),
-                ("refused before the third", [*CATS[:2], REFUSED, CATS[2], CAT_END], 0),
-                ("refused after one ended", [*CATS, CAT_END, REFUSED], 0),
+                ("stdout end before last stdout start", [*CATS[:2], CAT_END, CATS[2], REFUSED], 0),
                 ("none ended yet", [*CATS, REFUSED], 0),
                 ("records before the window", [*CATS, REFUSED, CAT_END], 10_000)):
             with self.subTest(name):
-                self.assertFalse(fixture.cap_judge(self.lines(events), after)[0])
+                self.assertFalse(self.cap_judge(self.lines(events), after)[0])
 
     def test_upload_and_pipeline_judges_accept_the_contract(self):
         lines = self.lines(UPLOAD)
@@ -305,8 +343,8 @@ class JournalJudges(unittest.TestCase):
 
     def test_pipeline_judge_reads_the_shell_record_not_the_output(self):
         for name, events in (
-                ("no spares", [UPLOAD[0], UPLOAD[1], ("stdout", UPLOAD[2][1].replace("spares=[8, 9] control=true\n"
-                                                                                   "sshd: conn 21", "spares=[] control=true\nsshd: conn 21"))]),
+                ("no spares", [UPLOAD[0], UPLOAD[1], ("stdout", UPLOAD[2][1].replace("spares=[8, 9] spawn_source=kernel control=true\n"
+                                                                                   "sshd: conn 21", "spares=[] spawn_source=kernel control=true\nsshd: conn 21"))]),
                 ("one spare", [("stdout", UPLOAD[2][1].replace("spares=[8, 9]", "spares=[8]"))]),
                 ("no pipeline", UPLOAD[:2])):
             with self.subTest(name):
@@ -356,7 +394,7 @@ class JournalJudges(unittest.TestCase):
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "OperatorMatrix")
         logs = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "logs")
         body = ast.Module(body=logs.body[:2], type_ignores=[])
-        baseline = b"fsd journal-health journal/ network-recovery network-status sshd"
+        baseline = b"fsd fsd-recovery journal-health journal/ network-recovery network-status sshd"
         cases = [(baseline, 0, True), (baseline + b" sshd.0", 0, True),
                  (baseline + b" fsd.0 sshd.0", 0, False),
                  (baseline + b" unknown", 0, False), (baseline + b" sshd.1", 0, False),
@@ -400,8 +438,8 @@ class JournalJudges(unittest.TestCase):
         self.assertEqual(consumer.sshd_journal.call_args.kwargs["timeout"], 14)
 
     def test_var_log_is_exact(self):
-        self.assertEqual(fixture.VAR_LOG, [b"fsd", b"journal-health", b"journal/", b"network-recovery",
-                                           b"network-status", b"sshd"])
+        self.assertEqual(fixture.VAR_LOG, [b"fsd", b"fsd-recovery", b"journal-health", b"journal/",
+                                           b"network-recovery", b"network-status", b"sshd"])
 
 
 class ManagedReconfiguration(unittest.TestCase):
@@ -415,7 +453,9 @@ class ManagedReconfiguration(unittest.TestCase):
     def prior(self):
         cg, rr = fixture.cg, fixture.release_record
         tree = {rr.SELECTED: rr.selected_bytes("dev", True), "/home/operator/x": b"x", **self.BASE}
-        tree.update({cg.generation_path(1, i): self.BASE[path] for i, path in enumerate(cg.PATHS)})
+        # The four required components. An optional one (net-access.conf) is
+        # in a generation only where a case below puts it there.
+        tree.update({cg.generation_path(1, i): self.BASE[path] for i, path in enumerate(cg.PATHS) if path in self.BASE})
         tree[cg.SELECTOR] = cg.State(2, 1, 0, 0, 2).encode()
         return tree
 
@@ -443,10 +483,58 @@ class ManagedReconfiguration(unittest.TestCase):
                 selector, staged, added, removed = fixture.reconfigure_expectation(prior, before, name, content)
                 found, listed = self.product(prior, name, content, built)
                 self.assertEqual((len(added), len(removed)), (5, 0 if built else 1))
+                self.assertEqual(fixture.reconfigure_lines(prior, name), 5)
                 self.assertTrue(fixture.reconfigured(prior, found, name, content, selector, staged))
                 self.assertTrue(fixture.manifest_delta(before, listed, added, removed))
                 self.assertEqual(staged[fixture.cg.generation_path(2, fixture.cg.PATHS.index(f"/etc/{name}"))],
                                  content)
+
+    POLICY = b"absd-net-access/1\nresolver 10.0.2.3\nallow any 80 443 for remote\n"
+
+    def test_a_stored_net_access_policy_rides_into_the_new_generation(self):
+        # A machine installed with the component: generation 1 holds the
+        # policy, so a change to another file carries it into generation 2
+        # and MANIFEST gains six lines, not five.
+        cg = fixture.cg
+        prior, name, content = self.prior(), "sshd.conf", b"port 2201\n"
+        prior[cg.generation_path(1, 4)] = self.POLICY
+        for built in (True, False):
+            with self.subTest(built=built):
+                before = self.manifest(prior, built)
+                selector, staged, added, removed = fixture.reconfigure_expectation(prior, before, name, content)
+                found, listed = self.product(prior, name, content, built)
+                self.assertEqual(staged[cg.generation_path(2, 4)], self.POLICY)
+                self.assertEqual((len(added), fixture.reconfigure_lines(prior, name)), (6, 6))
+                self.assertTrue(fixture.reconfigured(prior, found, name, content, selector, staged))
+                self.assertTrue(fixture.manifest_delta(before, listed, added, removed))
+                # The policy dropped from the new generation, or its line from MANIFEST, is refused.
+                dropped = {path: data for path, data in found.items() if path != cg.generation_path(2, 4)}
+                self.assertFalse(fixture.reconfigured(prior, dropped, name, content, selector, staged))
+                short = "\n".join(l for l in listed.splitlines() if "/g0000000000000002/net-access.conf" not in l) + "\n"
+                self.assertFalse(fixture.manifest_delta(before, short, added, removed))
+
+    def test_a_legacy_policy_file_is_not_taken_into_a_generation_by_another_change(self):
+        # An installation older than the component, on its own /etc/net-access.conf:
+        # the four-file generation stays four files, and the file stays where it is.
+        cg = fixture.cg
+        prior, name, content = self.prior(), "sshd.conf", b"port 2201\n"
+        prior["/etc/net-access.conf"] = self.POLICY
+        before = self.manifest(prior)
+        selector, staged, added, removed = fixture.reconfigure_expectation(prior, before, name, content)
+        found, listed = self.product(prior, name, content)
+        self.assertNotIn(cg.generation_path(2, 4), staged)
+        self.assertNotIn(cg.generation_path(2, 4), found)
+        self.assertEqual((len(added), fixture.reconfigure_lines(prior, name)), (5, 5))
+        self.assertEqual(found["/etc/net-access.conf"], self.POLICY)
+        self.assertTrue(fixture.reconfigured(prior, found, name, content, selector, staged))
+        self.assertTrue(fixture.manifest_delta(before, listed, added, removed))
+        # Replacing the policy itself is what stores one: a fifth file, six lines.
+        selector, staged, added, removed = fixture.reconfigure_expectation(prior, before, "net-access.conf", b"absd-net-access/1\n")
+        found, listed = self.product(prior, "net-access.conf", b"absd-net-access/1\n")
+        self.assertEqual(staged[cg.generation_path(2, 4)], b"absd-net-access/1\n")
+        self.assertEqual((len(added), fixture.reconfigure_lines(prior, "net-access.conf")), (6, 6))
+        self.assertTrue(fixture.reconfigured(prior, found, "net-access.conf", b"absd-net-access/1\n", selector, staged))
+        self.assertTrue(fixture.manifest_delta(before, listed, added, removed))
 
     def test_departures_are_refused(self):
         name, content = "sshd.conf", b"port 2201\n"

@@ -176,6 +176,28 @@ def store_files(directory):
             if p.name in ("ag.sqlite", "ag.sqlite-wal") and p.stat().st_size > 0}
 
 
+def civil_instant_problem(instant, before, after):
+    """Why a guest AG instant cannot be the civil clock, or None.
+
+    AG derives it as civil_clock::info().unix_ns / 1_000_000 (patches/
+    ag-loopctl-absd.patch, now_unix_ms), so it is an integer millisecond
+    count and sub-second values are legitimate. It must be positive and fall
+    inside the host's whole-second window [before, after] widened by 2 s.
+    """
+    if isinstance(instant, bool) or not isinstance(instant, int):
+        return "is not an integer millisecond count"
+    if instant <= 0:
+        return "is not positive"
+    if not (before - 2) * 1000 <= instant <= (after + 2) * 1000:
+        return f"is outside the host clock window [{before}, {after}] seconds"
+    return None
+
+
+def require_civil_instant(label, instant, before, after):
+    problem = civil_instant_problem(instant, before, after)
+    require(problem is None, f"{label} instant {instant} {problem}")
+
+
 def instants(dumped):
     rows = dumped["tables"]["transitions"]
     return [(row["transition_kind"], row["recorded_at_unix_ms"]) for row in rows]
@@ -516,9 +538,7 @@ def run_variant(m, fixture, twin, common_image, common, variant, record_elf, ini
     moments = instants(dump(native_store(image)))
     require([kind for kind, _ in moments] == ["campaign_created"], f"{name}: init transitions")
     init_now = moments[0][1]
-    require(init_now % 1000 == 0, f"{name}: init instant {init_now} is not whole RTC seconds")
-    require(init.before - 2 <= init_now / 1000 <= init.after + 2,
-            f"{name}: init instant {init_now} outside the host clock window [{init.before}, {init.after}]")
+    require_civil_instant(f"{name}: init", init_now, init.before, init.after)
 
     # Boot: ag-loopctl record-proposal; its resolver call goes through init.
     # After the worker, init runs the same resolver image as the read-only
@@ -555,9 +575,7 @@ def run_variant(m, fixture, twin, common_image, common, variant, record_elf, ini
         require([kind for kind, _ in moments] == ["campaign_created", "proposal_recorded"],
                 f"{name}: native transitions")
         record_now = moments[1][1]
-        require(record_now % 1000 == 0, f"{name}: record instant {record_now} is not whole RTC seconds")
-        require(record.before - 2 <= record_now / 1000 <= record.after + 2,
-                f"{name}: record instant {record_now} outside the host clock window")
+        require_civil_instant(f"{name}: record", record_now, record.before, record.after)
         twins = [twin2.run(init_now, record_now, "exact")]
         state = json.loads(record.stdout)
         observation = state["state"]["proposal_recorded"]["observation"]

@@ -4,6 +4,14 @@
 //! Every user address space lives entirely inside PML4 entry 1, so user page
 //! tables never shadow physical memory the kernel reaches through the
 //! identity map, and everything below that entry is kernel-global.
+//!
+//! A low-base address space (`low-region` kernels only) is the one
+//! exception, and it is a different root rather than a second window: its
+//! user region is PML4 entry 0, and the kernel is not present in that entry
+//! at all. The kernel is mapped only through the supervisor alias slot
+//! (`KERNEL_ALIAS_BASE`), and kernel entry leaves the root before any
+//! identity address is used. No root ever carries both a user table and the
+//! kernel table under the same PML4 entry.
 
 /// Whether this build selects the #115 self-host builder resource profile.
 /// Without it every value below is the accepted default.
@@ -12,9 +20,15 @@ pub const BUILDER_PROFILE: bool = cfg!(feature = "builder-profile");
 pub const BUILDER_LARGE_ENVELOPE: bool = cfg!(feature = "builder-large-envelope");
 /// First byte of PML4 entry 1; the user region begins here.
 pub const USER_REGION_BASE: u64 = 0x0000_0080_0000_0000;
-/// One page directory (1 GiB) is enough for the current user programs.
-#[cfg(not(feature = "builder-large-envelope"))]
+/// One page directory (1 GiB) covers ordinary programs. The udev build adds a
+/// second so its device window can stay above the ordinary heap.
+#[cfg(all(
+    not(feature = "builder-large-envelope"),
+    not(feature = "udev-experiment")
+))]
 pub const USER_REGION_SIZE: u64 = 1 << 30;
+#[cfg(all(not(feature = "builder-large-envelope"), feature = "udev-experiment"))]
+pub const USER_REGION_SIZE: u64 = 2 << 30;
 /// #115 builder experiment: three page directories, so the heap window can
 /// sit in GiBs 1-2 while the image and stack windows stay in GiB 0. Only the
 /// ceiling grows; directories, tables and frames are allocated on demand.
@@ -24,6 +38,30 @@ pub const USER_REGION_SIZE: u64 = 3 << 30;
 pub const USER_DIRECTORIES: usize = (USER_REGION_SIZE >> 30) as usize;
 pub const USER_LEAVES: usize = (USER_REGION_SIZE >> 21) as usize;
 pub const USER_REGION_END: u64 = USER_REGION_BASE + USER_REGION_SIZE;
+/// The low-base region: PML4 entry 0 of a split root, the same size as the
+/// ordinary region. Fixed-address foreign executables (for example static
+/// FreeBSD programs linked at 2 MiB) are declared here. The first 64 KiB is
+/// never mapped.
+pub const LOW_REGION_BASE: u64 = 0;
+pub const LOW_REGION_MIN: u64 = 0x1_0000;
+pub const LOW_REGION_END: u64 = LOW_REGION_BASE + USER_REGION_SIZE;
+/// Supervisor-only alias of the kernel's PML4 entry 0, present in every root
+/// of a `low-region` kernel: PML4 entry 256, the first higher-half slot. A
+/// kernel physical/identity address `a` is also reachable at
+/// `KERNEL_ALIAS_BASE + a`.
+pub const KERNEL_ALIAS_BASE: u64 = 0xffff_8000_0000_0000;
+pub const KERNEL_ALIAS_SLOT: usize = 256;
+/// The region (ordinary or low-base) containing `address`, as `(base, end)`.
+/// The two are disjoint, so an address names its own region.
+pub const fn region_of(address: u64) -> Option<(u64, u64)> {
+    if address >= USER_REGION_BASE && address < USER_REGION_END {
+        Some((USER_REGION_BASE, USER_REGION_END))
+    } else if address >= LOW_REGION_MIN && address < LOW_REGION_END {
+        Some((LOW_REGION_BASE, LOW_REGION_END))
+    } else {
+        None
+    }
+}
 /// Accepted ELF `PT_LOAD` window; `user/linker.ld` places `.text` at its start.
 pub const USER_IMAGE_MIN: u64 = USER_REGION_BASE + 0x0040_0000;
 pub const USER_IMAGE_MAX: u64 = USER_REGION_BASE + 0x0400_0000;
@@ -36,14 +74,13 @@ pub const USER_STACK_MAX_PAGES: usize = 1024;
 pub const USER_STACK_PAGES: usize = 2;
 pub const USER_STACK_TOP: u64 = USER_STACK_BASE + USER_STACK_MAX_PAGES as u64 * 4096;
 /// Anonymous pages from `map` come from this window; `unmap` returns them.
-/// 32 MiB: a program that measures a deployment file by reading it whole
-/// (AG's pinned-file check reads a multi-megabyte resolver image) needs more
-/// than the original 4 MiB. It is a per-process ceiling on address space;
-/// frames are still mapped only by `map`.
+/// Ordinary demand mappings may use 768 MiB. Every successful map owns real
+/// frames; this is not overcommit or a promise that the whole extent can be
+/// backed. Reserved services keep their separately declared 32 MiB prefix below.
 #[cfg(not(feature = "builder-large-envelope"))]
 pub const USER_HEAP_BASE: u64 = USER_REGION_BASE + 0x1000_0000;
 #[cfg(not(feature = "builder-profile"))]
-pub const USER_HEAP_PAGES: u64 = 8192;
+pub const USER_HEAP_PAGES: u64 = 196608;
 /// The builder profile's 384 MiB window, for native compiler builds. Not a
 /// supported ABI or resource promotion.
 #[cfg(all(feature = "builder-profile", not(feature = "builder-large-envelope")))]
@@ -56,11 +93,14 @@ pub const USER_HEAP_PAGES: u64 = (2 << 30) / 4096;
 pub const USER_HEAP_END: u64 = USER_HEAP_BASE + USER_HEAP_PAGES * 4096;
 /// Heap pages a process holding a frame reservation may map, and the heap an
 /// admitted service's budget backs. Without the builder envelope this is the
-/// whole window. With it, a reserved process keeps the profile's 384 MiB heap
+/// explicit service prefix (32 MiB ordinary, 384 MiB builder). With the
+/// envelope, a reserved process keeps the profile's 384 MiB heap
 /// (its map search ends there, `frame_geometry::heap_search_end`), so its
 /// heap cannot spend frames promised to its stack; only unreserved processes
 /// get the large window.
-#[cfg(not(feature = "builder-large-envelope"))]
+#[cfg(not(feature = "builder-profile"))]
+pub const SERVICE_HEAP_PAGES: u64 = 8192;
+#[cfg(all(feature = "builder-profile", not(feature = "builder-large-envelope")))]
 pub const SERVICE_HEAP_PAGES: u64 = USER_HEAP_PAGES;
 #[cfg(feature = "builder-large-envelope")]
 pub const SERVICE_HEAP_PAGES: u64 = 98304;
@@ -94,6 +134,12 @@ pub const KERNEL_STACK_PAGES: usize = 16;
 
 const _: () = {
     assert!(USER_REGION_BASE >> 39 == 1);
+    // The low-base region is PML4 entry 0 only, disjoint from the ordinary
+    // region, and the alias slot is a third entry outside user addresses.
+    assert!(LOW_REGION_END <= 1 << 39 && LOW_REGION_END <= USER_REGION_BASE);
+    assert!(LOW_REGION_MIN.is_multiple_of(4096) && LOW_REGION_MIN > 0);
+    assert!((KERNEL_ALIAS_BASE >> 39) & 0x1ff == KERNEL_ALIAS_SLOT as u64);
+    assert!(KERNEL_ALIAS_BASE >= USER_ADDRESS_LIMIT);
     assert!(USER_IMAGE_MIN >= USER_REGION_BASE && USER_IMAGE_MAX <= USER_REGION_END);
     assert!(USER_STACK_BASE >= USER_IMAGE_MAX && USER_STACK_TOP <= USER_REGION_END);
     assert!(USER_STACK_PAGES < USER_STACK_MAX_PAGES);

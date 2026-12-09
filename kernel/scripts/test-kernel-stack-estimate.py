@@ -204,6 +204,28 @@ class Budget(unittest.TestCase):
         self.accepted(result)
         self.assertIn("KERNEL STACK INDIRECT sites=0 functions=0", result.stdout)
 
+    def test_indirect_inventory_keeps_linked_addresses_with_the_same_name(self):
+        text = (
+            stub()
+            + function(0x1000, "user_syscall_dispatch", 0, [(0x2000, "fmt"), (0x3000, "fmt")])
+            + function(0x2000, "fmt[1234567890abcdef]", 0, extra=["call   *%rax"])
+            + function(0x3000, "fmt[abcdef1234567890]", 0, extra=["jmp    *%rcx"])
+        )
+        result = run(text, allow=f"indirect\tfmt\t{REASON}\n")
+        self.accepted(result)
+        self.assertIn("KERNEL STACK INDIRECT sites=2 functions=2", result.stdout)
+        self.assertIn("listed fmt at 0x2000 (callees omitted)", result.stdout)
+        self.assertIn("listed fmt at 0x3000 (callees omitted)", result.stdout)
+        self.assertIn("2002: call   *%rax", result.stdout)
+        self.assertIn("3002: jmp    *%rcx", result.stdout)
+
+    def test_inferred_indirect_targets_are_counted_separately(self):
+        text = self.kernel(0x100, spawn_extra=["mov    $0x3000,%rax", "call   *%rax"])
+        result = run(text)
+        self.accepted(result)
+        self.assertIn("KERNEL STACK INDIRECT sites=0 functions=0", result.stdout)
+        self.assertIn("inferred-target-sites=1", result.stdout)
+
     def test_the_allowlist_is_required_and_needs_reasons(self):
         with tempfile.TemporaryDirectory(prefix="absd-kstack-") as work:
             listing = Path(work) / "kernel.s"

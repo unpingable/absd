@@ -68,7 +68,12 @@ python3 absd-try.py create ./machine --assets . --key ./absd-key.pub --accel tcg
 python3 absd-try.py boot ./machine --port 2222 --accel tcg
 ```
 
-Leave this boot terminal running and wait for these two lines:
+`create` prints `CREATED` and then `ENROLLED keys=1 sha256=...`. The
+`sha256=` value is the SHA-256 of the enrolled key list (the bytes of
+`absd-key.pub`), not the SSH fingerprint of your key, so it will not match
+`ssh-keygen -lf absd-key.pub`.
+
+Leave the boot terminal running and wait for these two lines:
 
 ```text
 absd-try: HOST KEY LOADED SHA256:... (read from the VM console, recorded in machine/known_hosts)
@@ -142,6 +147,9 @@ before. In the guest, run
 `cd /home/operator && /bin/absd-sh preview-run.sh` and check for the
 same output. End with `shutdown`.
 
+The `reboot` builtin also works: the boot terminal prints the `HOST KEY`
+line (the same fingerprint) and `READY` again, and you log in the same way.
+
 ## Remove the machine and the key
 
 When you have finished, and the boot terminal shows `POWERED OFF`, run
@@ -188,7 +196,9 @@ number of new machines.
 ## Limits of this preview
 
 This kit has no C compiler in the guest (`/bin/cc` is absent) and no
-host C development kit. It has been tested under QEMU with TCG only.
+host C development kit. The path in this guide is QEMU with TCG, and
+that is the path the kit was tested on. A boot under KVM was also
+observed in development; KVM is not part of what this preview supports.
 KVM, physical hardware, recovery after a crash, and full Unix
 compatibility are outside what this guide covers.
 

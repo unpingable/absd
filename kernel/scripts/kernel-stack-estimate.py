@@ -93,6 +93,7 @@ class Function:
         self.own = 0  # deepest modelled stack depth inside the function
         self.calls = []  # (depth at the site, target address, is_tail, text)
         self.indirect = []  # instruction text of unfollowed indirect sites
+        self.inferred = 0  # sites followed using a register or stack-slot candidate
         self.tables = 0
         self.problems = []
         self.probes = 0  # page steps of the frame followed by a probe write
@@ -276,6 +277,7 @@ def model(function, body, memory):
                     targets = None if word is None else [word]
                 elif pointer is not None:
                     targets = sorted(pointer)
+                    function.inferred += 1
             if targets is not None:
                 for target in targets:
                     function.calls.append((depth, target, tail, where))
@@ -342,10 +344,11 @@ def analyse(functions, allow):
         if needed not in names:
             raise SystemExit(f"kernel-stack-estimate: no {needed} in the kernel")
     findings = []
-    reached_indirect = {}
+    reached_indirect = []
     used = {kind: set() for kind in KINDS}
     visited = set()
     tables = 0
+    inferred = 0
     memo = {}
     active = []  # functions on the current path
     sites = []  # (depth, is_tail) of the transfer each of them is making
@@ -356,7 +359,7 @@ def analyse(functions, allow):
     def walk(function):
         """(bytes below entry, chain, index of the outermost active function
         a cut cycle in this subtree closes at)."""
-        nonlocal tables
+        nonlocal tables, inferred
         if function.address in memo:
             return memo[function.address] + (never,)
         for kind in ("stack-switch", "terminal"):
@@ -369,10 +372,11 @@ def analyse(functions, allow):
         if function.address not in visited:
             visited.add(function.address)
             tables += function.tables
+            inferred += function.inferred
             for problem in function.problems:
                 findings.append(f"{function.name}: {problem}")
             if function.indirect:
-                reached_indirect[function.name] = len(function.indirect)
+                reached_indirect.append(function)
                 if function.name in allow["indirect"]:
                     used["indirect"].add(function.name)
                 else:
@@ -438,6 +442,7 @@ def analyse(functions, allow):
         "unprobed": [f"{function.name}: {where}" for function in functions for where in function.unprobed],
         "entry": entry,
         "indirect": reached_indirect,
+        "inferred": inferred,
         "tables": tables,
         "used": used,
         "unused": sorted(f"{kind} {name}" for kind in KINDS for name in set(allow[kind]) - used[kind]),
@@ -469,12 +474,16 @@ def main():
         ).stdout
     worst, chain, findings, facts = analyse(parse(text, memory), allow)
     limit = args.stack_bytes - args.margin
-    sites = sum(facts["indirect"].values())
+    sites = sum(len(function.indirect) for function in facts["indirect"])
     print(f"KERNEL STACK INDIRECT sites={sites} functions={len(facts['indirect'])} "
-          f"jump-tables={facts['tables']} reachable-functions={facts['functions']}")
-    for name in sorted(facts["indirect"]):
-        listed = "listed" if name in allow["indirect"] else "UNLISTED"
-        print(f"  indirect {facts['indirect'][name]:>3} {listed} {name}")
+          f"jump-tables={facts['tables']} reachable-functions={facts['functions']} "
+          f"inferred-target-sites={facts['inferred']}")
+    for function in sorted(facts["indirect"], key=lambda item: (item.name, item.address)):
+        listed = "listed" if function.name in allow["indirect"] else "UNLISTED"
+        print(f"  indirect {len(function.indirect):>3} {listed} {function.name} "
+              f"at {function.address:#x} (callees omitted)")
+        for site in function.indirect:
+            print(f"    {site}")
     for kind in ("stack-switch", "terminal", "recursion"):
         for name in sorted(facts["used"][kind]):
             print(f"  {kind} {name}")

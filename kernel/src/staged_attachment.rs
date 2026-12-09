@@ -85,7 +85,7 @@ pub fn attach(
     default_console: u64,
     transfers: &[Transfer],
     write: impl FnOnce(&[u64]) -> Result<(), ()>,
-    retain: impl FnMut(Object, u8),
+    retain: impl FnMut(Object, u32),
 ) -> Result<u64, AttachError> {
     attach_with_receivers(table, default_console, transfers, 2, write, retain)
 }
@@ -96,7 +96,7 @@ pub fn attach_without_fsd(
     default_console: u64,
     transfers: &[Transfer],
     write: impl FnOnce(&[u64]) -> Result<(), ()>,
-    retain: impl FnMut(Object, u8),
+    retain: impl FnMut(Object, u32),
 ) -> Result<u64, AttachError> {
     attach_with_receivers(table, default_console, transfers, 0, write, retain)
 }
@@ -107,7 +107,7 @@ fn attach_with_receivers(
     transfers: &[Transfer],
     receivers: usize,
     write: impl FnOnce(&[u64]) -> Result<(), ()>,
-    mut retain: impl FnMut(Object, u8),
+    mut retain: impl FnMut(Object, u32),
 ) -> Result<u64, AttachError> {
     let n = transfers.len();
     if n == 0 || n > MAX_SPAWN_HANDLES - receivers || table.reserved_count() != receivers {

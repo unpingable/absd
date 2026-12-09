@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Configuration generation host consumers and interrupted offline plans."""
+from pathlib import Path
+import importlib.util
+import struct
+import json
+import subprocess
+import base64
+import sys
+import unittest
+from unittest import mock
+from contextlib import nullcontext
+import tempfile
+
+ROOT=Path(__file__).resolve().parents[2]
+sys.path.insert(0,str(ROOT/'scripts'))
+import absd_try
+import config_generation as cfg
+
+def selector(revision=2,good=2,previous=1,pending=0,next_id=3):
+    return cfg.State(revision,good,previous,pending,next_id).encode()
+
+def files():
+    out={'/etc/network.conf':b'address 10.0.2.15\nnetmask 255.255.255.0\n', '/etc/sshd.conf':b'port 22\n'}
+    for generation,address,port in [(1,'10.0.2.16',2201),(2,'10.0.2.17',2202)]:
+        prefix=f'/absd/config/g{generation:016x}'
+        out.update({prefix+'/network.conf':f'address {address}\nnetmask 255.255.255.0\n'.encode(),prefix+'/sshd.conf':f'port {port}\n'.encode(),prefix+'/authorized_keys':b'public-only\n',prefix+'/hostname':b'absd\n'})
+    out['/absd/config/selector']=selector()
+    out['/absd/selected']=cfg.rr.selected_bytes('dev',True)
+    return out
+
+class DeclarationParity(unittest.TestCase):
+    def test_actual_rust_declaration_matches_python_paths_names_and_file_bound(self):
+        with tempfile.TemporaryDirectory(prefix="config-declaration-") as directory:
+            path=Path(directory)
+            source=path/'declaration.rs'
+            source.write_text('#[allow(dead_code)]\n#[path='+json.dumps(str(ROOT/'fsd/src/config_components.rs'))+'] mod declaration;\nfn main(){for c in declaration::COMPONENTS {println!("{}\\t{}",String::from_utf8_lossy(c.logical),c.filename);}println!("{}",declaration::MAX_FILE);}')
+            subprocess.run(['rustc','--edition=2024',str(source),'-o',str(path/'declaration')],check=True)
+            lines=subprocess.check_output([str(path/'declaration')],text=True).splitlines()
+            rows=[line.split('\t') for line in lines[:-1]]
+            self.assertEqual(tuple(row[0] for row in rows),cfg.PATHS)
+            self.assertEqual(tuple(row[1] for row in rows),cfg.NAMES)
+            self.assertEqual(int(lines[-1]),cfg.MAX_FILE)
+
+class Endpoint(unittest.TestCase):
+    def test_actual_boot_endpoint_resolves_confirmed_generation_instead_of_legacy_etc(self):
+        self.assertEqual(absd_try.endpoint(files()),('10.0.2.17','2202'))
+
+class LegacyEnrollment(unittest.TestCase):
+    def test_actual_enroll_refuses_managed_profile_before_state_or_writer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            key=Path(directory)/'candidate.pub';key.write_bytes(b'public fixture')
+            with mock.patch.object(absd_try,'load_manifest',return_value={}), mock.patch.object(absd_try,'key_lines',return_value=[b'key']), mock.patch.object(absd_try,'machine_lock',return_value=nullcontext()), mock.patch.object(absd_try,'recovery_boundary',return_value=nullcontext()), mock.patch.object(absd_try,'read_tree',return_value={cfg.SELECTOR:b'invalid or valid selector must refuse'}), mock.patch.object(absd_try,'read_state',side_effect=AssertionError('legacy enrollment reached state capture')), mock.patch.object(absd_try,'run_enroll',side_effect=AssertionError('legacy enrollment reached writer')):
+                with self.assertRaises(absd_try.Refused) as caught:absd_try.enroll(Path(directory),key)
+                self.assertEqual(caught.exception.reason,'managed_configuration')
+
+class CurrentConsumers(unittest.TestCase):
+    def test_boot_enrollment_status_uses_selected_keys_when_legacy_placeholder_is_empty(self):
+        tree=files();tree['/ssh/authorized_keys']=b''
+        public=b'ssh-ed25519 '+base64.b64encode(struct.pack('>I',11)+b'ssh-ed25519'+struct.pack('>I',32)+b'x'*32)+b'\n'
+        tree[cfg.generation_path(2,2)]=public
+        self.assertTrue(absd_try.enrolled(tree))
+    def test_actual_storage_reader_decodes_required_marker(self):
+        import test_storage_fence_resume as fixture
+        import storage_fence_resume as recovery
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'image';tree=fixture.machine_files();tree[cfg.rr.SELECTED]=cfg.rr.selected_bytes('rel-a',True)
+            fixture.build_image(path,tree)
+            self.assertEqual(recovery.read_disk(path)['selected'],'rel-a')
+
+class ProtocolAndRecovery(unittest.TestCase):
+    def test_shared_selected_marker_vectors_and_missing_fence_refusal(self):
+        for line in (ROOT/'release/selected.vectors').read_text().splitlines():
+            if line.startswith('#'):continue
+            name,verdict,identity,required,data=line.split('\t')
+            with self.subTest(name=name):
+                if verdict=='valid':self.assertEqual(cfg.rr.parse_selection(bytes.fromhex(data)),(identity,required=='1'))
+                else:
+                    with self.assertRaises(cfg.rr.Malformed):cfg.rr.parse_selection(bytes.fromhex(data))
+        tree=files();tree[cfg.rr.SELECTED]=b'dev\n'
+        with self.assertRaisesRegex(cfg.Refused,'fence'):cfg.boot_view(tree)
+    def test_shared_selector_vectors(self):
+        for line in (ROOT/'fsd/config-selector.vectors').read_text().splitlines():
+            if not line or line.startswith('#'):continue
+            name,verdict,known,data=line.split('\t')
+            with self.subTest(name=name):
+                if verdict=='valid':
+                    state=cfg.State.decode(bytes.fromhex(data));self.assertEqual(state.good,int(known));self.assertEqual(state.encode(),bytes.fromhex(data))
+                else:
+                    with self.assertRaises(cfg.Refused):cfg.State.decode(bytes.fromhex(data))
+    def test_pending_trial_boots_known_good_not_candidate_or_legacy(self):
+        tree=files();tree[cfg.SELECTOR]=selector(revision=4,good=1,previous=0,pending=2,next_id=3)
+        self.assertEqual(absd_try.endpoint(tree),('10.0.2.16','2201'))
+    def test_every_interrupted_offline_prefix_keeps_old_selection_until_last_write(self):
+        tree=files();old=absd_try.endpoint(tree)
+        replacements=[('/etc/network.conf',b'address 10.0.2.18\nnetmask 255.255.255.0\n'),('/etc/sshd.conf',b'port 2203\n')]
+        plan=cfg.offline_plan(tree,replacements)
+        self.assertEqual(plan[0][0],cfg.SELECTOR);self.assertEqual(plan[-1][0],cfg.SELECTOR)
+        for index,(path,data) in enumerate(plan):
+            tree[path]=data
+            self.assertEqual(absd_try.endpoint(tree),('10.0.2.18','2203') if index==len(plan)-1 else old)
+        self.assertEqual(dict(cfg.terminal_files(plan))[cfg.SELECTOR],plan[-1][1])
+        self.assertEqual(cfg.State.decode(plan[0][1]).next,cfg.State.decode(plan[-1][1]).next)
+    def test_offline_refuses_pending_and_real_importer_plan_preserves_selector_order(self):
+        tree=files();tree[cfg.SELECTOR]=selector(revision=4,good=1,previous=0,pending=2,next_id=3)
+        with self.assertRaisesRegex(cfg.Refused,'pending'):cfg.offline_plan(tree,[('/etc/hostname',b'new-name\n')])
+        tree=files();plan=cfg.offline_plan(tree,[('/etc/hostname',b'new-name\n')])
+        import operator_image
+        records=operator_image.em.import_plan_records([(4,plan)],initial_files=tree.items())
+        self.assertEqual([entry['path'] for entry in records[0]['files']],[path for path,_ in plan])
+        self.assertEqual(records[0]['files'][-1]['result_bytes'],56)
+    def test_stale_plan_and_unretired_orphan_refuse_instead_of_growing_history(self):
+        tree=files();expected=tree[cfg.SELECTOR];tree[cfg.SELECTOR]=selector(revision=3)
+        with self.assertRaises(cfg.Refused):cfg.unchanged_selector(tree,expected)
+        tree[cfg.generation_path(9,0)]=b'orphan'
+        with self.assertRaises(cfg.Refused):cfg.offline_plan(tree,[('/etc/hostname',b'new-name\n')])
+    def test_damaged_or_incomplete_generation_never_falls_back_to_legacy(self):
+        tree=files();tree[cfg.SELECTOR]=b'bad'
+        with self.assertRaises(cfg.Refused):cfg.boot_view(tree)
+        tree=files();del tree[cfg.generation_path(2,3)]
+        with self.assertRaises(cfg.Refused):cfg.boot_view(tree)
+
+if __name__=='__main__':unittest.main()

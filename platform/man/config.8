@@ -1,4 +1,4 @@
-.Dd November 6, 2026
+.Dd November 27, 2026
 .Dt CONFIG 8
 .Os ABSD
 .Sh NAME
@@ -20,18 +20,22 @@
 .Cm confirm Ar id
 .Nm
 .Cm rollback Ar id
+.Nm
+.Cm migrate Ar revision Cm net-access
 .Sh DESCRIPTION
 .Nm
 is an authenticated operator shell builtin.
 Components are
-.Cm network , sshd , authorized-keys ,
+.Cm network , sshd , authorized-keys , hostname ,
 and
-.Cm hostname .
+.Cm net-access .
 It uses the existing network.conf and sshd.conf parsers, OpenSSH public
-Ed25519 authorized keys, and a hostname of at most 253 ASCII bytes,
-with nonempty DNS-style labels of at most 63 bytes.
+Ed25519 authorized keys, a hostname of at most 253 ASCII bytes,
+with nonempty DNS-style labels of at most 63 bytes, and the
+.Xr net-access.conf 5
+parser.
 Candidate files contain 1 through 4096 bytes.
-Apply accepts one through four distinct component/file pairs. Repeated or
+Apply accepts one through five distinct component/file pairs. Repeated or
 unknown components, incomplete pairs, and excess inputs are refused before
 any files are opened. Every input must be readable and bounded before a
 request is sent. Omitted components keep their current desired input.
@@ -51,8 +55,10 @@ and persists a complete candidate before changing the runtime.
 The confirmation period defaults to 60 seconds and must be 5 through 300.
 Invalid, stale, busy, or unresolved requests are refused before activation.
 .Pp
-Only network and SSH port changes are trialable. Authorized-key changes and
-SSHD authentication/admission policy changes are refused before persistence;
+Only network and SSH port changes are trialable. Authorized-key changes,
+SSHD authentication/admission policy changes and
+.Cm net-access
+changes are refused before persistence;
 use explicit immediate apply for them.
 Network address and SSH port trials end existing remote sessions and their
 supervised commands, fence the old listener, and activate the candidate
@@ -107,6 +113,68 @@ requirements; this command does not claim recovery from an unreadable disk.
 cancels only the current pending ID. It cannot reactivate an older confirmed
 key generation. To restore earlier contents, submit them as a new validated
 Apply with the current revision and an explicit operator basis.
+.Ss Application network policy
+.Cm net-access
+is the policy the SSH server applies to every
+.Ic net
+command's name lookups and outbound connections; its format is
+.Xr net-access.conf 5 .
+It is the one optional component: a configuration may have none.
+.Pp
+A newly installed machine whose image brings no
+.Pa /etc/net-access.conf
+gets the interactive default as this component when its configuration is
+first created: an operator's remote and local sessions may open ports 80
+and 443 of any public name.
+The grant is outbound only; nothing listens, and services and boot
+components get nothing from it.
+It is a stored grant like any other.
+.Cm show Cm net-access
+prints it,
+.Xr net-status 1
+names it, and Apply replaces it whole; nothing is merged with it.
+An image that brings the file gets that file instead.
+If configuration storage cannot be read or written the default is not
+offered, because it could not be revoked.
+.Pp
+An installation whose configuration was created before this component
+existed keeps its policy as it was.
+If it has its own
+.Pa /etc/net-access.conf ,
+that file stays in force, unchanged and unstored, until an Apply of
+.Cm net-access
+replaces it.
+If it has none it has no policy, every request is refused as before, and
+nothing is granted by the upgrade.
+.Pp
+.Cm show Cm net-access
+tells three states apart: a stored policy, printed after the words
+.Dq net-access policy (explicit ;
+the machine's own unstored file, printed as such (an empty or oversized
+one is still that machine's policy, and refuses everything); and
+.Dq no policy .
+A stored policy that allows nothing, such as a file holding only the line
+.Li absd-net-access/1 ,
+is a policy: it refuses everything because the operator said so.
+No policy refuses everything because nobody has said anything.
+.Pp
+.Cm migrate Ar revision Cm net-access
+installs the interactive default on a machine with no policy, as one
+immediate Apply with the same fence, basis record and activation.
+It refuses when a policy is stored, including one that refuses everything,
+and when the machine has its own policy file; it never replaces a policy.
+Use Apply to change one.
+.Pp
+To revoke, Apply a policy without the rule.
+Like every Apply it first withdraws admission and, after at most two
+seconds, ends every live application connection; a command that was
+already running when the policy changed gets no further lookup or
+connection under the old policy, and the next command reads the new one.
+Revocation prevents effects that have not yet been accepted.
+It cannot undo what was already done: bytes a command sent or received
+before the fence, and whatever a remote server did with them, stay as they
+are.
+The policy cannot change in a timed trial.
 .Ss Local next-boot recovery
 When networking is unavailable or startup configuration is malformed, the
 authenticated local console can explicitly Apply a valid replacement.
@@ -138,7 +206,23 @@ the owner reads the actual selector. Until that observation succeeds it keeps
 the candidate path and keys, freezes mutations, and reports UNKNOWN; it does
 not resurrect possibly revoked keys on the ordinary timeout path.
 .Pp
-Only the four named configuration paths use this generation mapping.
+Only the five named configuration paths use this generation mapping.
+An older file server stores four and refuses a request that carries
+.Cm net-access ;
+an older SSH server works as before while the selected generation has no
+.Cm net-access .
+Once one is stored it cannot read the file server's reply, which then has
+five entries, and has no configuration administration at all; it still
+serves sessions, and reads
+.Pa /etc/net-access.conf
+as the stored policy.
+The file server refuses any Apply that would drop a stored
+.Cm net-access .
+A full downgrade, older SSH server on an older file server, runs none of
+this: that pair reads the image's own
+.Pa /etc/net-access.conf
+or nothing, whatever is stored, so a stored policy, a refusal included, is
+not in force there.
 Legacy enrollment refuses a managed selector; rotate selected keys through
 this command or the generation-aware halted reconfigure tool.
 Time service configuration remains startup-only. This is not an atomic
@@ -207,6 +291,16 @@ invalid. A bad or unreadable second file selects neither replacement.
 When the observed runtime is unavailable this operation records local
 next-boot recovery; reboot is required and no live listener is claimed.
 .Pp
+To revoke the application network grant and see that it is gone:
+.Bd -literal -offset indent
+config show net-access
+echo absd-net-access/1 > /home/operator/deny.conf
+config apply 44 net-access /home/operator/deny.conf
+config show net-access
+net-status
+.Ed
+To grant it again, save the text the first show printed and Apply that.
+.Pp
 To select new public keys and an SSH admission policy together:
 .Bd -literal -offset indent
 config apply 43 authorized-keys /tmp/authorized_keys sshd /tmp/sshd.conf
@@ -227,12 +321,16 @@ SSH service settings.
 Public operator keys.
 .It Pa /etc/hostname
 Hostname reported by uname.
+.It Pa /etc/net-access.conf
+Application network policy; absent when the configuration has none.
 .It Pa /absd/config
 Owner-private generation files, selector, and confirmation basis.
 .El
 .Sh SEE ALSO
 .Xr absd-sh 1 ,
 .Xr uname 1 ,
+.Xr net-status 1 ,
+.Xr net-access.conf 5 ,
 .Xr network.conf 5 ,
 .Xr sshd.conf 5 ,
 .Xr afterboot 8

@@ -32,6 +32,11 @@ impl ReserveRequest {
         Ok(())
     }
     pub fn frame(&self)->Result<Vec<u8>,i64> {
+        self.build_frame().map(Frame::finish)
+    }
+
+    /// Builds a reserve request so the transport can assign its sequence.
+    pub fn build_frame(&self)->Result<Frame,i64> {
         self.validate_syntax()?;
         let (operation,how)=match &self.policy {
             Policy::Same=>(op::LEASE_CHILD,derive::SAME),
@@ -42,7 +47,7 @@ impl ReserveRequest {
         let mut frame=Frame::request(operation).u8(VERSION).u64(self.constructor).u64(self.token).u64(self.serial).u8(how);
         if let Policy::Mounts(mounts)|Policy::Root(mounts)=&self.policy{frame=frame.mounts(mounts);}
         frame=match &self.cwd {None=>frame.u8(0),Some(cwd)=>frame.u8(1).u16(cwd.len() as u16).bytes(cwd)};
-        Ok(frame.finish())
+        Ok(frame)
     }
     /// Decode a complete body, excluding framing. The exact body digest is
     /// the first-request identity passed to kernel PREPARE, not a grant.

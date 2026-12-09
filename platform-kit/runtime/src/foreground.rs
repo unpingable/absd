@@ -1,0 +1,384 @@
+//! Restricted child foreground keys on startup roles 23/24. This private
+//! endpoint never inherits its parent's endpoint and grants no session,
+//! machine, configuration, physical Console or spawn operations.
+//!
+//! Supervisors own restoration, including endpoint EOF and child exit.
+//! Consumers call `release` explicitly; Drop merely closes their ends.
+
+use crate::keyboard_wire::{
+    Counter, Decoder, Direction, Frame, Kind, MAX_FRAME, MAX_KEY_BYTES, TRANSITION_TICKS, WireError,
+};
+pub use crate::keyboard_wire::{DataIntent, InputKind, Provenance, Refusal};
+use crate::{RIGHT_READ, RIGHT_WRITE, duplicate, syscall3};
+use core::cell::Cell;
+
+struct Global(Cell<[u64; 2]>);
+// The CRT and process runtime are single-threaded.
+unsafe impl Sync for Global {}
+static OWN: Global = Global(Cell::new([0, 0]));
+static NEXT: Global = Global(Cell::new([0, 0]));
+pub(crate) fn install(events: u64, requests: u64) {
+    OWN.0.set([events, requests]);
+}
+/// The unclaimed endpoint for this child only (events reader, requests writer).
+pub fn channel() -> Option<(u64, u64)> {
+    match OWN.0.get() {
+        [0, _] | [_, 0] => None,
+        [events, requests] => Some((events, requests)),
+    }
+}
+fn close(handle: u64) {
+    if handle != 0 {
+        let _ = crate::close(handle);
+    }
+}
+fn pipe() -> Result<(u64, u64), i64> {
+    let both = unsafe { syscall3(16, 0, 0, 0) };
+    if both < 0 {
+        return Err(both);
+    }
+    let reader = duplicate(both as u64, RIGHT_READ);
+    let writer = duplicate(both as u64, RIGHT_WRITE);
+    close(both as u64);
+    match (reader, writer) {
+        (Ok(reader), Ok(writer)) => Ok((reader, writer)),
+        (reader, writer) => {
+            close(reader.unwrap_or(0));
+            close(writer.unwrap_or(0));
+            Err(reader.and(writer).err().unwrap_or(-12))
+        }
+    }
+}
+/// Fresh one-spawn pair; caller owns `(events writer, requests reader)`.
+/// Re-arming closes the prior unspent child ends. The caller closes its
+/// own returned ends on every failed/cancelled spawn as well as child exit.
+pub fn give_next_child() -> Result<(u64, u64), i64> {
+    cancel_next_child();
+    let (events_reader, events_writer) = pipe()?;
+    let (requests_reader, requests_writer) = match pipe() {
+        Ok(pair) => pair,
+        Err(code) => {
+            close(events_reader);
+            close(events_writer);
+            return Err(code);
+        }
+    };
+    NEXT.0.set([events_reader, requests_writer]);
+    Ok((events_writer, requests_reader))
+}
+pub(crate) struct ChildEnds {
+    pub(crate) events: u64,
+    pub(crate) requests: u64,
+}
+impl Drop for ChildEnds {
+    fn drop(&mut self) {
+        close(self.events);
+        close(self.requests);
+    }
+}
+pub(crate) fn take_next() -> Option<ChildEnds> {
+    match NEXT.0.replace([0, 0]) {
+        [0, 0] => None,
+        [events, requests] => Some(ChildEnds { events, requests }),
+    }
+}
+/// Spend an armed pair that never reached `std::process` spawn.
+pub fn cancel_next_child() {
+    drop(take_next());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportError {
+    Io(i64),
+    Closed,
+    Timeout,
+    Protocol(WireError),
+}
+/// A known refusal leaves cooked mode usable. Unknown means the consumer
+/// cannot assert producer mode; its endpoint is closed and supervisor
+/// restoration/reset must finish before the conversation is reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Unavailable,
+    Refused(Refusal),
+    Unknown(TransportError),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key {
+    pub bytes: [u8; MAX_KEY_BYTES],
+    pub length: usize,
+}
+impl Key {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
+
+pub struct Client {
+    events: u64,
+    requests: u64,
+    child_id: u64,
+    provenance: Provenance,
+    sequence: Counter,
+    decoder: Decoder,
+    intent: Option<DataIntent>,
+    lease: u64,
+    acquisition: u64,
+    retired: u64,
+}
+impl Client {
+    /// Consume this child's endpoint and the owner's attested Hello.
+    /// Neither environment variables nor terminal dimensions attest provenance.
+    pub fn connect() -> Result<Self, Error> {
+        let (events, requests) = channel().ok_or(Error::Unavailable)?;
+        OWN.0.set([0, 0]);
+        let mut client = Self {
+            events,
+            requests,
+            child_id: 0,
+            provenance: Provenance {
+                stdin: InputKind::Stream,
+                stdout_terminal: false,
+                stderr_terminal: false,
+            },
+            sequence: Counter::new(),
+            decoder: Decoder::new(Direction::OwnerToChild),
+            intent: None,
+            lease: 0,
+            acquisition: 0,
+            retired: 0,
+        };
+        let hello = client.receive(Some(deadline()))?;
+        if hello.kind != Kind::Hello {
+            return Err(client.protocol(WireError::Kind));
+        }
+        client.child_id = hello.child_id;
+        client.provenance = Provenance::decode(hello.payload()).map_err(|e| client.protocol(e))?;
+        Ok(client)
+    }
+    pub fn provenance(&self) -> Provenance {
+        self.provenance
+    }
+    pub fn child_id(&self) -> u64 {
+        self.child_id
+    }
+    pub fn lease(&self) -> Option<u64> {
+        if self.lease == 0 {
+            None
+        } else {
+            Some(self.lease)
+        }
+    }
+    fn fail(&mut self, error: TransportError) -> Error {
+        close(self.events);
+        close(self.requests);
+        self.events = 0;
+        self.requests = 0;
+        Error::Unknown(error)
+    }
+    fn protocol(&mut self, error: WireError) -> Error {
+        self.fail(TransportError::Protocol(error))
+    }
+    fn next_request(&mut self) -> Result<u64, Error> {
+        self.sequence.next().map_err(|e| self.protocol(e))
+    }
+    fn send(&mut self, frame: Frame, until: u64) -> Result<(), Error> {
+        if self.requests == 0 {
+            return Err(Error::Unavailable);
+        }
+        let mut bytes = [0; MAX_FRAME];
+        let length = frame.encode(&mut bytes).map_err(|e| self.protocol(e))?;
+        let mut sent = 0;
+        while sent < length {
+            let remaining = until.saturating_sub(crate::ticks());
+            if remaining == 0 {
+                return Err(self.fail(TransportError::Timeout));
+            }
+            let count = crate::write_within(self.requests, &bytes[sent..length], remaining)
+                .map_err(|e| self.fail(TransportError::Io(e)))?;
+            if count == 0 || count > length - sent {
+                return Err(self.fail(TransportError::Closed));
+            }
+            sent += count;
+        }
+        Ok(())
+    }
+    fn receive(&mut self, mut until: Option<u64>) -> Result<Frame, Error> {
+        if self.events == 0 {
+            return Err(Error::Unavailable);
+        }
+        loop {
+            let remaining = match until {
+                Some(until) => {
+                    let remaining = until.saturating_sub(crate::ticks());
+                    if remaining == 0 {
+                        return Err(self.fail(TransportError::Timeout));
+                    }
+                    remaining
+                }
+                None => TRANSITION_TICKS,
+            };
+            // Reading one byte avoids any hidden queue of framed keys in this
+            // runtime. The supervisor accounts for the entire pipe instead.
+            let mut byte = [0];
+            match crate::read_within(self.events, &mut byte, remaining) {
+                Ok(0) => return Err(self.fail(TransportError::Closed)),
+                Ok(1) => {
+                    if let Some(frame) = self.decoder.push(byte[0]).map_err(|e| self.protocol(e))? {
+                        return Ok(frame);
+                    }
+                    // Human waiting ends at the first frame byte. An
+                    // incomplete frame is protocol work, bounded as usual.
+                    if until.is_none() {
+                        until = Some(deadline());
+                    }
+                }
+                Ok(_) => return Err(self.protocol(WireError::Length)),
+                Err(-110) if until.is_none() => {}
+                Err(-110) => return Err(self.fail(TransportError::Timeout)),
+                Err(code) => return Err(self.fail(TransportError::Io(code))),
+            }
+        }
+    }
+    fn refusal(&mut self, frame: &Frame) -> Result<(), Error> {
+        if frame.kind == Kind::Refused {
+            return Err(Error::Refused(
+                Refusal::decode(frame.payload()[0]).map_err(|e| self.protocol(e))?,
+            ));
+        }
+        Ok(())
+    }
+    /// Declare before any terminal data read. UNUSED cannot later become DATA.
+    pub fn declare_input(&mut self, intent: DataIntent) -> Result<(), Error> {
+        if let Some(previous) = self.intent {
+            return if previous == intent {
+                Ok(())
+            } else {
+                Err(Error::Refused(Refusal::DataInput))
+            };
+        }
+        if self.lease != 0 {
+            return Err(Error::Refused(Refusal::Busy));
+        }
+        let request = self.next_request()?;
+        let until = deadline();
+        let frame = Frame::new(Kind::Declare, self.child_id, 0, request, &[intent as u8])
+            .map_err(|e| self.protocol(e))?;
+        self.send(frame, until)?;
+        let frame = self.receive(Some(until))?;
+        frame
+            .matches(self.child_id, 0, request)
+            .map_err(|e| self.protocol(e))?;
+        self.refusal(&frame)?;
+        if frame.kind != Kind::Declared {
+            return Err(self.protocol(WireError::Kind));
+        }
+        self.intent = Some(intent);
+        Ok(())
+    }
+    /// Acquire immediate keys independently from file/pipe data stdin.
+    pub fn acquire(&mut self, intent: DataIntent) -> Result<(), Error> {
+        if self.lease != 0 {
+            return Err(Error::Refused(Refusal::Busy));
+        }
+        self.declare_input(intent)?;
+        if !self.provenance.stdout_terminal {
+            return Err(Error::Refused(Refusal::NonTerminal));
+        }
+        if self.provenance.stdin == InputKind::Terminal && intent == DataIntent::Data {
+            return Err(Error::Refused(Refusal::DataInput));
+        }
+        let request = self.next_request()?;
+        let until = deadline();
+        let frame = Frame::new(Kind::Acquire, self.child_id, 0, request, &[intent as u8])
+            .map_err(|e| self.protocol(e))?;
+        self.send(frame, until)?;
+        let frame = self.receive(Some(until))?;
+        if frame.child_id != self.child_id || frame.request_id != request {
+            return Err(self.protocol(WireError::Correlation));
+        }
+        if frame.kind == Kind::Refused && frame.lease != 0 {
+            if frame.lease <= self.retired {
+                return Err(self.protocol(WireError::Identity));
+            }
+            self.retired = frame.lease;
+        }
+        self.refusal(&frame)?;
+        if frame.kind != Kind::Ready || frame.lease <= self.retired {
+            return Err(self.protocol(WireError::Identity));
+        }
+        self.lease = frame.lease;
+        self.acquisition = request;
+        Ok(())
+    }
+    /// Human think time is unbounded; only protocol transitions have deadlines.
+    /// `None` means the owner ended this generation; explicitly release/close.
+    pub fn next_key(&mut self) -> Result<Option<Key>, Error> {
+        if self.lease == 0 {
+            return Err(Error::Unavailable);
+        }
+        let frame = self.receive(None)?;
+        if frame.kind == Kind::Ended {
+            if frame.child_id != self.child_id || frame.lease != self.lease {
+                return Err(self.protocol(WireError::Identity));
+            }
+            self.retired = self.lease;
+            self.lease = 0;
+            return Ok(None);
+        }
+        frame
+            .matches(self.child_id, self.lease, self.acquisition)
+            .map_err(|e| self.protocol(e))?;
+        if frame.kind != Kind::Key {
+            return Err(self.protocol(WireError::Kind));
+        }
+        let mut bytes = [0; MAX_KEY_BYTES];
+        bytes[..frame.payload().len()].copy_from_slice(frame.payload());
+        Ok(Some(Key {
+            bytes,
+            length: frame.payload().len(),
+        }))
+    }
+    /// Wait for matching upstream restoration; never rely on a destructor.
+    /// Already queued keys of this lease are discarded while waiting, without
+    /// requiring the supervisor to enqueue a final reply into a full pipe.
+    pub fn release(&mut self) -> Result<(), Error> {
+        if self.lease == 0 {
+            return Ok(());
+        }
+        let request = self.next_request()?;
+        let until = deadline();
+        let frame = Frame::new(Kind::Release, self.child_id, self.lease, request, &[])
+            .map_err(|e| self.protocol(e))?;
+        self.send(frame, until)?;
+        loop {
+            let frame = self.receive(Some(until))?;
+            if frame.kind == Kind::Key {
+                frame
+                    .matches(self.child_id, self.lease, self.acquisition)
+                    .map_err(|e| self.protocol(e))?;
+                continue;
+            }
+            frame
+                .matches(self.child_id, self.lease, request)
+                .map_err(|e| self.protocol(e))?;
+            // A refusal is not proof of restoration; mode remains unknown.
+            if frame.kind != Kind::Restored {
+                return Err(self.protocol(WireError::Kind));
+            }
+            self.retired = self.lease;
+            self.lease = 0;
+            self.acquisition = 0;
+            return Ok(());
+        }
+    }
+}
+fn deadline() -> u64 {
+    crate::ticks().saturating_add(TRANSITION_TICKS)
+}
+impl Drop for Client {
+    fn drop(&mut self) {
+        close(self.events);
+        close(self.requests);
+    }
+}

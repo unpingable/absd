@@ -1,4 +1,4 @@
-.Dd November 3, 2026
+.Dd December 6, 2026
 .Dt LS 1
 .Os ABSD
 .Sh NAME
@@ -6,7 +6,8 @@
 .Nd list visible directory entries and native metadata
 .Sh SYNOPSIS
 .Nm
-.Op Fl l
+.Op Fl laA
+.Op Fl -
 .Op Ar path ...
 .Sh DESCRIPTION
 List the working directory when no path is supplied.
@@ -16,8 +17,20 @@ A file operand prints that operand's path.
 With multiple operands, directory listings have a
 .Ql path:
 header.
-There is no hidden-name filter, terminal column layout, recursive listing,
-colour or Unix permission display.
+Directory listings omit names beginning with a dot by default.
+An explicit dot-prefixed path can still be listed.
+.Pp
+.Fl A
+includes dot-prefixed entries except
+.Ql \&.
+and
+.Ql .. .
+.Fl a
+includes every entry, including
+.Ql \&.
+and
+.Ql .. ,
+and takes precedence when both options are present.
 .Pp
 .Fl l
 adds kind
@@ -35,11 +48,13 @@ access; consult
 or
 .Xr df 1 .
 Options precede operands; a later option word is a path.
+Combine short flags in one argument, for example
+.Ql -la .
 .Ql --
 ends option processing; use it or a
 .Ql ./
 prefix for a name beginning with a dash.
-Unknown leading options return status 2.
+An unknown leading option returns status 2 and names the unsupported flag.
 .Pp
 The listing is limited to this process's visible filesystem view.
 No file is changed.
@@ -51,7 +66,7 @@ Output failure stops listing; broken pipe is quiet.
 2 for an unknown leading option.
 .Sh EXAMPLES
 .Bd -literal -offset indent
-ls -l /home/operator
+ls -la /home/operator
 ls -- /etc/network.conf
 .Ed
 .Sh SEE ALSO

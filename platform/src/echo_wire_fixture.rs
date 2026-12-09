@@ -1,8 +1,8 @@
 //! Private qualification-only observer; no production Link or Echo changes.
 #[cfg(test)]
-use crate::{FRAME_MAX, Link, LinkReading};
+use crate::{FRAME_MAX, Link, LinkReading, NicBackend};
 #[cfg(not(test))]
-use absd_net::{FRAME_MAX, Link, LinkReading};
+use absd_net::{FRAME_MAX, Link, LinkReading, NicBackend};
 use std::{cell::RefCell, rc::Rc, vec::Vec};
 pub const LOCAL: [u8; 4] = [192, 0, 2, 100];
 pub const PEER: [u8; 4] = [192, 0, 2, 1];
@@ -81,6 +81,9 @@ pub struct ReceiptLink<L> {
 impl<L: Link> Link for ReceiptLink<L> {
     fn mac(&self) -> [u8; 6] {
         self.inner.mac()
+    }
+    fn backend(&self) -> NicBackend {
+        self.inner.backend()
     }
     fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
         self.inner.fill_entropy(bytes)

@@ -88,6 +88,7 @@ fn wire(now_ms: u64) -> Rc<RefCell<Wire>> {
         drop_every: 0,
         sent: 0,
         pauses: 0,
+        backend: NicBackend::E1000,
     }))
 }
 

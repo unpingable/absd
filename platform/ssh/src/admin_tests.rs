@@ -20,7 +20,7 @@ impl Spawner for NeverSpawn {
     type Child = NoChild;
     fn machine_request(&mut self, _: MachineRequest) -> Result<String, String> { panic!("a machine request reached the spawner") }
     fn spawn(&mut self, _: &Command, _: Option<&Terminal>) -> io::Result<NoChild> { panic!("a management or refused connection spawned") }
-    fn start(&mut self, _: &Command, _: Option<&Terminal>) -> io::Result<Start<NoChild>> { panic!("a management or refused connection started") }
+    fn start(&mut self, _: &Command, _: Option<&Terminal>, _: crate::launch::RemoteSession) -> io::Result<Start<NoChild>> { panic!("a management or refused connection started") }
 }
 
 const ORDINARY: [u8; 32] = [8; 32];

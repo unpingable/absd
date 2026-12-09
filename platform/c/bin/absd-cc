@@ -46,8 +46,17 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/absd-cc.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
 objs=
 for input in $inputs; do
     case $input in
-        *.c|*.s|*.S) base=$(basename "$input"); obj=$tmp/${base%.*}.o
-            run "$clang" $cflags $opt $extra -c "$input" -o "$obj"; objs="$objs $obj" ;;
+        *.c|*.s|*.S)
+            base=$(basename "$input")
+            stem=${base%.*}
+            obj=$tmp/$stem.o
+            suffix=0
+            while [ -e "$obj" ]; do
+                suffix=$((suffix + 1))
+                obj=$tmp/$stem.$suffix.o
+            done
+            run "$clang" $cflags $opt $extra -c "$input" -o "$obj"
+            objs="$objs $obj" ;;
         *) objs="$objs $input" ;;
     esac
 done

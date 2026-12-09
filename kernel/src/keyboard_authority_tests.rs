@@ -56,7 +56,7 @@ fn active(t: &mut ProcessTable, init: usize, admin: u64, child: usize) -> (u64, 
     };
     (view, read as u64, lease)
 }
-fn duplicate(t: &mut ProcessTable, slot: usize, h: u64, rights: u8) -> Result<u64, i64> {
+fn duplicate(t: &mut ProcessTable, slot: usize, h: u64, rights: u32) -> Result<u64, i64> {
     let p = &mut t.entries[slot];
     t.keyboard
         .as_mut()

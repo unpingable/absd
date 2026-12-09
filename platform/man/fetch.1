@@ -1,0 +1,108 @@
+.\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
+.Dd November 28, 2026
+.Dt FETCH 1
+.Os ABSD
+.Sh NAME
+.Nm fetch
+.Nd fetch a document over plain, unauthenticated HTTP
+.Sh SYNOPSIS
+.Nm net fetch
+.Ar http-url
+.Op Ar file
+.Sh DESCRIPTION
+.Nm
+makes one HTTP/1.1 GET request and writes the response body to
+.Ar file ,
+or to standard output without one, so
+.Ql net fetch URL | sha256sum
+works.
+It follows at most five redirects.
+The URL must begin with
+.Li http:// ;
+an
+.Li https://
+URL is refused; use
+.Xr https-fetch 1
+for those.
+.Pp
+Nothing
+.Nm
+fetches is authenticated.
+There is no TLS: the name was resolved by an unauthenticated DNS answer, and
+anyone on the path can read or replace the request and the response.
+The result line on standard error ends with the word
+.Li unauthenticated
+to say so.
+Do not run or install what it fetched unless you have checked it against a
+digest obtained some other way; see
+.Xr sha256sum 1 .
+.Pp
+.Nm
+holds no network device and no socket.
+It must be started with the shell's
+.Ic net
+prefix, which hands it one of the session's network request channels; see
+.Xr absd-sh 1 .
+The SSH server decides each name lookup and each connection, including
+every redirect target, under the machine's
+.Cm net-access
+policy; see
+.Xr config 8 .
+The policy a newly installed machine starts with allows ports 80 and 443 of
+any public name to an operator's sessions, so a plain
+.Li http://
+URL works there.
+A URL that names another port is refused with
+.Dq refused: port not allowed by policy ,
+and a literal address with
+.Dq refused: destination not allowed by policy ,
+until the operator's policy has a rule for it; see
+.Xr net-access.conf 5 .
+.Pp
+The operator can revoke the grant at any time.
+A fetch in flight then loses its connection and gets no other.
+Revocation prevents effects that have not yet been accepted.
+It cannot undo what was already done: bytes a command sent or received
+before the fence, and whatever a remote server did with them, stay as they
+are.
+A partial
+.Ar file
+is left as it is.
+.Pp
+The body is written in batches as it arrives.
+.Ar file
+is created at the first body byte, so a fetch refused or failed earlier
+leaves an existing file alone; a failure after that leaves a partial file,
+and the body of an answer that is not a success is written too.
+.Sh EXIT STATUS
+.Bl -tag -width 4n -compact
+.It 0
+a 2xx answer
+.It 1
+another HTTP status
+.It 2
+usage, or not started with
+.Ic net
+.It 3
+refused by the policy or the issuer
+.It 4
+network or DNS failure
+.It 5
+malformed response or too many redirects
+.It 6
+the output failed
+.El
+.Sh EXAMPLES
+See what the policy allows, fetch, and check the result:
+.Bd -literal -offset indent
+config show net-access
+net fetch http://mirror.example/notes.txt notes.txt
+sha256sum notes.txt
+.Ed
+.Sh SEE ALSO
+.Xr absd-sh 1 ,
+.Xr https-fetch 1 ,
+.Xr net-status 1 ,
+.Xr sha256sum 1 ,
+.Xr net-access.conf 5 ,
+.Xr config 8

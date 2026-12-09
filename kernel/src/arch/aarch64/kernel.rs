@@ -1,6 +1,10 @@
 #![no_std]
 #![no_main]
 #![allow(dead_code)]
+
+// B2-F3: the kernel claims processes only with a CreationRight.
+#[cfg(feature = "host-fixture")]
+compile_error!("host-fixture (bare-parent process claims) is for host fixtures only");
 use absd_kernel::{
     arch::{ExecutionContext, FpuState},
     memory::FrameOwner,
@@ -784,14 +788,28 @@ unsafe fn finish_boot(board: &fdt::Board, l1: u64) -> ! {
             sched::BootMode::External
         });
         sched::init();
+        // B2-F3: the one authority to create kernel children, taken once.
+        let kernel_creator = absd_kernel::process::KernelCreator::take()
+            .expect("the kernel creator is taken once per boot");
         // Init: the one spawn the kernel's root grants go to.
         let pid = if smp::enabled() {
-            sched::spawn_with_arg(0, 0, 9090, absd_kernel::init_entry::RootGrants::Granted)
+            sched::spawn_with_arg(
+                0,
+                kernel_creator.child_right(),
+                9090,
+                absd_kernel::init_entry::RootGrants::Granted,
+            )
         } else {
-            sched::spawn(0, 0, absd_kernel::init_entry::RootGrants::Granted)
+            sched::spawn(
+                0,
+                kernel_creator.child_right(),
+                absd_kernel::init_entry::RootGrants::Granted,
+            )
         }
         .expect("portable init");
         assert_eq!(pid, 1);
+        let init = sched::table().slot_of(pid).expect("constructed init");
+        sched::table().grant_bootstrap_execute_memory(init);
         out("ARM EL0 ENTER\n");
         smp::start_execution();
         sched::start()

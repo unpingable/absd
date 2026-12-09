@@ -1,23 +1,114 @@
-Private ABSD native C development composition (#197)
+ABSD native C toolchain (#197)
 
-LLVM, Clang, LLD, libc++ and libc++abi: LLVM project 18.1.8,
-Apache-2.0 WITH LLVM-exception. The unmodified upstream LICENSE.TXT files
-are installed in notices/{llvm,clang,lld,libcxx,libcxxabi}/. ABSD's LLVM
-port modifications are recorded in cxx/patches/llvm and the supplied
-BUILT-FROM receipt; these are relinked native ABSD tools, not upstream
-binaries. See cxx/PIN for the upstream source archive identity.
+Publication status is stated beside this file, not here. A copy is
+publishable only in the one release named by RELEASE-ELIGIBLE, which binds
+the reviewed list provenance/native-c-release-eligible.tsv of every native C
+file with its corresponding source attachments and notices (#121, owner
+2026-12-09). Without RELEASE-ELIGIBLE, NOT-FOR-PUBLICATION applies: private
+development only, do not publish. Items marked OPEN are not resolved.
 
-Compiler-rt builtins: Ubuntu libclang-rt-18-dev 1:18.1.3-1ubuntu1.
-The package's copyright/notice text is notices/compiler-rt/COPYING.compiler-rt;
-its Apache 2.0 license and LLVM exception text are provided in
-notices/llvm/LICENSE.TXT. The archive digest is pinned by guest/share.tar.
+Corresponding source and build route: the release's source bundle carries
+the upstream archives named in the list (LLVM 18.1.8, Picolibc 1.8.12,
+rust-src 1.95.0, the libabs.a crates, the Ubuntu llvm-toolchain-18 source
+package, the getrandom 0.4.3 crate) and the release's source archive, which
+carries the platform source twice: at the release commit (ABSD's parts and
+the build route) and at 0258024f, where the kit libraries and the POSIX
+adapter were built.
+The build route is documented (cxx/README.md, c/README.md); that is not a
+claim that the shipped binaries rebuild byte for byte. Two link inputs of
+cc1-fe-o0, llc and lld, the kit's libabs.a and the POSIX adapter
+libabsd-posix.a, were copied as built at platform 0258024f, not rebuilt.
+Paths below are under /share/absd-clang. The licence record of every part is
+the platform source's provenance/config.toml, artifact native-c-toolchain,
+and its inventory provenance/inventory/native-c-toolchain.tsv.
 
-Picolibc 1.8.12: the linked components are BSD-licensed as recorded in
-c/picolibc/PROVENANCE.tsv and LICENCE-LABELS.tsv. The full aggregate upstream
-copyright/notice text is notices/picolibc/COPYING.picolibc. That aggregate
-also describes unlinked source-tree files; it is not a claim those files
-were included. Picolibc distribution remains on HOLD under #121.
+What ships: bin/cc1-fe-o0, bin/llc, bin/lld (relinked static tools), /bin/cc,
+cc1.rsp, BUILT-FROM, and from guest/share.tar: lib/libc.a, lib/libm.a, 137
+Picolibc headers, 26 Clang resource headers, lib/libclang_rt.builtins-x86_64.a,
+lib/libabs.a, lib/libabs_builtins.a, lib/crt0.o, absd-c.ld, include/absd.
 
-ABSD startup/runtime: Apache-2.0. See the platform source's LICENSE and
-provenance records. This notice does not discharge the publication hold
-or establish complete distribution approval. NOT-FOR-PUBLICATION applies.
+LLVM, Clang, LLD, libc++ and libc++abi: LLVM project 18.1.8, Apache-2.0 WITH
+LLVM-exception; the LICENSE.TXT files also carry the legacy University of
+Illinois/NCSA licence text, which some linked files' headers still name.
+Unmodified upstream texts: notices/{llvm,clang,lld,libcxx,libcxxabi}/LICENSE.TXT.
+The tools are modified, relinked LLVM tools, not upstream binaries: ABSD's
+changes are cxx/patches/llvm (patches to LLVM's files), cxx/glue/llvm-support
+(ABSD's replacements for LLVMSupport's Unix Memory, Program, Signals and
+Watchdog files) and cxx/glue/llvm-images (ABSD's cc1 main and front end
+without targets); BUILT-FROM is the relink receipt. See cxx/PIN for the
+upstream source archive. libc++ and libc++abi are linked into the tools and
+not shipped as libraries.
+
+Third-party code inside LLVM's Support library, linked into the tools (link
+maps): Henry Spencer regex (Spencer-94 AND BSD-3-Clause), OpenBSD strlcpy
+(ISC), xxHash (BSD-2-Clause), BLAKE3 (CC0-1.0 OR Apache-2.0; Apache-2.0
+taken), Unicode ConvertUTF (LicenseRef-Unicode-DFS-2015-bundled: the
+Unicode notice exactly as LLVM bundles it, not the complete SPDX
+Unicode-DFS-2015 form), Unicode character name data
+(Unicode-DFS-2016) and MD5 by Solar Designer (public domain with a fallback
+permission). The inventory, the credits and every notice, verbatim, are
+notices/llvm-support/NOTICES.txt; BLAKE3's licence is
+notices/llvm-support/LICENSE-BLAKE3. The owner accepted Spencer-94 AND
+BSD-3-Clause, the bundled Unicode terms and the MD5 text on 2026-12-03
+(#121); provenance/native-c-licence-texts.md compares them with the SPDX
+forms.
+
+Picolibc 1.8.12, lib/libc.a (1,033 members), lib/libm.a and the 137 headers:
+upstream terms are the label set of COPYING.picolibc: BSD-2-Clause and
+BSD-3-Clause variants, ISC, MIT, Apache-2.0, SunPro-family, public-domain and
+other permissive texts, including a FreeBSD-licence fenv.h and Qualcomm text
+that grants no patent licence. c/picolibc/PROVENANCE.tsv judges only the 113
+members the userland ports link; it does not cover this archive, the 174
+members linked into the tools, or the headers. Notices carried here:
+notices/picolibc/COPYING.picolibc (the upstream aggregate; it also describes
+unbuilt files, not a claim they are included), notices/picolibc/LABELS.txt
+(the 46 label texts met by shipped inputs, verbatim) and
+notices/picolibc/SOURCE-NOTICES.txt (each shipped input's own copyright and
+licence comments, verbatim; a licence text many inputs share is quoted once). The rand48 family is not shipped (owner decision 2026-11-12):
+libc.a lacks its ten objects and stdlib.h, modified for this, does not
+declare them. Every shipped label is mapped or accepted by the owner for
+this image, each with its conditions (provenance/picolibc-labels-sdk-native.tsv,
+decisions 2026-10-29 and 2026-11-12). Member table (owner 2026-12-03):
+provenance/native-c-picolibc-members.tsv lists every libc.a and libm.a member
+with its source file and labels; the image build refuses archives whose
+member set, names or bytes differ from it. The member-to-source-to-label
+correspondence is by member name, not verified byte-level source provenance.
+
+Patents: the Qualcomm BSD-3-Clause-Clear text (label BSD3-9) grants no patent
+rights. ABSD's own Apache-2.0 patent grant covers only ABSD's first-party
+contributions; it grants nothing for third-party code in this image.
+
+Acknowledgements required by the Picolibc licences:
+This product includes software developed at Cygnus Support, Inc.
+This product includes software developed by the University of California, Berkeley.
+This product includes software developed by the University of California, Berkeley and its contributors
+Naming an organisation acknowledges its work; it does not imply that it
+endorses ABSD.
+
+Compiler-rt builtins: Ubuntu libclang-rt-18-dev 1:18.1.3-1ubuntu1 (source
+package llvm-toolchain-18), a host package binary, not built from cxx/PIN.
+Kept by owner decision 2026-11-12 on condition of exact provenance, which
+is established: the package .deb (sha256 82d5d27d...2b2b, equal to the
+Ubuntu archive index) contains this archive byte for byte (sha256
+52f850cf...b07d) and the copyright file carried here (sha256 dc2a171c...dff).
+The copyright file is notices/compiler-rt/COPYING.compiler-rt; the Apache-2.0
+licence and LLVM exception text are notices/llvm/LICENSE.TXT.
+
+Clang resource headers (26): clang 18.1.8, Apache-2.0 WITH LLVM-exception,
+each stating so in its own header; notices/clang/LICENSE.TXT.
+
+Rust code in libabs.a and libabs_builtins.a: sha2, digest, block-buffer,
+crypto-common, cpufeatures, cfg-if and typenum (MIT OR Apache-2.0),
+generic-array (MIT), the RDRAND backend of getrandom 0.4.3 (MIT OR
+Apache-2.0; backends/rdrand.rs and utils/lazy_bool.rs, adapted only in
+module paths and cfg form, in the kit runtime's random fill), compiler_builtins 0.1.160 (MIT AND Apache-2.0 WITH
+LLVM-exception AND (MIT OR Apache-2.0)) with libm 0.2.16 (MIT): their own
+licence files are notices/rust/ (one copy of a text several crates share;
+notices/rust/INDEX.txt maps each crate to its files). Rust core and alloc (rust-src 1.95.0, MIT OR
+Apache-2.0) are also in libabs.a; the Rust standard library's notice is
+notices/rust/COPYRIGHT-library.html, copied from the pinned 1.95.0 toolchain
+at build time (sha256 90567e2718bf7fd65a71a3a43c5596488e80e5f51ed02bfea6fec54458b5f3d1).
+
+ABSD's own parts (/bin/cc, cc1.rsp, crt0.o, absd-c.ld, include/absd, the
+first-party code in libabs.a and in the tools): Apache-2.0, see the platform
+source's LICENSE.

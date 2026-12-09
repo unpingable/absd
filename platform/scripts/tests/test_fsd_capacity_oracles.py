@@ -32,8 +32,9 @@ class ReachedStart(Exception):
 
 
 class CapacityOracles(unittest.TestCase):
-    def matrix_start(self, module, serial, storage=STORAGE):
+    def matrix_start(self, module, serial, storage=STORAGE, accounted=False):
         target = Mock()
+        target.fsd_accounted.return_value = accounted
         target.start.return_value = {'generated': True, 'public': 'fixture'}
         target.serial.return_value = serial
         target.output.return_value = storage + 'SSH LISTENING port=22\n'
@@ -63,6 +64,21 @@ class CapacityOracles(unittest.TestCase):
         for module in (served, fsd):
             with self.subTest(matrix=module.__name__):
                 self.matrix_start(module, 'FILE SERVER START pid=2 channels=20\nSPAWN OK pid=2 parent=1 program=file-server\n')
+
+    def test_served_matrix_start_check_follows_the_selected_profile(self):
+        # The default served image is accounted: CONTROL, its standby and the logger.
+        accounted = 'FILE SERVER START pid=2 channels=3\nSPAWN OK pid=2 parent=1 program=file-server\n'
+        legacy = 'FILE SERVER START pid=2 channels=20\nSPAWN OK pid=2 parent=1 program=file-server\n'
+        self.matrix_start(served, accounted, STORAGE.replace('slots=18', 'slots=0'), accounted=True)
+        for wrong, profile in ((legacy, True), (accounted, False)):
+            with self.subTest(accounted=profile), self.assertRaises(AssertionError):
+                self.matrix_start(served, wrong, accounted=profile)
+        target = served.ServedTarget.__new__(served.ServedTarget)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('ABSD_FSD_ACCOUNTED', None)
+            self.assertTrue(target.fsd_accounted())
+            os.environ['ABSD_FSD_ACCOUNTED'] = '0'
+            self.assertFalse(target.fsd_accounted())
 
     def test_actual_matrix_start_checks_refuse_stale_wrong_logger_and_malformed_records(self):
         for module in (served, fsd):

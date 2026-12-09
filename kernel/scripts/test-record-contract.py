@@ -10,9 +10,10 @@ is assigned at commit, consecutively), K2 (SPAWN EXHAUSTION OK precedes every
 spawn after the self-tests), H21 (the kernel's own children after that line)
 and K3 (no CPU runs a process before its SPAWN OK). The base run is the host
 tests (kernel_record, session_retirement, spawn_transition, the K1 kernel_log tests) plus a
-source check that every record
-line is formatted only in src/kernel_record.rs and that the exit arm writes
-USER EXIT only behind `exit_recorded_as`. Each mutant, on a copy of the tree,
+source check that every record line is formatted only in src/kernel_record.rs.
+The returning exit helper applies the table's exit and writes its records.
+Only exit_current (used by SYS_EXIT and Linux exit) and the foreign v3 End
+path call the helper. Each mutant, on a copy of the tree,
 must turn one of them RED. Serial interleaving on real CPUs is a native
 observation and is not established here.
 """
@@ -149,7 +150,7 @@ MUTANTS = [
     # H21: a further kernel-parented child after the anchor.
     ('extra-kernel-child', 'src/main.rs',
      r'(        sched::activate_spawn\(init_pid\);\n)',
-     r'\1        let _ = sched::spawn_with_arg(absd_kernel::program::SLEEPER as usize, absd_kernel::process::KERNEL_PARENT, 0, absd_kernel::init_entry::RootGrants::Withheld);\n',
+     r'\1        let _ = sched::spawn_with_arg(absd_kernel::program::SLEEPER as usize, kernel_creator.child_right(), 0, absd_kernel::init_entry::RootGrants::Withheld);\n',
      'structure'),
     # K3: the child made runnable before its SPAWN OK, or a lock release
     # inside the publication.
@@ -159,10 +160,11 @@ MUTANTS = [
     # The shared publish/abort sequences sched.rs runs: a dropped step.
     ('publish-skips-runnable', 'src/spawn_transition.rs',
      r'    effects\.table\(\)\.entries\[index\]\.state = ProcessState::Runnable;\n', '', 'lib'),
+    # Match the immediate abort's whole line, excluding the indented retry.
     ('abort-skips-unclaim', 'src/spawn_transition.rs',
-     r'    effects\.table\(\)\.unclaim\(index\);\n', '', 'lib'),
+     r'(?m)^    effects\.table\(\)\.unclaim\(index\);\n', '', 'lib'),
     ('abort-records-before-release', 'src/spawn_transition.rs',
-     r'(    effects\.release_resources\(index\);\n)(    effects\.spawn_aborted\(index\);\n)',
+     r'(?ms)^(    if effects\.release_resources\(index\) \{\n.*?^    \}\n)(    effects\.spawn_aborted\(index\);\n)',
      r'\2\1', 'lib'),
     # A PID an abort hands back is told apart from its next process only by
     # the incarnation (observation word 20): handing that back too must fail.
@@ -207,16 +209,56 @@ MUTANTS = [
      r'\1        let _ = byte;\n', 'structure'),
     # #134: an unbound end's cause record, written by the kernel paths.
     ('exit-arm-drops-cause', 'src/syscalls.rs',
-     r'                    if let Some\(line\) = exit\.cause \{\n\s*serial::write\(line\.as_str\(\)\);\n\s*\}\n', '', 'structure'),
+     r' +if let Some\(line\) = exit\.cause \{\n\s*serial::write\(line\.as_str\(\)\);\n\s*\}\n', '', 'structure'),
     ('fault-path-drops-cause', 'src/sched.rs',
      r'            if let Some\(line\) = &fault_record\.cause \{\n\s*serial::write\(line\.as_str\(\)\);\n\s*\}\n', '', 'structure'),
     ('kill-writes-without-cause', 'src/syscalls.rs',
+     r'(let killer = unsafe \{ table\(\) \}\.identity_of\(caller\);\n    )'
      r'absd_kernel::kernel_record::write_unbound_kill\(victim, killer, serial::write\);',
-     'serial::write(absd_kernel::kernel_record::user_killed(victim.pid, killer.pid).as_str());', 'structure'),
+     r'\1serial::write(absd_kernel::kernel_record::user_killed(victim.pid, killer.pid).as_str());', 'structure'),
+    # Record contract L1 review F1-F3: syscall exit arms route via exit_current.
+    ('linux-exit-own-table-exit', 'src/syscalls/foreign.rs',
+     r'60 \| 231 => super::exit_current\(current, args\[0\] as i32\),',
+     '60 | 231 => unsafe {\n                let status = args[0] as i32;\n                let exit = table().exit(current, status);\n'
+     '                if let Some(line) = exit.record {\n                    serial::write(line.as_str());\n'
+     '                }\n                super::enter_kernel_context_and_reap()\n            }', 'structure'),
+    ('linux-exit-skips-exit-current', 'src/syscalls/foreign.rs',
+     r'super::exit_current\(current, args\[0\] as i32\)', 'super::enter_kernel_context_and_reap()', 'structure'),
+    # F2: the arm re-inlined correctly while exit_current, still called from
+    # foreign.rs, writes an empty cause line.
+    ('exit-arm-inline-beside-exit-current', 'src/syscalls.rs',
+     [(r'(exit\.cause \{\n\s*serial::write\()line\.as_str\(\)\);', r'\1"");'),
+      (r'SYS_EXIT => exit_current\(current, arg0 as i32\),',
+       'SYS_EXIT => {\n                    let status = arg0 as i32;\n                    let exit = table().exit(current, status);\n'
+       '                    if let Some(line) = exit.record {\n                        serial::write(line.as_str());\n'
+       '                    }\n                    if let Some(line) = exit.cause {\n                        serial::write(line.as_str());\n'
+       '                    }\n                    enter_kernel_context_and_reap()\n                }')],
+     None, 'structure'),
+    ('exit-arm-decoy-comment', 'src/syscalls.rs',
+     r'(\n[ \t]*)SYS_EXIT => exit_current\(current, arg0 as i32\),',
+     r'\1// SYS_EXIT => exit_current(current, arg0 as i32),\1SYS_EXIT | 0xffff_ffff => enter_kernel_context_and_reap(),',
+     'structure'),
+    # Both exit continuations share one table operation and its record writer.
+    ('exit-helper-third-caller', 'src/syscalls.rs',
+     r'(let killer = table\(\)\.identity_of\(parent\);\n)',
+     r'\1        apply_process_exit(index, 0);\n', 'structure'),
+    ('exit-helper-table-bypass', 'src/sched.rs',
+     r'(pub\(crate\) unsafe fn terminate\(current: usize\) \{\n    unsafe \{\n)',
+     r'\1        let _ = table().exit(current, 0);\n', 'structure'),
+    ('exit-helper-skips-record', 'src/syscalls.rs',
+     r'(if let Some\(line\) = exit\.record \{\n\s*)serial::write\(line\.as_str\(\)\);',
+     r'\1let _ = line;', 'structure'),
+    ('exit-current-reads-first-end', 'src/syscalls.rs',
+     r'(pub\(crate\) fn exit_current\(current: usize, status: i32\) -> ! \{\n    unsafe \{\n)',
+     r'\1        let first_end = table().entries[current].end_outcome();\n'
+     '        let status = match first_end {\n'
+     '            Some(absd_kernel::syscall::Outcome::Exited(code)) => code,\n'
+     '            _ => status,\n'
+     '        };\n', 'structure'),
     # Source attribution: no process writes the ring itself; only root init
     # appends service entries, never as kernel (inferred) entries.
     ('console-write-enters-the-log', 'src/syscalls.rs',
-     r'serial::display_byte_out\(\*byte\);', 'serial::byte_out(*byte);', 'structure'),
+     r'serial::console_write\(&bytes\[\.\.length\]\)', 'serial::byte_out(&bytes[..length])', 'structure'),
     ('service-append-without-root-init', 'src/syscalls.rs',
      r'(unsafe fn syscall_service_append[^\n]*\n[^\n]*\n[^\n]*\n)    if !root_init_role\(process\.pid, process\.parent, process\.program\) \{',
      r'\1    if false {', 'structure'),
@@ -238,6 +280,98 @@ MUTANTS = [
 ]
 
 
+# These pins inspect the active source text and retain its line boundaries.
+EXIT_ARM = re.compile(r'^[^\n]*\bSYS_EXIT\b[^\n]*=>', re.M)
+EXIT_CALL = re.compile(r'^[ \t]*SYS_EXIT => exit_current\(current, arg0 as i32\),[ \t]*$', re.M)
+EXIT_FN = 'pub(crate) fn exit_current(current: usize, status: i32) -> ! {'
+FOREIGN_END_FN = 'pub(super) unsafe fn end_foreign_exit(index: usize, status: i32) {'
+EXIT_HELPER_FN = 'unsafe fn apply_process_exit(index: usize, status: i32) {'
+EXIT_HELPER = r'\bapply_process_exit\b'
+EXIT_HELPER_BODY = '''
+    unsafe {
+        let exit = table().exit(index, status);
+        if exit.fixed {
+            stats().exits += 1;
+        }
+        if let Some(line) = exit.record {
+            serial::write(line.as_str());
+        }
+        if let Some(line) = exit.cause {
+            serial::write(line.as_str());
+        }
+    }
+'''
+LINUX_EXIT = re.compile(r'^[ \t]*60 \| 231 => super::exit_current\(current, args\[0\] as i32\),[ \t]*$', re.M)
+TABLE_EXIT = r'\btable\s*\(\s*\)\s*(?:\}\s*)?\.\s*exit\s*\('
+RUST_NON_CODE = re.compile(
+    r'(?P<comment>//[^\n]*|/\*)'
+    r'|\b(?:br|cr|r)(?P<hashes>#{0,255})"[\s\S]*?"(?P=hashes)'
+    r'|"(?:\\[\s\S]|[^"\\])*"'
+    r"|'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n])|[^'\\\n])'"
+)
+RUST_BLOCK_MARK = re.compile(r'/\*|\*/')
+
+
+def exit_code(text):
+    """Mask comments and literals for the textual exit-path pins."""
+    parts = []
+    pos = 0
+    while match := RUST_NON_CODE.search(text, pos):
+        parts.append(text[pos:match.start()])
+        pos = match.end()
+        if match.group() == '/*':
+            depth = 1
+            while depth:
+                mark = RUST_BLOCK_MARK.search(text, pos)
+                assert mark is not None, 'unterminated Rust block comment in exit-path source'
+                depth += 1 if mark.group() == '/*' else -1
+                pos = mark.end()
+        # Comments separate tokens. Literals are tokens themselves, so keep
+        # a non-whitespace placeholder to avoid joining surrounding code.
+        fill = ' ' if match.group('comment') else 'X'
+        parts.append(re.sub(r'[^\n]', fill, text[match.start():pos]))
+    parts.append(text[pos:])
+    return ''.join(parts)
+
+
+def check_exit_path(tree):
+    """Pin the shared exit effect and its two kernel callers in active source."""
+    sources = {
+        str(source.relative_to(tree)): exit_code(source.read_text())
+        for source in sorted((tree / 'src').rglob('*.rs'))
+    }
+    calls = sources['src/syscalls.rs']
+    arms = EXIT_ARM.findall(calls)
+    assert len(arms) == 1 and len(EXIT_CALL.findall(calls)) == 1, \
+        f'the SYS_EXIT arm is not exactly one whole-line call of exit_current: {arms}'
+    assert len(re.findall(r'\bfn exit_current\b', calls)) == 1 and calls.count(EXIT_FN) == 1, \
+        'not exactly one exit_current function'
+    assert len(LINUX_EXIT.findall(sources['src/syscalls/foreign.rs'])) == 1, \
+        'the Linux exit arm does not route through exit_current'
+    assert calls.count(EXIT_HELPER_FN) == 1, 'missing or duplicate returning apply_process_exit helper'
+    assert calls.count(FOREIGN_END_FN) == 1, 'missing or duplicate end_foreign_exit function'
+
+    def function_body(signature):
+        start = calls.index(signature) + len(signature)
+        return calls[start:calls.index('\n}\n', start)]
+
+    helper = function_body(EXIT_HELPER_FN)
+    sites = {name: len(matches) for name, code in sources.items() if (matches := re.findall(TABLE_EXIT, code))}
+    assert sum(sites.values()) == 1 and len(re.findall(TABLE_EXIT, helper)) == 1, \
+        f'Expected one ProcessTable::exit in apply_process_exit, found {sites}'
+    assert helper.split() == EXIT_HELPER_BODY.split(), \
+        'apply_process_exit must count fixed exits and write USER EXIT then USER END CAUSE when due'
+    assert 'first_end' not in function_body(EXIT_FN), 'exit_current reads first_end'
+    assert 'first_end' not in function_body(FOREIGN_END_FN), 'end_foreign_exit reads first_end'
+    assert re.search(r'\n\s*apply_process_exit\(current, status\);\s*enter_kernel_context_and_reap\(\)\s*\}\s*$',
+                     function_body(EXIT_FN)), 'exit_current does not apply the shared exit before reaping'
+    assert re.search(r'\n\s*apply_process_exit\(index, status\);\s*terminate\(index\);\s*\}\s*$',
+                     function_body(FOREIGN_END_FN)), 'end_foreign_exit does not apply the shared exit before termination'
+    references = {name: len(matches) for name, code in sources.items() if (matches := re.findall(EXIT_HELPER, code))}
+    assert sum(references.values()) == 3, \
+        f'apply_process_exit has references beyond its definition and two callers: {references}'
+
+
 def structure(tree):
     """Record lines are formatted only in kernel_record.rs; USER EXIT is
     written only behind the outcome check."""
@@ -248,12 +382,12 @@ def structure(tree):
         for record in RECORDS:
             assert record not in text, f'{path.relative_to(tree)} writes {record} outside kernel_record.rs'
     calls = (tree / 'src/syscalls.rs').read_text()
-    exit_arm = calls[calls.index('SYS_EXIT => {'):calls.index('SYS_GETPID =>')]
-    # The arm applies ProcessTable::exit (host-tested) and writes only its line.
-    assert re.search(r'let exit = table\(\)\.exit\(current, status\);[\s\S]*'
-                     r'if let Some\(line\) = exit\.record \{\s*serial::write\(line\.as_str\(\)\);\s*\}',
-                     exit_arm), 'the exit arm does not apply ProcessTable::exit'
+    check_exit_path(tree)
     assert 'user_exit(' not in calls, 'USER EXIT is written outside ProcessTable::exit'
+    # The exit path is also entered from the syscalls/ submodules.
+    for path in sorted((tree / 'src/syscalls').rglob('*.rs')):
+        assert 'user_exit(' not in path.read_text(), \
+            f'{path.relative_to(tree)} writes USER EXIT outside ProcessTable::exit'
     # Kimi r2: the production emission is pinned to the host-tested writer, so
     # the terminal continuation cannot reorder or filter the lines itself.
     session = (tree / 'src/sched_session.rs').read_text()
@@ -272,7 +406,7 @@ def structure(tree):
     assert re.search(r'if fault_record\.recorded \{\s*// Record contract: FAULT1[^\n]*\n\s*' + fault1, fault_path), \
         'fault records are not behind the fault outcome'
     # r3: the decision is the table operation's alone; no caller pre-read.
-    assert 'first_end' not in fault_path and 'first_end' not in exit_arm, \
+    assert 'first_end' not in fault_path, \
         'a caller-side first-end read decides the outcome'
     guard = fault_path[fault_path.index('if fault_record.recorded {'):]
     guard = guard[:guard.index('}')]
@@ -325,7 +459,8 @@ def structure(tree):
     assert not spawn_call.search(kernel_main[:anchor]), 'kernel_main spawns before SPAWN EXHAUSTION OK'
     # H21: every kernel-parented spawn site on x86_64, each where the contract
     # says it is.
-    parented = re.compile(r'spawn_with(?:_arg)?\([^;]*?\bKERNEL_PARENT\b')
+    parented = re.compile(r'\bspawn_with(?:_arg)?\(\s*[^,;]+,\s*'
+                          r'(?:kernel_)?creator\.child_right\(\),')
     sites = {str(path.relative_to(tree)): len(parented.findall(path.read_text()))
              for path in (tree / 'src').rglob('*.rs')
              if 'aarch64' not in path.parts and not path.name.endswith('_tests.rs')}
@@ -335,24 +470,28 @@ def structure(tree):
     assert len(parented.findall(kernel_main[:anchor])) == 0
     init = after.index('let init_result = sched::spawn_with(')
     assert re.match(r'let init_result = sched::spawn_with\(\s*if user_test \{\s*absd_kernel::program::SMP_USER as usize\s*\}'
-                    r'\s*else \{\s*INIT_PROGRAM\s*\},\s*absd_kernel::process::KERNEL_PARENT,', after[init:]), \
+                    r'\s*else \{\s*INIT_PROGRAM\s*\},\s*kernel_creator\.child_right\(\),', after[init:]), \
         'the kernel child is not init, or smp-user only under smp-user-test'
     assert 'const INIT_PROGRAM: usize = 0;' in main \
         and 'pub const INIT: u64 = 0;' in (tree / 'abi/src/program.rs').read_text() \
         and re.search(r'PROGRAMS[^\n]*\n(?:[^\n]*\n){0,8}?\s*name: "init",', (tree / 'src/user_program.rs').read_text()), \
         'program 0 is not the catalog\'s init'
-    assert parented.match(after, init + len('let init_result = sched::')), 'init is not the first kernel child'
+    assert parented.search(after).start() == init + len('let init_result = sched::'), \
+        'init is not the first kernel child'
     pressure = after[after.index('        if user_pressure {'):after.index('ap::start_user_scheduler();')]
     assert len(parented.findall(after)) == 4 and len(parented.findall(pressure)) == 3, \
         'a kernel-parented spawn outside init and the smp-user-pressure fixtures'
     assert re.search(r'#\[cfg\(feature = "test-init"\)\]\n\s*if sched::boot_mode\(\) == sched::BootMode::SmpLifecycle \{'
-                     r'\n\s*smp_fixture::stopped_pipe_wake_control\(\);', after), \
+                     r'\n\s*smp_fixture::stopped_pipe_wake_control\(&kernel_creator\);', after), \
         'the stopped-wake fixture is not limited to test-init smp-lifecycle boots'
-    probe_fn = body(sched, 'unsafe fn spawn_probe(program: usize)')
-    actor_fn = body(sched, 'pub(crate) unsafe fn spawn_startup_actor_role(role: u64) -> u64 {')
+    fixture = (tree / 'src/smp_stopped_wake_fixture.rs').read_text()
+    control = body(fixture, 'pub(crate) unsafe fn stopped_pipe_wake_control(creator: &absd_kernel::process::KernelCreator) {')
+    assert len(parented.findall(control)) == 1, 'a kernel-parented spawn outside the stopped-wake fixture'
+    probe_fn = body(sched, 'unsafe fn spawn_probe(creator: &KernelCreator, program: usize)')
+    actor_fn = body(sched, 'pub(crate) unsafe fn spawn_startup_actor_role(creator: &KernelCreator, role: u64) -> u64 {')
     assert len(parented.findall(probe_fn)) == len(parented.findall(actor_fn)) == 1 \
         and 'assert!(crate::smp_startup::active());' in actor_fn \
-        and sched.count('spawn_probe(') == 2 and 'spawn_probe(' in probe, \
+        and sched.count('spawn_probe(') == 2 and 'spawn_probe(creator, program)' in probe, \
         'a kernel-parented sched.rs spawn outside the probe and the startup actors'
     # K3 (regression guard): activate_spawn runs the host-tested shared
     # sequence (spawn_transition::publish commits SPAWN OK before the
@@ -400,12 +539,7 @@ def structure(tree):
                      if not path.name.endswith('_tests.rs') and path.name != 'kernel_record.rs'
                      and 'kernel_record::spawn_binding(' in path.read_text())
     assert binders == ['src/sched.rs'] and sched.count('kernel_record::spawn_binding(') == 2, binders
-    # #134: the exit arm, the fault path and the unbound kill write the
-    # unbound end's USER END CAUSE right after its end records.
-    exit_arm = calls[calls.index('SYS_EXIT => {'):calls.index('SYS_GETPID =>')]
-    assert re.search(r'if let Some\(line\) = exit\.record \{\s*serial::write\(line\.as_str\(\)\);\s*\}\s*'
-                     r'if let Some\(line\) = exit\.cause \{\s*serial::write\(line\.as_str\(\)\);\s*\}', exit_arm), \
-        'the exit arm does not write its USER END CAUSE after USER EXIT'
+    # #134: fault and unbound kill also follow their end records with cause.
     assert re.search(r'serial::write,\s*\);\s*if let Some\(line\) = &fault_record\.cause \{\s*serial::write\(line\.as_str\(\)\);',
                      guarded), 'the fault path does not write its USER END CAUSE after its fault records'
     kill_fn = body(calls, 'unsafe fn syscall_kill(')
@@ -415,7 +549,8 @@ def structure(tree):
     # never into the kernel log; only root init appends (service) entries,
     # with flags 0, so no process can make an inferred (kernel) entry.
     console = body(calls, 'unsafe fn console_write(')
-    assert 'byte_out(' not in console.replace('display_byte_out(', '') and 'LOG' not in console, \
+    assert console.count('serial::console_write(&bytes[..length])') == 1 \
+        and 'byte_out(' not in console.replace('display_byte_out(', '') and 'LOG' not in console, \
         'console_write reaches the kernel log'
     append = body(calls, 'unsafe fn syscall_service_append(')
     assert append.index('if !root_init_role(process.pid, process.parent, process.program) {') < append.index('LOG.emit(') \
@@ -540,7 +675,10 @@ def main():
         (tree / path).write_text(changed)
         if run(tree, kind, work, name) == 0:
             raise SystemExit(f'mutant survived: {name}')
-        print(f'RED {name}: {why(work / f"{name}.log")}', flush=True)
+        log = work / f'{name}.log'
+        if kind == 'lib' and 'test result: FAILED.' not in log.read_text():
+            raise SystemExit(f'mutant {name} did not reach the test assertions; see {log}')
+        print(f'RED {name}: {why(log)}', flush=True)
         shutil.rmtree(tree)
     print(f'RECORD CONTRACT AND {len(MUTANTS)} MUTANTS OK', flush=True)
 

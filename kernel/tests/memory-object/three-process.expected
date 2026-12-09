@@ -1,0 +1,10 @@
+MEMOBJ 1 created mapped handles=1 mappings=1 scope=creator
+MEMOBJ 2 peers mapped read-only handles=3 mappings=3
+MEMOBJ 3 self-upgrade refused protect=-1 map=-1
+MEMOBJ 4 second pattern seen by both
+MEMOBJ 4h hostile requests refused fault=-14 invalid=-22 occupied=-17
+MEMOBJ 5 revoked A records: A=revoked B=mapped frames unchanged
+MEMOBJ 6 third pattern seen by B
+MEMOBJ 7 A stale info=-116 map=-116 touch=page-fault
+MEMOBJ 8 ended objects=0 mappings=0 frames=0
+MEMOBJ OK

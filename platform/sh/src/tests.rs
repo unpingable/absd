@@ -168,6 +168,19 @@ impl Host for Fake {
     type Source = io::Cursor<Vec<u8>>;
     type Sink = FakeSink;
 
+    fn access_run(&mut self, args: &[String], _cwd: &str) -> io::Result<(String, Vec<String>, Authority)> {
+        match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["--ro", "/home/operator", "--", "cat", "one", "--rw"] => Ok((
+                "cat".into(),
+                vec!["one".into(), "--rw".into()],
+                Authority::Mounts(vec![("/home/operator".into(), false), ("/bin".into(), false)]),
+            )),
+            ["--rw", ..] => Err(io::Error::new(io::ErrorKind::InvalidInput, "--rw would broaden authority")),
+            ["--ro", "/missing", ..] => Err(io::Error::other("path is not visible")),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported access run")),
+        }
+    }
+
     fn run_traced(&mut self, stages: Vec<Stage<Self::Source, Self::Sink>>) -> io::Result<Vec<Traced>> {
         let observation = Observation {
             events: vec![fixture_event()],
@@ -889,6 +902,40 @@ fn builtins_other_than_output_ones_take_no_redirection() {
         text,
         "absd$ absd-sh: cd: takes no redirection\nabsd$ absd-sh: exit: takes no redirection\nabsd$ 2\nabsd$ "
     );
+}
+
+#[test]
+fn access_run_uses_the_shells_spawn_right_and_preserves_argv_and_siblings() {
+    let mut shell = Shell::new(fake(), "/".into());
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    shell.run_line("access run --ro /home/operator -- cat one --rw", &mut out, &mut err);
+    assert_eq!(shell.status, 0, "{}", String::from_utf8_lossy(&err));
+    assert_eq!(shell.host.runs.len(), 1);
+    assert_eq!(shell.host.runs[0].0, "/bin/cat");
+    assert_eq!(shell.host.runs[0].1, ["one", "--rw"]);
+    assert_eq!(
+        shell.host.authorities,
+        [Authority::Mounts(vec![("/home/operator".into(), false), ("/bin".into(), false)])]
+    );
+    assert!(shell.host.runs.iter().all(|(program, _, _)| program != "/bin/access"));
+
+    shell.run_line("cat sibling", &mut out, &mut err);
+    assert_eq!(shell.host.runs.len(), 2);
+    assert_eq!(shell.host.authorities[1], Authority::Shell);
+}
+
+#[test]
+fn access_run_refusals_start_no_standalone_or_child_process() {
+    for (line, status) in [
+        ("access run --rw /home/operator -- cat", STATUS_USAGE),
+        ("access run --ro /missing -- cat", 1),
+    ] {
+        let mut shell = Shell::new(fake(), "/".into());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        shell.run_line(line, &mut out, &mut err);
+        assert_eq!(shell.status, status, "{line}: {}", String::from_utf8_lossy(&err));
+        assert!(shell.host.runs.is_empty(), "{line} spawned a process");
+    }
 }
 
 #[test]

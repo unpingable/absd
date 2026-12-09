@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 11, 2026
+.Dd November 29, 2026
 .Dt INTRO 1
 .Os ABSD
 .Sh NAME
@@ -43,6 +43,21 @@ when a scripted command needs a writable working directory.
 .Pp
 Start with
 .Xr afterboot 8 .
+If you booted a developer preview with
+.Pa absd-try.py ,
+the machine is already built and running: skip the
+.Dq Build the image
+and
+.Dq Boot
+sections of
+.Xr afterboot 8 ,
+which apply only to a build from the source repositories, and start at
+.Dq Look around .
+To stop the machine, run
+.Ic shutdown
+(see
+.Dq How the boot ends
+there).
 .Ss Login banner
 An SSH shell with a terminal displays the static ABSD banner, the installed
 release id, and
@@ -80,6 +95,7 @@ For file work start with
 .Xr ls 1 ,
 .Xr rmdir 1 ,
 .Xr paste 1 ,
+.Xr access 1 ,
 .Xr df 1
 and
 .Xr sync 1 .
@@ -111,9 +127,11 @@ These commands require an inherited read-only diagnostics grant;
 they provide neither process control nor device authority.
 For bounded retained service history, follow and export use
 .Xr logs 1 .
-Unmodified uutils 0.12.0 and ripgrep 15.2.0 ports retain upstream option
-interfaces within the ABSD runtime's limits; consult their individual pages
-for exercised forms and differences.
+The uutils 0.12.0 and ripgrep 15.2.0 ports retain upstream option interfaces
+within the ABSD runtime's limits. The
+.Xr rg 1
+port adapts standard input detection for ABSD.
+Consult the individual pages for exercised forms and differences.
 The C ports' pages describe supported options and explicit refusals; see
 .Xr sbase 7 ,
 .Xr toybox 7
@@ -138,27 +156,62 @@ alias answer two current reported-condition questions: selected interface
 availability and zero free data blocks.
 Missing evidence is UNKNOWN, and CLEAR does not establish whole-host health
 or explain an SSH failure.
+.Pp
+.Xr top 1
+refreshes process and allocator observations.
+Process tables require the existing Diagnostics read right.
+Use
+.Ic top Fl -memory
+to sample allocator frames without the process query.
 .Ss Deliberately absent
 These are not missing by accident; each would need a mechanism or an
 authority decision ABSD does not have:
 .Bl -bullet
 .It
-.Nm kill
-and
-.Nm top :
-read-only system-wide process snapshots are available through
-.Ql ps -A ,
-but they grant no process-control authority. The bare
+.Nm kill :
+ABSD grants no process-control authority.
+.Ic ps Fl A
+shows read-only system-wide process state. The bare
 .Xr ps 1
-builtin describes only the current session. CPU percentages are not reported.
+builtin describes only the current session.
 .It
-.Nm chmod ,
-.Nm chown ,
+.Nm free :
+.Xr sysinfo 1
+or
+.Xr top 1
+.Fl -memory
+reports allocator frame counts.
+.Xr free 1
+explains the scope of those counts.
+.It
+.Nm chmod
+and
+.Nm chown :
+files have no Unix owners, groups, or mode bits to change; access belongs to
+a channel's mount view.
+.Xr chmod 1
+and
+.Xr chown 1
+explain how to inspect object and mount access and narrow a launched
+program's filesystem view.
+.It
 .Nm touch ,
 .Nm ln :
-there are no owners, modes, or links, and nothing sets a file's time
+there are no links, and nothing sets a file's time
 (the one time a file records is described in
 .Xr filesystem 7 ) .
+.It
+.Nm chmod ,
+.Nm chown :
+there are no owners, groups, or modes.
+Use
+.Ql access show
+to inspect this program's mount and object access, or
+.Ql access run
+to give one child less filesystem authority.
+The chmod/chown explanations in
+.Xr access 1
+are not aliases or emulated owner/mode semantics.
 .It
 .Nm syslogd ,
 .Nm cron ,
@@ -170,7 +223,9 @@ see
 .It
 .Nm mount :
 a session's mounts are fixed by
-.Nm sshd .
+.Nm sshd ;
+.Xr access 1
+can only narrow them for a child.
 .It
 Additional user identities and
 .Nm su :
@@ -266,6 +321,7 @@ see
 .Xr afterboot 8 .
 .Sh SEE ALSO
 .Xr absd-sh 1 ,
+.Xr access 1 ,
 .Xr cmp 1 ,
 .Xr date 1 ,
 .Xr ed 1 ,

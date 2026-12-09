@@ -120,7 +120,7 @@ if [ -n "${ABSD_RUST_SRC_TARBALL:-}" ]; then
 fi
 
 expect_file_hash \
-    109a46fc74ead00fdfbfb803ce5506e5fc2df22d1238accd0bbecab7dd86dfd0 \
+    be7d41f5590d0ec49b684e892399a0496ba6623b414d5171288f99184063fee3 \
     "$root/patches/rust-1.95.0-absd-std.patch"
 expect_extended_file_hash \
     c43c6822901c0ef4a00dfd63c9849f1f35e0bce69587c824a881f53843a53536 \
@@ -195,7 +195,7 @@ expect_extended_file_hash \
     e1c4729f46ae1571820692ad7d1d514e6200e017b35dafec905688ea0182626e \
     "$root/pins/ag-absd.Cargo.lock"
 expect_file_hash \
-    43cb80a72d2110f095ed4b7c37c5f6bdf41df04982c43d986bf9eb73713cecf1 \
+    70e6950db86e6f18ae7552acb65902704f575da7d1a739752b23f46dc2bc22eb \
     "$root/Cargo.toml"
 expect_extended_file_hash \
     046ad6a0afe080669291f969e863491d07f0dbc9d97305fe3180921acfa74ffc \
@@ -353,6 +353,12 @@ expect_file_hash \
     fcf0b2556f47d853a91dc23cc3409324b64d7a6c6093b0161fc2d7ba9bb29f36 \
     "$root/scripts/stage-smoltcp.sh"
 
+# ripgrep's grep-cli stdin patch, applied by scripts/build-ports.sh (which
+# also checks the archive against the pinned lock's checksum).
+expect_file_hash \
+    9efa1ae3adeec5b5423660251479c649f99116b90f44c1c68c0e04ab26f7ba31 \
+    "$root/patches/grep-cli-0.1.12-absd-stdin.patch"
+
 # The SSH server: its own workspace and lock, and the sunset patch (the
 # sunset archive itself is checked against its crates.io checksum by
 # scripts/stage-ssh.sh).
@@ -383,12 +389,13 @@ expect_file_hash \
     279497b9f652fbc7b5c2501cdbe7c1745d61159be070ddde02fc3ffaa1c9d4f4 \
     "$root/ssh/enroll/Cargo.toml"
 
-# The TLS applications share the reviewed TLS lock without new packages.
+# The TLS applications share the reviewed TLS lock. Its one package beyond
+# the TLS union is webpki-roots, https-fetch's root store (tls/src/roots.rs).
 expect_file_hash \
-    e05521d9a253bccd2cba041fd81a0618af5974714e244d6a88802a33e4938d96 \
+    240af0d89907bb25910939c6acb53b5e076b6201cbc6bc0f7eb3bdaa98eaf052 \
     "$root/tls/Cargo.toml"
 expect_file_hash \
-    9444020c68e9c9653a147a5a203bcb203934e3ab6dfcfe5dd6d741e116239e2d \
+    a4923b656a517882dc32002b94d9a57f8175f64138650903ad6bf966fdb2141d \
     "$root/tls/Cargo.lock"
 
 # The source-portability probe: its program list (registry archives are

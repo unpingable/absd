@@ -49,10 +49,11 @@ impl Effects for Machine {
         &mut self.table
     }
 
-    fn drain_resources(&mut self, slot: usize, pid: u64) {
+    fn drain_resources(&mut self, slot: usize, pid: u64) -> bool {
         let p = &self.table.entries[slot];
         assert_eq!(p.pid, pid);
         assert_eq!(p.pending_end.unwrap().phase, DrainPhase::Draining);
+        true
     }
 
     fn before_reap(&mut self, slot: usize, pid: u64, _published: bool) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the Preview 3 ISO leaves from a checked source export and rebuilt ELFs."""
+"""Build the Preview 4 ISO leaves from a checked source export and rebuilt ELFs."""
 import argparse
 from datetime import datetime
 from hashlib import file_digest
@@ -12,11 +12,12 @@ import sys
 import tomllib
 
 PROFILE = "vm-operator"
-RELEASE = "absd-preview-3"
+RELEASE = "absd-preview-4"
+KIT_COMPONENT = {"platform-kit": "0258024f24daaf34dca9aa38596095a4a0ac43c9"}
 SOURCES = {
-    "kernel": "0046112efdd8d38f17d119a19dbefcd83058ff81",
-    "platform": "be522e9f98002e572be909916d631605489676a9",
-    "utils": "ed288eefc9d7322f4ff7c1aaf19b5a779a9e9542",
+    "kernel": "54a0a9efa0c1f8d7711d3307a255adc17bb4619a",
+    "platform": "c8df1ee5cb27ada86cf8aab36eeeef3a80d4ea94",
+    "utils": "4606e24a1bcf4296222e881a18d5637460711be2",
 }
 ENROLL_LOCALES = ("en@quot", "en_AU", "en_CA", "en_GB")
 LOCALE_FILES = {name + ".mo" + suffix for name in ENROLL_LOCALES for suffix in ("", "~")}
@@ -104,7 +105,8 @@ def build(source, outputs, reference, out, locale_catalogs=None):
     require(not os.path.lexists(out), "fresh media output is required")
     manifest = tomllib.loads((source / "SOURCE-MANIFEST.toml").read_text())
     components = {entry["name"]: entry for entry in manifest["component"]}
-    require(len(components) == 3 and {name: row["commit"] for name, row in components.items()} == SOURCES
+    require(len(manifest["component"]) == 4
+            and {name: row["commit"] for name, row in components.items()} == SOURCES | KIT_COMPONENT
             and manifest["release"]["id"] == RELEASE, "unexpected Preview source tuple or release")
     subprocess.run([sys.executable, "-B", source / "tools/check_inputs.py", source],
                    check=True, stdout=subprocess.PIPE)
@@ -148,6 +150,10 @@ def build(source, outputs, reference, out, locale_catalogs=None):
     env = operator.operator_env(scratch, epoch, profile, kernel, RELEASE)
     env.update(CARGO_INCREMENTAL="0", MAKEFLAGS="-j1", PYTHONDONTWRITEBYTECODE="1", QEMU="/bin/false")
 
+    # Keep the stock composition's selection in the isolated media environment.
+    # The boot ISOs themselves contain workers. The disk importer adds native C.
+    if "ABSD_NATIVE_C_TOOLCHAIN" in os.environ:
+        env["ABSD_NATIVE_C_TOOLCHAIN"] = os.environ["ABSD_NATIVE_C_TOOLCHAIN"]
     previous = dict(os.environ)
     try:
         os.environ.clear()

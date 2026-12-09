@@ -142,6 +142,9 @@ impl<L: Link> Link for Guarded<L> {
     fn mac(&self) -> [u8; 6] {
         self.inner.mac()
     }
+    fn backend(&self) -> crate::NicBackend {
+        self.inner.backend()
+    }
     fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
         self.inner.fill_entropy(bytes)
     }

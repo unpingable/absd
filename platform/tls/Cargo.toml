@@ -44,6 +44,16 @@ absd-net = { path = "tree/net" }
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
 ring = { version = "=0.17.14", features = ["less-safe-getrandom-custom-or-rdrand"] }
 getrandom = { version = "=0.2.17", features = ["rdrand"] }
+# The chain check before any HTTP byte needs the verified path itself, which
+# rustls does not return: the same rustls-webpki rustls links, with the
+# features rustls already selects.
+webpki = { package = "rustls-webpki", version = "=0.103.15", default-features = false, features = ["alloc", "std", "ring"] }
+# https-fetch's built-in root store (src/roots.rs pins its content); linked
+# only with the root-store feature, which only the https-fetch build selects.
+webpki-roots = { version = "=1.0.12", default-features = false, optional = true }
+
+[features]
+root-store = ["dep:webpki-roots"]
 
 [target.'cfg(target_os = "absd")'.dependencies]
 absd-runtime = { path = "tree/runtime" }

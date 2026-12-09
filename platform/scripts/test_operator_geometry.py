@@ -137,41 +137,69 @@ class OperatorGeometry(unittest.TestCase):
             with self.subTest(profile=profile), self.assertRaises(ValueError):
                 geometry.image_bytes(profile)
 
+    def test_native_c_toolchain_needs_the_2g_profile(self):
+        import operator_geometry as geometry
+        native = ["/bin/sh", "/share/absd-clang/bin/cc1-fe-o0"]
+        geometry.require_native_c_profile(native, "2g")
+        geometry.require_native_c_profile(["/bin/sh", "/share/doc/README"], None)
+        geometry.require_native_c_profile(["/bin/sh"], "512m")
+        for profile in (None, "128m", "512m"):
+            with self.subTest(profile=profile), self.assertRaisesRegex(ValueError, "needs --disk-profile 2g"):
+                geometry.require_native_c_profile(native, profile)
+        # The release layout prefixes paths; the toolchain is still found.
+        with self.assertRaisesRegex(ValueError, "needs --disk-profile 2g"):
+            geometry.require_native_c_profile(["/releases/dev/share/absd-clang/lib/libc.a"], "512m")
+        # Existing disks (stage, migrate) are judged by their size.
+        self.assertEqual([geometry.profile_of_size(n) for n in (128 << 20, 512 << 20, 2 << 30, 64 << 20)],
+                         ["128m", "512m", "2g", None])
+        geometry.require_native_c_profile(native, geometry.profile_of_size(2 << 30))
+        with self.assertRaisesRegex(ValueError, "needs --disk-profile 2g, not 128m"):
+            geometry.require_native_c_profile(native, geometry.profile_of_size(64 << 20))
+
+    def test_native_c_image_below_2g_refuses_before_creating_output(self):
+        for profile in (None, "512m"):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.dict(os.environ, {"ABSD_NATIVE_C_TOOLCHAIN": directory, "ABSD_OPERATOR_CPUS": "1"}):
+                out = pathlib.Path(directory) / "out"
+                with self.assertRaisesRegex(oi.Failed, "needs --disk-profile 2g"):
+                    oi.build(directory, out, "missing-keys", disk_profile=profile)
+                self.assertFalse(out.exists())
+
     @unittest.skipUnless(os.environ.get("ABSD_NATIVE_C_TOOLCHAIN"),
                          "requires built ports/commands and pinned #197 materials")
-    def test_512m_native_composition_and_oversized_successor_refusal(self):
+    def test_native_composition_headroom_512m_short_2g_fits(self):
+        # #121 audit D2: with the audited payload the native composition
+        # imports into 512 MiB but leaves too little successor headroom;
+        # 2 GiB fits with a wide margin. require_native_c_profile refuses
+        # 512m up front; this measures the reason on the real bytes.
         import operator_geometry as geometry
         import test_storage_fence_resume as fixture
-        size = geometry.image_bytes("512m")
-        self.assertEqual(size, 512 << 20)
         logical = oi.system_files()
         self.assertIn("/share/absd-clang/bin/cc1-fe-o0", dict(logical))
         site = (oi.etc_files() + [("/ssh/authorized_keys", b"ssh-ed25519 AAAA fixture\n"),
                 ("/ssh/local-login", b"ABSD-LOCAL-1 operator " + b"0" * 64 + b"\n")]
                 + oi.ssh_absd.storage_fence_state.fresh_files())
-        sectors = size // 512
-        for extra in ([], [("/share/oversized", bytes(8 << 20))]):
-            with self.subTest(oversized=bool(extra)), tempfile.TemporaryDirectory() as directory:
+        for profile in ("512m", "2g"):
+            size = geometry.image_bytes(profile)
+            sectors = size // 512
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:
                 image = pathlib.Path(directory) / "composition.img"
                 with image.open("wb") as stream:
                     stream.truncate(size)
-                files = oi.release_record.release_layout(logical + extra, "dev") + site
-                # Actual planner, geometry and bytes: fresh import must fit even
-                # in the negative case; refusal must come from successor policy.
-                fresh = oi.em.check_import_capacity(image, oi.em.import_plan(files))
-                self.assertEqual(fresh["data_blocks"], 65374)
+                files = oi.release_record.release_layout(logical, "dev") + site
+                oi.em.check_import_capacity(image, oi.em.import_plan(files))
                 with mock.patch.multiple(fixture, DEVICE_SECTORS=sectors,
                                          FS_FIRST=sectors // 2, FS_SECTORS=sectors // 2), \
                         mock.patch.object(fixture.sfr, "IMAGE_BYTES", size):
                     fixture.build_image(image, dict(files))
-                if extra:
+                if profile == "512m":
                     with self.assertRaisesRegex(oi.Failed, "successor_headroom"):
-                        oi.check_successor_headroom(image, logical + extra)
+                        oi.check_successor_headroom(image, logical)
                 else:
                     capacity = oi.check_successor_headroom(image, logical)
                     need = capacity["peak_extra_blocks"] + -(-capacity["peak_extra_blocks"] // 4)
                     self.assertGreaterEqual(capacity["free_blocks"], need)
-                    print("512m #197 host capacity:", capacity, "margin_blocks=", capacity["free_blocks"] - need)
+                    print("2g #197 host capacity:", capacity, "margin_blocks=", capacity["free_blocks"] - need)
                 self.assertEqual(image.stat().st_size, size, "refusal must not shrink the image")
 
     def test_unknown_profile_refuses_before_creating_output(self):
@@ -199,7 +227,7 @@ class OperatorGeometry(unittest.TestCase):
                 with contextlib.ExitStack() as stack:
                     stack.enter_context(mock.patch.dict(os.environ, {"ABSD_OPERATOR_CPUS": "1"}))
                     stack.enter_context(mock.patch.dict(geometry.PROFILES, {"512m": 16384, "2g": 4096}))
-                    for name, value in (("IMAGE_BYTES", 8192), ("system_files", lambda root, private_https_fetch_receipt=None: []),
+                    for name, value in (("IMAGE_BYTES", 8192), ("system_files", lambda root, private_https_fetch_receipt=None, release_id=None: []),
                                         ("etc_files", lambda *args: []), ("import_boots", imported)):
                         stack.enter_context(mock.patch.object(oi, name, value))
                     with self.assertRaisesRegex(oi.Failed, "fixture reached importer"):

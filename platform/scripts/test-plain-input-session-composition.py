@@ -62,6 +62,7 @@ NOT_COPIED={
     'is_dir':'fixture filesystem (temporary root)','run':'fixture refuses any external program',
     'run_pipeline':'pipeline supervisor, outside the input slice','run_traced':'authority tracing, outside the input slice',
     'inspect':'authority tracing, outside the input slice','check':'authority tracing, outside the input slice',
+    'access_run':'attenuated native launch, outside the input slice',
     'last_crash':'crash records, outside the input slice',
     'pause':'svc builtin wait between outcome polls, outside the input slice'}
 
@@ -129,7 +130,7 @@ def exercise(args, out):
     host_text=(ROOT/'src/sh_host.rs').read_text()
     conn_text=(ROOT/'ssh/src/conn.rs').read_text()
     consumers='\n'.join(item(host_text,m)for m in ['pub struct Absd','impl Absd','struct Control','enum Heard','impl Control','impl Drop for Control'])
-    consumers+='\n'+item(conn_text,'pub enum Exit')+'\n'+item(conn_text,'pub trait SessionChild')
+    consumers+='\n'+'\n'.join(item(conn_text,m)for m in ['pub enum Exit','pub trait SessionChild','pub trait Spawner'])
     consumers+='\n'+(ROOT/'ssh/src/local_console.rs').read_text()
     fixture_text=(ROOT/'scripts/fixtures/plain_input_session_composition.rs').read_text()
     supplied=set(re.findall(r'\bmod\s+(\w+)',fixture_text))
@@ -179,8 +180,28 @@ def exercise(args, out):
                  scope='Actual shell.session/native control methods/one-byte input/local Manager/TTY; host syscall adapters only; no SSH transport claim. nonpty-* cases replace sshd with its non-PTY INPUT_MODE reply (status 0, empty capability; ssh/src/conn.rs) and getrandom_0_2 with /dev/urandom; the native recovery_entropy and input_quarantine bodies are the copied production methods')
     (out/'SOURCE-BINDING.json').write_text(json.dumps(binding,indent=2)+'\n')
     (out/'compiler.txt').write_bytes(subprocess.run(['rustc','+'+args.toolchain,'-vV'],check=True,stdout=subprocess.PIPE).stdout)
+    compiler = ['rustc', '+' + args.toolchain, '--edition=2024', str(file),
+                '--extern', 'conch_parser=' + str(args.conch), '--extern', 'glob=' + str(args.glob),
+                '--extern', 'absd_utils=' + str(args.utils), '-L', 'dependency=' + str(args.deps)]
     with (out/'compile.log').open('wb')as log:
-        subprocess.run(['rustc','+'+args.toolchain,'--edition=2024',str(file),'--extern','conch_parser='+str(args.conch),'--extern','glob='+str(args.glob),'--extern','absd_utils='+str(args.utils),'-L','dependency='+str(args.deps),'-o',str(out/'composition')],stdout=log,stderr=subprocess.STDOUT,check=True)
+        subprocess.run(compiler + ['-o', str(out/'composition')], stdout=log,
+                       stderr=subprocess.STDOUT, check=True)
+    probe = subprocess.run(compiler + ['--cfg=probe_session_context_visibility', '--error-format=json',
+                                       '--emit=metadata', '-o', str(out/'visibility.rmeta')],
+                           capture_output=True, check=False)
+    (out/'visibility.log').write_bytes(probe.stderr)
+    errors = [(diagnostic['code']['code'] if diagnostic['code'] else None,
+               tuple(span['text'][0]['text'].strip() for span in diagnostic['spans'] if span['is_primary']))
+              for diagnostic in map(json.loads, probe.stderr.splitlines())
+              if diagnostic['level'] == 'error' and diagnostic['spans']]
+    expected = [
+        ('E0624', ('let _ = ConnectionIncarnation::new();',)),
+        ('E0423', ('let _ = ConnectionIncarnation(());',)),
+        ('E0624', ('let _ = conn::RemoteSession::new(None, Some(capacity::Class::Ordinary), &conn::Command::Shell);',)),
+    ]
+    if probe.returncode != 1 or sorted(errors, key=repr) != sorted(expected, key=repr):
+        raise RuntimeError(f'session context visibility probe did not refuse all three minting attempts: {errors}')
+    print('SSH SESSION CONTEXT VISIBILITY OK')
     cases=args.case or ['local-heredoc','local-quote','local-stale','local-end','local-disconnect','local-backlog','nonpty-recovery','nonpty-noentropy']
     results=[]
     for case in cases:

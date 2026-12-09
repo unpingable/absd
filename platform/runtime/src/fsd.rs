@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 
 use absd_fsd::Inbox;
+use absd_fsd::exact_exchange::RequestFrame;
 use absd_fsd::proto::{self, Frame, Mount, Reader, derive, op, status};
 use absd_fsd::version;
 
@@ -217,7 +218,7 @@ pub fn rebind_private_channel(ticks: u64) -> Result<(absd_fsd::control::Resoluti
         None => {
             let seq = next_seq();
             let mut client = absd_fsd::exact_exchange::Client::new();
-            let result = client.request(&mut transport, absd_fsd::control::rebind_request(state.primary_gen), seq, ticks);
+            let result = client.request(&mut transport, absd_fsd::control::rebind_frame(state.primary_gen), seq, ticks);
             state.rebinding = Some(client);
             result
         }
@@ -291,7 +292,7 @@ pub fn close_orphans(ticks: u64) -> usize {
     }
     let orphans: Vec<u64> = state().orphans.iter().copied().collect();
     for handle in orphans {
-        let result = call_within(Frame::request(op::CLOSE).u64(handle).finish(), Some(ticks));
+        let result = call_within(Frame::request(op::CLOSE).u64(handle), Some(ticks));
         let state = state();
         if let Ok((0 | status::BAD_HANDLE, _)) = result { state.orphans.remove(&handle); }
         if state.exact.pending().is_some() { state.orphan_in_flight = Some(handle); break; }
@@ -334,7 +335,7 @@ pub fn recycle_private_channel(ticks: u64) -> Result<u64, i64> {
     while pipe_info(retiring.1)?[0] > 0 {
         read_fsd_within(retiring.1, &mut scratch, 1)?;
     }
-    let (code, payload) = call_within(absd_fsd::control::recycle_request(state.other_gen), Some(ticks))?;
+    let (code, payload) = call_within(absd_fsd::control::recycle_frame(state.other_gen), Some(ticks))?;
     if code != 0 {
         return Err(code);
     }
@@ -349,7 +350,7 @@ pub fn recycle_private_channel(ticks: u64) -> Result<u64, i64> {
 /// custody (`op::LEASE_CUSTODY`): a start is retired only once its token
 /// is absent here (contract 2.3).
 pub fn lease_custody(ticks: u64) -> Result<Vec<absd_fsd::control::CustodyRow>, i64> {
-    let (code, payload) = call_within(Frame::request(op::LEASE_CUSTODY).finish(), Some(ticks))?;
+    let (code, payload) = call_within(Frame::request(op::LEASE_CUSTODY), Some(ticks))?;
     if code != 0 {
         return Err(code);
     }
@@ -413,11 +414,12 @@ impl absd_fsd::exact_exchange::Transport for NonBlocking {
 /// Start one request on the private own channel with its absolute
 /// deadline; no I/O. The exact client refuses while another is in flight.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn resumable_begin(frame:Vec<u8>,deadline:u64)->Result<(),i64>{
+pub(crate) fn resumable_begin(frame:Frame,deadline:u64)->Result<(),i64>{
     let state=state();if !state.private{return Err(status::UNSUPPORTED);}
     // Construction never performs this process's first VERSION admission.
     if !state.admitted || state.own.is_none(){return Err(-116);}
-    if frame.len()<proto::HEADER+1+proto::TRAILER || frame.len()>proto::MAX_FRAME{return Err(status::INVALID);}
+    let frame = RequestFrame::from(frame);
+    if !frame.has_valid_length(){return Err(status::INVALID);}
     // A new conversation: no earlier rebind outcome belongs to it.
     state.rebind_outcome=None;
     let seq=next_seq();state.exact.start(frame,seq,deadline)
@@ -477,6 +479,16 @@ pub fn set_next_child(policy: ChildFs) {
 /// This only clears this process's one-shot metadata; it performs no FSD request.
 pub fn cancel_next_child() {
     state().next_child = None;
+}
+
+/// The armed next-child FSD policy, unchanged (the next spawn takes it), and
+/// putting one back: a start retried after it built nothing re-arms the
+/// policy its first attempt's planning spent (process.rs, F3).
+pub(crate) fn next_child_policy() -> Option<ChildFs> {
+    state().next_child.clone()
+}
+pub(crate) fn restore_next_child(policy: Option<ChildFs>) {
+    state().next_child = policy;
 }
 
 /// `pipe_info` words: available, space, readers, writers.
@@ -543,32 +555,28 @@ fn reply_inbox(reply: u64) -> &'static mut Inbox {
 /// reply read is the one carrying it; replies addressed to an earlier
 /// holder are consumed only as complete verified frames. Unresolved transport
 /// is bounded and fences this channel before another request.
-fn exchange(channel: (u64, u64), frame: Vec<u8>) -> Result<(i64, Vec<u8>), i64> {
-    exchange_within(channel, frame, None)
-}
-
-/// [`exchange`], waiting at most `budget` ticks in all for the reply when
+/// Waits at most `budget` ticks in all for the reply when
 /// given (`-110` once they pass): for a first request to a server that may
 /// not understand the frame and so never answers.
-fn exchange_within(channel: (u64, u64), frame: Vec<u8>, budget: Option<u64>) -> Result<(i64, Vec<u8>), i64> {
+fn exchange_within(channel: (u64, u64), frame: RequestFrame, budget: Option<u64>) -> Result<(i64, Vec<u8>), i64> {
     exchange_bounded(channel, frame, budget, None, None)
 }
 
-fn exchange_before(channel: (u64, u64), frame: Vec<u8>, deadline: u64) -> Result<(i64, Vec<u8>), i64> {
+fn exchange_before(channel: (u64, u64), frame: RequestFrame, deadline: u64) -> Result<(i64, Vec<u8>), i64> {
     exchange_bounded(channel, frame, None, Some(deadline), None)
 }
 
-fn exchange_bounded(channel: (u64, u64), mut frame: Vec<u8>, budget: Option<u64>, deadline: Option<u64>, startup_beat: Option<fn()>) -> Result<(i64, Vec<u8>), i64> {
+fn exchange_bounded(channel: (u64, u64), frame: RequestFrame, budget: Option<u64>, deadline: Option<u64>, startup_beat: Option<fn()>) -> Result<(i64, Vec<u8>), i64> {
     // A body the server cannot take (a path of tens of KiB) would leave
     // this process waiting for a reply that never comes: refuse it here.
-    if frame.len() < proto::HEADER + 1 + proto::TRAILER || frame.len() > proto::MAX_FRAME {
+    if !frame.has_valid_length() {
         return Err(status::INVALID);
     }
     // Deferred diagnostic startup is not a protocol bypass, even for a
     // caller with a forged startup name or using the public raw request API.
     // Only a checked VERSION answer admits this installation; a raw VERSION
     // exchange alone does not. The recursive admission exchange is VERSION.
-    if !state().admitted && frame[proto::HEADER] != op::VERSION {
+    if !state().admitted && frame.opcode() != Some(op::VERSION) {
         require_server(0, false);
     }
     if state().private {
@@ -600,7 +608,7 @@ fn exchange_bounded(channel: (u64, u64), mut frame: Vec<u8>, budget: Option<u64>
     let mut sent = None;
     let result = (|| {
         let seq = next_seq();
-        proto::stamp_seq(&mut frame, seq);
+        let frame = frame.stamp(seq);
         let deadline = deadline.unwrap_or_else(|| crate::ticks().saturating_add(budget.unwrap_or(PRIVATE_EXCHANGE_TICKS)));
         let mut remaining = frame.as_slice();
         while !remaining.is_empty() {
@@ -709,7 +717,7 @@ pub fn check_server_before(index: usize, require_release: bool, deadline: u64) -
 }
 fn check_server_deadline(index: usize, require_release: bool, deadline: u64) -> Result<version::Version, version::Refusal> {
     let channel = *channels().get(index).ok_or(version::Refusal::NoServer(status::NOT_FOUND))?;
-    let answer = exchange_before(channel, Frame::request(op::VERSION).finish(), deadline);
+    let answer = exchange_before(channel, Frame::request(op::VERSION).into(), deadline);
     let version = version::check(answer, require_release)?;
     if index == 0 { state().admitted = true; }
     Ok(version)
@@ -726,9 +734,9 @@ pub fn require_server(index: usize, require_release: bool) -> version::Version {
 /// Pre-main admission uses the explicitly supplied startup name. The CRT
 /// supplies its liveness beat, used only while the logger awaits VERSION.
 pub fn require_server_named(index: usize, require_release: bool, name: &[u8], beat: fn()) -> version::Version {
-    let answer = absd_fsd::client_startup::check(name, require_release, |frame, ticks| {
+    let answer = absd_fsd::client_startup::check_frame(name, require_release, |frame, ticks| {
         let channel = *channels().get(index).ok_or(status::NOT_FOUND)?;
-        exchange_bounded(channel, frame, Some(ticks), None, (name == b"logd").then_some(beat))
+        exchange_bounded(channel, frame.into(), Some(ticks), None, (name == b"logd").then_some(beat))
     });
     match answer {
         Ok(version) => {
@@ -745,10 +753,10 @@ pub fn require_server_named(index: usize, require_release: bool, name: &[u8], be
 }
 
 /// One request on this process's own channel.
-fn call(frame: Vec<u8>) -> Result<(i64, Vec<u8>), i64> {
+fn call(frame: Frame) -> Result<(i64, Vec<u8>), i64> {
     call_within(frame, None)
 }
-fn call_within(frame: Vec<u8>, budget: Option<u64>) -> Result<(i64, Vec<u8>), i64> {
+fn call_within(frame: Frame, budget: Option<u64>) -> Result<(i64, Vec<u8>), i64> {
     let state = state();
     let own = state.own.ok_or(status::NOT_FOUND)?;
     release_holder(&mut state.lent);
@@ -756,10 +764,10 @@ fn call_within(frame: Vec<u8>, budget: Option<u64>) -> Result<(i64, Vec<u8>), i6
         // A child is using this channel: it is not ours to use until then.
         return Err(status::AGAIN);
     }
-    exchange_within(own, frame, budget)
+    exchange_within(own, frame.into(), budget)
 }
 
-fn status_of(frame: Vec<u8>) -> i64 {
+fn status_of(frame: Frame) -> i64 {
     match call(frame) {
         Ok((status, _)) => status,
         Err(code) => code,
@@ -768,7 +776,7 @@ fn status_of(frame: Vec<u8>) -> i64 {
 
 /// The mounts this process's channel sees.
 pub fn mounts() -> Result<Vec<Mount>, i64> {
-    let (code, payload) = call(Frame::request(op::MOUNTS).finish())?;
+    let (code, payload) = call(Frame::request(op::MOUNTS))?;
     if code < 0 {
         return Err(code);
     }
@@ -778,7 +786,7 @@ pub fn mounts() -> Result<Vec<Mount>, i64> {
 /// The file server's effect obligations (`absd_fsd::effects`): the
 /// checked listing text. `-95` when the server does not record effects.
 pub fn effects() -> Result<Vec<u8>, i64> {
-    let (code, payload) = call(Frame::request(op::EFFECTS).finish())?;
+    let (code, payload) = call(Frame::request(op::EFFECTS))?;
     if code < 0 {
         return Err(code);
     }
@@ -792,7 +800,7 @@ mod space_wire;
 pub use space_wire::Space;
 
 pub fn space() -> Result<Space, i64> {
-    let (code, payload) = call(Frame::request(op::SPACE).finish())?;
+    let (code, payload) = call(Frame::request(op::SPACE))?;
     if code < 0 {
         return Err(code);
     }
@@ -808,7 +816,7 @@ pub fn space_within(ticks: u64) -> Result<Space, i64> {
     if ticks == 0 {
         return Err(version::TIMEOUT);
     }
-    let (code, payload) = call_within(Frame::request(op::SPACE).finish(), Some(ticks))?;
+    let (code, payload) = call_within(Frame::request(op::SPACE), Some(ticks))?;
     if code < 0 {
         return Err(code);
     }
@@ -821,7 +829,7 @@ pub fn space_within(ticks: u64) -> Result<Space, i64> {
 /// Asks the file server to commit everything it has accepted and flush the
 /// device (`op::COMMIT`); returns the commit sequence now durable.
 pub fn commit() -> Result<u64, i64> {
-    let (code, payload) = call(Frame::request(op::COMMIT).finish())?;
+    let (code, payload) = call(Frame::request(op::COMMIT))?;
     if code < 0 {
         return Err(code);
     }
@@ -832,7 +840,7 @@ pub fn commit() -> Result<u64, i64> {
 /// channel is 0), such as `BIND` and `RELEASE`.
 pub fn request_on(index: usize, frame: Vec<u8>) -> Result<(i64, Vec<u8>), i64> {
     let channel = *channels().get(index).ok_or(status::INVALID)?;
-    exchange(channel, frame)
+    exchange_within(channel, frame.into(), None)
 }
 
 /// Bounded control request, including both request writes and reply reads.
@@ -840,14 +848,14 @@ pub fn request_on(index: usize, frame: Vec<u8>) -> Result<(i64, Vec<u8>), i64> {
 /// holder framing and idle handling determine its disposition.
 pub fn request_on_within(index: usize, frame: Vec<u8>, ticks: u64) -> Result<(i64, Vec<u8>), i64> {
     let channel = *channels().get(index).ok_or(status::INVALID)?;
-    exchange_within(channel, frame, Some(ticks))
+    exchange_within(channel, frame.into(), Some(ticks))
 }
 
 /// Control request sharing the caller's absolute deadline across writes and
 /// reply completion. A complete reply received too late is still refused.
 pub fn request_on_before(index: usize, frame: Vec<u8>, deadline: u64) -> Result<(i64, Vec<u8>), i64> {
     let channel = *channels().get(index).ok_or(status::INVALID)?;
-    exchange_before(channel, frame, deadline)
+    exchange_before(channel, frame.into(), deadline)
 }
 
 /// Reads and discards reply bytes an earlier holder of channel `index`
@@ -933,7 +941,7 @@ pub(crate) fn planned_child_cwd_kind(path: &[u8]) -> Option<Result<absd_fs::Kind
         },
         ChildFs::Mounts(mounts) if !proto::visible_under(mounts, path) => Err(status::NOT_FOUND),
         ChildFs::Inherit | ChildFs::SpareOnly | ChildFs::ReadOnly | ChildFs::Mounts(_) => {
-            stat_kind_from(call(Frame::request(op::STAT).bytes(path).finish()))
+            stat_kind_from(call(Frame::request(op::STAT).bytes(path)))
         }
     })
 }
@@ -955,7 +963,7 @@ fn stat_kind_from(result: Result<(i64, Vec<u8>), i64>) -> Result<absd_fs::Kind, 
 
 /// A child's channel answers within its own bounded budget.
 fn stat_kind_on(channel: (u64, u64), path: &[u8]) -> Result<absd_fs::Kind, i64> {
-    stat_kind_from(exchange_within(channel, Frame::request(op::STAT).bytes(path).finish(), Some(1000)))
+    stat_kind_from(exchange_within(channel, Frame::request(op::STAT).bytes(path).into(), Some(1000)))
 }
 
 /// Pure selection: no namespace request or FSD endpoint before full LOAD.
@@ -981,11 +989,11 @@ pub(crate) fn publish_loaded(token:u64,selection:&EscrowSpawn)->Result<u64,i64>{
     commit_reserved(token,&bytes)
 }
 /// The RESERVE request for a fully loaded Created token (#234 shares it).
-pub(crate) fn reserve_frame(token:u64,selection:&EscrowSpawn)->Result<Vec<u8>,i64>{
+pub(crate) fn reserve_frame(token:u64,selection:&EscrowSpawn)->Result<Frame,i64>{
     let constructor=unsafe{syscall3(SYS_GETPID,0,0,0)};
     if constructor<=0{return Err(status::INVALID);}
     let request=absd_fsd::lease_request::ReserveRequest{constructor:constructor as u64,token,serial:token,policy:selection.policy.clone(),cwd:selection.cwd.clone()};
-    request.frame()
+    request.build_frame()
 }
 /// Commit after a successful RESERVE reply's payload, as `publish_loaded`.
 pub(crate) fn commit_reserved(token:u64,bytes:&[u8])->Result<u64,i64>{
@@ -1047,7 +1055,7 @@ pub(crate) fn plan_child() -> Result<Plan, i64> {
             ChildFs::Mounts(mounts) => frame.u8(derive::LIST).mounts(mounts),
             _ => unreachable!(),
         };
-        match call(frame.finish())? {
+        match call(frame)? {
             (0, _) => return Ok(Plan::Spare(index)),
             // Still held by an earlier child's descendants: try another.
             (status::BUSY, _) => continue,
@@ -1102,14 +1110,14 @@ pub(crate) fn child_reaped(process: u64) {
 /// A spawn that failed after planning: nobody uses the channel.
 pub(crate) fn child_failed(plan: &Plan) {
     if let Plan::Spare(index) = plan {
-        let _ = call(Frame::request(op::UNDERIVE).u8(1 + *index as u8).finish());
+        let _ = call(Frame::request(op::UNDERIVE).u8(1 + *index as u8));
     }
 }
 
 // -- std::fs hooks ------------------------------------------------------------
 
 pub(crate) fn open(path: &[u8], flags: u32) -> i64 {
-    let handle = status_of(Frame::request(op::OPEN).u32(flags).bytes(path).finish());
+    let handle = status_of(Frame::request(op::OPEN).u32(flags).bytes(path));
     if handle > 0 { state().held.insert(handle as u64); }
     handle
 }
@@ -1117,12 +1125,12 @@ pub(crate) fn open(path: &[u8], flags: u32) -> i64 {
 pub(crate) fn close(handle: u64) -> i64 {
     // std holds it no longer, whatever the server answers.
     state().held.remove(&handle);
-    status_of(Frame::request(op::CLOSE).u64(handle).finish())
+    status_of(Frame::request(op::CLOSE).u64(handle))
 }
 
 pub(crate) fn read_at(handle: u64, offset: u64, buffer: &mut [u8]) -> isize {
     let length = buffer.len().min(proto::MAX_IO) as u32;
-    match call(Frame::request(op::READ_AT).u64(handle).u64(offset).u32(length).finish()) {
+    match call(Frame::request(op::READ_AT).u64(handle).u64(offset).u32(length)) {
         Ok((count, data)) if count >= 0 => {
             let count = data.len().min(buffer.len());
             buffer[..count].copy_from_slice(&data[..count]);
@@ -1134,20 +1142,20 @@ pub(crate) fn read_at(handle: u64, offset: u64, buffer: &mut [u8]) -> isize {
 
 pub(crate) fn write_at(handle: u64, offset: u64, data: &[u8]) -> isize {
     let data = &data[..data.len().min(proto::MAX_IO)];
-    status_of(Frame::request(op::WRITE_AT).u64(handle).u64(offset).bytes(data).finish()) as isize
+    status_of(Frame::request(op::WRITE_AT).u64(handle).u64(offset).bytes(data)) as isize
 }
 
 pub(crate) fn set_len(handle: u64, length: u64) -> i64 {
-    status_of(Frame::request(op::SET_LEN).u64(handle).u64(length).finish())
+    status_of(Frame::request(op::SET_LEN).u64(handle).u64(length))
 }
 
 pub(crate) fn sync(handle: u64) -> i64 {
-    status_of(Frame::request(op::SYNC).u64(handle).finish())
+    status_of(Frame::request(op::SYNC).u64(handle))
 }
 
 /// `stat` or `fstat`: the attribute record (`proto::ATTR_BYTES`) in
 /// `RawAttr` layout.
-pub(crate) fn attr(frame: Vec<u8>) -> Result<[u8; proto::ATTR_BYTES], i64> {
+pub(crate) fn attr(frame: Frame) -> Result<[u8; proto::ATTR_BYTES], i64> {
     let (code, payload) = call(frame)?;
     if code < 0 {
         return Err(code);
@@ -1156,11 +1164,11 @@ pub(crate) fn attr(frame: Vec<u8>) -> Result<[u8; proto::ATTR_BYTES], i64> {
 }
 
 pub(crate) fn fstat(handle: u64) -> Result<[u8; proto::ATTR_BYTES], i64> {
-    attr(Frame::request(op::FSTAT).u64(handle).finish())
+    attr(Frame::request(op::FSTAT).u64(handle))
 }
 
 pub(crate) fn stat(path: &[u8]) -> Result<[u8; proto::ATTR_BYTES], i64> {
-    attr(Frame::request(op::STAT).bytes(path).finish())
+    attr(Frame::request(op::STAT).bytes(path))
 }
 
 /// The kind of an attribute record: 1 file, 2 directory; any other word
@@ -1170,15 +1178,15 @@ pub(crate) fn kind(attr: &[u8; proto::ATTR_BYTES]) -> Result<WireKind, i64> {
 }
 
 pub(crate) fn set_readonly(handle: u64, readonly: bool) -> i64 {
-    status_of(Frame::request(op::SET_READONLY).u64(handle).u8(readonly as u8).finish())
+    status_of(Frame::request(op::SET_READONLY).u64(handle).u8(readonly as u8))
 }
 
 pub(crate) fn set_readonly_path(path: &[u8], readonly: bool) -> i64 {
-    status_of(Frame::request(op::SET_READONLY_PATH).u8(readonly as u8).bytes(path).finish())
+    status_of(Frame::request(op::SET_READONLY_PATH).u8(readonly as u8).bytes(path))
 }
 
 pub(crate) fn path_op(code: u8, path: &[u8]) -> i64 {
-    status_of(Frame::request(code).bytes(path).finish())
+    status_of(Frame::request(code).bytes(path))
 }
 
 pub(crate) fn rename(from: &[u8], to: &[u8], noreplace: bool) -> i64 {
@@ -1187,15 +1195,15 @@ pub(crate) fn rename(from: &[u8], to: &[u8], noreplace: bool) -> i64 {
     }
     let frame =
         Frame::request(op::RENAME).u8(noreplace as u8).u16(from.len() as u16).bytes(from).bytes(to);
-    status_of(frame.finish())
+    status_of(frame)
 }
 
 pub(crate) fn lock(handle: u64, mode: u32) -> i64 {
-    status_of(Frame::request(op::LOCK).u64(handle).u32(mode).finish())
+    status_of(Frame::request(op::LOCK).u64(handle).u32(mode))
 }
 
 pub(crate) fn canonical(path: &[u8]) -> Result<Vec<u8>, i64> {
-    let (code, payload) = call(Frame::request(op::CANONICAL).bytes(path).finish())?;
+    let (code, payload) = call(Frame::request(op::CANONICAL).bytes(path))?;
     if code < 0 { Err(code) } else { Ok(payload) }
 }
 
@@ -1205,7 +1213,7 @@ pub(crate) fn read_dir_entry(path: &[u8], index: u64) -> Result<Option<DirEntry>
     let state = state();
     let cached = matches!(&state.listing, Some((listed, _)) if listed == path);
     if index == 0 || !cached {
-        let (count, payload) = call(Frame::request(op::READ_DIR).bytes(path).finish())?;
+        let (count, payload) = call(Frame::request(op::READ_DIR).bytes(path))?;
         if count < 0 {
             return Err(count);
         }

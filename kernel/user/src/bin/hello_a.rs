@@ -20,6 +20,11 @@ static READONLY_RECORD: [u64; 4] = [
 
 fn main(start: Start) -> i32 {
     let console = start.console;
+    // Everything below, system calls and timer preemption included, enters
+    // the kernel with RFLAGS.AC set; the kernel must clear it at each entry
+    // and hand it back unchanged (docs/KERNEL-MAP.md).
+    #[cfg(target_arch = "x86_64")]
+    absd_user::set_alignment_check(true);
     let _ = console.write_str("user-A: hello from ELF userspace\n");
 
     // Exercise the defined unknown-call error without changing state.
@@ -100,6 +105,14 @@ fn main(start: Start) -> i32 {
     // Give the timer something to preempt.
     for _ in 0..2_000_000u32 {
         unsafe { core::arch::asm!("pause", options(nomem, nostack)) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !absd_user::alignment_check() {
+            return 99;
+        }
+        absd_user::set_alignment_check(false);
     }
 
     // Handle lifecycle is explicit: after close, the console is gone.

@@ -1,11 +1,12 @@
 //! Kernel-owned bound retirement ordering. Hardware/resource callbacks live
 //! in the scheduler; no table borrow is retained across one of those calls.
-use crate::process::{DrainPhase, ProcessState, ProcessTable};
+use crate::process::{DrainPhase, MAX_PROCESSES, ProcessState, ProcessTable};
 use crate::syscall::Outcome;
 
 pub trait Effects {
     fn table(&mut self) -> &mut ProcessTable;
-    fn drain_resources(&mut self, slot: usize, pid: u64);
+    /// Returns true when physical destruction completed.
+    fn drain_resources(&mut self, slot: usize, pid: u64) -> bool;
     fn before_reap(&mut self, slot: usize, pid: u64, published: bool);
     fn terminal_ready(&mut self, slot: usize, pid: u64, outcome: Outcome);
     /// #231: a never-published child's only end record (instead of
@@ -30,10 +31,10 @@ enum Action {
     },
 }
 
-fn next(table: &mut ProcessTable) -> Option<Action> {
+fn next(table: &mut ProcessTable, deferred: &[u64]) -> Option<Action> {
     for slot in 0..table.entries.len() {
         let pid = table.entries[slot].pid;
-        if table.take_bound_drain(pid) {
+        if !deferred.contains(&pid) && table.take_bound_drain(pid) {
             return Some(Action::Drain { slot, pid });
         }
     }
@@ -89,14 +90,25 @@ fn reap(effects: &mut impl Effects, slot: usize, pid: u64, published: bool) {
 /// A record can drain, publish and be reaped at most once in this pass.
 pub fn progress(effects: &mut impl Effects) -> usize {
     let budget = effects.table().entries.len() * 3;
+    let mut deferred = [0; MAX_PROCESSES];
+    let mut deferred_count = 0;
     let mut actions = 0;
     for _ in 0..budget {
-        let Some(action) = next(effects.table()) else {
+        let Some(action) = next(effects.table(), &deferred[..deferred_count]) else {
             break;
         };
         match action {
             Action::Drain { slot, pid } => {
-                effects.drain_resources(slot, pid);
+                if !effects.drain_resources(slot, pid) {
+                    assert!(
+                        effects.table().defer_bound_drain(pid),
+                        "retirement defer identity changed"
+                    );
+                    deferred[deferred_count] = pid;
+                    deferred_count += 1;
+                    actions += 1;
+                    continue;
+                }
                 assert!(
                     effects.table().mark_bound_drained(pid),
                     "retirement drain identity changed"

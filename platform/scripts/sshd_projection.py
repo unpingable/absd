@@ -38,8 +38,10 @@ def _completion(export, boot, sequence):
         if receipt is None or receipt[1]!=boot or int(receipt[2])!=pid:
             return 'error'
         start, through = int(receipt[3]), int(receipt[4])
-        if start > through or through >= seq or sequence <= start:
+        if start > through or through >= seq:
             return 'error'
+        if sequence <= start:
+            return 'superseded'
         return 'covered' if sequence <= through else 'pending'
     return 'pending'
 
@@ -50,6 +52,11 @@ def await_sshd_projection(matrix, boot, sequence, absolute_deadline):
     Retained history, health and LOGD COLLECTED cannot establish projection
     completion. The caller still performs its original verdict exactly once.
     """
+    outcome = _await_sshd_projection(matrix, boot, sequence, absolute_deadline)
+    return 'error' if outcome == 'superseded' else outcome
+
+
+def _await_sshd_projection(matrix, boot, sequence, absolute_deadline):
     if not isinstance(boot,str) or not re.fullmatch('[0-9a-f]{32}',boot) or type(sequence) is not int or sequence<=0:
         return 'error'
     supervisor = getattr(matrix,'boot',None) or matrix.t
@@ -91,8 +98,8 @@ def await_sshd_projection(matrix, boot, sequence, absolute_deadline):
             if outcome=='covered':
                 pathlib.Path(str(prefix)+'.completion').write_bytes(out)
                 return 'covered'
-            if outcome=='error':
-                return 'error'
+            if outcome != 'pending':
+                return outcome
         else:
             try:
                 sshd_lines(out)
@@ -122,12 +129,19 @@ def running_boot(matrix):
         return None
 
 
-def await_sshd_targets(matrix, boot, predicates, absolute_deadline):
-    """Acquire exact current-boot target lines, then use the one barrier."""
+def await_sshd_targets(matrix, boot, predicates, absolute_deadline, *, refresh=False):
+    """Acquire current-boot target lines and wait for explicit projection.
+
+    A caller that accepts interchangeable witnesses may reacquire all targets
+    after a collector restart excludes the observed witness from its range.
+    The original boot and deadline still apply.
+    """
     if not predicates or not boot or running_boot(matrix) != boot:
         return 'error'
     prefix = pathlib.Path(matrix.work) / ('projection-target-'+uuid.uuid4().hex)
+    identities = prefix.with_suffix('.identity')
     attempt = 0
+    after = 0
     while time.monotonic() < absolute_deadline:
         if running_boot(matrix) != boot:
             return 'error'
@@ -159,11 +173,17 @@ def await_sshd_targets(matrix, boot, predicates, absolute_deadline):
         if any((row := J1_RECORD.fullmatch(raw)) is None or row[1].decode() != boot
                for raw in out.splitlines()):
             return 'error'
-        matches = [[seq for seq, stream, line in lines if stream in ('stdout','stderr') and predicate(line)]
+        matches = [[seq for seq, stream, line in lines if seq > after and stream in ('stdout','stderr') and predicate(line)]
                    for predicate in predicates]
         if all(matches):
             sequence = max(max(group) for group in matches)
-            pathlib.Path(str(prefix)+'.identity').write_text(f'boot={boot} target_sequence={sequence}\n')
-            return await_sshd_projection(matrix, boot, sequence, absolute_deadline)
+            with identities.open('a') as stream:
+                stream.write(f'boot={boot} target_sequence={sequence}\n')
+            outcome = _await_sshd_projection(matrix, boot, sequence, absolute_deadline)
+            if outcome != 'superseded':
+                return outcome
+            if not refresh:
+                return 'error'
+            after = sequence
         time.sleep(min(.05,max(0,absolute_deadline-time.monotonic())))
     return 'timeout'

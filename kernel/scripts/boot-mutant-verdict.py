@@ -42,7 +42,11 @@ CRASH = re.compile(r"ABSD PANIC|KERNEL FAULT|double fault|triple fault", re.I)
 
 def judge(mutant, status, text):
     pin = PINS[mutant]
-    lines = text.splitlines()
+    # Match historical receipts and the current suite diagnostic for the
+    # same exact failed step.
+    lines = [line.removesuffix(" generation=none phase=suite")
+             if line.startswith("init: FAILED at ") else line
+             for line in text.splitlines()]
     if not text.strip():
         return "INVALID", "empty serial log"
     if any("INIT PROFILE REFUSED" in line for line in lines):

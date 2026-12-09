@@ -86,6 +86,7 @@ here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
 from served_kernel import kernel_make
 from served_kernel import file_server_started
+import served_kernel
 from served_ram import served_qemu
 import ssh_absd  # noqa: E402
 
@@ -141,6 +142,12 @@ class ServedTarget(ssh_absd.AbsdTarget):
                         f"LOGD_ELF={self.root / 'absd-logd.elf' if server else ''}", "LOGD_FAULT=0"],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
         return self.kernel / "build" / "durable" / f"absd-durable-{step}.iso"
+
+    def fsd_accounted(self):
+        """Whether the sshd boot runs the accounted FSD profile, as
+        served_kernel's policy selects it for this boot's options."""
+        return served_kernel.fsd_accounted("net fsd served" if self.served else "net fsd",
+                                           os.environ.get(served_kernel.FSD_PROFILE_VARIABLE, "")) == "1"
 
     def sshd_iso(self, regenerate=False, release=False):
         server = self.root / ("absd-fsd-regenerate.elf" if regenerate else "absd-fsd.elf")
@@ -301,7 +308,7 @@ class ServedMatrix(sm.Matrix):
         self.client.trust(first["public"])
         serial = t.serial()
         self.check("the served boot starts the file server and sshd as in an fsd boot",
-                   file_server_started(serial, logger_present=True) and "SSH LISTENING" in t.output(), serial[-600:])
+                   file_server_started(serial, logger_present=True, accounted=t.fsd_accounted()) and "SSH LISTENING" in t.output(), serial[-600:])
         started = self.ticks()
         waited = 0
         now = started
@@ -430,9 +437,14 @@ class ServedMatrix(sm.Matrix):
         leaver.communicate(timeout=60)
         serial = t.serial()
         worker = seen(serial)
+        # Legacy: sshd sends End on the shell's control channel (sent=1). Accounted:
+        # sshd submits the kernel end intent for the session tree instead and
+        # sends no control message (absd.rs Ending, docs/FILESYSTEM.md).
+        ending = (r"SSH SESSION END pid=\d+ sent=0 exited=true forced=false ms=\d+ read=-1" if t.fsd_accounted()
+                  else r"SSH SESSION END pid=\d+ sent=1 exited=true forced=false")
         self.check("the shell ended its command on End; init found nothing left and restarted the machine",
                    status == "0" and "ABSD BOOT OK\nMACHINE RESTART\n" in serial
-                   and re.search(r"SSH SESSION END pid=\d+ sent=1 exited=true forced=false", worker) is not None
+                   and re.search(ending, worker) is not None
                    and re.search(r"SERVED SHUTDOWN action=restart worker_status=98 file_server_status=0 "
                                  r"orphans_reaped=0 drained=true", serial) is not None
                    and "INIT ORPHAN REAPED" not in serial and "SERVED SHUTDOWN UNREAPED" not in serial

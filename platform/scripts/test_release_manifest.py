@@ -8,6 +8,8 @@ scripts/verify-inputs.sh's shell pipeline.
     python3 scripts/test_release_manifest.py
 """
 
+import contextlib
+import io
 import os
 import json
 from unittest.mock import patch
@@ -26,6 +28,10 @@ import release_manifest as rm  # noqa: E402
 import served_kernel
 
 ELF = pathlib.Path("/bin/true")
+RESTRICTED_MARKER = (b"ABSD-RESTRICTED-INPUT\0alpine-busybox-static-1.38.0-r8\0"
+                     b"d49461299bd396c94798049581d5765285537fb21b2f68eb7d372767c28207f1")
+BUSYBOX_NOTE = bytes.fromhex(
+    "040000001400000003000000474e550031c146fe31ab4175cdaaab21a65e83ed7c66c970")
 FAKE_TOOLCHAIN = {
     "toolchain.rustc": {"commit_hash": "a" * 40, "release": "1.95.0"},
     "toolchain.kernel_rustc": {"commit_hash": "b" * 40, "rustup_toolchain": "stable"},
@@ -170,9 +176,9 @@ class ReleaseManifestTest(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.work)
 
-    def build(self):
+    def build(self, **kwargs):
         return rm.build(self.release, self.platform, self.kernel, partial=True, built="2026-10-02T00:00:00Z",
-                        toolchain=FAKE_TOOLCHAIN, components=None)
+                        toolchain=FAKE_TOOLCHAIN, components=None, **kwargs)
 
     def test_manifest_binds_original_full_and_boot_artifacts(self):
         doc = tomllib.loads(self.build())
@@ -189,6 +195,7 @@ class ReleaseManifestTest(unittest.TestCase):
         self.assertEqual(first, second)
         doc = tomllib.loads(first)
         self.assertEqual(doc["release"]["id"], "t1")
+        self.assertEqual(doc["release"]["built"], "2026-10-02T00:00:00Z")
         self.assertEqual(doc["identity"]["fs_format"], 2)
         self.assertEqual(doc["filesystem"]["formats_accepted"], [2])
         files = doc["artifacts"]["files"]
@@ -207,6 +214,57 @@ class ReleaseManifestTest(unittest.TestCase):
         self.assertEqual(doc["artifacts"]["iso"]["boot/grub/grub.cfg"], rm.sha256_bytes(self.cfg.encode()))
         self.assertNotIn(rm.MANIFEST, files)
 
+    def test_manifest_binds_the_profile_to_the_copied_iso(self):
+        iso = self.release / rm.ISO
+        recorded = self.kernel / "build/durable/absd-durable-0.iso"
+        write(recorded, iso.read_bytes())
+        for profile in ("0", "1"):
+            with self.subTest(profile=profile):
+                served_kernel.record_built_profile(recorded, profile)
+                doc = tomllib.loads(self.build())
+                self.assertEqual(doc["build"]["kernel_image"]["ABSD_FSD_ACCOUNTED"], profile)
+                with self.assertRaisesRegex(rm.Failed, "disagrees with the ISO"):
+                    self.build(make_vars={"ABSD_FSD_ACCOUNTED": "0" if profile == "1" else "1"})
+        with iso.open("ab") as image:
+            image.write(b"changed ISO bytes")
+        with self.assertRaisesRegex(rm.Failed, "unrecorded"):
+            self.build(make_vars={"ABSD_FSD_ACCOUNTED": "1"})
+
+    def test_manifest_build_refuses_marked_release_before_writing(self):
+        with (self.release / rm.ISO).open("ab") as image:
+            image.write(RESTRICTED_MARKER)
+        with self.assertRaisesRegex(rm.Failed, "restricted_input"):
+            self.build()
+        self.assertFalse((self.release / rm.MANIFEST).exists())
+
+    def test_manifest_verify_refuses_marked_iso_before_iso_extraction(self):
+        self.build()
+        with (self.release / rm.ISO).open("ab") as image:
+            image.write(RESTRICTED_MARKER)
+        with patch.object(rm, "iso_contents", wraps=rm.iso_contents) as extract:
+            problems = rm.verify(self.release)
+            extract.assert_not_called()
+        self.assertTrue(any("restricted_input" in problem for problem in problems), problems)
+
+    def test_reconstruction_refuses_restricted_iso_before_receipt(self):
+        self.build()
+        for name, payload in (("marked", RESTRICTED_MARKER), ("raw", BUSYBOX_NOTE)):
+            with self.subTest(kind=name):
+                iso = self.work / f"restricted-{name}.iso"
+                shutil.copyfile(self.release / rm.ISO, iso)
+                for suffix in (".kernel.debug", ".kernel.json"):
+                    shutil.copyfile(str(self.release / rm.ISO) + suffix, str(iso) + suffix)
+                with iso.open("ab") as image:
+                    image.write(payload)
+                receipt = self.work / f"restricted-{name}.toml"
+                with patch.object(rm, "kernel_artifacts", wraps=rm.kernel_artifacts) as extract:
+                    result = rm.main(["compare", "--manifest", str(self.release / rm.MANIFEST),
+                                      "--platform-root", str(self.platform), "--iso", str(iso),
+                                      "--receipt", str(receipt)])
+                    self.assertEqual(result, 1)
+                    extract.assert_not_called()
+                self.assertFalse(receipt.exists())
+
     def test_recorded_features_equal_the_effective_served_build(self):
         # Exercise the live builder prefix with a real make, never a compiler.
         write(self.kernel / "Makefile", 'durable-iso:\n\t@printf \'%s\\n\' "$(EXTERNAL_KERNEL_FEATURES)"\n')
@@ -215,6 +273,26 @@ class ReleaseManifestTest(unittest.TestCase):
                                 check=True, capture_output=True, text=True)
         doc = tomllib.loads(self.build())
         self.assertEqual(doc["build"]["kernel_image"]["EXTERNAL_KERNEL_FEATURES"], result.stdout.strip())
+
+    def test_build_cli_checks_the_recorded_feature_override(self):
+        manifest = self.release / rm.MANIFEST
+        base_args = ["build", "--kernel", str(self.kernel), "--platform", str(self.platform), "--partial"]
+        for features, forbidden in (("frame-admission-v0,udev-experiment", "udev-experiment"),
+                                    ("frame-admission-v0 e24-headroom", "e24-headroom"),
+                                    ("absd-kernel/arm64-serial-stall-fixture", "arm64-serial-stall-fixture"),
+                                    ("frame-admission-v0,smp-operator", None)):
+            with self.subTest(features=features), patch.object(rm, "toolchain_tables", return_value=FAKE_TOOLCHAIN), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors:
+                result = rm.main([*base_args, "--kernel-make-var", f"EXTERNAL_KERNEL_FEATURES={features}",
+                                  str(self.release)])
+                if forbidden:
+                    self.assertEqual(result, 1, errors.getvalue())
+                    self.assertIn(forbidden, errors.getvalue())
+                    self.assertFalse(manifest.exists())
+                else:
+                    self.assertEqual(result, 0, errors.getvalue())
+                    self.assertEqual(rm.load(manifest)["build"]["kernel_image"]["EXTERNAL_KERNEL_FEATURES"], features)
+            manifest.unlink(missing_ok=True)
 
     def test_verify_intact_corrupt_and_unrecorded(self):
         self.build()
@@ -314,13 +392,13 @@ class ReconstructionFeaturesTest(unittest.TestCase):
     Only toolchain preflight/comparison and rustc identity are fixture tools.
     Git cloning, the shell recipe and make run normally; no kernel is built.
     """
-    def reconstruction(self, directory, features, document=False, local_console="1"):
+    def reconstruction(self, directory, features, document=False, local_console="1", fsd_profile=None):
         root = pathlib.Path(directory)
         tools = root / "fixture-tools" / "scripts"
         tools.mkdir(parents=True)
         shutil.copyfile(here / "reconstruct-release.sh", tools / "reconstruct-release.sh")
-        write(tools / "served_kernel.py", 'raise SystemExit("current policy must not be used for replay")\n')
-        write(tools / "release_manifest.py", '''import pathlib, sys, tomllib
+        write(tools / "served_kernel.py", 'raise SystemExit("replay must not substitute the current policy defaults")\n')
+        write(tools / "release_manifest.py", f'import pathlib, sys, tomllib\nSCRIPTS = {str(here)!r}\n' + '''
 if sys.argv[1] == "compare":
     iso = pathlib.Path(sys.argv[sys.argv.index("--iso") + 1])
     manifest = pathlib.Path(sys.argv[sys.argv.index("--manifest") + 1])
@@ -328,13 +406,16 @@ if sys.argv[1] == "compare":
     assert iso.read_text() == expected + "\\n", (iso.read_text(), expected)
     pathlib.Path(sys.argv[sys.argv.index("--receipt") + 1]).write_text("compared\\n")
 elif sys.argv[1] != "toolchain-check":
-    raise SystemExit("unexpected fixture command")
+    sys.path.insert(0, SCRIPTS)
+    import release_manifest
+    sys.exit(release_manifest.main())
 ''')
         source = root / "kernel source"
         write(source / "Makefile", 'durable-iso:\n\t@mkdir -p build/durable\n'
               '\t@printf \'%s\\n\' "$(EXTERNAL_KERNEL_FEATURES)" > build/durable/absd-durable-0.iso\n'
               '\t@printf \'%s\\n\' "$(LOGD_ELF)" "$(LOGD_FAULT)" > build/durable/logger.flags\n'
-              '\t@printf \'%s\\n\' "$(ABSD_LOCAL_CONSOLE)" > build/durable/local-console.flag\n')
+              '\t@printf \'%s\\n\' "$(ABSD_LOCAL_CONSOLE)" > build/durable/local-console.flag\n'
+              '\t@printf \'%s\\n\' "$(ABSD_FSD_ACCOUNTED)" > build/durable/fsd-profile.flag\n')
         git(source, "init", "-q")
         git(source, "add", ".")
         git(source, "commit", "-q", "-m", "fixture")
@@ -353,6 +434,8 @@ elif sys.argv[1] != "toolchain-check":
             variables.pop("ABSD_LOCAL_CONSOLE", None)
         else:
             variables["ABSD_LOCAL_CONSOLE"] = local_console
+        if fsd_profile is not None:
+            variables["ABSD_FSD_ACCOUNTED"] = fsd_profile
         variables["EXTERNAL_INPUT_sha256"] = rm.sha256_bytes(b"")
         doc = {"schema": rm.SCHEMA, "release": {"id": "fixture"},
                "source": {"kernel_commit": revision, "kernel_repository": str(source),
@@ -374,17 +457,48 @@ elif sys.argv[1] != "toolchain-check":
         result = subprocess.run(["sh", str(tools / "reconstruct-release.sh"), "--workdir", str(work),
                                  "--kernel-dir", str(clone), "--platform-products", str(products), *options, str(manifest)],
                                 env=dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ["PATH"],
-                                         EXTERNAL_KERNEL_FEATURES="ambient-feature", ABSD_LOCAL_CONSOLE="ambient-invalid", MAKEFLAGS="-e"),
+                                         EXTERNAL_KERNEL_FEATURES="ambient-feature", ABSD_LOCAL_CONSOLE="ambient-invalid",
+                                         ABSD_FSD_ACCOUNTED="ambient-invalid", MAKEFLAGS="-e"),
                                 capture_output=True, text=True)
         return result, clone, work
 
-    def test_reconstruction_replays_recorded_features_without_current_policy(self):
+    def test_reconstruction_replays_allowed_features_without_substituting_defaults(self):
         for features in (served_kernel.RELEASE_FEATURES, "fixture-feature,other-feature", ""):
             with self.subTest(features=features), tempfile.TemporaryDirectory() as directory:
                 result, clone, work = self.reconstruction(directory, features)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual((clone / "build/durable/absd-durable-0.iso").read_text(), features + "\n")
                 self.assertEqual((work / "reconstruction-receipt.toml").read_text(), "compared\n")
+
+    def test_forbidden_feature_selection_refuses_before_cloning_or_building(self):
+        for features, forbidden in (("frame-admission-v0,udev-experiment", "udev-experiment"),
+                                    ("frame-admission-v0 e24-headroom", "e24-headroom"),
+                                    ("absd-kernel/e24-init-census", "e24-init-census")):
+            with self.subTest(features=features), tempfile.TemporaryDirectory() as directory:
+                result, clone, work = self.reconstruction(directory, features)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(forbidden, result.stderr)
+                self.assertFalse(clone.exists())
+                self.assertFalse(work.exists())
+
+    def test_reconstruction_replays_explicit_profiles_and_defaults_only_absence(self):
+        for profile, expected in ((None, "0"), ("0", "0"), ("1", "1")):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:
+                result, clone, _ = self.reconstruction(directory, served_kernel.RELEASE_FEATURES,
+                                                      fsd_profile=profile)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((clone / "build/durable/fsd-profile.flag").read_text(), expected + "\n")
+
+    def test_reconstruction_refuses_unrecorded_profile_and_forbidden_accounted_features(self):
+        for profile, features, reason in (("unrecorded", served_kernel.RELEASE_FEATURES, "ABSD_FSD_ACCOUNTED"),
+                                          ("", served_kernel.RELEASE_FEATURES, "ABSD_FSD_ACCOUNTED"),
+                                          ("1", "frame-admission-v0,e24-headroom", "e24-headroom")):
+            with self.subTest(profile=profile, features=features), tempfile.TemporaryDirectory() as directory:
+                result, clone, work = self.reconstruction(directory, features, fsd_profile=profile)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse(clone.exists())
+                self.assertFalse(work.exists())
 
     def test_logger_policy_is_recorded_and_replayed(self):
         self.assertEqual(rm.KERNEL_MAKE["LOGD_ELF"], "absd-logd.elf")

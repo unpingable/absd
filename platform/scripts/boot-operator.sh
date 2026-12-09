@@ -60,7 +60,7 @@ port=${2:-2222}
 qemu=${ABSD_QEMU:-qemu-system-x86_64}
 test -f "$out/absd-operator.iso"
 test -f "$out/absd-operator.img"
-# Validate profile and, for SMP, the actual ISO before launch bookkeeping.
+# An invalid profile must refuse before creating launch bookkeeping.
 python3 -I "$root/scripts/operator_cpus.py" check "$out/absd-operator.iso" $qemu || exit 7
 mkdir -p "$out/recovery"
 # The recovery lock, held on descriptor 9 until this script exits.
@@ -69,6 +69,8 @@ if ! flock -n 9; then
     printf '%s\n' "boot-operator: tool_busy: $out/recovery/lock is held by another tool or launcher" >&2
     exit 7
 fi
+# A selection may have published a different ISO before we took the lock.
+python3 -I "$root/scripts/operator_cpus.py" check "$out/absd-operator.iso" $qemu || exit 7
 # This launch's console: the previous one is kept beside it.
 if [ -f "$out/console.log" ]; then
     rotated=$out/console-$(date -u +%Y%m%dT%H%M%SZ)-$$.log

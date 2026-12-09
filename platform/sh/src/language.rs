@@ -112,6 +112,13 @@ pub(super) fn incomplete(source: &str) -> bool {
     !matches!(continuation(source), Continuation::Complete)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReturnScope {
+    Outside,
+    Active,
+    Returning,
+}
+
 #[derive(Clone)]
 struct State {
     cwd: String,
@@ -121,6 +128,7 @@ struct State {
     functions: BTreeMap<String, a::DefaultCompoundCommand>,
     loop_control: Option<bool>,
     loop_depth: usize,
+    return_scope: ReturnScope,
     errexit: bool,
 }
 
@@ -144,6 +152,7 @@ impl<H: Host> Shell<H> {
             functions: self.functions.clone(),
             loop_control: self.loop_control,
             loop_depth: self.loop_depth,
+            return_scope: self.return_scope,
             errexit: self.errexit,
         }
     }
@@ -155,6 +164,7 @@ impl<H: Host> Shell<H> {
         self.functions = state.functions;
         self.loop_control = state.loop_control;
         self.loop_depth = state.loop_depth;
+        self.return_scope = state.return_scope;
         self.errexit = state.errexit;
     }
     fn with_fresh_loop_context<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
@@ -165,8 +175,18 @@ impl<H: Host> Shell<H> {
         self.loop_depth = depth;
         result
     }
+    fn with_return_scope<T>(&mut self, body: impl FnOnce(&mut Self) -> T) -> T {
+        let caller = std::mem::replace(&mut self.return_scope, ReturnScope::Active);
+        let result = body(self);
+        self.return_scope = caller;
+        result
+    }
     fn stopped(&self, flow: Flow) -> bool {
-        flow != Flow::Continue || self.loop_control.is_some() || self.halted || self.host.ended()
+        flow != Flow::Continue
+            || self.return_scope == ReturnScope::Returning
+            || self.loop_control.is_some()
+            || self.halted
+            || self.host.ended()
     }
     pub(super) fn eval_program(
         &mut self,
@@ -252,8 +272,13 @@ impl<H: Host> Shell<H> {
             if shell.status != 0 && shell.errexit_suppressed != 0 {
                 shell.status_ignored = true;
             }
-            if flow == Flow::Continue && shell.errexit && shell.errexit_suppressed == 0
-                && shell.status != 0 && !shell.status_ignored && !shell.halted
+            if flow == Flow::Continue
+                && shell.return_scope != ReturnScope::Returning
+                && shell.errexit
+                && shell.errexit_suppressed == 0
+                && shell.status != 0
+                && !shell.status_ignored
+                && !shell.halted
             {
                 return Ok(Flow::Exit(shell.status));
             }
@@ -307,7 +332,8 @@ impl<H: Host> Shell<H> {
                     self.status_ignored = false;
                     result?
                 };
-                if *negate {
+                // A return transfers control before the pipeline can test its status.
+                if *negate && self.return_scope != ReturnScope::Returning {
                     self.status = i32::from(self.status == 0);
                 }
                 Ok(flow)
@@ -390,7 +416,10 @@ impl<H: Host> Shell<H> {
                 } else {
                     values.extend(self.positional.iter().skip(1).cloned());
                 }
-                self.status = 0;
+                if values.is_empty() {
+                    self.status = 0;
+                    return Ok(Flow::Continue);
+                }
                 self.loop_depth += 1;
                 let result = (|| {
                     for value in values {
@@ -654,6 +683,33 @@ impl<H: Host> Shell<H> {
         }
         result
     }
+    fn return_from_scope(&mut self, args: &[String], err: &mut dyn Write) {
+        const INVALID_STATUS: &str = "expected a decimal status from 0 to 255";
+        let result = if self.return_scope == ReturnScope::Outside {
+            // An out-of-scope return is recoverable even with errexit enabled.
+            self.status_ignored = true;
+            Err("outside a function or dot script")
+        } else {
+            match args {
+                [] => Ok(self.status),
+                [n] if n.bytes().all(|byte| byte.is_ascii_digit()) => {
+                    n.parse::<u8>().map(i32::from).map_err(|_| INVALID_STATUS)
+                }
+                [_] => Err(INVALID_STATUS),
+                _ => Err("too many arguments"),
+            }
+        };
+        match result {
+            Ok(status) => {
+                self.status = status;
+                self.return_scope = ReturnScope::Returning;
+            }
+            Err(message) => {
+                let _ = writeln!(err, "absd-sh: return: {message}");
+                self.status = STATUS_USAGE;
+            }
+        }
+    }
     fn eval_expanded(
         &mut self,
         cmd: Command,
@@ -682,6 +738,10 @@ impl<H: Host> Shell<H> {
                 shell.eval_expanded(plain, out, err)
             });
         }
+        if name == "return" {
+            self.return_from_scope(args, err);
+            return Ok(Flow::Continue);
+        }
         if let Some(body) = self.functions.get(name).cloned() {
             let args = std::iter::once(
                 self.positional
@@ -692,7 +752,9 @@ impl<H: Host> Shell<H> {
             .chain(cmd.words[1..].iter().cloned())
             .collect();
             let positional = std::mem::replace(&mut self.positional, args);
-            let result = self.with_fresh_loop_context(|shell| shell.eval_compound(&body, out, err));
+            let result = self.with_fresh_loop_context(|shell| {
+                shell.with_return_scope(|shell| shell.eval_compound(&body, out, err))
+            });
             self.positional = positional;
             // Function invocation has its own pipeline status, unlike a brace group.
             self.status_ignored = false;
@@ -714,7 +776,9 @@ impl<H: Host> Shell<H> {
                     "{name}: script builtin redirection is not supported"
                 ));
             }
-            self.status = 0;
+            if name != "." {
+                self.status = 0;
+            }
             match name {
                 ":" | "true" => {}
                 "false" => self.status = 1,
@@ -906,22 +970,27 @@ impl<H: Host> Shell<H> {
         if !source {
             self.errexit = invocation_errexit;
             self.errexit_suppressed = 0;
+            self.return_scope = ReturnScope::Outside;
         }
-        self.status = 0;
+        if !source || program.is_empty() {
+            self.status = 0;
+        }
         if !source || args.len() > 1 {
             self.positional = positional;
         }
         self.loop_control = None;
         self.loop_depth = 0;
-        let result = self.eval_program(&program, out, err);
         if !source {
+            let result = self.eval_program(&program, out, err);
             self.restore(saved);
             self.errexit_suppressed = suppression;
             self.report_native_status = reporting;
             self.status_ignored = false;
             result.map(|_| Flow::Continue)
         } else {
+            let result = self.with_return_scope(|shell| shell.eval_program(&program, out, err));
             self.positional = saved.positional;
+            self.loop_control = saved.loop_control;
             self.loop_depth = saved.loop_depth;
             result
         }
@@ -1293,6 +1362,7 @@ fn language_builtin(name: &str) -> bool {
             | "shift"
             | "break"
             | "continue"
+            | "return"
             | "sh"
             | "/bin/sh"
             | "absd-sh"
@@ -1304,8 +1374,7 @@ fn language_builtin(name: &str) -> bool {
 fn unsupported_builtin(name: &str) -> bool {
     matches!(
         name,
-        "return"
-            | "read"
+        "read"
             | "trap"
             | "exec"
             | "eval"

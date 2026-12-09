@@ -5,12 +5,13 @@ from pathlib import Path
 resource.setrlimit(resource.RLIMIT_CORE,(0,0))
 ROOT=Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('--work',type=Path,required=True);p.add_argument('--mutants',action='store_true');a=p.parse_args();a.work.mkdir(parents=True,exist_ok=True)
-paths={'PROCESS':ROOT/'runtime/src/process.rs','CONSTRUCTION':ROOT/'runtime/src/construction.rs','STAGED_IMAGE':ROOT/'runtime/src/staged_image.rs','STARTUP_DELIVERY':ROOT/'runtime/src/startup_delivery.rs','CHILD_ENDPOINTS':ROOT/'runtime/src/child_endpoints.rs','SESSION':ROOT/'runtime/src/session.rs','FOREGROUND':ROOT/'runtime/src/foreground.rs','KEYBOARD_WIRE':ROOT/'runtime/src/keyboard_wire.rs','NETCHAN':ROOT/'runtime/src/netchan.rs','TERMINAL':ROOT/'runtime/src/terminal.rs','DISPLAY_LABEL':ROOT/'runtime/src/display_label_wire.rs','OUTCOME_PC':ROOT/'runtime/src/outcome_pc.rs','CRASH_RECORD':ROOT/'runtime/src/crash_record.rs'}
+paths={'PROCESS':ROOT/'runtime/src/process.rs','PROCESS_PROFILE':ROOT/'runtime/src/process_profile.rs','CONSTRUCTION':ROOT/'runtime/src/construction.rs','STAGED_IMAGE':ROOT/'runtime/src/staged_image.rs','STARTUP_DELIVERY':ROOT/'runtime/src/startup_delivery.rs','CHILD_ENDPOINTS':ROOT/'runtime/src/child_endpoints.rs','SESSION':ROOT/'runtime/src/session.rs','FOREGROUND':ROOT/'runtime/src/foreground.rs','KEYBOARD_WIRE':ROOT/'runtime/src/keyboard_wire.rs','NETCHAN':ROOT/'runtime/src/netchan.rs','TERMINAL':ROOT/'runtime/src/terminal.rs','DISPLAY_LABEL':ROOT/'runtime/src/display_label_wire.rs','OUTCOME_PC':ROOT/'runtime/src/outcome_pc.rs','CRASH_RECORD':ROOT/'runtime/src/crash_record.rs'}
 fixture=ROOT/'tests/fixtures/process_construction.rs.in';source=fixture.read_text()
 for name,path in paths.items():source=source.replace('@'+name+'@',str(path))
-sshd=ROOT/'ssh/src/absd.rs';policy=re.findall(r'^        absd_runtime::process::deny_spawn_to_children\([^\n]+;',sshd.read_text(),re.M);assert len(policy)==1;source=source.replace('@SSHD_ROOT_SPAWN_POLICY@',policy[0])
+# sshd's actual decision (launch.rs) and the one line that applies it to its child's spawn (absd.rs with_spawn_right).
+sshd=ROOT/'ssh/src/absd.rs';launch=ROOT/'ssh/src/launch.rs';session_context=ROOT/'ssh/src/conn/session_context.rs';policy=re.findall(r'^    absd_runtime::process::deny_spawn_to_children\(!spawn\);$',sshd.read_text(),re.M);assert len(policy)==1;source=source.replace('@SSHD_ROOT_SPAWN_POLICY@',policy[0]).replace('@SSHD_LAUNCH@',str(launch)).replace('@SSHD_SESSION_CONTEXT@',str(session_context))
 (a.work/'fixture.rs').write_text(source)
-(a.work/'SOURCE.json').write_text(json.dumps({'scope':__doc__,'sources':{str(f):hashlib.sha256(f.read_bytes()).hexdigest()for f in [*paths.values(),fixture,sshd,ROOT/'broker/src/lib.rs',ROOT/'runtime/src/storage.rs',ROOT/'runtime/src/cwd.rs',ROOT/'tests/fixtures/image_path_resolution.rs.in',Path(__file__)]}},indent=2)+'\n')
+(a.work/'SOURCE.json').write_text(json.dumps({'scope':__doc__,'sources':{str(f):hashlib.sha256(f.read_bytes()).hexdigest()for f in [*paths.values(),fixture,sshd,launch,session_context,ROOT/'broker/src/lib.rs',ROOT/'runtime/src/storage.rs',ROOT/'runtime/src/cwd.rs',ROOT/'tests/fixtures/image_path_resolution.rs.in',Path(__file__)]}},indent=2)+'\n')
 subprocess.run(['rustc','--edition=2024','--crate-type=rlib','--crate-name','absd_broker',str(ROOT/'broker/src/lib.rs'),'-o',str(a.work/'libabsd_broker.rlib')],check=True)
 subprocess.run(['rustc','--edition=2024','--test',str(a.work/'fixture.rs'),'--extern','absd_broker='+str(a.work/'libabsd_broker.rlib'),'-o',str(a.work/'fixture')],check=True)
 subprocess.run([str(a.work/'fixture'),'--test-threads=1','--nocapture'],check=True)
@@ -38,7 +39,7 @@ resolve_test('image-path-resolution',fs_open,True)
 if a.mutants:
  production=paths['PROCESS'].read_text()
  variants=[
-  ('anonymous-accounted-pipe','Some(created)=>unsafe{syscall3(59,created.token.ok_or(-116i64)?,class,0)},','Some(_)=>unsafe{syscall3(SYS_PIPE_CREATE,0,0,0)},'),
+  ('anonymous-accounted-pipe','Some(created)=>match unsafe{syscall3(59,created.token.ok_or(-116i64)?,class,0)} {','Some(_)=>match unsafe{syscall3(SYS_PIPE_CREATE,0,0,0)} {'),
   ('label-sent-to-old-kernel','if display_labels_supported() { display_label::record_for_path(path) } else { None }','display_label::record_for_path(path)'),
   ('builder-abandons-created','impl Drop for Created {fn drop(&mut self){self.abort();}}','impl Drop for Created {fn drop(&mut self){}}'),
   ('commit-keeps-abort-custody','if let Some(created)=self.constructed.as_mut(){created.token=None;}','let _ = &self.constructed;'),

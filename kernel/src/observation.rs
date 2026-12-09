@@ -57,6 +57,10 @@ pub const DISPLAY_LABEL_WORD: usize = 15;
 /// zero before; older readers ignore them. Incarnation 0 is never issued, so
 /// word 20 is zero only where the kernel does not report it.
 pub const INCARNATION_WORD: usize = 20;
+/// Word 31 reports process attribute bits. Bit 0 is the spawn-time
+/// execute-memory grant; all other attribute bits are zero in this build.
+pub const PROCESS_ATTRIBUTES_WORD: usize = 31;
+pub const PROCESS_ATTRIBUTE_EXECUTE_MEMORY: u64 = 1 << 0;
 
 pub fn process_record(process: &Process, ticks: u64, slot: usize) -> [u8; BYTES] {
     let mut record = [0; BYTES];
@@ -69,7 +73,7 @@ pub fn process_record(process: &Process, ticks: u64, slot: usize) -> [u8; BYTES]
         ProcessState::Exited => 5,
         ProcessState::Faulted => 6,
         ProcessState::Killed => 7,
-        ProcessState::Terminating => 8,
+        ProcessState::Terminating | ProcessState::RuntimeExitPending => 8,
     };
     let wait = match process.wait_kind {
         WaitKind::None => 0,
@@ -82,6 +86,8 @@ pub fn process_record(process: &Process, ticks: u64, slot: usize) -> [u8; BYTES]
         WaitKind::Nic => 7,
         WaitKind::StopFence => 8,
         WaitKind::Readable => 9,
+        WaitKind::ForeignCall => 10,
+        WaitKind::ConsoleWrite => 11,
     };
     for (at, value) in [
         1,
@@ -123,6 +129,11 @@ pub fn process_record(process: &Process, ticks: u64, slot: usize) -> [u8; BYTES]
     {
         put(&mut record, INCARNATION_WORD + at, value);
     }
+    put(
+        &mut record,
+        PROCESS_ATTRIBUTES_WORD,
+        u64::from(process.execute_memory) * PROCESS_ATTRIBUTE_EXECUTE_MEMORY,
+    );
     record
 }
 

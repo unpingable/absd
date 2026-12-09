@@ -1,11 +1,28 @@
 extern crate alloc;
 
-use alloc::{string::{String, ToString}, vec::Vec};
+use alloc::{
+    string::{String, ToString},
+    vec::Vec,
+};
 use core::fmt::Write as _;
 
 pub const FRAME_BYTES: usize = 256;
+/// Events in one page of a per-target answer.
 pub const MAX_EVENTS: usize = 16;
-pub const MAX_OUTPUT: usize = 16 * 1024;
+/// Pages a reader takes for one answer. A longer answer is incomplete.
+pub const MAX_PAGES: usize = 16;
+/// The largest answer a reader accepts as one window.
+pub const MAX_WINDOW_EVENTS: usize = MAX_PAGES * MAX_EVENTS;
+/// Holds `MAX_WINDOW_EVENTS` verbose events of the widest values.
+pub const MAX_OUTPUT: usize = 256 * 1024;
+
+pub const QUERY_BASE: u64 = 768;
+pub const QUERY_STRIDE: u64 = 32;
+/// A query word is `page << QUERY_PAGE_SHIFT | QUERY_BASE + QUERY_STRIDE *
+/// pid + ordinal`. Page 0 is the first schema 1 query unchanged.
+pub const QUERY_PAGE_SHIFT: u32 = 48;
+/// Pages a query word may name (kernel `authority_trace::MAX_PAGES`).
+pub const QUERY_PAGES: u64 = 4096;
 
 pub const SCHEMA_AUTHORITY: u64 = 1;
 pub const FRAME_EVENT: u64 = 1;
@@ -85,6 +102,13 @@ pub struct Summary {
     pub latest_sequence: u64,
     pub dropped: u64,
     pub complete: bool,
+    /// Word 6: the kernel says the target incarnation is terminal and
+    /// drained, so no later event can concern it. Zero from a kernel that
+    /// does not report it.
+    pub ended: bool,
+    /// Word 7: no event of the target incarnation has a lower sequence.
+    /// Zero means not reported.
+    pub answer_floor: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,6 +145,51 @@ impl Exit {
 }
 
 pub const HELP: &str = "usage: authpath explain | authpath run [--verbose] -- PROGRAM [ARGS...] | authpath inspect PID | authpath check [--loss]\nLevel 2 covers real shell-child pipe/handle operations. check is only a Diagnostics validation fixture; it is not feature completion.";
+
+/// The query word for `ordinal` of `page` of `pid`'s answer: ordinal 0 is
+/// the summary (page 0 only), 1 to `MAX_EVENTS` the events of the page,
+/// oldest first. `None` for anything the kernel would not decode back to
+/// the same three values, so a reader never sends a word that could name
+/// another target.
+pub fn query_word(pid: u64, page: u64, ordinal: u64) -> Option<u64> {
+    if pid == 0 || ordinal > MAX_EVENTS as u64 || page >= QUERY_PAGES || (ordinal == 0 && page != 0)
+    {
+        return None;
+    }
+    let target = pid
+        .checked_mul(QUERY_STRIDE)?
+        .checked_add(QUERY_BASE + ordinal)?;
+    if target >> QUERY_PAGE_SHIFT != 0 {
+        return None;
+    }
+    Some(page << QUERY_PAGE_SHIFT | target)
+}
+
+/// Puts `page` (the events of the next older page, oldest first) in front
+/// of `events`, the newer pages already read. `Ok(true)` when the page is
+/// full, so an older one may exist. A page that is too long, not strictly
+/// ascending, or not wholly older than what was read is refused: pages
+/// that do not form one ascending answer are never joined.
+pub fn prepend_page(events: &mut Vec<Event>, mut page: Vec<Event>) -> Result<bool, &'static str> {
+    if page.len() > MAX_EVENTS {
+        return Err("authority_page_length");
+    }
+    let ascending = page.first().is_none_or(|first| first.sequence != 0)
+        && page
+            .windows(2)
+            .all(|pair| pair[0].sequence < pair[1].sequence);
+    let older = match (page.last(), events.first()) {
+        (Some(last), Some(first)) => last.sequence < first.sequence,
+        _ => true,
+    };
+    if !ascending || !older {
+        return Err("authority_page_order");
+    }
+    let full = page.len() == MAX_EVENTS;
+    page.append(events);
+    *events = page;
+    Ok(full)
+}
 
 fn word(frame: &[u8; FRAME_BYTES], at: usize) -> u64 {
     u64::from_le_bytes(frame[at * 8..at * 8 + 8].try_into().expect("word"))
@@ -198,7 +267,7 @@ impl Summary {
         if word(frame, 0) != SCHEMA_AUTHORITY || word(frame, 1) != FRAME_SUMMARY {
             return Err("authority_summary_schema");
         }
-        if (6..32).any(|at| word(frame, at) != 0) {
+        if (8..32).any(|at| word(frame, at) != 0) {
             return Err("authority_summary_reserved");
         }
         let complete = match word(frame, 5) {
@@ -206,11 +275,25 @@ impl Summary {
             1 => true,
             _ => return Err("authority_summary_completeness"),
         };
+        let ended = match word(frame, 6) {
+            0 => false,
+            1 => true,
+            _ => return Err("authority_summary_ended"),
+        };
+        let latest_sequence = word(frame, 3);
+        let answer_floor = word(frame, 7);
+        // No event of the incarnation is below its floor, so a floor above a
+        // retained latest event contradicts the kernel.
+        if latest_sequence != 0 && answer_floor > latest_sequence {
+            return Err("authority_summary_floor");
+        }
         Ok(Self {
             target_pid: word(frame, 2),
-            latest_sequence: word(frame, 3),
+            latest_sequence,
             dropped: word(frame, 4),
             complete,
+            ended,
+            answer_floor,
         })
     }
 }

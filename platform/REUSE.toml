@@ -97,6 +97,31 @@ path = "userland/patches/tar-absd.patch"
 SPDX-FileCopyrightText = "sbase contributors named in userland/sbase.LICENSE"
 SPDX-License-Identifier = "MIT"
 
+[[annotations]]
+path = "cports/sbase/cal-positive-columns.patch"
+SPDX-FileCopyrightText = "sbase contributors named in userland/sbase.LICENSE"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "cports/sbase/fold-forward-progress.patch"
+SPDX-FileCopyrightText = "sbase contributors named in userland/sbase.LICENSE"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "cports/sbase/cols-bounded-width.patch"
+SPDX-FileCopyrightText = "sbase contributors named in userland/sbase.LICENSE"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "cports/sbase/mktemp-dry-directory.patch"
+SPDX-FileCopyrightText = "sbase contributors named in userland/sbase.LICENSE"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["cports/sbase/basename-empty-suffix.patch", "cports/sbase/yes-stop-on-write-error.patch"]
+SPDX-FileCopyrightText = "sbase contributors named in userland/sbase.LICENSE"
+SPDX-License-Identifier = "MIT"
+
 # Carried patches and adaptations, under their upstreams' terms (provenance.toml;
 # ABSD's own lines are each rule's first-party-portion).
 [[annotations]]
@@ -113,6 +138,11 @@ SPDX-License-Identifier = "0BSD"
 path = "patches/smoltcp-0.14-absd-isn.patch"
 SPDX-FileCopyrightText = "smoltcp contributors"
 SPDX-License-Identifier = "0BSD"
+
+[[annotations]]
+path = "patches/grep-cli-0.1.12-absd-stdin.patch"
+SPDX-FileCopyrightText = "2015 Andrew Gallant"
+SPDX-License-Identifier = "Unlicense OR MIT"
 
 [[annotations]]
 path = ["patches/ring-absd.patch", "patches/ring-absd-tls-fixture-rng.patch"]
@@ -160,3 +190,8 @@ SPDX-License-Identifier = "MIT OR Apache-2.0"
 [[annotations]]
 path = ["cports/pdpmake/upstream/**", "LICENSES/LicenseRef-pdpmake-public-domain-dedication.txt"]
 SPDX-License-Identifier = "LicenseRef-pdpmake-public-domain-dedication"
+
+[[annotations]]
+path = ["cports/neatvi/managed.patch", "cports/neatvi/neatvi.LICENSE"]
+SPDX-FileCopyrightText = "2015-2025 Ali Gholami Rudi"
+SPDX-License-Identifier = "ISC"

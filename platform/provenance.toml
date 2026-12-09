@@ -63,6 +63,12 @@ path = ["c/**", "cports/**"]
 class = "first-party"
 license = "Apache-2.0"
 
+[[files]]
+path = ["cports/neatvi/managed.patch", "cports/neatvi/neatvi.LICENSE"]
+class = "imported"
+origin = "Neatvi tag 17, https://github.com/aligrudi/neatvi/tree/5f4a7d2f619ac808c1fa8a5d40c907032596ff55; ISC vi.c notice and source context in the ABSD adaptation"
+license = "ISC"
+
 # The enrollment key cases (coordination record #31 slice A): authorized_keys inputs
 # written for ABSD, each named for its verdict, that both the enroll worker's
 # unit test and the helper's test read. Some are deliberately not text (NUL,
@@ -372,6 +378,18 @@ in-artifacts = ["operator-image"]
 binary-actions = ["sshd links sunset 0.6.0 as modified by this patch; say so where sunset is credited."]
 
 [[files]]
+path = "patches/grep-cli-0.1.12-absd-stdin.patch"
+class = "adapted"
+origin = "grep-cli 0.1.12 (crates.io archive), src/lib.rs"
+note = "The ABSD arm uses the shell input hint for pipelines and redirections that have no foreground endpoint. The existing foreground query remains available for inherited input."
+upstream-license = "Unlicense OR MIT"
+upstream-notice = "Copyright (c) 2015 Andrew Gallant (LICENSE-MIT, UNLICENSE)"
+license = "Unlicense OR MIT"
+first-party-portion = "Apache-2.0"
+in-artifacts = ["operator-image"]
+binary-actions = ["/bin/rg links grep-cli 0.1.12 as modified by this patch; say so where grep-cli is credited."]
+
+[[files]]
 path = "patches/ring-absd.patch"
 class = "adapted"
 origin = "ring 0.17.14 (crates.io archive), build.rs"
@@ -571,6 +589,60 @@ decision = "Carry the admitted Toybox license into the installed manual; surroun
 license = "0BSD"
 first-party-portion = "Apache-2.0"
 notice-files = ["userland/diff/LICENSE"]
+[[files]]
+path = "cports/sbase/cal-positive-columns.patch"
+class = "adapted"
+origin = "sbase 0.1 cal.c; archive pinned in userland/PIN"
+upstream-license = "MIT"
+upstream-notice = "userland/sbase.LICENSE"
+license = "MIT"
+decision = "Bounded adaptation for the maintained ports collection. The original MIT notice accompanies the staged binary."
+
+[[files]]
+path = "cports/sbase/fold-forward-progress.patch"
+class = "adapted"
+origin = "sbase 0.1 fold.c; archive pinned in userland/PIN"
+upstream-license = "MIT"
+upstream-notice = "userland/sbase.LICENSE"
+license = "MIT"
+decision = "Bounded adaptation for the maintained ports collection. The original MIT notice accompanies the staged binary."
+
+[[files]]
+path = "cports/sbase/cols-bounded-width.patch"
+class = "adapted"
+origin = "sbase 0.1 cols.c; archive pinned in userland/PIN"
+upstream-license = "MIT"
+upstream-notice = "userland/sbase.LICENSE"
+license = "MIT"
+decision = "Bounded adaptation for the maintained ports collection. The original MIT notice accompanies the staged binary."
+
+[[files]]
+path = "cports/sbase/mktemp-dry-directory.patch"
+class = "adapted"
+origin = "sbase 0.1 mktemp.c; archive pinned in userland/PIN"
+upstream-license = "MIT"
+upstream-notice = "userland/sbase.LICENSE"
+license = "MIT"
+decision = "Preserve the original MIT notice alongside the collection's staged binary."
+
+[[files]]
+path = "cports/sbase/basename-empty-suffix.patch"
+class = "adapted"
+origin = "sbase 0.1 basename.c; archive pinned in userland/PIN"
+upstream-license = "MIT"
+upstream-notice = "userland/sbase.LICENSE"
+license = "MIT"
+decision = "Preserve the original MIT notice alongside the collection's staged binary."
+
+[[files]]
+path = "cports/sbase/yes-stop-on-write-error.patch"
+class = "adapted"
+origin = "sbase 0.1 yes.c; archive pinned in userland/PIN"
+upstream-license = "MIT"
+upstream-notice = "userland/sbase.LICENSE"
+license = "MIT"
+decision = "Preserve the original MIT notice alongside the collection's staged binary."
+
 # This substantial sbase tar adaptation explicitly retains MIT terms.
 [[files]]
 path = "userland/patches/tar-absd.patch"
@@ -752,3 +824,66 @@ path = ["cports/pdpmake/upstream/LICENSE", "LICENSES/LicenseRef-pdpmake-public-d
 class = "imported"
 origin = "Exact standalone pdpmake root LICENSE from frozen archive 037c0bdd2183d3a0009b3b421a98b9ec43cbc7dedeaaefeded646d1ed26d72d7"
 license = "LicenseRef-pdpmake-public-domain-dedication"
+
+# Third-party notices of the LLVMSupport code linked into the #197 tools
+# (#121 review task 5): generated from the pinned llvm-project 18.1.8 tarball
+# and the relink link maps; each notice quoted verbatim between REUSE-Ignore
+# markers. The licences of the code they describe are judged as components of
+# the native-c-toolchain artifact (provenance/config.toml), not as this file's.
+[[files]]
+path = "provenance/linked-notices/native-c-197/llvm-support/NOTICES.txt"
+class = "generated"
+generator = "scripts/native-c-llvm-notices.py (llvm-project-18.1.8.src.tar.xz sha256 0b58557a6d32ceee97c8d533a59b9212d87e0fc4d2833924eb6c611247db2f2a; relink/bin/*.map)"
+license = "Apache-2.0"
+
+[[files]]
+path = "provenance/linked-notices/native-c-197/llvm-support/LICENSE-BLAKE3"
+class = "imported"
+origin = "llvm-project 18.1.8 (cxx/PIN), llvm/lib/Support/BLAKE3/LICENSE; sha256 6a94bedb8b707ed97f6e310d0d015ab14e0683ffa0a612b02958581b9cc9fc0e"
+license = "CC0-1.0 OR Apache-2.0"
+
+# Notices of the Rust crates in the native share's libabs.a and
+# libabs_builtins.a, byte-identical to the pinned crate sources (c/absd-c/Cargo.lock
+# checksums) and the 1.95.0 toolchain's rust-src, as the #121 licence-intake
+# packet recorded them.
+[[files]]
+path = ["provenance/linked-notices/native-c-197/rust/LICENSE-APACHE", "provenance/linked-notices/native-c-197/rust/block-buffer-0.10.4/*", "provenance/linked-notices/native-c-197/rust/cfg-if-1.0.4/*",
+        "provenance/linked-notices/native-c-197/rust/cpufeatures-0.2.17/*", "provenance/linked-notices/native-c-197/rust/crypto-common-0.1.7/*",
+        "provenance/linked-notices/native-c-197/rust/digest-0.10.7/*", "provenance/linked-notices/native-c-197/rust/sha2-0.10.9/*", "provenance/linked-notices/native-c-197/rust/typenum-1.20.1/*"]
+class = "imported"
+origin = "crates.io archives pinned by c/absd-c/Cargo.lock, their LICENSE, LICENSE-MIT and LICENSE-APACHE files unchanged; rust/LICENSE-APACHE is the one LICENSE-APACHE five of them carry byte for byte (rust/INDEX.txt)"
+license = "MIT OR Apache-2.0"
+
+[[files]]
+path = "provenance/linked-notices/native-c-197/rust/generic-array-0.14.7/LICENSE"
+class = "imported"
+origin = "generic-array 0.14.7 crates.io archive pinned by c/absd-c/Cargo.lock, LICENSE unchanged"
+license = "MIT"
+
+[[files]]
+path = "provenance/linked-notices/native-c-197/rust/compiler_builtins-0.1.160/LICENSE.txt"
+class = "imported"
+origin = "rust-src 1.95.0 library/compiler-builtins/LICENSE.txt; sha256 ab6eec6caf0fa5775e411c7a8bc6a45c4ef2956b0980b157ab74fc5cd62a928b"
+license = "MIT AND Apache-2.0 WITH LLVM-exception"
+
+[[files]]
+path = "provenance/linked-notices/native-c-197/rust/libm-0.2.16/LICENSE.txt"
+class = "imported"
+origin = "rust-src 1.95.0 library/compiler-builtins/libm/LICENSE.txt; sha256 3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7"
+license = "MIT"
+
+[[files]]
+path = ["provenance/linked-notices/native-c-197/rust/getrandom-0.4.3/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/getrandom-0.4.3/LICENSE-APACHE"]
+class = "imported"
+origin = "getrandom 0.4.3 crates.io archive SHA-256 300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099, LICENSE-MIT and LICENSE-APACHE unchanged (byte-identical to vendor/getrandom-rdrand/); notices of the adapted RDRAND backend in libabs.a"
+license = "MIT OR Apache-2.0"
+
+# Picolibc notices for the native share (#121 review task 7): each label text
+# met by a shipped input (COPYING.picolibc paragraphs, verbatim) and each
+# shipped input's leading notice, quoted from the pinned tarball between
+# REUSE-Ignore markers. The rand48 family is not shipped (owner 2026-11-12).
+[[files]]
+path = ["provenance/linked-notices/native-c-197/picolibc/LABELS.txt", "provenance/linked-notices/native-c-197/picolibc/SOURCE-NOTICES.txt"]
+class = "generated"
+generator = "scripts/native-c-picolibc-notices.py (picolibc-1.8.12.tar.xz sha256 64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa; licence-intake packet source-inputs.json and texts/)"
+license = "Apache-2.0"

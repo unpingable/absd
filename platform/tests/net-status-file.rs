@@ -50,6 +50,7 @@ fn sample() -> Record {
         origin: Origin::Defaults,
         listener: Listener::Listening,
         port: 22,
+        appnet: None,
     }
 }
 
@@ -329,4 +330,28 @@ fn publications_release_the_sample_handle_before_returning() {
     assert_eq!(fs::read(&path).unwrap(), retained);
     fs::remove_file(path).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn application_lines_name_the_policy_source_and_grants_against_capacity() {
+    use absd_fsd::net_status::{AppPolicy, Appnet, Ipv4Source};
+    let mut record = sample();
+    // Versions 1 and 2 say nothing of the application network: no lines.
+    assert_eq!(reader::application_lines(&record), None);
+    record.ipv4_source = Ipv4Source::Engine;
+    assert_eq!(reader::application_lines(&record), None);
+    for (policy, generation, live, expected) in [
+        (AppPolicy::Default, 1, 0, "application network: built-in interactive default (any name, ports 80 and 443), configuration generation 1"),
+        (AppPolicy::File, 7, 2, "application network: /etc/net-access.conf, configuration generation 7"),
+        (AppPolicy::File, 0, 0, "application network: /etc/net-access.conf, configuration not generation-managed"),
+        (AppPolicy::None, 3, 0, "application network: no policy, configuration generation 3; every request refused; config migrate REV net-access installs the default"),
+        (AppPolicy::Invalid, 3, 0, "application network: /etc/net-access.conf invalid, configuration generation 3; every request refused"),
+    ] {
+        record.appnet = Some(Appnet { policy, generation, live, capacity: 6 });
+        // What the reader prints is what the writer's bytes say.
+        let parsed = Record::parse(&record.encode().unwrap()).unwrap();
+        let lines = reader::application_lines(&parsed).unwrap();
+        assert_eq!(lines[0], expected);
+        assert_eq!(lines[1], format!("application grants: {live} live of 6 at sample"));
+    }
 }

@@ -4,14 +4,9 @@
 //! generation ended and how many generations in a row have failed, the
 //! configuration files sshd started from, and the size of each log.
 //!
-//! The recovery facts come from the file server's own log, the line it
-//! writes before serving (`FSD RECOVERY seq=… streak=… previous=…` after
-//! `started: boot <id>`), and only for this boot's identity: never a line
-//! from another boot, never a guess (absd_fsd::log::generation). A session
-//! cannot read the recovery ledger, and the ledger is overwritten before
-//! anything is served, so the log line is the record. Why a failed
-//! generation failed (a crash, a stall, a budget stop) is on the console
-//! only; this command does not claim to know it.
+//! FSD publishes the boot's recovery verdict before serving. Both output
+//! modes require its boot identity to match the kernel. The reason a failed
+//! generation failed remains on the console.
 //!
 //! `/etc` is read-only to every session and only replaced on a halted
 //! machine, and sshd refuses to start on a malformed file, so the files a
@@ -19,8 +14,9 @@
 //! refuses says so in place, and the exit status is then 1
 //! (docs/admin-on-box-20261015/DESIGN.md, section 3.1).
 
-use absd_fsd::log::{self, generation};
+use absd_fsd::{log::Generation, recovery::HEALTH_PROJECTION};
 use absd_runtime::fsd;
+use std::path::Path;
 
 #[path = "../health_observation.rs"]
 mod observation;
@@ -41,13 +37,7 @@ fn json_health() -> i32 {
         (_, Err(issue)) => Err(*issue),
         (Ok(id), Ok(_)) => {
             let boot = id.iter().map(|b| format!("{b:02x}")).collect::<String>();
-            let dir = std::str::from_utf8(log::DIR).expect("FSD log directory must be UTF-8");
-            let path = format!("{dir}/fsd");
-            observation::recovery(
-                &boot,
-                read(&path).map_err(|e| e.kind()),
-                read(&(path + ".0")).map_err(|e| e.kind()),
-            )
+            read_recovery(&boot)
         }
     };
     let pid = Some(std::process::id());
@@ -75,8 +65,8 @@ fn json_health() -> i32 {
     }
 }
 
-fn read(path: &str) -> Result<Vec<u8>, std::io::Error> {
-    std::fs::read(path)
+fn read_recovery(boot: &str) -> Result<Generation, observation::Issue> {
+    observation::read_recovery(boot, Path::new(HEALTH_PROJECTION))
 }
 
 fn main() {
@@ -92,18 +82,20 @@ fn main() {
     let mut status = 0;
 
     let release = if !fsd::active() {
-        status = 1;
-        "unknown (no file server serves this process)".to_owned()
+        Err("unknown (no file server serves this process)".to_owned())
     } else {
         match fsd::check_server(0, false) {
-            Ok(server) => String::from_utf8_lossy(&server.release).into_owned(),
-            Err(refusal) => {
-                status = 1;
-                refusal.line()
-            }
+            Ok(server) => Ok(String::from_utf8_lossy(&server.release).into_owned()),
+            Err(refusal) => Err(refusal.line()),
         }
     };
-    println!("release: {release}");
+    if release.is_err() {
+        status = 1;
+    }
+    println!(
+        "release: {}",
+        release.as_ref().unwrap_or_else(|reason| reason)
+    );
 
     let seconds = absd_runtime::boot_millis() / 1000;
     let boot =
@@ -123,27 +115,18 @@ fn main() {
         }
     }
 
-    let recovery = match &boot {
-        Err(_) => "unknown (no boot identity to match the log against)".to_owned(),
-        Ok(boot) => {
-            let path = std::str::from_utf8(log::DIR)
-                .unwrap_or("/var/log")
-                .to_owned()
-                + "/fsd";
-            let current = read(&path);
-            let rotated = read(&(path.clone() + ".0")).unwrap_or_default();
-            match current {
-                Err(e) => format!("unknown ({path}: {e})"),
-                Ok(current) => match generation(&rotated, &current, boot) {
-                    Ok(g) => format!("previous={} streak={} seq={}", g.previous, g.streak, g.seq),
-                    Err(why) => format!("unknown ({})", why.reason()),
-                },
-            }
+    let recovery = match (&boot, &release) {
+        (Err(_), _) => Err(observation::Issue::unavailable("boot_id_unavailable")),
+        (_, Err(_)) => Err(observation::Issue::unavailable("file server unavailable")),
+        (Ok(id), Ok(_)) => read_recovery(id),
+    };
+    let recovery = match recovery {
+        Ok(g) => format!("previous={} streak={} seq={}", g.previous, g.streak, g.seq),
+        Err(issue) => {
+            status = 1;
+            format!("unknown ({})", issue.reason)
         }
     };
-    if recovery.starts_with("unknown") {
-        status = 1;
-    }
     println!("recovery: {recovery}");
 
     for (name, path) in [("network", "/etc/network.conf"), ("sshd", "/etc/sshd.conf")] {

@@ -1,0 +1,37 @@
+# Digest discovery: ABI-2 staged-spawn runtime (round-2 source-bound host builds).
+# Fresh source-bound C kit and all 18 native ports reproduced in two host
+# build rounds; ELF gates and 183 reference-host cases passed.
+# Native execution of these rebuilt bytes remains unverified.
+# The base userland's ports installed under /bin (userland/README.md,
+# "Installed"). scripts/install-userland-ports.sh, run by
+# scripts/build-ports.sh, copies each into ports/NAME; scripts/operator_image.py
+# PORTS names the same utilities, so the operator image and a release carry
+# exactly these bytes. Tab-separated:
+#   NAME          the /bin name (no platform command, builtin or other port has it)
+#   UPSTREAM      the userland/PIN row the sources come from (NAME-VERSION)
+#   SOURCE        the upstream file; the patches in userland/patches/ name theirs
+#   BUILD         the ELF scripts/build-userland.sh builds and gates, relative to
+#                 its build directory ($ABSD_USERLAND_BUILD)
+#   GATED_SHA256  that ELF's digest (check-c-elf.py --map passed; two rounds equal)
+#   SHA256 BYTES  ports/NAME: BUILD stripped with llvm-strip-18, as the Rust ports are
+# A digest that changes (the kit, the adapter, a patch or the pin changed) is
+# refused by the install; record the new rows (install-userland-ports.sh
+# --print) only with that change, once it is reviewed.
+printf	sbase-0.1	printf.c	absd/printf	a3fb8bc1c780fe14594fbd6b306b579bb93ce4d5e38597fb3056271c4d22ca7c	1f774694d8fa48fe309802aa2f281334d2401ad610551404d272ad5a6092d758	176648
+test	sbase-0.1	test.c	absd/test	de65059be2e2fdf04449cc023f79d17473fb7e5d2002653da670b635c719c59f	31eeee6641d7a39d79dd9155934bb18d8cf369cf8cc1264a1567b0dc03885dbb	201224
+grep	sbase-0.1	grep.c	absd/grep	f476719814144e59e2aa19f2058d659d09e8ee569bdf2b24a2e37876125ec049	259ac31663c293d56e09e07ae7c216b09424f2a6da7d5acde5e80c2b9c6ae6da	225944
+sort	sbase-0.1	sort.c	absd/sort	864f184b0e805b38600447bb299938c8361c7bcc06f48073c47f1ba06a44c6ed	e516723aaf4fe0a56054a0dbed77b4c28a5ca11189feec03658cc49b4994ad49	217768
+sed	sbase-0.1	sed.c	absd/sed	25430172266caaa1de15cfbefa32717c0381e6deb325cd0affa4a32cc57ff697	b40238f43f00e95bbd9ee356c6816b203efc655e968259727c134a01eca450e3	250520
+od	sbase-0.1	od.c	absd/od	16298194a78288fe3c9de0b90c49feb7a96cdd023b0c3d101ed3d78f54c9f05d	bbaad6bef156660393aaf4244aa587cd6d0e3b578777ae983c71d565c71cd94c	197160
+cmp	sbase-0.1	cmp.c	absd/cmp	7346571d23905fdc33782f6e75bebfccf0c96480cee8f2a3059fb3bfc4d2126d	014b00102fcc2564335a6bc455eaeb498fa0983abc8c0c8d665c83a68b77e409	193176
+ed	sbase-0.1	ed.c	absd/ed	ea77856e62824c2f93c8cf1b0011e9cc8074d1627ab046ed664d56620f2cb301	d5a923c1dbf6dc140fb9687acef82093a7fb81594b12b683fa91552bab63008c	266904
+find	sbase-0.1	find.c	absd/find	a6b739ab5896ceae96e461927eeb2bb8e9dbd84598cb61b679242d1c7c4c01ab	7ba443c7c85491ec69d2e838eb35b34dddf4c594f20b1f4496d60203a0b56fcd	222768
+diff	toybox-0.8.15	toys/pending/diff.c	absd/diff	c2c88c3a90ab5ce05b446691fe56d125f8753e73a1cde57c2165fefbfd1fab55	73a2f2c8ca6c941eb371b6d0797bc9c43584e267d44f8eb5439dc40e18b5ee65	201168
+hexdump	toybox-0.8.15	toys/pending/hexdump.c	absd/hexdump	5b0bf785e077aa85b593402786609a0a02035afbd9772be8b00ca89c7f9c41b5	2057274f94bc3e77df0acd8541adb951990be280c7d5cf176913661fdb698afa	188880
+tar	sbase-0.1	tar.c	absd/tar	06ee92a6ae2965242e3149ef982a3024cf80aaad8a77f2faeee10b92c1ab5c95	8e0da8da66984873d7f2bc6c678f0049a21290e9bb569f8b86e0ee812af95c1b	217608
+tr	sbase-0.1	tr.c	absd/tr	98215bed1db60c2f38b058268893c93149396bceee69556765544b6b00155c04	630b763ca53af6a9bebd68b832e1592034e35b00a1cfd94cb6d4d50162a728eb	189072
+dirname	sbase-0.1	dirname.c	absd/dirname	9599b19d0cd33d785beeee6108336f7dd0b2980e373aeb3691ac8b4b076cf4ba	c44f246e4eb13be327f748833a998d926d0554d59070b97554c6c843e6c1aaa8	168456
+tee	sbase-0.1	tee.c	absd/tee	d50b19ccbe2c8fa30b7f184c83b8f418a2a39031a4111358531c054e54cab3bf	041526604b4d73259f35efcc94007d7183b7f47150ab7b16256fcabd68541103	192888
+sleep	sbase-0.1	sleep.c	absd/sleep	186dcf39a56438225c82fa3779e7dec8ec00d40e8fddd941c3c5efc9821dd52c	6cdf8c3f5c85779347bdb791ba21386405274eb49891f4cbb9157546f614b0ee	168312
+rmdir	sbase-0.1	rmdir.c	absd/rmdir	5c9d91246d2700069f5532d18b088e052a9ca3ba36d68b7d44620cffbed81ea1	e908a476737a33cdbd3b7f654cdbd958262d35a2eb79899cf00b13340625ba65	188792
+paste	sbase-0.1	paste.c	absd/paste	d44e775795897a661bf992d56319abb3fa9a50d3ec71a6fd1fcb1171780beff8	fc57543840eceead5bbce738485b66b44fa5f9c20d31c6a12bd3a6b77d72f1e0	197272

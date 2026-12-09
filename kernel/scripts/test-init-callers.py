@@ -199,6 +199,25 @@ class Callers(unittest.TestCase):
             ['production-ap-refuse', str(ordinary), 'smp-ap-user-refuse']])
 
 
+    def test_exec_memory_grant_reaches_both_worker_spawn_vectors(self):
+        # Source-order guard for the freestanding init vector; the native matrix
+        # exercises its runtime consumer. Process-rights records follow the
+        # console in both branches, so every startup handle position is stable.
+        source = (ROOT / 'user/src/bin/init.rs').read_text()
+        external = source[source.index('fn run_external_with('):]
+        external = external[:external.index('\nfn ', 1)]
+        worker = source[source.index('fn spawn_worker_brokered('):]
+        worker = worker[:worker.index('\nfn ', 1)]
+        self.assertIn('let execute_memory = selected == program::EXTERNAL_WORKLOAD && input_bytes == b"exec-memory\\n";', external)
+        self.assertIn('local_writer,\n            execute_memory,', external)
+        self.assertIn('execute_memory: bool,', worker)
+        for body in (external, worker):
+            console = body.index('SpawnHandleCopy::console(output_writer, RIGHT_WRITE);')
+            grant = body.index('copies[count] = SpawnHandleCopy::execute_memory();')
+            self.assertLess(console, grant)
+            self.assertIn('if execute_memory {', body)
+
+
     def test_fault_word_refusals_precede_every_device_access(self):
         # #188 (Codex U1b and slice 3 findings): a source-order guard only; the
         # native list boots each word on production. One entry-time function

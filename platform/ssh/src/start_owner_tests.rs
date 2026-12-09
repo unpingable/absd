@@ -161,10 +161,13 @@ impl SessionChild for Child {
     fn terminate(&mut self) {}
 }
 
-type Owner = Starts<Stage, (), Child>;
-/// Shaped like AbsdSpawner: one owner, refusal before admission, and the
-/// synchronous paths refused while a construction is outstanding.
-struct Spawn { starts: Rc<RefCell<Owner>>, kernel: Kernel }
+type Owner = Starts<Stage, (), Child, Command>;
+/// Shaped like AbsdSpawner: one owner, a terminal hold refused before
+/// admission, a busy owner queueing (DESIGN-B1.md), and the synchronous
+/// paths refused while a construction is outstanding or queued.
+struct Spawn { starts: Rc<RefCell<Owner>>, kernel: Kernel, limit: Duration, promoted: Vec<u64>,
+    /// Added to the owner's clock in `drive` and `spawn_local` (LOCAL_DUE_GRACE tests).
+    skew: Duration, local_started: usize }
 impl Spawner for Spawn {
     type Child = Child;
     fn machine_request(&mut self, _: MachineRequest) -> Result<String, String> { panic!("not requested") }
@@ -172,16 +175,39 @@ impl Spawner for Spawn {
         if let Some(refusal) = self.starts.borrow().refusal() { return Err(refusal); }
         Ok(Child::repeating(b"tick\n"))
     }
-    fn start(&mut self, command: &Command, terminal: Option<&Terminal>) -> io::Result<Start<Child>> {
+    fn cancel_local_start(&mut self) { self.starts.borrow_mut().local_cancelled(); }
+    /// As AbsdSpawner::spawn_session for Origin::Local (#288 R2-2).
+    fn spawn_local(&mut self, _: &Command, _: Option<&Terminal>) -> io::Result<Child> {
+        if let Some(refusal) = self.starts.borrow_mut().local_refusal(Instant::now() + self.skew) { return Err(refusal); }
+        self.starts.borrow_mut().local_taken();
+        self.local_started += 1;
+        Ok(Child::repeating(b"local\n"))
+    }
+    fn start(&mut self, command: &Command, terminal: Option<&Terminal>, _: crate::launch::RemoteSession) -> io::Result<Start<Child>> {
         if matches!(command, Command::Exec(text) if text == "existing") { return self.spawn(command, terminal).map(Start::Ready); }
-        if let Some(refusal) = self.starts.borrow().refusal() { return Err(refusal); }
-        let now = self.kernel.0.borrow().now;
-        let stage = Stage { job: RefCell::new(stages::Construction::new(now, stages::CONSTRUCTION_TICKS)), kernel: self.kernel.clone(), released: std::cell::Cell::new(false) };
-        Ok(Start::Pending(Owner::admit(&self.starts, (), stage)))
+        if let Some(hold) = self.starts.borrow().hold() { return Err(hold); }
+        if self.starts.borrow().remote_must_queue(Instant::now() + self.skew) { return Ok(Start::Pending(Owner::queue(&self.starts, command.clone()))); }
+        Ok(Start::Pending(Owner::admit(&self.starts, (), self.stage())))
     }
 }
 impl Spawn {
-    fn drive(&mut self) -> bool { Owner::drive(&self.starts, |(), started| started) }
+    fn stage(&self) -> Stage {
+        let now = self.kernel.0.borrow().now;
+        Stage { job: RefCell::new(stages::Construction::new(now, stages::CONSTRUCTION_TICKS)), kernel: self.kernel.clone(), released: std::cell::Cell::new(false) }
+    }
+    fn drive(&mut self) -> bool {
+        let mut moved = false;
+        if let Some((id, command)) = Owner::promote(&self.starts, Instant::now() + self.skew, self.limit) {
+            self.promoted.push(id);
+            if matches!(&command, Command::Exec(text) if text == "unpreparable") {
+                Owner::refuse_as(&self.starts, id, Err(io::Error::other("preparation refused")));
+            } else {
+                Owner::admit_as(&self.starts, id, (), self.stage());
+            }
+            moved = true;
+        }
+        moved | Owner::drive(&self.starts, |(), started| started)
+    }
 }
 
 struct Pair {
@@ -194,7 +220,7 @@ impl Pair {
             key: Some(SignKey::Ed25519(sunset::ed25519_dalek::SigningKey::from_bytes(&[8; 32]))),
             channel: None, command, stdout: vec![], stderr: vec![], status: None }
     }
-    fn step(&mut self, spawn: &mut Spawn, identity: &Identity, limits: &Limits) {
+    fn step(&mut self, spawn: &mut impl Spawner<Child = Child>, identity: &Identity, limits: &Limits) {
         let mut authenticated = false;
         loop {
             match self.client.progress().unwrap() {
@@ -230,7 +256,8 @@ impl World {
     fn new() -> Self {
         let user = SignKey::Ed25519(sunset::ed25519_dalek::SigningKey::from_bytes(&[8; 32]));
         let PubKey::Ed25519(public) = user.pubkey() else { unreachable!() };
-        World { spawn: Spawn { starts: Rc::default(), kernel: Kernel(Rc::default()) },
+        World { spawn: Spawn { starts: Rc::default(), kernel: Kernel(Rc::default()), limit: crate::start_owner::WAIT_LIMIT, promoted: Vec::new(),
+            skew: Duration::ZERO, local_started: 0 },
             host: SignKey::Ed25519(sunset::ed25519_dalek::SigningKey::from_bytes(&[7; 32])), authorized: [public.key.0],
             limits: Limits { auth_timeout: Duration::from_secs(30), idle_timeout: Duration::from_secs(45), max_auth_failures: 3 } }
     }
@@ -628,4 +655,427 @@ fn a_fence_is_rebound_automatically_once_and_then_only_by_an_administrator() {
     assert!(!owner.maintain(&mut again, now + crate::start_owner::MAINTAIN_EVERY * 5));
     assert!(again.calls.is_empty(), "never retried automatically");
     assert_eq!(owner.rebind(&mut again, now).1, 0, "an administrator can");
+}
+
+// DESIGN-B1: concurrent starts queue behind the one in flight instead of
+// being refused, in arrival order, bounded by WAIT_LIMIT, and still refused
+// at once (or while waiting) on a terminal hold.
+
+fn queued(world: &World) -> bool { world.spawn.starts.borrow().outstanding() && world.spawn.starts.borrow().idle() }
+
+#[test]
+fn n_concurrent_starts_all_start_one_at_a_time_in_arrival_order() {
+    let mut world = World::new();
+    world.model().hold = true;
+    let mut pairs: Vec<Pair> = (0..4).map(|i| Pair::new(10 + i, "slow")).collect();
+    // All four requests arrive while the first construction is held.
+    for _ in 0..400 {
+        let mut refs: Vec<&mut Pair> = pairs.iter_mut().collect();
+        world.pass(&mut refs);
+        if world.spawn.starts.borrow().status(Instant::now()).contains("3 more queued") { break; }
+    }
+    assert!(world.spawn.starts.borrow().status(Instant::now()).contains("3 more queued"), "{}", world.spawn.starts.borrow().status(Instant::now()));
+    assert!(pairs.iter().all(|p| p.status.is_none() && p.stderr.is_empty()), "a concurrent start was refused instead of queued");
+    assert!(world.spawn.spawn(&Command::Shell, None).is_err(), "a synchronous start overtook the queue");
+    world.model().hold = false;
+    for _ in 0..2000 {
+        let mut refs: Vec<&mut Pair> = pairs.iter_mut().collect();
+        world.pass(&mut refs);
+        if pairs.iter().all(|p| p.stdout == b"started\n") { break; }
+    }
+    for p in &pairs { assert_eq!(p.stdout, b"started\n", "a queued start never started: {:?}", String::from_utf8_lossy(&p.stderr)); }
+    let promoted = world.spawn.promoted.clone();
+    assert_eq!(promoted.len(), 3, "the first started at once, three were promoted");
+    assert!(promoted.windows(2).all(|w| w[0] < w[1]), "promotion out of arrival order: {promoted:?}");
+    assert_eq!(world.spawn.starts.borrow().settled_count, 4, "one SETTLED per start");
+    assert!(!world.spawn.starts.borrow().outstanding()); assert!(world.model().clean());
+}
+
+#[test]
+fn a_hold_refuses_queued_starts_by_name_and_new_ones_at_once() {
+    let mut world = World::new();
+    world.model().hold = true;
+    let mut first = Pair::new(2, "slow");
+    let mut waiting = Pair::new(3, "next");
+    for _ in 0..400 { world.pass(&mut [&mut first, &mut waiting]); if world.spawn.starts.borrow().status(Instant::now()).contains("1 more queued") { break; } }
+    assert!(world.spawn.starts.borrow().status(Instant::now()).contains("1 more queued"));
+    // The first start's OPEN goes unanswered past its deadline: unreconciled, a terminal hold.
+    world.model().now += stages::CONSTRUCTION_TICKS + 1;
+    for _ in 0..400 { world.pass(&mut [&mut first, &mut waiting]); if waiting.status.is_some() { break; } }
+    assert!(String::from_utf8_lossy(&waiting.stderr).contains("the file server has not answered an earlier session start"), "{:?}", String::from_utf8_lossy(&waiting.stderr));
+    assert_eq!(waiting.status, Some(126));
+    assert!(world.spawn.promoted.is_empty(), "a waiting start was constructed during a hold");
+    let mut late = Pair::new(4, "late");
+    for _ in 0..400 { world.pass(&mut [&mut late]); if late.status.is_some() { break; } }
+    assert!(String::from_utf8_lossy(&late.stderr).contains("the file server has not answered"), "a new start was queued during a hold");
+    assert!(!world.spawn.starts.borrow().outstanding() || world.spawn.starts.borrow().hold().is_some());
+}
+
+#[test]
+fn a_queued_start_is_refused_after_the_wait_limit() {
+    let mut world = World::new();
+    world.spawn.limit = Duration::ZERO;
+    world.model().hold = true;
+    let mut first = Pair::new(2, "slow");
+    let mut waiting = Pair::new(3, "next");
+    for _ in 0..400 { world.pass(&mut [&mut first, &mut waiting]); if waiting.status.is_some() { break; } }
+    assert!(String::from_utf8_lossy(&waiting.stderr).contains("no session start slot within 0 s; try again"), "{:?}", String::from_utf8_lossy(&waiting.stderr));
+    assert_eq!(waiting.status, Some(126));
+    assert!(first.status.is_none(), "the start in flight was disturbed");
+    world.model().hold = false;
+    for _ in 0..400 { world.pass(&mut [&mut first]); if first.stdout == b"started\n" { break; } }
+    assert_eq!(first.stdout, b"started\n");
+}
+
+#[test]
+fn closing_a_queued_session_leaves_the_queue_and_builds_nothing() {
+    let mut world = World::new();
+    world.model().hold = true;
+    let mut first = Pair::new(2, "slow");
+    let mut waiting = Pair::new(3, "next");
+    for _ in 0..400 { world.pass(&mut [&mut first, &mut waiting]); if world.spawn.starts.borrow().status(Instant::now()).contains("1 more queued") { break; } }
+    waiting.server.input_closed(InputClose::Eof);
+    for _ in 0..5 { world.pass(&mut [&mut first, &mut waiting]); }
+    assert!(waiting.server.ended().is_some());
+    assert_eq!(settled(&world), (1, Some("cancelled")), "the dequeued start settles once, as cancelled");
+    world.model().hold = false;
+    for _ in 0..400 { world.pass(&mut [&mut first]); if first.stdout == b"started\n" { break; } }
+    assert_eq!(first.stdout, b"started\n");
+    assert!(world.spawn.promoted.is_empty(), "the closed session's start was constructed");
+    assert!(!world.spawn.starts.borrow().outstanding() && !queued(&world));
+}
+
+#[test]
+fn a_promoted_start_refused_at_preparation_reports_and_frees_the_owner() {
+    let mut world = World::new();
+    world.model().hold = true;
+    let mut first = Pair::new(2, "slow");
+    let mut waiting = Pair::new(3, "unpreparable");
+    let mut after = Pair::new(4, "after");
+    for _ in 0..400 { world.pass(&mut [&mut first, &mut waiting]); if world.spawn.starts.borrow().status(Instant::now()).contains("1 more queued") { break; } }
+    world.model().hold = false;
+    for _ in 0..400 { world.pass(&mut [&mut first, &mut waiting]); if waiting.status.is_some() { break; } }
+    assert!(String::from_utf8_lossy(&waiting.stderr).contains("preparation refused"), "{:?}", String::from_utf8_lossy(&waiting.stderr));
+    assert_eq!(waiting.status, Some(126));
+    for _ in 0..400 { world.pass(&mut [&mut first, &mut waiting, &mut after]); if after.stdout == b"started\n" { break; } }
+    assert_eq!(after.stdout, b"started\n", "the owner stayed busy after a refused promotion");
+}
+
+// #288 R2-2: a local console start waits only for the construction or
+// retirement in flight, never for queued remote starts, and is taken before
+// any waiter at the next idle point.
+
+/// One loop pass as absd.rs runs it with a console waiting: the console's
+/// start first (local_step is at the top of the pass), then the sessions,
+/// then the owner's drive. Returns whether the local start ran this pass;
+/// when it does, no queued remote start has been promoted before it.
+fn pass_with_console(world: &mut World, pairs: &mut [&mut Pair], due: &mut bool) -> bool {
+    let mut ran = false;
+    if *due {
+        match world.spawn.spawn_local(&Command::Shell, None) {
+            Ok(_) => {
+                assert!(world.spawn.promoted.is_empty(), "a queued remote start was promoted before the due local start: {:?}", world.spawn.promoted);
+                *due = false; ran = true;
+            }
+            Err(error) => assert!(crate::local_console::start_busy(&error), "a local start was refused other than as busy: {error}"),
+        }
+    }
+    world.pass(pairs);
+    ran
+}
+
+#[test]
+fn a_local_start_overtakes_queued_remote_starts_at_the_next_idle_point() {
+    let mut world = World::new();
+    world.model().hold = true;
+    let mut pairs: Vec<Pair> = (0..4).map(|i| Pair::new(10 + i, "remote")).collect();
+    for _ in 0..400 {
+        let mut refs: Vec<&mut Pair> = pairs.iter_mut().collect();
+        world.pass(&mut refs);
+        if world.spawn.starts.borrow().status(Instant::now()).contains("3 more queued") { break; }
+    }
+    assert!(world.spawn.starts.borrow().status(Instant::now()).contains("3 more queued"));
+    // The console authenticates while one remote start is in flight and three wait.
+    let error = world.spawn.spawn_local(&Command::Shell, None).err().expect("a local start ran during a construction");
+    assert!(crate::local_console::start_busy(&error), "{error}");
+    assert!(world.spawn.starts.borrow().local_pending(Instant::now()));
+    let mut due = true;
+    world.model().hold = false;
+    let mut first_started_at = None;
+    let mut local_at = None;
+    for n in 0..2000 {
+        let mut refs: Vec<&mut Pair> = pairs.iter_mut().collect();
+        if pass_with_console(&mut world, &mut refs, &mut due) { local_at = Some(n); }
+        if first_started_at.is_none() && pairs[0].stdout == b"started\n" { first_started_at = Some(n); }
+        if pairs.iter().all(|p| p.stdout == b"started\n") { break; }
+    }
+    let (first, local) = (first_started_at.expect("the start in flight never started"), local_at.expect("the local start never ran"));
+    assert!(local <= first + 2, "the local start ran {} passes after the in-flight start settled", local - first);
+    assert_eq!(world.spawn.local_started, 1);
+    for p in &pairs { assert_eq!(p.stdout, b"started\n", "a queued remote start never ran after the local one"); }
+    let promoted = world.spawn.promoted.clone();
+    assert_eq!(promoted.len(), 3);
+    assert!(promoted.windows(2).all(|w| w[0] < w[1]), "remote starts out of arrival order after the local one: {promoted:?}");
+    assert!(!world.spawn.starts.borrow().local_pending(Instant::now()));
+    assert!(!world.spawn.starts.borrow().outstanding()); assert!(world.model().clean());
+}
+
+#[test]
+fn a_new_remote_start_queues_behind_a_due_local_start() {
+    let mut world = World::new();
+    world.model().hold = true;
+    let mut first = Pair::new(2, "slow");
+    for _ in 0..400 { world.pass(&mut [&mut first]); if admitted(&world) { break; } }
+    assert!(world.spawn.spawn_local(&Command::Shell, None).is_err());
+    // The start in flight settles; a remote start arriving now must not take the idle point.
+    world.model().hold = false;
+    for _ in 0..400 { world.pass(&mut [&mut first]); if first.stdout == b"started\n" { break; } }
+    assert_eq!(first.stdout, b"started\n");
+    let mut late = Pair::new(3, "late");
+    // The owner is idle, but the local start is due: the remote start queues.
+    for _ in 0..400 { world.pass(&mut [&mut first, &mut late]); if queued(&world) { break; } }
+    assert!(queued(&world), "a remote start did not queue behind the due local start");
+    assert!(late.stdout.is_empty(), "a remote start took the idle point of a due local start");
+    let mut due = true;
+    assert!(pass_with_console(&mut world, &mut [&mut first, &mut late], &mut due), "the due local start did not run at the idle point");
+    for _ in 0..400 { world.pass(&mut [&mut first, &mut late]); if late.stdout == b"started\n" { break; } }
+    assert_eq!(late.stdout, b"started\n");
+}
+
+#[test]
+fn a_due_local_start_lapses_when_its_console_stops_asking() {
+    let mut world = World::new();
+    world.model().hold = true;
+    let mut first = Pair::new(2, "slow");
+    let mut waiting = Pair::new(3, "next");
+    for _ in 0..400 { world.pass(&mut [&mut first, &mut waiting]); if world.spawn.starts.borrow().status(Instant::now()).contains("1 more queued") { break; } }
+    assert!(world.spawn.spawn_local(&Command::Shell, None).is_err());
+    world.model().hold = false;
+    for _ in 0..400 { world.pass(&mut [&mut first, &mut waiting]); if first.stdout == b"started\n" { break; } }
+    // The console never asks again: within the grace the waiter is held back...
+    for _ in 0..20 { world.pass(&mut [&mut first, &mut waiting]); }
+    assert!(world.spawn.promoted.is_empty(), "the due local start did not hold the idle point");
+    // ...and after it the waiter proceeds.
+    world.spawn.skew = crate::start_owner::LOCAL_DUE_GRACE + Duration::from_millis(1);
+    for _ in 0..400 { world.pass(&mut [&mut first, &mut waiting]); if waiting.stdout == b"started\n" { break; } }
+    assert_eq!(waiting.stdout, b"started\n", "a lapsed local start kept holding remote starts back");
+    assert_eq!(world.spawn.local_started, 0);
+}
+
+#[test]
+fn a_hold_refuses_a_local_start_by_name_not_as_busy() {
+    let mut world = World::new();
+    world.model().hold = true;
+    let mut first = Pair::new(2, "slow");
+    for _ in 0..400 { world.pass(&mut [&mut first]); if admitted(&world) { break; } }
+    world.model().now += stages::CONSTRUCTION_TICKS + 1;
+    for _ in 0..400 { world.pass(&mut [&mut first]); if world.spawn.starts.borrow().hold().is_some() { break; } }
+    let error = world.spawn.spawn_local(&Command::Shell, None).err().expect("a local start ran during a hold");
+    assert!(!crate::local_console::start_busy(&error), "a hold was reported as busy");
+    assert!(error.to_string().contains("the file server has not answered"), "{error}");
+    assert!(!world.spawn.starts.borrow().local_pending(Instant::now()), "a hold made a local start due");
+}
+
+#[test]
+fn an_idle_owner_runs_a_local_start_at_once() {
+    let mut world = World::new();
+    assert!(world.spawn.spawn_local(&Command::Shell, None).is_ok());
+    assert!(!world.spawn.starts.borrow().local_pending(Instant::now()));
+}
+
+/// Review F2: a console that gives its due start up releases the turn at
+/// once; a waiting remote start does not sit out the grace.
+#[test]
+fn a_cancelled_local_start_releases_the_turn_at_once() {
+    let mut world = World::new();
+    world.model().hold = true;
+    let mut first = Pair::new(2, "slow");
+    let mut waiting = Pair::new(3, "next");
+    for _ in 0..400 { world.pass(&mut [&mut first, &mut waiting]); if world.spawn.starts.borrow().status(Instant::now()).contains("1 more queued") { break; } }
+    assert!(world.spawn.spawn_local(&Command::Shell, None).is_err());
+    world.spawn.cancel_local_start();
+    assert!(!world.spawn.starts.borrow().local_pending(Instant::now()));
+    world.model().hold = false;
+    for _ in 0..400 { world.pass(&mut [&mut first, &mut waiting]); if first.stdout == b"started\n" { break; } }
+    assert_eq!(first.stdout, b"started\n");
+    // Without the cancel the next turn stays held for LOCAL_DUE_GRACE (2 s); passes take milliseconds.
+    for _ in 0..3 { world.pass(&mut [&mut first, &mut waiting]); }
+    assert_eq!(world.spawn.promoted.len(), 1, "a cancelled local start held remote starts back");
+    for _ in 0..400 { world.pass(&mut [&mut first, &mut waiting]); if waiting.stdout == b"started\n" { break; } }
+    assert_eq!(waiting.stdout, b"started\n");
+}
+
+fn capture_ordinary_start(pair: &mut Pair, world: &World) -> crate::launch::Queued {
+    use crate::capacity::Class;
+    use crate::launch::{Queued, RemoteSession};
+
+    #[derive(Default)]
+    struct Capture(Option<Queued>);
+
+    impl Spawner for Capture {
+        type Child = Child;
+
+        fn machine_request(&mut self, _: MachineRequest) -> Result<String, String> {
+            panic!("the fixture only requests an ordinary exec")
+        }
+
+        fn start(
+            &mut self,
+            command: &Command,
+            terminal: Option<&Terminal>,
+            session: RemoteSession,
+        ) -> io::Result<Start<Child>> {
+            assert!(self.0.is_none());
+            self.0 = Some(Queued { command: command.clone(), terminal: terminal.cloned(), session });
+            Err(io::Error::other("start captured for queue fixture"))
+        }
+    }
+
+    let identity = Identity { host_key: &world.host, authorized: &world.authorized };
+    let mut spawner = Capture::default();
+    for _ in 0..400 {
+        pair.step(&mut spawner, &identity, &world.limits);
+        if let Some(request) = spawner.0.take() {
+            assert!(pair.server.is_authenticated());
+            assert_eq!(pair.server.class(), Some(Class::Ordinary));
+            return request;
+        }
+    }
+    panic!("verified SSH exec never reached Spawner::start");
+}
+
+#[test]
+fn promoted_start_requires_its_own_live_authenticated_context() {
+    use crate::launch::{Profile, Queued, RemoteSession, Role};
+
+    let world = World::new();
+    let capture = |pair: &mut Pair| capture_ordinary_start(pair, &world);
+
+    let mut live = Pair::new(7, "make");
+    let mut unrelated = Pair::new(8, "make");
+    let mut retired = Pair::new(9, "make");
+    let mut absent = capture(&mut live);
+    absent.session.replace_context(RemoteSession::default());
+    let mut different_owner = Pair::new(11, "make");
+    let mut different = capture(&mut different_owner);
+    different.session.replace_context(capture(&mut unrelated).session);
+    let stale = capture(&mut retired);
+    let mut wrong_interface_owner = Pair::new(12, "make");
+    let mut wrong_interface = capture(&mut wrong_interface_owner);
+    wrong_interface.command = Command::Sftp;
+
+    type Queue = Starts<Stage, (), crate::launch::Launch, Queued>;
+    let starts = Rc::new(RefCell::new(Queue::default()));
+    let mut accepted_owner = Pair::new(13, "make");
+    let cases = [
+        ("absent", absent, Some("missing authenticated session context")),
+        ("different", different, Some("session context does not belong to the live connection")),
+        ("retired", stale, Some("session context does not belong to the live connection")),
+        ("wrong interface", wrong_interface, Some("session context does not match the requested interface")),
+        ("verified ordinary", capture(&mut accepted_owner), None),
+    ];
+    let tickets = cases.map(|(label, request, expected)| (label, Queue::queue(&starts, request), expected));
+    retired.server.end_shutdown();
+
+    let mut failures = Vec::new();
+    for (label, mut ticket, expected) in tickets {
+        assert!(ticket.poll().is_none(), "{label} unexpectedly settled before promotion");
+        let mut preparations = 0;
+        assert!(Queue::promote_remote(
+            &starts,
+            Instant::now(),
+            &mut preparations,
+            |_, _, terminal| {
+                assert!(terminal.is_none());
+                Ok((Vec::new(), Profile { accounted: true, nic: true, ..Profile::default() }))
+            },
+            |preparations, _, _, _, launch| {
+                *preparations += 1;
+                Ok(Err(Ok(launch)))
+            },
+        ), "next queued request");
+
+        let outcome = ticket.poll().expect("promoted request must settle");
+        let passed = match expected {
+            Some(reason) => matches!(outcome, Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied && error.to_string() == reason)
+                && preparations == 0,
+            None => matches!(outcome, Ok(launch) if launch.role == Role::Foreground && launch.spawn && !launch.network)
+                && preparations == 1,
+        };
+        if !passed {
+            failures.push((label, preparations));
+        }
+        assert!(starts.borrow().idle(), "{label} held the construction turn");
+    }
+    assert!(failures.is_empty(), "wrong launch outcome or preparation count: {failures:?}");
+    assert!(!starts.borrow().outstanding());
+}
+
+fn slot_reuse_refuses_the_stale_start(drop_a: bool) {
+    use crate::launch::{Launch, Profile, Queued};
+
+    type Queue = Starts<Stage, Launch, Launch, Queued>;
+    let world = World::new();
+    let starts = Rc::new(RefCell::new(Queue::default()));
+    let mut a = Some(Pair::new(9, "make"));
+    let connection_a = a.as_mut().unwrap();
+    let mut ticket_a = Queue::queue(&starts, capture_ordinary_start(connection_a, &world));
+    connection_a.server.end_shutdown();
+    if drop_a {
+        drop(a.take());
+    }
+
+    let mut b = Pair::new(9, "make next");
+    let mut ticket_b = Queue::queue(&starts, capture_ordinary_start(&mut b, &world));
+    let mut preparations = Vec::new();
+    let promote = |preparations: &mut Vec<String>, expected: &str| {
+        assert!(Queue::promote_remote(
+            &starts,
+            Instant::now(),
+            preparations,
+            |_, command, terminal| {
+                assert!(matches!(command, Command::Exec(text) if text == expected));
+                assert!(terminal.is_none());
+                Ok((Vec::new(), Profile { accounted: true, ..Profile::default() }))
+            },
+            |preparations, command, _, _, launch| {
+                let Command::Exec(text) = command else { panic!("expected an exec") };
+                preparations.push(text.clone());
+                Ok(Ok((launch, world.spawn.stage())))
+            },
+        ), "queued start should have the turn");
+    };
+
+    assert!(ticket_a.poll().is_none());
+    promote(&mut preparations, "make");
+    assert!(preparations.is_empty(), "A reached preparation");
+    let error = ticket_a.poll().expect("A should settle").expect_err("A reached preparation");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(error.to_string(), "session context does not belong to the live connection");
+
+    assert!(ticket_b.poll().is_none());
+    promote(&mut preparations, "make next");
+    let mut outcome_b = None;
+    for _ in 0..100 {
+        Queue::drive(&starts, |launch, started| started.map(|_| launch));
+        if let Some(outcome) = ticket_b.poll() {
+            outcome_b = Some(outcome);
+            break;
+        }
+    }
+    assert!(outcome_b.expect("B should settle").is_ok());
+    assert_eq!(preparations, ["make next"]);
+    assert!(!starts.borrow().outstanding());
+    assert!(starts.borrow().idle());
+}
+
+#[test]
+fn slot_reuse_refuses_retained_connection_start() {
+    slot_reuse_refuses_the_stale_start(false);
+}
+
+#[test]
+fn slot_reuse_refuses_dropped_connection_start() {
+    slot_reuse_refuses_the_stale_start(true);
 }

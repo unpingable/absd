@@ -151,4 +151,99 @@ class Reachability(unittest.TestCase):
             self.baseline.write_text(json.dumps({'schema_version':1,'entries':{name:'host tests/controls'}}))
             with self.assertRaises(ValueError):self.report()
 
+    def recipe(self, build, wrapper=None):
+        self.write('scripts/check-all.sh','python3 -B -I "$root/scripts/test-collection.py"\n')
+        self.write('scripts/test-collection.py','import importlib.util\nfrom pathlib import Path\n'
+                   "spec=importlib.util.spec_from_file_location('c',Path(__file__).with_name('collection.py'))\n")
+        self.write('scripts/collection.py',wrapper or
+                   'import subprocess\nfrom pathlib import Path\nROOT=Path(__file__).resolve().parents[1]\n'
+                   'def run(argv, env, capture=False):\n    return subprocess.run(argv, env=env, cwd=ROOT, check=True).stdout\n'
+                   'def build(name, env):\n    run(["sh", ROOT / "cports/port/build.sh", name, "archive"], env)\n')
+        for name in ('alpha','beta','gamma'):
+            self.write(f'cports/port/test-{name}.py','raise RuntimeError("analyzed body must not run")\n')
+        self.write('cports/port/build.sh',build)
+        return self.report()
+
+    ALLOW='#!/bin/sh\nset -eu\nrecipe=$(CDPATH= cd -- "$(dirname "$0")" && pwd)\nname=$1\ncase "$name" in\n    alpha|beta) ;;\n    *) exit 2 ;;\nesac\n'
+    RUN='python3 -I -B "$recipe/test-$name.py" "$out/reference/linux/$name"\n'
+
+    def test_port_recipe_tests_reached_through_build_sh_and_a_run_wrapper(self):
+        result=self.recipe(self.ALLOW+self.RUN)
+        # Exactly the allowlisted tests are reached; gamma, which the guard
+        # refuses, is not.
+        self.assertEqual(result['new_unreachable'],['cports/port/test-gamma.py'])
+        self.assertEqual(result['reachable']['cports/port/test-alpha.py'][-3:],
+                         ['scripts/collection.py','cports/port/build.sh','cports/port/test-alpha.py'])
+        self.assertNotIn('cports/port/build.sh',result['candidates'])
+        # Taking the call out of build.sh makes them unreached again: no
+        # standing debt hides a recipe test that stops being run.
+        result=self.recipe(self.ALLOW)
+        self.assertEqual(result['new_unreachable'],['cports/port/test-alpha.py','cports/port/test-beta.py','cports/port/test-gamma.py'])
+
+    def test_recipe_expansion_needs_a_closed_allowlist_and_a_plain_wrapper(self):
+        all3=['cports/port/test-alpha.py','cports/port/test-beta.py','cports/port/test-gamma.py']
+        cases={
+            # No refusing default branch: $name is not confined to the list.
+            'open_case':self.ALLOW.replace('    *) exit 2 ;;\n','')+self.RUN,
+            'default_exit_zero':self.ALLOW.replace('exit 2','exit 0')+self.RUN,
+            # Reassigned after the guard: the list no longer bounds it.
+            'reassigned':self.ALLOW+'name=other\n'+self.RUN,
+            # Not the script's own directory.
+            'other_directory':self.ALLOW.replace('"$(dirname "$0")"','"$HOME"')+self.RUN,
+        }
+        for label,build in cases.items():
+            with self.subTest(label=label):
+                self.assertEqual(self.recipe(build)['new_unreachable'],all3)
+        wrappers={
+            'rebinds_argv':'import subprocess\nfrom pathlib import Path\nROOT=Path(__file__).resolve().parents[1]\n'
+                           'def run(argv, env):\n    argv = ["true"]\n    return subprocess.run(argv)\n'
+                           'run(["sh", ROOT / "cports/port/build.sh", "alpha"], {})\n',
+            'other_parameter':'import subprocess\nfrom pathlib import Path\nROOT=Path(__file__).resolve().parents[1]\n'
+                              'def run(env, argv):\n    return subprocess.run(argv)\n'
+                              'run({}, ["sh", ROOT / "cports/port/build.sh", "alpha"])\n',
+            'method_not_module_function':'import subprocess\nfrom pathlib import Path\nROOT=Path(__file__).resolve().parents[1]\n'
+                              'class X:\n    def run(self, argv):\n        return subprocess.run(argv)\n'
+                              'X().run(["sh", ROOT / "cports/port/build.sh", "alpha"])\n',
+        }
+        for label,wrapper in wrappers.items():
+            with self.subTest(label=label):
+                self.assertEqual(self.recipe(self.ALLOW+self.RUN,wrapper)['new_unreachable'],all3)
+
+    def test_directory_alias_must_keep_its_only_binding(self):
+        for name in ('recipe', 'here'):
+            with self.subTest(name=name):
+                build = self.ALLOW.replace('recipe=', name + '=')
+                run = self.RUN.replace('$recipe', '$' + name)
+                result = self.recipe(build + f'{name}=/other\n' + run)
+                self.assertEqual(result['new_unreachable'],
+                                 [f'cports/port/test-{choice}.py' for choice in ('alpha','beta','gamma')])
+
+    def test_positional_and_named_rebindings_disable_recipe_expansion(self):
+        cases = [
+            self.ALLOW + 'for name in gamma; do :; done\n',
+            self.ALLOW + 'read -r name\n',
+            self.ALLOW + 'IFS= read -r name\n',
+            self.ALLOW + 'command read -r name\n',
+            self.ALLOW + 'command -- read -r name\n',
+            self.ALLOW + 'command -p -- read -r name\n',
+            self.ALLOW.replace('name=$1\n', 'set -- gamma\nname=$1\n'),
+            self.ALLOW.replace('name=$1\n', 'command -- set -- gamma\nname=$1\n'),
+            self.ALLOW.replace('name=$1\n', 'set gamma\nname=$1\n'),
+            self.ALLOW.replace('name=$1\n', 'set - gamma\nname=$1\n'),
+            self.ALLOW + ':; name=gamma\n',
+        ]
+        for build in cases:
+            with self.subTest(build=build):
+                result = self.recipe(build + self.RUN)
+                self.assertEqual(result['new_unreachable'],
+                                 [f'cports/port/test-{choice}.py' for choice in ('alpha','beta','gamma')])
+
+    def test_allowlist_credits_only_commands_after_the_guard(self):
+        before = self.RUN.replace('test-$name', 'test-before-$name')
+        self.write('cports/port/test-before-alpha.py', 'pass\n')
+        result = self.recipe(self.ALLOW.replace('case "$name"', before + 'case "$name"') + self.RUN)
+        self.assertEqual(result['new_unreachable'],
+                         ['cports/port/test-before-alpha.py', 'cports/port/test-gamma.py'])
+        self.assertIn('cports/port/test-alpha.py', result['reachable'])
+
 if __name__=='__main__':unittest.main()

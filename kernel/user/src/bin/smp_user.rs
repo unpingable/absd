@@ -818,6 +818,9 @@ fn actor(start: Start) -> Result<(), &'static str> {
         "fixed actor placement",
     )?;
     if CRASH_ROLES.contains(&start.arg) {
+        // The general check above exempts roles from 56 up in the scheduler
+        // mode; a crash actor faults on the CPU its role names, or not at all.
+        require(cpu() == start.arg & 1, "crash actor placement")?;
         crash_sentinel::run(crash_sentinel::ROLES[((start.arg - CRASH_ROLES.start) / 2) as usize]);
     }
     match start.arg {
@@ -1241,6 +1244,9 @@ fn fpu_actor(start: Start) -> Result<(), &'static str> {
 include!("../smp_nway.rs");
 
 fn main(start: Start) -> i32 {
+    // Every fixture process, on either CPU, enters the kernel with RFLAGS.AC
+    // set; the kernel must not inherit it (docs/KERNEL-MAP.md).
+    absd_user::set_alignment_check(true);
     // The private syscall refuses before touching the scratch mapping in a
     // normal boot, so invoking this catalog program there is side-effect free.
     if test(0, 0, 0) < 0 {

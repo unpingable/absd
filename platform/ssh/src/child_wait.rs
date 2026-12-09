@@ -1,4 +1,5 @@
-//! Cadence for a live child's timed status query; not a cached exit result.
+//! Cadence for a live child's status query; not a cached exit result.
+//! On ABSD the query is a poll (`absd_runtime::process::poll_nonblocking_waits`).
 use std::{
     io,
     time::{Duration, Instant},

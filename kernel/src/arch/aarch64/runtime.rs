@@ -20,6 +20,22 @@ pub(crate) unsafe fn set_frame_result(frame: *mut u64, value: i64) {
         (*(frame.cast::<ExecutionContext>())).set_result(value);
     }
 }
+/// The native syscall trap instruction, `svc #0` (little-endian).
+pub(crate) const SYSCALL_TRAP: &[u8] = &[0x01, 0x00, 0x00, 0xd4];
+
+/// From a syscall's saved frame: the user address after the trapping `svc`,
+/// and whether the frame came from user mode (every syscall frame does).
+pub(crate) unsafe fn trap_return(frame: *const u64) -> (u64, bool) {
+    unsafe { ((*(frame.cast::<ExecutionContext>())).pc(), true) }
+}
+
+/// Resumes the task at the `svc` that trapped, so the same syscall is issued
+/// again. This kernel's console never asks for a retry.
+pub(crate) unsafe fn restart_syscall(frame: *mut u64) {
+    unsafe {
+        (*(frame.cast::<ExecutionContext>())).restart_svc();
+    }
+}
 pub(crate) unsafe fn save_frame(p: &mut Process, frame: *const u64) {
     unsafe {
         p.task.context = core::ptr::read(frame.cast());

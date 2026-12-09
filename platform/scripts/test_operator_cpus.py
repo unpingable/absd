@@ -101,6 +101,39 @@ class OperatorCpus(unittest.TestCase):
                             self.assertFalse((out / 'recovery').exists())
                             self.assertEqual((out / operator_image.IMAGE).read_bytes(), b'untouched disk')
 
+    @unittest.skipUnless(shutil.which('xorriso') and shutil.which('flock'), 'xorriso and flock required')
+    def test_launch_rechecks_an_iso_changed_as_the_lock_is_acquired(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = pathlib.Path(directory)
+            tree = out / 'tree'
+            config = tree / 'boot/grub/grub.cfg'
+            config.parent.mkdir(parents=True)
+            (tree / 'boot/absd-kernel').write_bytes(b'fixture kernel')
+            installed = out / operator_image.ISO
+            successor = out / 'successor.iso'
+            for path, cpus in ((installed, 2), (successor, 4)):
+                config.write_bytes(grub_tests.GrubTests.CONFIG.replace(
+                    b'served nvme', f'served smp-operator={cpus} nvme'.encode()))
+                subprocess.run(['xorriso', '-as', 'mkisofs', '-quiet', '-o', str(path), str(tree)],
+                               check=True, capture_output=True)
+            (out / operator_image.IMAGE).write_bytes(b'untouched disk')
+            console = out / 'console.log'
+            console.write_bytes(b'previous console')
+            real_flock = shutil.which('flock')
+            flock = out / 'flock'
+            flock.write_text('#!/bin/sh\n"$PROFILE_FIXTURE_FLOCK" "$@" || exit $?\n'
+                             'mv -- "$PROFILE_FIXTURE_NEXT" "$PROFILE_FIXTURE_ISO"\n')
+            flock.chmod(0o755)
+            env = dict(os.environ, PATH=str(out) + os.pathsep + os.environ['PATH'],
+                       ABSD_OPERATOR_CPUS='2', ABSD_QEMU='/bin/false', PROFILE_FIXTURE_FLOCK=real_flock,
+                       PROFILE_FIXTURE_NEXT=str(successor), PROFILE_FIXTURE_ISO=str(installed))
+            run = subprocess.run([str(pathlib.Path(__file__).with_name('boot-operator.sh')), str(out)],
+                                 env=env, capture_output=True)
+            self.assertEqual(run.returncode, 7, run.stderr)
+            self.assertIn(b'GRUB config differs from canonical operator boot commands', run.stderr)
+            self.assertFalse(successor.exists())
+            self.assertEqual(console.read_bytes(), b'previous console')
+
     def test_build_binds_only_the_final_iso_and_keeps_importers_up(self):
         for count, options, poweroff in (
                 ('1', 'net fsd served acpi-poweroff', True), ('2', 'net fsd served acpi-poweroff smp-operator=2', True),
@@ -132,7 +165,7 @@ class OperatorCpus(unittest.TestCase):
                     stack.enter_context(mock.patch.dict(os.environ, {'ABSD_OPERATOR_CPUS': count}))
                     for owner, name, value in (
                             (operator_image, 'IMAGE_BYTES', 4096),
-                            (operator_image, 'system_files', lambda root, private_https_fetch_receipt=None: [('/bin/example', b'example')]),
+                            (operator_image, 'system_files', lambda root, private_https_fetch_receipt=None, release_id=None: [('/bin/example', b'example')]),
                             (operator_image, 'etc_files', lambda *args: []),
                             (operator_image, 'verify', lambda *args: None),
                             (operator_image, 'check_successor_headroom', lambda *args: {'peak_extra_blocks': 1, 'free_blocks': 2}),

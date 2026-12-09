@@ -22,6 +22,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod cache;
 mod image;
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
+pub use cache::ReadCacheStats;
 pub use image::{BLOCK, Geometry, MAX_NAME, OBJECT_BUDGET};
 use image::{
     HEADER_BYTES, Image, ROOT, Record, SECTORS_PER_BLOCK, Superblock, record_bytes, sha256,
@@ -41,6 +43,10 @@ pub const SECTOR: usize = 512;
 /// unit every data address and both metadata halves are laid out in.
 pub const MAX_RUN_SECTORS: u64 = SECTORS_PER_BLOCK;
 const MAX_RUN_BYTES: usize = MAX_RUN_SECTORS as usize * SECTOR;
+/// The longest contiguous extent a read hands the device in one request
+/// (`Device::read_extent`): sixteen blocks.
+pub const MAX_EXTENT_SECTORS: u64 = 128;
+const MAX_EXTENT_BYTES: usize = MAX_EXTENT_SECTORS as usize * SECTOR;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
@@ -105,6 +111,17 @@ pub trait Device {
         Ok(())
     }
 
+    /// Reads `buffer.len() / SECTOR` consecutive sectors from `sector`,
+    /// more than `MAX_RUN_SECTORS` and at most `MAX_EXTENT_SECTORS`, in one
+    /// request, if the device takes requests that long. `Ok(false)` means
+    /// it does not: nothing was read, the buffer is unspecified, and the
+    /// caller reads the same sectors with `read_run`. The default takes
+    /// none. Only file data is read this way, and only sectors the
+    /// caller's read asked for.
+    fn read_extent(&mut self, _sector: u64, _buffer: &mut [u8]) -> Result<bool, Error> {
+        Ok(false)
+    }
+
     /// Writes `buffer.len() / SECTOR` consecutive sectors from `sector`,
     /// in order.
     fn write_run(&mut self, sector: u64, buffer: &[u8]) -> Result<(), Error> {
@@ -130,6 +147,19 @@ fn run_checked<D: Device>(device: &D, sector: u64, bytes: usize) -> Result<(), E
 fn read_run<D: Device>(device: &mut D, sector: u64, buffer: &mut [u8]) -> Result<(), Error> {
     run_checked(device, sector, buffer.len())?;
     device.read_run(sector, buffer)
+}
+
+/// One extent request, checked like a run: whole sectors, longer than a
+/// run, within the extent bound and the device.
+fn read_extent<D: Device>(device: &mut D, sector: u64, buffer: &mut [u8]) -> Result<bool, Error> {
+    let bytes = buffer.len();
+    if !bytes.is_multiple_of(SECTOR) || bytes <= MAX_RUN_BYTES || bytes > MAX_EXTENT_BYTES {
+        return Err(Error::Invalid);
+    }
+    match sector.checked_add((bytes / SECTOR) as u64) {
+        Some(end) if end <= device.sectors() => device.read_extent(sector, buffer),
+        _ => Err(Error::Invalid),
+    }
 }
 
 fn write_run<D: Device>(device: &mut D, sector: u64, buffer: &[u8]) -> Result<(), Error> {
@@ -315,6 +345,37 @@ pub struct Fs<D: Device> {
     stats: WriteStats,
     /// What `mtime` records for a change now (`set_clock`); 0 is unknown.
     clock: u64,
+    read_cache: cache::ReadCache,
+    read_ahead: ReadAhead,
+}
+
+/// Sequential read-ahead state (`Fs::set_read_ahead`). The buffer is the
+/// only memory it owns: one window, allocated when the window is set.
+#[derive(Default)]
+struct ReadAhead {
+    /// One window of blocks; empty when read-ahead is off.
+    buffer: Vec<u8>,
+    /// Where the next read of a file continues one that just ended:
+    /// `(serial, offset)` of the most recent reads, newest last.
+    streams: [(u64, u64); READ_AHEAD_STREAMS],
+    stats: ReadAheadStats,
+}
+
+/// Files whose sequential reads are followed at once.
+const READ_AHEAD_STREAMS: usize = 4;
+/// The largest read-ahead window: one extent.
+pub const MAX_READ_AHEAD_BLOCKS: usize = MAX_EXTENT_BYTES / BLOCK;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReadAheadStats {
+    /// Blocks in a window; zero when read-ahead is off.
+    pub window: usize,
+    /// Device requests issued ahead of a reader.
+    pub requests: u64,
+    /// Blocks those requests put in the cache.
+    pub blocks: u64,
+    /// Requests that failed; nothing of them was kept or reported.
+    pub failures: u64,
 }
 
 fn components(path: &[u8]) -> Result<Vec<&[u8]>, Error> {
@@ -503,6 +564,8 @@ impl<D: Device> Fs<D> {
             locks: BTreeMap::new(),
             stats: WriteStats::default(),
             clock: 0,
+            read_cache: cache::ReadCache::default(),
+            read_ahead: ReadAhead::default(),
         };
         for record in image.records {
             for block in &record.blocks {
@@ -572,7 +635,44 @@ impl<D: Device> Fs<D> {
         self.objects.len()
     }
 
+    /// Sets the file data read cache's capacity in blocks. Zero disables it
+    /// and drops every entry; shrinking evicts least recently used entries.
+    pub fn set_read_cache(&mut self, blocks: usize) {
+        self.read_cache.set_capacity(blocks);
+    }
+
+    pub fn read_cache_stats(&self) -> ReadCacheStats {
+        self.read_cache.stats()
+    }
+
+    /// Sets the sequential read-ahead window in blocks, at most
+    /// `MAX_READ_AHEAD_BLOCKS`; zero turns it off and frees the window's
+    /// buffer (`blocks * BLOCK` bytes of heap, the only memory read-ahead
+    /// takes). Read-ahead fills the read cache, so it does nothing while
+    /// the cache holds fewer than two windows.
+    ///
+    /// When a read smaller than the window continues the previous read of
+    /// the same file and the block after it is not cached, the blocks that
+    /// follow (of that file, consecutive on the device, not cached, at
+    /// most one window) are read in one extent request and cached. These
+    /// are sectors the caller has not asked for: a failure of that request
+    /// is not reported and poisons nothing, nothing of it is kept, the
+    /// read that later asks for those bytes meets the device itself, and
+    /// read-ahead stays off for the mount from then on. A device that
+    /// takes no extents gets no read-ahead either.
+    pub fn set_read_ahead(&mut self, blocks: usize) {
+        let blocks = blocks.min(MAX_READ_AHEAD_BLOCKS);
+        self.read_ahead.buffer = vec![0; blocks * BLOCK];
+        self.read_ahead.streams = [(0, 0); READ_AHEAD_STREAMS];
+        self.read_ahead.stats.window = blocks;
+    }
+
+    pub fn read_ahead_stats(&self) -> ReadAheadStats {
+        self.read_ahead.stats
+    }
+
     pub fn device(&mut self) -> &mut D {
+        self.read_cache.clear();
         &mut self.device
     }
 
@@ -808,6 +908,7 @@ impl<D: Device> Fs<D> {
 
     fn device_result<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
         if result.is_err() {
+            self.read_cache.clear();
             self.poisoned = true;
         }
         result
@@ -962,7 +1063,8 @@ impl<D: Device> Fs<D> {
             || object.size != SECTOR as u64 || object.blocks.len() != 1 {
             return Err(Error::Invalid);
         }
-        let sector = self.geometry.block_sector(object.blocks[0]);
+        let block = object.blocks[0];
+        let sector = self.geometry.block_sector(block);
         let mut current = [0u8; SECTOR];
         let read = self.device.read(sector, &mut current);
         self.device_result(read)?;
@@ -970,7 +1072,11 @@ impl<D: Device> Fs<D> {
             return Err(Error::Invalid);
         }
         let write = self.device.write(sector, next);
+        if write.is_err() {
+            self.read_cache.remove(block);
+        }
         self.device_result(write)?;
+        self.read_cache.write(block, 0, next);
         let flush = self.device.flush();
         self.device_result(flush)
     }
@@ -1454,7 +1560,15 @@ impl<D: Device> Fs<D> {
                 }
             }
             let result = write_run(&mut self.device, lba, bytes);
+            if result.is_err() {
+                self.read_cache.remove(block);
+            }
             self.device_result(result)?;
+            // Geometry puts superblocks at sectors 0 and 1 and both metadata
+            // halves between sector 8 and data_first. Only this data-area
+            // write and transition_sector_marker (patched there) can change
+            // a cached block.
+            self.read_cache.write(block, first_sector * SECTOR, bytes);
             position += take as u64;
         }
         Ok(changed)
@@ -1531,13 +1645,143 @@ impl<D: Device> Fs<D> {
             let sectors = last_sector - first_sector + 1;
             let run_offset = within - first_sector * SECTOR;
             let block = self.objects[&serial].blocks[block_index as usize];
+            if self.read_cache.read(block, within, &mut buffer[done..done + take]) {
+                done += take;
+                continue;
+            }
+            // A miss that starts a contiguous extent of the caller's own
+            // bytes goes to the device as one request, where the device
+            // takes requests that long; otherwise block by block below.
+            if let Some(bytes) = self.extent_at(serial, block_index as usize, within, count - done) {
+                let lba = self.geometry.block_sector(block) + first_sector as u64;
+                let result = read_extent(&mut self.device, lba, &mut buffer[done..done + bytes]);
+                if self.device_result(result)? {
+                    let mut covered = if within == 0 { 0 } else { BLOCK - within };
+                    let mut index = block_index as usize + usize::from(within != 0);
+                    while covered + BLOCK <= bytes {
+                        let whole = self.objects[&serial].blocks[index];
+                        if whole != block {
+                            self.read_cache.missed();
+                        }
+                        self.read_cache.insert(whole, &buffer[done + covered..done + covered + BLOCK]);
+                        covered += BLOCK;
+                        index += 1;
+                    }
+                    done += bytes;
+                    continue;
+                }
+            }
+            // A miss issues exactly the request an uncached mount issues:
+            // no sector is read that the caller did not ask for, so the
+            // cache cannot turn a fault elsewhere in the block into this
+            // read's error (a failed command can also disable a backend).
+            // The block is kept only when that request covered all of it.
             let lba = self.geometry.block_sector(block) + first_sector as u64;
             let result = read_run(&mut self.device, lba, &mut run[..sectors * SECTOR]);
             self.device_result(result)?;
             buffer[done..done + take].copy_from_slice(&run[run_offset..run_offset + take]);
+            if sectors * SECTOR == BLOCK {
+                self.read_cache.insert(block, &run[..BLOCK]);
+            }
             done += take;
         }
+        self.after_read(serial, offset, count);
         Ok(count)
+    }
+
+    /// Notes where a read ended and, when it continued the previous read
+    /// of the same file, reads ahead of it (`set_read_ahead`).
+    fn after_read(&mut self, serial: u64, offset: u64, count: usize) {
+        let window = self.read_ahead.buffer.len();
+        if window == 0 {
+            return;
+        }
+        let streams = &mut self.read_ahead.streams;
+        let known = streams.iter().position(|stream| stream.0 == serial);
+        let sequential = known.is_some_and(|index| streams[index].1 == offset);
+        // Newest last; a file not followed yet replaces the oldest.
+        let from = known.unwrap_or(0);
+        streams.copy_within(from + 1.., from);
+        streams[READ_AHEAD_STREAMS - 1] = (serial, offset + count as u64);
+        if sequential && count < window && self.read_cache.stats().capacity * BLOCK >= 2 * window {
+            self.read_ahead_from(serial, offset + count as u64);
+        }
+    }
+
+    /// One extent request for the uncached blocks of `serial` that follow
+    /// `position`, if the block at `position` is not cached already.
+    fn read_ahead_from(&mut self, serial: u64, position: u64) {
+        let object = &self.objects[&serial];
+        let blocks = &object.blocks;
+        let first = (position / BLOCK as u64) as usize;
+        let end = (object.size.div_ceil(BLOCK as u64) as usize).min(blocks.len());
+        if first >= end || self.read_cache.holds(blocks[first]) {
+            return;
+        }
+        let window = self.read_ahead.buffer.len() / BLOCK;
+        let mut count = 1;
+        while count < window
+            && first + count < end
+            && blocks[first + count - 1].checked_add(1) == Some(blocks[first + count])
+            && !self.read_cache.holds(blocks[first + count])
+        {
+            count += 1;
+        }
+        if count * BLOCK <= MAX_RUN_BYTES {
+            return;
+        }
+        let start = blocks[first];
+        let lba = self.geometry.block_sector(start);
+        self.read_ahead.stats.requests += 1;
+        match read_extent(&mut self.device, lba, &mut self.read_ahead.buffer[..count * BLOCK]) {
+            Ok(true) => {
+                for index in 0..count {
+                    let bytes = &self.read_ahead.buffer[index * BLOCK..(index + 1) * BLOCK];
+                    self.read_cache.insert(start + index as u32, bytes);
+                }
+                self.read_ahead.stats.blocks += count as u64;
+            }
+            // The device takes no extents: reading ahead in runs would
+            // save no command. Off for this mount.
+            Ok(false) => {
+                self.read_ahead.stats.requests -= 1;
+                self.set_read_ahead(0);
+            }
+            // Not the caller's sectors: not the caller's error. A medium
+            // or device that fails a request is not asked for more than
+            // readers ask of it: off for this mount.
+            Err(_) => {
+                self.read_ahead.stats.failures += 1;
+                self.set_read_ahead(0);
+            }
+        }
+    }
+
+    /// The bytes of one extent request for a read of `remaining` bytes
+    /// that starts `within` block `index` of `serial`, or `None` when the
+    /// read is served block by block. An extent starts on a sector, covers
+    /// only whole sectors the read asked for, runs over blocks that follow
+    /// one another on the device and are not cached, and is longer than
+    /// one run and at most `MAX_EXTENT_BYTES`. A read's unaligned head or
+    /// last partial sector is left to the block path.
+    fn extent_at(&self, serial: u64, index: usize, within: usize, remaining: usize) -> Option<usize> {
+        if !within.is_multiple_of(SECTOR) {
+            return None;
+        }
+        let blocks = &self.objects[&serial].blocks;
+        let wanted = remaining.min(MAX_EXTENT_BYTES);
+        let mut bytes = BLOCK - within;
+        let mut last = index;
+        while bytes < wanted {
+            let next = *blocks.get(last + 1)?;
+            if blocks[last].checked_add(1) != Some(next) || self.read_cache.holds(next) {
+                break;
+            }
+            bytes += BLOCK;
+            last += 1;
+        }
+        let bytes = bytes.min(wanted) / SECTOR * SECTOR;
+        (bytes > MAX_RUN_BYTES).then_some(bytes)
     }
 
     /// All or nothing: space for the whole range is allocated before any

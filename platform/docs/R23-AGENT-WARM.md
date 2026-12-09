@@ -17,9 +17,24 @@ receipts are separate from measured receipts. All existing Runner methods and
 case timeouts remain unchanged. Cold capacity growth is not judged against a
 measured five-page allowance. The literal SSH/FSD fingerprint must plateau after
 two or three complete groups. SSH accepted_reclaimed must cover exactly the
-observed accepted sessions (including reset); both counters must advance and all
-images must be reclaimed. Sampling adds no SSH session and never reuses an older
-valid capacity line. Samples are observations, not an atomic global snapshot.
+observed accepted sessions (including reset and confirmation); both counters must
+advance and all images must be reclaimed. Sampling never reuses an older valid
+capacity line. Samples are observations, not an atomic global snapshot. sshd
+reads the frame count once at its quiescent line, and a reading taken while work
+for the session that just ended is still in flight is high for that one line
+(seen in the C-kit consumer, docs/R23-CKIT-WARM.md). So each group's sample, and
+the measured group's, is two consecutive equal full fingerprints: one second
+after the reading one `uname` session, checked like the reset session and counted,
+gives the next quiescent line; a difference is recorded as a `transient` evidence
+row and the later reading is confirmed in turn; no agreement within five further
+readings fails, and so do more than four transients in one run
+(`warm_baseline.Confirmed`, the same rule and bound as the C-kit consumer). The
+cold reading opens no session. The coverage row carries the run's transient count.
+The warm evidence stream (`<receipts>.warm.jsonl` and `AGENT WARM` output)
+includes one `confirmation` phase row per checked `uname`, with the ordinary
+checked Runner receipt under `receipt`, as for a `reset` row. The receipt carries
+the added session count and any failed checks. A failed confirmation records the
+receipt before returning failure.
 
 Reset checks whole logical object inventory using existing system_objects log and
 recovery-state exclusions. Generation serials are not logical file identities.

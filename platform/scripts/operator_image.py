@@ -78,7 +78,7 @@ import tomllib
 here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
 from served_ram import served_qemu
-from served_kernel import kernel_make
+from served_kernel import kernel_make, built_fsd_accounted  # noqa: F401  (release.py records the built profile)
 import operator_cpus
 import operator_geometry
 import operator_boot_binding as ob
@@ -91,6 +91,7 @@ import storage_fence_host
 import storage_fence_resume
 import manual_coverage
 import native_c
+import restricted_input
 
 spec = importlib.util.spec_from_file_location("exec_matrix", here / "exec-matrix.py")
 em = importlib.util.module_from_spec(spec)
@@ -131,7 +132,7 @@ HALT_ONLY_OPTIONS = "net fsd served"
 # uutils and ripgrep): every command /bin carries. No test helper (sshtest,
 # fsd-probe, sh-probe, exec-probe) is installed.
 NATIVE = ["echo", "pwd", "ls", "cat", "printenv", "uname", "mkdir", "rm", "mv", "cp", "head", "tail",
-          "wc", "sha256sum", "stat", "df", "sync", "man", "more", "date", "uptime", "release", "sysinfo", "health", "net-status", "terminal-size", "ps", "interfaces", "ifconfig", "netstat", "dmesg", "effects", "logs", "owe", "hinv", "alibi", "absd-sftp"]
+          "wc", "sha256sum", "stat", "df", "access", "du", "realpath", "sync", "man", "more", "date", "uptime", "release", "sysinfo", "health", "net-status", "fetch", "terminal-size", "ps", "top", "interfaces", "ifconfig", "netstat", "dmesg", "effects", "logs", "owe", "hinv", "alibi", "absd-sftp"]
 RUST_PORTS = ["basename", "seq", "cut", "fold", "nl", "uniq", "base64", "rg"]
 PORTS = ["basename", "seq", "cut", "fold", "nl", "uniq", "base64", "rg",
          # sbase ports (userland/PORTS.tsv, base-userland lane 2026-10-12; owner D-01)
@@ -236,7 +237,7 @@ def private_https_fetch_bytes(root, receipt_path):
         raise Failed(f"HTTPS fetch receipt: {error}") from error
 
 
-def system_files(root=ROOT, *, private_https_fetch_receipt=None):
+def system_files(root=ROOT, *, private_https_fetch_receipt=None, release_id=None):
     """The release's own files at the paths a session sees (/bin, /share);
     release_record.release_layout places them on the disk."""
     cports = c_ports_installed(root)
@@ -262,7 +263,9 @@ def system_files(root=ROOT, *, private_https_fetch_receipt=None):
             raise Failed(f"/bin/{name} must be byte-identical to /bin/{ALIASES[name]}")
         files.append((f"/bin/{name}", data))
     try:
-        files += native_c.files(root, os.environ.get("ABSD_NATIVE_C_TOOLCHAIN"))
+        # release_id: the id the files are laid out under (None: private);
+        # only the release the eligibility list names may be eligible.
+        files += native_c.files(root, os.environ.get("ABSD_NATIVE_C_TOOLCHAIN"), release=release_id)
     except (native_c.Refused, OSError) as error:
         raise Failed(f"NATIVE C TOOLCHAIN REFUSED: {error}") from error
     files += ssh_absd.manual(root, native_c=bool(os.environ.get("ABSD_NATIVE_C_TOOLCHAIN")),
@@ -320,7 +323,7 @@ def local_login_files(out, token_file=None, verifier=None):
     return [("/ssh/local-login", data)]
 
 
-def kernel_iso(kernel, step, worker, options="", server="", input_bytes=b"", work=None, operator_smp=False, logger="", log=print, inspector="", logd_fault="0"):
+def kernel_iso(kernel, step, worker, options="", server="", input_bytes=b"", work=None, operator_smp=False, logger="", log=print, inspector="", logd_fault="0", *, batch_input=None, fsd_accounted=None):
     if logd_fault not in ("0", "1"):
         raise ValueError("logd_fault must be 0 or 1")
     input_path = pathlib.Path(work) / f"input-{hashlib.sha256(input_bytes).hexdigest()}.bin"
@@ -331,10 +334,15 @@ def kernel_iso(kernel, step, worker, options="", server="", input_bytes=b"", wor
                     "EXTERNAL_READER_INPUT=", f"DURABLE_OPTIONS={options}", f"FILE_SERVER_ELF={server}", f"LOGD_ELF={logger}", f"LOGD_FAULT={logd_fault}",
                     f"MAINTENANCE_INSPECTOR_ELF={inspector}",
                     f"ABSD_LOCAL_CONSOLE={int(step == 0 and 'served' in options.split())}"]
+    if batch_input is not None:
+        if step not in (1, 2, 3, 6) or options != "batch-import":
+            raise ValueError("module source requires a dedicated importer boot")
+        command.append(f"DURABLE_BATCH_INPUT={batch_input}")
+    env = None if fsd_accounted is None else dict(os.environ, ABSD_FSD_ACCOUNTED=fsd_accounted)
     tail = bytearray()
     # Drain while make runs: neither memory nor a temporary log grows with
     # the full build output. Merging stderr preserves the pipe's byte order.
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env) as process:
         try:
             while chunk := process.stdout.read(8192):
                 tail.extend(chunk)
@@ -349,7 +357,10 @@ def kernel_iso(kernel, step, worker, options="", server="", input_bytes=b"", wor
         error = KernelBuildFailed(returncode, command, output=bytes(tail))
         log(str(error))
         raise error
-    return pathlib.Path(kernel) / "build" / "durable" / f"absd-durable-{step}.iso"
+    built = pathlib.Path(kernel) / "build" / "durable" / f"absd-durable-{step}.iso"
+    if "ABSD_LINUX_L2_BUSYBOX" in os.environ:
+        restricted_input.require_l2_path(built)
+    return built
 
 
 def import_boots(kernel, image, plan, work, qemu=QEMU, root=ROOT, log=print, *, fresh=False):
@@ -606,6 +617,11 @@ def build(kernel, out, keys, etc_dir=None, qemu=QEMU, root=ROOT, log=print, rele
     cpus = operator_cpus.profile()
     operator_cpus.qemu(qemu)  # Refuse conflicting launch arguments before writing.
     size = IMAGE_BYTES if disk_profile is None else operator_geometry.image_bytes(disk_profile)
+    if os.environ.get("ABSD_NATIVE_C_TOOLCHAIN"):
+        try:
+            operator_geometry.require_native_c_profile([operator_geometry.NATIVE_C_PREFIX], disk_profile)
+        except ValueError as error:
+            raise Failed(str(error)) from None
     release_id = release_record.release_id_from_env() if release_id is None else release_record.check_id(release_id)
     check_platform_release(root, release_id)
     out = pathlib.Path(out)
@@ -614,7 +630,7 @@ def build(kernel, out, keys, etc_dir=None, qemu=QEMU, root=ROOT, log=print, rele
         if (out / name).exists():
             raise Failed(f"{out / name}: fresh construction requires unused output paths")
     image = out / IMAGE
-    inputs = system_files(root, private_https_fetch_receipt=private_https_fetch_receipt)
+    inputs = system_files(root, private_https_fetch_receipt=private_https_fetch_receipt, release_id=release_id)
     system = release_record.release_layout(inputs, release_id)
     site = (etc_files(etc_dir, root) + [("/ssh/authorized_keys", authorized(keys))]
             + local_login_files(out, local_token_file, local_login_verifier)

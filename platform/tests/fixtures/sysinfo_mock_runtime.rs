@@ -6,7 +6,12 @@ pub fn boot_id() -> Result<[u8;16],i64> { Ok([0xab;16]) }
 pub fn boot_millis() -> u64 { 60_000 }
 pub fn ticks() -> u64 { 60_000 }
 pub struct Frames {pub free_frames:u64,pub allocated_frames:u64,pub frame_bytes:u64,pub allocation_limit:Option<u64>}
-pub fn frame_stats()->Result<Frames,i64> {Ok(Frames{free_frames:1000,allocated_frames:100,frame_bytes:4096,allocation_limit:None})}
+pub fn frame_stats()->Result<Frames,i64> {
+    if std::env::var("SYSINFO_MOCK").as_deref() == Ok("memory-refused") {
+        return Err(-13);
+    }
+    Ok(Frames{free_frames:1000,allocated_frames:100,frame_bytes:4096,allocation_limit:None})
+}
 pub struct Census {pub processes:u64,pub handles:u64,pub pipes:u64,pub cells:u64}
 pub fn resource_census()->Result<Census,i64> {Ok(Census{processes:6,handles:40,pipes:12,cells:2})}
 pub unsafe fn syscall3(number:u64,handle:u64,address:u64,query:u64)->i64 {

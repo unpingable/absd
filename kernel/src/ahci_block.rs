@@ -184,6 +184,9 @@ pub enum AhciError {
     /// The disk was not selected with `ahci-write=`.
     ReadOnly,
     OutOfRange,
+    /// The installer's link session ended (`arm_link_session`): nothing is
+    /// issued on this port for the rest of the boot.
+    LinkChanged,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -409,7 +412,14 @@ fn issue(regs: &Regs, set: usize, op: Op, data: u64) -> Completion {
     regs.write(PX_IS, u32::MAX);
     // The header, FIS and data must be in memory before the HBA sees CI.
     fence(Ordering::SeqCst);
+    // An installer link session is judged as late as software can: after
+    // the command table is ready, immediately before CI, and again right
+    // after. The caller sees the ended session and retires the port.
+    if link_session_check(regs).is_err() {
+        return Completion::Timeout;
+    }
     regs.write(PX_CI, 1);
+    let _ = link_session_check(regs);
     LAST_SUBMITTED.store(true, Ordering::Relaxed);
     regs.poll(COMMAND_TICKS, |regs| {
         regs.read(PX_CI) & 1 == 0 || regs.read(PX_IS) & rules::IS_TFES != 0
@@ -498,11 +508,14 @@ pub fn pretend_decode_off() {
 }
 
 impl Port {
-    /// Runs one command; a failure goes through the recovery rule.
+    /// Runs one command; a failure goes through the recovery rule. With an
+    /// installer link session armed, the link is judged before submission
+    /// and after completion.
     fn execute(&mut self, op: Op) -> Result<(), AhciError> {
         if self.retired {
             return Err(AhciError::Retired);
         }
+        link_session_check(&self.regs)?;
         // The read-only build issues IDENTIFY and READ DMA EXT only.
         if !crate::block::WRITES_BUILT && !op.reads_only() {
             return Err(AhciError::ReadOnly);
@@ -510,7 +523,15 @@ impl Port {
         if !op.valid() {
             return Err(AhciError::OutOfRange);
         }
-        match issue(&self.regs, self.set, op, bounce(self.set)) {
+        let completion = issue(&self.regs, self.set, op, bounce(self.set));
+        if link_session_check(&self.regs).is_err() {
+            // The session ended before, at or during this command: the
+            // command may still own the buffers. Quiesce and retire exactly
+            // like a timeout, never restart.
+            self.retire_for_link();
+            return Err(AhciError::LinkChanged);
+        }
+        match completion {
             Completion::Done => {
                 unsafe {
                     *core::ptr::addr_of_mut!(COMPLETED) += 1;
@@ -524,8 +545,47 @@ impl Port {
         }
     }
 
+    /// An ended installer link session: stop the engine, bus mastering off,
+    /// the contained exposure retired, buffers never reused, as the timeout
+    /// path does. Idempotent.
+    fn retire_for_link(&mut self) {
+        end_link_session("link-change");
+        if self.retired {
+            return;
+        }
+        let stopped = self.regs.stop_engine();
+        pci::disable_dma(self.identity.pci);
+        self.retired = true;
+        BUFFERS_RETIRED.store(true, Ordering::Relaxed);
+        if crate::contain::active() {
+            crate::contain::retire(Driver::Ahci);
+        }
+        let fis_stopped = stopped && self.regs.stop_fis();
+        serial::write("AHCI PORT ");
+        serial::decimal(self.regs.index);
+        serial::write(" RETIRED after=link-session-ended");
+        serial::write(if stopped {
+            " stop=confirmed"
+        } else {
+            " stop=failed"
+        });
+        serial::write(if fis_stopped {
+            " fis=stopped"
+        } else {
+            " fis=unconfirmed"
+        });
+        serial::write(" buffers=retired\n");
+    }
+
     fn recover(&mut self, completion: Completion) -> AhciError {
         let regs = self.regs;
+        // Recovery clears PxSERR and may restart the engine: whatever the
+        // outcome, the installer's link session cannot be vouched for after
+        // it, and an armed session never restarts the engine.
+        let armed = LINK_SESSION.load(Ordering::Relaxed) != 0;
+        if armed {
+            end_link_session("recovery");
+        }
         let stopped = regs.stop_engine() && !PRETEND_STUCK_STOP.swap(false, Ordering::Relaxed);
         let stop = if stopped {
             regs.write(PX_SERR, u32::MAX);
@@ -535,7 +595,7 @@ impl Port {
             Stop::Failed
         };
         let tfd = regs.read(PX_TFD);
-        match rules::recover(completion, stop, tfd) {
+        match rules::installer_recovery(armed, rules::recover(completion, stop, tfd)) {
             Recovery::Restart => {
                 regs.write(PX_CMD, regs.read(PX_CMD) | CMD_ST);
                 unsafe { *core::ptr::addr_of_mut!(RECOVERED) += 1 };
@@ -1107,6 +1167,14 @@ pub fn withdraw_retired_target() {
     withdraw_port("retired");
 }
 
+/// The native installer's verdict: whatever it is, the port is stopped and
+/// bus mastering is off before the boot halts (Igner install plan section 5:
+/// a link change between commands, or any verdict, retires the port).
+pub fn withdraw_installer_port() {
+    end_link_session("verdict");
+    withdraw_port("installer-verdict");
+}
+
 fn withdraw_port(reason: &str) {
     let Some(found) = port() else {
         return;
@@ -1273,6 +1341,92 @@ pub fn read_unchecked(lba: u64) -> Result<(), AhciError> {
 /// Installer-only conservative census. Ordinary disk selection is unchanged.
 /// Refuse multiple AHCI functions or possibly occupied ports, including duplicate
 /// serials: this software pilot never chooses the first of several targets.
+/// IDENTIFY DEVICE again on the selected port, now, and whether the disk
+/// still reports this serial, model and sector count: the native installer's
+/// re-identification immediately before its first write (Igner install plan
+/// section 5 step 1). A failed command goes through the recovery rule.
+pub fn identify_again(serial: &[u8], model: &[u8], sectors: u64) -> Result<bool, AhciError> {
+    let found = port().ok_or(AhciError::Absent)?;
+    found.execute(Op::Identify)?;
+    let words = identify_words(found.set);
+    let (now_model, now_serial, _) = facts::ata_identify_strings(&words);
+    Ok(rules::trim(now_serial) == serial
+        && now_model == model
+        && facts::ata_identify_sectors(&words) == sectors)
+}
+
+/// The installer's link session: 0 none, 1 armed, 2 ended.
+static LINK_SESSION: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Ends an armed session (1 -> 2) and says so once. A boot that never armed
+/// one (0) is untouched: ordinary recovery must not refuse later commands.
+fn end_link_session(why: &str) {
+    if LINK_SESSION
+        .compare_exchange(1, 2, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        serial::write("AHCI LINK SESSION ENDED reason=");
+        serial::write(why);
+        serial::write("\n");
+    }
+}
+
+/// Judges the selected port's latched link state while a session is armed;
+/// once ended, every later command is refused.
+fn link_session_check(regs: &Regs) -> Result<(), AhciError> {
+    match LINK_SESSION.load(Ordering::Relaxed) {
+        0 => Ok(()),
+        1 if !rules::link_changed(regs.read(PX_IS), regs.read(PX_SERR), regs.read(PX_SSTS)) => {
+            Ok(())
+        }
+        1 => {
+            end_link_session("link-change");
+            Err(AhciError::LinkChanged)
+        }
+        _ => Err(AhciError::LinkChanged),
+    }
+}
+
+/// Starts the native installer's write authority as one continuous link
+/// session on the selected port: the latched connect/PhyRdy change bits are
+/// cleared once (write-1-to-clear), then any later latch, a DET other than 3,
+/// or a recovery ends it for the rest of the boot. Called before the
+/// re-IDENTIFY that the token check relies on, so a disk swapped on the same
+/// port after that point can receive no erase or write. False when the link
+/// is not established now.
+pub fn arm_link_session() -> bool {
+    let Some(found) = port() else { return false };
+    if found.retired || LINK_SESSION.load(Ordering::Relaxed) != 0 {
+        return false;
+    }
+    found
+        .regs
+        .write(PX_SERR, rules::SERR_DIAG_N | rules::SERR_DIAG_X);
+    if rules::link_changed(
+        found.regs.read(PX_IS),
+        found.regs.read(PX_SERR),
+        found.regs.read(PX_SSTS),
+    ) {
+        LINK_SESSION.store(2, Ordering::Relaxed);
+        return false;
+    }
+    LINK_SESSION.store(1, Ordering::Relaxed);
+    true
+}
+
+/// Whether the armed session still holds, judged on the port now.
+pub fn link_session_intact() -> bool {
+    match port() {
+        Some(found) if !found.retired => {
+            link_session_check(&found.regs).is_ok() && LINK_SESSION.load(Ordering::Relaxed) == 1
+        }
+        _ => {
+            end_link_session("port-unavailable");
+            false
+        }
+    }
+}
+
 pub fn installer_identity() -> Option<(Identity, bool)> {
     let found = port()?;
     let mut controllers = 0;

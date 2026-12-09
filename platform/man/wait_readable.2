@@ -4,7 +4,7 @@
 .Os ABSD
 .Sh NAME
 .Nm wait_readable
-.Nd wait for readable Pipe, Console, or keyboard READ handles
+.Nd wait for readable Pipe, Console, NIC, or keyboard READ handles
 .Sh SYNOPSIS
 .In absd/syscall.h
 .Ft int64_t
@@ -13,19 +13,22 @@
 The kernel copies one through eleven full handle values from readable user
 memory and returns a positional readiness mask.
 Bit zero corresponds to the first handle; duplicate handles have separate bits.
-Every member must name a current Pipe, Console, or keyboard READ object and hold READ rights.
+Every member must name a current Pipe, Console, NIC, or keyboard READ object and hold READ rights.
 No WAIT right is required.
 The entire set is validated before any readiness is returned.
 .Pp
 A Pipe is ready when it contains bytes or has no writers, including empty EOF.
 A Console is ready when input is buffered.
+A NIC is ready when an accepted frame is queued or the device is disabled;
+the frame remains queued for a later receive.
 A keyboard READ object is ready when a whole event record is queued.
 Keyboard admin and claim-control views are not readable; see
 .Xr keyboard 2 .
 Readiness consumes no bytes and does not promise that a subsequent read will
 succeed or avoid blocking: another reader may consume the input first.
 .Pp
-Zero ticks waits indefinitely.
+Zero ticks waits indefinitely, except that a set containing a NIC requires
+a finite or poll-only wait and is refused with \-22.
 .Dv ABSD_WAIT_READABLE_POLL
 .Pq UINT64_MAX
 polls immediately and returns zero if no member is ready.
@@ -53,11 +56,11 @@ accept a slice of u64 handles and return a Result containing the mask or error.
 .It \-1
 A member lacks READ rights.
 .It \-9
-A member is invalid, stale, or not a Pipe, Console, or keyboard READ object.
+A member is invalid, stale, or not a Pipe, Console, NIC, or keyboard READ object.
 .It \-14
 The handle array is not readable user memory.
 .It \-22
-Count is zero or greater than eleven, or the finite deadline overflows.
+Count is zero or greater than eleven, the finite deadline overflows, or a set containing a NIC requests an indefinite wait.
 .It \-38
 The kernel does not implement this call.
 .It \-110

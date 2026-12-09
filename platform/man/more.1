@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 7, 2026
+.Dd December 2, 2026
 .Dt MORE 1
 .Os ABSD
 .Sh NAME
@@ -7,12 +7,17 @@
 .Nd page files and standard input with a bounded native pager
 .Sh SYNOPSIS
 .Nm
+.Op Fl B
 .Op Fl n Ar LINES
 .Op Fl -
 .Op Ar FILE ...
+.Nm
+.Fl -help
 .Sh DESCRIPTION
 .Nm
-reads each named file, or standard input when no file is named.
+reads each named file. Read standard input when no file is named or
+when an operand is
+.Ql - .
 Interactive output is paged: Space advances one page, Enter advances one
 line, and q exits successfully without reading further input.
 Other keys are ignored.
@@ -27,16 +32,30 @@ The default page budget is 20 lines with an explicit size-unknown prompt;
 it is not a measured display size.
 .Fl n Ar LINES
 selects an explicit budget from 1 to 64 lines.
-Rendering wraps at 80 columns and does not retain the input; a line of
+With
+.Fl B ,
+the pager keeps up to eight rendered screens for this operand.
+Press b for the previous retained screen.
+Space or Enter moves forward through retained history before resuming the
+stream. Pressing b at the oldest screen shows a diagnostic.
+The pager writes replayed screens to the output stream.
+At the last screen, Space or Enter resumes with the next operand or exits.
+Without
+.Fl B ,
+screens are discarded after display.
+Rendering wraps at 80 columns; a line of
 exactly 80 columns takes one row.
 Tabs expand to the next multiple of 8 columns, printable ASCII passes
 through, and other bytes are rendered as
 .Ql . .
-Unterminated final lines are retained without adding a newline.
+An unterminated final line is printed as read, with a line break added
+when an interactive history prompt follows it.
 .Pp
 File and selected-page input is independent of the foreground key channel.
-A command consuming terminal data as its input cannot also acquire those
-keys. Known refusal and I/O failure return status 1; usage errors return 2.
+A file list containing
+.Ql -
+requires stream input when paging interactively. Terminal data and paging
+keys cannot share the same input channel. Known refusal and I/O failure return status 1; usage errors return 2.
 There is no terminal emulation, termios authority, new syscall or spawn.
 .Sh EXAMPLES
 .Bd -literal -offset indent

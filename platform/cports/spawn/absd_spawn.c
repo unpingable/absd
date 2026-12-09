@@ -129,6 +129,13 @@ int absd_spawn_errno(int64_t native)
         return ENOEXEC;
     case ABSD_SPAWN_RT_NOT_A_DIRECTORY:
         return ENOTDIR;
+    case ABSD_SPAWN_RT_NOT_PERMITTED:
+        return EPERM;
+    case ABSD_SPAWN_RT_SESSION_PROCESS_LIMIT:
+    case ABSD_SPAWN_RT_SESSION_LEASE_LIMIT:
+    case ABSD_SPAWN_RT_SESSION_PIPE_LIMIT:
+    case ABSD_SPAWN_RT_SESSION_START_BUSY:
+        return EAGAIN;
     case -8:
         /* The kernel's staged spawn: not an image. The kit's file-error map
            has no -8 (no file call returns it), so it is named here. */
@@ -508,6 +515,16 @@ const char *absd_spawn_reason(const struct absd_spawn_result *r)
         return "image too large";
     case ABSD_SPAWN_RT_NOT_A_DIRECTORY:
         return "working directory is not a directory";
+    case ABSD_SPAWN_RT_NOT_PERMITTED:
+        return "this process has no spawn right: it was started without one (see process(7))";
+    case ABSD_SPAWN_RT_SESSION_PROCESS_LIMIT:
+        return "this session is at its limit of 8 processes, counting its shell (see process(7))";
+    case ABSD_SPAWN_RT_SESSION_LEASE_LIMIT:
+        return "this session is at its limit of 8 file-server leases (see process(7))";
+    case ABSD_SPAWN_RT_SESSION_PIPE_LIMIT:
+        return "this session is at its limit of 24 pipes for program input and output (see process(7))";
+    case ABSD_SPAWN_RT_SESSION_START_BUSY:
+        return "another program in this session is starting; a session starts one at a time (see process(7))";
     default:
         return strerror(r->error_number ? r->error_number : r->cleanup_error);
     }

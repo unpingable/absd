@@ -10,6 +10,10 @@ use absd_fbcon::{self as fbcon, Channel, Geometry, TextConsole};
 
 use crate::mmio;
 
+#[cfg(feature = "mwm-experiment")]
+#[path = "framebuffer_copy.rs"]
+mod copy;
+
 const TAG_FRAMEBUFFER: u32 = 8;
 const TYPE_DIRECT_COLOR: u8 = 1;
 
@@ -185,6 +189,34 @@ pub fn clear() {
     }
 }
 
+/// Clear under the BSP kernel lock, with an interrupt opportunity between
+/// batches of 16 rows (64 KiB in the MWM geometry). Ring-0 IRQ handlers
+/// acknowledge or record progress and return to this continuation. They
+/// neither schedule nor draw. Finish the clear and cursor reset before
+/// returning to the caller.
+#[cfg(feature = "mwm-experiment")]
+pub fn clear_display() {
+    crate::kernel_lock::assert_bsp_device_access();
+    crate::kernel_lock::assert_held(crate::kernel_lock::BSP);
+    crate::debug_assert_interrupts_disabled();
+    if let Some(state) = state() {
+        let frame = frame(state);
+        state
+            .console
+            .clear_batched(frame, 16, |_| display_irq_window());
+    }
+}
+
+/// The library that fills the rows is built with a red zone. Open IF
+/// only in this out-of-line, no-red-zone kernel function. NOP gives a
+/// pending IRQ an instruction boundary after the STI interrupt shadow.
+#[cfg(feature = "mwm-experiment")]
+#[inline(never)]
+fn display_irq_window() {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    unsafe { core::arch::asm!("sti", "nop", "cli", options(nostack, preserves_flags)) };
+}
+
 #[cfg(feature = "mwm-experiment")]
 pub fn write_rect(
     geometry: Geometry,
@@ -205,7 +237,10 @@ pub fn write_rect(
             (y as usize + row) * geometry.pitch + x as usize * geometry.bytes_per_pixel;
         let source = row * pitch as usize;
         let count = width as usize * geometry.bytes_per_pixel;
-        frame[destination..destination + count].copy_from_slice(&payload[source..source + count]);
+        copy::write_row(
+            &mut frame[destination..destination + count],
+            &payload[source..source + count],
+        );
     }
     Ok(())
 }

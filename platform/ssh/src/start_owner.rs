@@ -4,11 +4,18 @@
 //! runtime stage machine (runtime/src/spawn_stages.rs); on ABSD the
 //! construction is std's `PendingChild` (absd.rs).
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
 use std::time::Instant;
 
-use crate::conn::{Cancelled, PendingStart};
+use crate::conn::{Cancelled, Command, PendingStart};
+use crate::launch::{Launch, Profile, Queued, Source};
+use crate::tty::Terminal;
+
+/// A construction entered the resumable stage machine or already settled
+/// during begin. Preparation refusals arrive as the caller's outer error.
+pub type BeginResult<K, P, C> = Result<(P, K), io::Result<C>>;
 
 /// The runtime's retirement states (std `os::absd::process::Retirement`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,8 +42,9 @@ pub trait Construction {
 /// The main loop's wait after a pass: `None` runs the next pass at once,
 /// otherwise the ticks to sleep at most. A start that moved counts as work
 /// done (its next piece may be ready now), and a start or retirement still
-/// outstanding wakes the loop after one tick rather than the idle cadence:
-/// replies from the file server raise no network event.
+/// outstanding keeps the one-tick lifecycle/deadline cadence. Its synchronous
+/// file-server replies keep that same cadence rather than joining the common
+/// readiness set.
 pub fn pass_wait(moved: bool, start_moved: bool, prompt: bool, starts_outstanding: bool, idle_ticks: u64) -> Option<u64> {
     if moved || start_moved { return None; }
     Some(if prompt || starts_outstanding { 1 } else { idle_ticks })
@@ -91,8 +99,23 @@ pub trait Recovery {
 /// Custody checks and recycle retries run at most this often.
 pub const MAINTAIN_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
-pub struct Starts<K, P, C> {
+/// How long a queued start may wait for its turn (DESIGN-B1.md), counted
+/// from queueing to promotion; it equals sshd's login grace. A start
+/// promoted near the limit then constructs for up to `CONSTRUCTION_TICKS`,
+/// so a client can wait up to that much longer for its program in all.
+pub const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a local console start stays due after its last busy refusal
+/// (#288 R2-2). The console asks again on every pass (a tick or so apart)
+/// while it waits, so this only matters once it stops asking: a console that
+/// went away holds remote starts back for at most this long.
+pub const LOCAL_DUE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+pub struct Starts<K, P, C, R = ()> {
     job: Option<Job<K, P, C>>,
+    /// Starts that found the owner busy, in arrival order (DESIGN-B1.md).
+    /// They hold nothing but their request until promoted.
+    waiting: VecDeque<Waiting<R, C>>,
     retiring: Option<Retiring<K>>,
     next: u64,
     /// `SSH SESSION START SETTLED` records emitted, and the last one: each
@@ -118,6 +141,10 @@ pub struct Starts<K, P, C> {
     /// A fence is rebound automatically once (contract 3.5(a)); after that
     /// only an administrator's `fsd-rebind` retries.
     auto_rebind_tried: bool,
+    /// #288 R2-2: a local console start was refused as busy and is due at
+    /// the next idle point, ahead of every queued remote start; until when
+    /// (`LOCAL_DUE_GRACE` after its last refusal).
+    local_due: Option<Instant>,
 }
 /// A refused or cancelled construction still retiring. Its SETTLED record
 /// waits for the retirement's verdict: `refused` or `cancelled` once it is
@@ -130,6 +157,13 @@ struct Retiring<K> {
     /// Since when it has been unreconciled.
     unreconciled_at: Option<Instant>,
 }
+struct Waiting<R, C> {
+    id: u64,
+    request: Option<R>,
+    since: Instant,
+    /// Refused without ever being constructed (a hold, or the wait limit).
+    outcome: Option<io::Result<C>>,
+}
 struct Job<K, P, C> {
     id: u64,
     prepared: Option<P>,
@@ -138,19 +172,23 @@ struct Job<K, P, C> {
     /// Settled, for the admitting connection to take.
     outcome: Option<io::Result<C>>,
 }
-impl<K, P, C> Default for Starts<K, P, C> {
+impl<K, P, C, R> Default for Starts<K, P, C, R> {
     fn default() -> Self {
-        Self { job: None, retiring: None, next: 0, settled_count: 0, last_settled: None, fenced: false, fenced_at: None,
-            custody: Vec::new(), orphans: 0, orphans_at: None, recycle_pending: false, contradicted: false, last_maintained: None, auto_rebind_tried: false }
+        Self { job: None, waiting: VecDeque::new(), retiring: None, next: 0, settled_count: 0, last_settled: None, fenced: false, fenced_at: None,
+            custody: Vec::new(), orphans: 0, orphans_at: None, recycle_pending: false, contradicted: false, last_maintained: None, auto_rebind_tried: false,
+            local_due: None }
     }
 }
 
-impl<K: Construction + 'static, P: 'static, C: 'static> Starts<K, P, C> {
+impl<K, P, C, R> Starts<K, P, C, R> {
     fn settle(&mut self, id: u64, word: &'static str, detail: &str) {
         self.settled_count += 1;
         self.last_settled = Some((id, word));
         info!("SSH SESSION START SETTLED id={id} outcome={word}{detail}");
     }
+}
+
+impl<K: Construction + 'static, P: 'static, C: 'static, R: 'static> Starts<K, P, C, R> {
 
     /// What holds new starts back, and since when, as drive last saw it:
     /// `fenced` (until sshd restarts) or `unreconciled` (until the file
@@ -178,8 +216,9 @@ impl<K: Construction + 'static, P: 'static, C: 'static> Starts<K, P, C> {
                 };
                 format!("held {word} for {ms} ms; new sessions are refused until {until}")
             }
-            None if self.idle() => "idle".to_string(),
-            None => "a session is starting".to_string(),
+            None if self.idle() && self.waiting.is_empty() => "idle".to_string(),
+            None if self.waiting.is_empty() => "a session is starting".to_string(),
+            None => format!("a session is starting; {} more queued", self.waiting.len()),
         }
     }
 
@@ -190,10 +229,61 @@ impl<K: Construction + 'static, P: 'static, C: 'static> Starts<K, P, C> {
         self.job.is_none() && self.retiring.as_ref().is_none_or(|r| r.state == Some(Retire::FencedUnconfirmed))
     }
 
+    /// A start or retirement in progress, or a start queued behind one.
+    pub fn outstanding(&self) -> bool { !self.idle() || !self.waiting.is_empty() }
+
     /// Why any start, resumable or synchronous, is refused now. One
     /// construction per process: the synchronous `spawn`, `spawn_local` and
-    /// unaccounted starts check this too.
+    /// unaccounted starts check this too, and they never overtake a queued
+    /// start. A resumable start asks `hold` instead and queues when busy.
     pub fn refusal(&self) -> Option<io::Error> {
+        if let Some(hold) = self.hold() { return Some(hold); }
+        if !self.idle() || !self.waiting.is_empty() || self.local_pending(Instant::now()) {
+            return Some(io::Error::new(io::ErrorKind::WouldBlock, "another session is starting; try again shortly"));
+        }
+        None
+    }
+
+    /// #288 R2-2: why a local console start is refused now. It waits only
+    /// for the construction or retirement already in flight, never for
+    /// queued remote starts: while one is in flight the start is refused as
+    /// busy (`local_console::StartBusy`) and becomes due, so `promote` hands
+    /// no queued start the next idle point and the console's retry on its
+    /// next pass takes it. That wait is bounded by the construction in
+    /// flight (`CONSTRUCTION_TICKS`), plus the retirement of a start refused
+    /// meanwhile. A terminal hold refuses local starts too, by name: sshd
+    /// has one file-server channel, and no wait here ends a hold.
+    pub fn local_refusal(&mut self, now: Instant) -> Option<io::Error> {
+        if let Some(hold) = self.hold() { return Some(hold); }
+        if self.idle() { return None; }
+        if self.local_due.is_none() {
+            info!("SSH LOCAL START DUE queued={} in_flight={}", self.waiting.len(), self.job.as_ref().map_or("retiring", |_| "start"));
+        }
+        self.local_due = Some(now + LOCAL_DUE_GRACE);
+        Some(io::Error::new(io::ErrorKind::WouldBlock, crate::local_console::StartBusy))
+    }
+
+    /// The local start was taken (it ran, whatever its outcome).
+    pub fn local_taken(&mut self) {
+        if self.local_due.take().is_some() { info!("SSH LOCAL START TAKEN queued={}", self.waiting.len()); }
+    }
+
+    /// The console gave the due start up (Ctrl-C, or its sessions ended):
+    /// remote starts get the next turn at once instead of after the grace.
+    pub fn local_cancelled(&mut self) {
+        if self.local_due.take().is_some() { info!("SSH LOCAL START DUE CANCELLED queued={}", self.waiting.len()); }
+    }
+
+    /// A local start is due and its console is still asking.
+    pub fn local_pending(&self, now: Instant) -> bool { self.local_due.is_some_and(|until| now < until) }
+
+    /// Whether a new remote start must queue: something is outstanding, or a
+    /// local start is due for the next idle point.
+    pub fn remote_must_queue(&self, now: Instant) -> bool { self.outstanding() || self.local_pending(now) }
+
+    /// The terminal holds only: states that no wait in this process ends
+    /// (an administrator, the file server's late reply, or a restart does).
+    pub fn hold(&self) -> Option<io::Error> {
         let refuse = |text: &str| Some(io::Error::new(io::ErrorKind::WouldBlock, text.to_string()));
         if self.fenced {
             return refuse("the file-server channel failed during an earlier session start; new sessions cannot start");
@@ -210,8 +300,69 @@ impl<K: Construction + 'static, P: 'static, C: 'static> Starts<K, P, C> {
         if self.retiring.as_ref().is_some_and(|r| r.state == Some(Retire::FencedUnconfirmed)) {
             return refuse("an earlier session start is still settling after the file-server channel was replaced");
         }
-        if !self.idle() { return refuse("another session is starting; try again shortly"); }
         None
+    }
+
+    /// Queue a start that found the owner busy (DESIGN-B1.md). The ticket
+    /// polls `None` until the start is promoted and settles, or is refused
+    /// while waiting (a hold, or `WAIT_LIMIT`).
+    pub fn queue(starts: &Rc<RefCell<Self>>, request: R) -> Box<dyn PendingStart<C>> {
+        let mut owner = starts.borrow_mut();
+        owner.next += 1;
+        let id = owner.next;
+        let ahead = owner.waiting.len() + usize::from(!owner.idle());
+        owner.waiting.push_back(Waiting { id, request: Some(request), since: Instant::now(), outcome: None });
+        info!("SSH SESSION START QUEUED id={id} ahead={ahead}");
+        Box::new(Ticket { starts: starts.clone(), id, done: false })
+    }
+
+    /// One pass of the queue: refuse every waiting start when a hold is set
+    /// or its wait is over, then, once the owner is idle, hand the oldest
+    /// unrefused start back to the backend to construct under its own id
+    /// (`admit_as`, or `refuse_as` when its preparation is refused).
+    pub fn promote(starts: &Rc<RefCell<Self>>, now: Instant, limit: std::time::Duration) -> Option<(u64, R)> {
+        let mut owner = starts.borrow_mut();
+        let hold = owner.hold().map(|error| error.to_string());
+        let mut refused = Vec::new();
+        for waiting in owner.waiting.iter_mut().filter(|w| w.outcome.is_none()) {
+            let text = match &hold {
+                Some(text) => text.clone(),
+                None if now.saturating_duration_since(waiting.since) > limit =>
+                    format!("no session start slot within {} s; try again", limit.as_secs()),
+                None => continue,
+            };
+            waiting.request = None;
+            waiting.outcome = Some(Err(io::Error::new(io::ErrorKind::WouldBlock, text)));
+            refused.push(waiting.id);
+        }
+        for id in refused { owner.settle(id, "refused", " queued=true"); }
+        if hold.is_some() || !owner.idle() || owner.job.is_some() { return None; }
+        // R2-2: the next idle point belongs to a due local start.
+        if let Some(until) = owner.local_due {
+            if now < until { return None; }
+            owner.local_due = None;
+            info!("SSH LOCAL START DUE LAPSED");
+        }
+        let at = owner.waiting.iter().position(|w| w.outcome.is_none())?;
+        let waiting = owner.waiting.remove(at).expect("found above");
+        info!("SSH SESSION START PROMOTED id={} waited_ms={}", waiting.id, now.saturating_duration_since(waiting.since).as_millis());
+        Some((waiting.id, waiting.request.expect("an unrefused waiting start holds its request")))
+    }
+
+    /// Install a promoted start's construction under its queued id.
+    pub fn admit_as(starts: &Rc<RefCell<Self>>, id: u64, prepared: P, construction: K) {
+        let mut owner = starts.borrow_mut();
+        owner.job = Some(Job { id, prepared: Some(prepared), construction: Some(construction), cancelled: false, outcome: None });
+        info!("SSH SESSION START PENDING id={id}");
+    }
+
+    /// A promoted start whose preparation or construction was refused
+    /// before anything was built: its ticket takes this outcome.
+    pub fn refuse_as(starts: &Rc<RefCell<Self>>, id: u64, outcome: io::Result<C>) {
+        let mut owner = starts.borrow_mut();
+        let word = if outcome.is_ok() { "ready" } else { "refused" };
+        owner.settle(id, word, " queued=true");
+        owner.job = Some(Job { id, prepared: None, construction: None, cancelled: false, outcome: Some(outcome) });
     }
 
     /// The management word `fsd-rebind` (RELEASE-CONTRACT.md 3.5(b)/(c)):
@@ -369,11 +520,46 @@ impl<K: Construction + 'static, P: 'static, C: 'static> Starts<K, P, C> {
 }
 
 /// The admitting connection's handle on its start. Dropping it cancels.
-struct Ticket<K: Construction, P, C> { starts: Rc<RefCell<Starts<K, P, C>>>, id: u64, done: bool }
-impl<K: Construction, P, C> PendingStart<C> for Ticket<K, P, C> {
+impl<K: Construction + 'static, P: 'static, C: 'static> Starts<K, P, C, Queued> {
+    /// Promote one remote request. Build its profile from the current boot
+    /// facts, then check its captured context before the backend prepares it.
+    pub fn promote_remote<B>(
+        starts: &Rc<RefCell<Self>>,
+        now: Instant,
+        backend: &mut B,
+        profile: impl FnOnce(&B, &Command, Option<&Terminal>) -> io::Result<(Vec<String>, Profile)>,
+        construct: impl FnOnce(&mut B, &Command, Option<&Terminal>, Vec<String>, Launch)
+            -> io::Result<BeginResult<K, P, C>>,
+    ) -> bool {
+        let Some((id, Queued { command, terminal, session })) = Self::promote(starts, now, WAIT_LIMIT) else {
+            return false;
+        };
+        let terminal = terminal.as_ref();
+        let outcome = profile(backend, &command, terminal).and_then(|(argv, profile)| {
+            Source::Remote(session).prepare(&command, profile, |launch| {
+                construct(backend, &command, terminal, argv, launch)
+            })
+        });
+        match outcome {
+            Ok(Ok((prepared, construction))) => Self::admit_as(starts, id, prepared, construction),
+            Ok(Err(settled)) => Self::refuse_as(starts, id, settled),
+            Err(error) => Self::refuse_as(starts, id, Err(error)),
+        }
+        true
+    }
+}
+
+struct Ticket<K: Construction, P, C, R> { starts: Rc<RefCell<Starts<K, P, C, R>>>, id: u64, done: bool }
+impl<K: Construction, P, C, R> PendingStart<C> for Ticket<K, P, C, R> {
     fn poll(&mut self) -> Option<io::Result<C>> {
         if self.done { return None; }
         let mut owner = self.starts.borrow_mut();
+        if let Some(at) = owner.waiting.iter().position(|w| w.id == self.id) {
+            owner.waiting[at].outcome.as_ref()?;
+            let outcome = owner.waiting.remove(at).and_then(|w| w.outcome).expect("checked above");
+            self.done = true;
+            return Some(outcome);
+        }
         let Some(job) = owner.job.as_mut().filter(|job| job.id == self.id) else {
             self.done = true;
             return Some(Err(io::Error::other("session start lost its owner")));
@@ -387,6 +573,15 @@ impl<K: Construction, P, C> PendingStart<C> for Ticket<K, P, C> {
         if self.done { return Cancelled::Retired; }
         self.done = true;
         let mut owner = self.starts.borrow_mut();
+        if let Some(at) = owner.waiting.iter().position(|w| w.id == self.id) {
+            // Nothing was built for a waiting start: leaving the queue is all.
+            let waiting = owner.waiting.remove(at).expect("found above");
+            if waiting.outcome.is_none() {
+                info!("SSH SESSION START DEQUEUED id={}", self.id);
+                owner.settle(self.id, "cancelled", " queued=true");
+            }
+            return Cancelled::Retired;
+        }
         let Some(job) = owner.job.as_mut().filter(|job| job.id == self.id) else { return Cancelled::Retired };
         if let Some(outcome) = job.outcome.take() {
             owner.job = None;
@@ -405,7 +600,7 @@ impl<K: Construction, P, C> PendingStart<C> for Ticket<K, P, C> {
         }
     }
 }
-impl<K: Construction, P, C> Drop for Ticket<K, P, C> {
+impl<K: Construction, P, C, R> Drop for Ticket<K, P, C, R> {
     /// Initiates retirement; `drive` continues it. Never waits.
     fn drop(&mut self) { if !self.done { let _ = PendingStart::cancel(self); } }
 }

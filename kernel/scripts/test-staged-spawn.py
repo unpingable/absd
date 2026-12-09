@@ -23,10 +23,16 @@ FILES = {
     'ELF': ROOT / 'src/elf.rs',
     'LAYOUT': ROOT / 'abi/src/layout.rs',
     'GEOMETRY': ROOT / 'src/frame_geometry.rs',
+    'REGIONS': ROOT / 'src/regions.rs',
     'STATE': ROOT / 'src/staged_spawn.rs',
     'SCHED': ROOT / 'src/sched_staged.rs',
     'HANDLER': ROOT / 'src/syscalls/staged_spawn.rs',
 }
+CONSTRUCT = ROOT / 'src/sched.rs'
+AUTHORITY = 'declaration .reservation(unsafe { crate::syscalls::frame_reservation_authority(current) }) .map_err(|_| absd_kernel::syscall::ERROR_NOT_ADMITTED)?;'
+DRAIN_AFTER_FENCE = (r'^unsafe fn drain_process_resources\(current: usize\) -> Option<\(u64, u64\)>'
+                     r' \{\s*unsafe \{\s*crate::syscalls::fence_fsd_process\(current\);\s*')
+
 
 
 def replace(source, pattern, replacement):
@@ -37,17 +43,24 @@ def replace(source, pattern, replacement):
 
 
 MUTANTS = [
-    ('legacy-bypasses-accounted-policy', 'SCHED', r'if construction\.is_none\(\)\s*&&\s*!unsafe', r'if false && construction.is_none() && !unsafe'),
-    ('legacy-commit-after-enrollment', 'SCHED', r'if child\.construction\.is_none\(\)\s*&&\s*!unsafe', r'if false && child.construction.is_none() && !unsafe'),
+    # Legacy BEGIN: the creation right is the legacy decision (begin(), not the cfg'd declared BEGIN).
+    ('legacy-bypasses-accounted-policy', 'SCHED', r'(// Legacy staging: the creation right is the legacy-spawn decision\.\s*let right = unsafe \{ )crate::syscalls::fsd_legacy_creation\(current\)', r'\1crate::syscalls::fsd_legacy_creation_unchecked(current)'),
+    ('legacy-commit-after-enrollment', 'SCHED', r'None => unsafe \{ SpawnAccounting::Legacy\.admit\(current\) \}\?,', r'None => {},'),
+    # The one publication gate: an unaccounted copy by an accounted caller.
+    ('publication-gate-admits-accounted-caller', 'SCHED', r'Self::Legacy if !unsafe', r'Self::Legacy if false && !unsafe'),
+    ('publication-gate-misclassifies-legacy', 'SCHED', r'None => SpawnAccounting::Legacy,', r'None => SpawnAccounting::UnaccountedConstruction(self.flags),'),
     ('missing-child-load-panic', 'SCHED', r'\.ok_or\(staged_spawn::Error::Invalid\)\?;', '.expect("staged child absent");'),
     ('missing-child-commit-panic', 'SCHED', r'\.slot_of\(child\.pid\)\s*\.ok_or\(ERROR_INVALID\)\?;', '.slot_of(child.pid).expect("staged child absent");'),
     ('syscall-error-cleanup', 'HANDLER', r'unsafe\s*\{\s*staged::discard\(current\)\s*\}\s*;', ''),
     ('spawn-authority', 'HANDLER', r'op != SYS_SPAWN_ABORT && !unsafe', r'false && op != SYS_SPAWN_ABORT && !unsafe'),
     ('reserved-word', 'HANDLER', r'if arg2 != 0', r'if false && arg2 != 0'),
+    ('commit-reserved-before-right', 'HANDLER',
+     r'(    // Abort remains available even if authority was withdrawn during staging\.)',
+     r'    if op == SYS_SPAWN_COMMIT && arg1 != 0 { return Err(ERROR_INVALID); }\n\1'),
     ('unknown-flags', 'HANDLER', r'let binding = SpawnBinding::from_flags\(arg1\)\?;', r'let binding = SpawnBinding::Inherit;'),
     ('unpublished-drop', 'SCHED', r'if self\.pid != 0', r'if false && self.pid != 0'),
-    ('pid-as-token', 'SCHED', r'let mut resource = Unpublished\s*\{\s*pid,\s*image,\s*flags,\s*construction: None,\s*crash,?\s*\};', r'let token = pid; let mut resource = Unpublished { pid, image, flags, construction: None, crash };'),
-    ('token-identity', 'STATE', r'if stage\.token != token', r'if false && stage.token != token'),
+    ('pid-as-token', 'SCHED', r'let mut resource = Unpublished\s*\{\s*pid,\s*identity,\s*image,\s*flags,\s*construction: None,\s*crash,?\s*\};', r'let token = pid; let mut resource = Unpublished { pid, identity, image, flags, construction: None, crash };'),
+    ('token-identity', 'STATE', r'(pub fn get\(&self, token: u64\)[\s\S]*?)\.filter\(\|stage\| stage.token == token\)', r'\1'),
     ('chunk-order', 'STATE', r'offset != self\.next\s*\|\|', ''),
     ('complete-before-publish', 'STATE', r'if !self\.is_complete\(\)', r'if false && !self.is_complete()'),
     # #231 INHERIT: resolved only at begin (before an adoption clear), or
@@ -61,9 +74,120 @@ def check_terminate(source):
     # Obligation: fence publication, then discard staging before physical
     # destruction, table access, assertions or early exits.
     # This is a wiring guard, not a physical-frame reclamation test.
-    prefix = r'^unsafe fn drain_process_resources\(current: usize\) -> \(u64, u64\) \{\s*unsafe \{\s*crate::syscalls::fence_fsd_process\(current\);\s*staged::discard\(current\);'
+    prefix = DRAIN_AFTER_FENCE + r'staged::discard\(current\);'
     assert len(re.findall(prefix, source, re.MULTILINE)) == 1, \
         'physical drain must fence roles then unconditionally discard staging first'
+
+
+def body(source, anchor):
+    """One brace-balanced item, from its anchor to its closing brace."""
+    assert source.count(anchor) == 1, f'anchor changed: {anchor}'
+    start = source.index(anchor)
+    end = source.index('{', start) + 1
+    depth = 1
+    while depth:
+        depth += (source[end] == '{') - (source[end] == '}')
+        end += 1
+    return source[start:end]
+
+
+GATE = 'SpawnAccounting::Legacy.admit(current) }?;'
+# Declared BEGIN claims with the legacy creation right, the same rule's decision.
+BEGIN_RIGHT = ('let right = unsafe { crate::syscalls::fsd_legacy_creation(current) }\n'
+               '        .ok_or(absd_kernel::syscall::ERROR_RIGHTS)?;')
+DECLARED_NOTE = '    // (the same rule `SpawnAccounting::Legacy` applies again at publication).\n    '
+PUBLICATION_MUTANTS = [
+    # (name, file key, exact production text, replacement)
+    ('publication-skips-accounting', 'DISPATCH',
+     'if let Err(code) = unsafe { accounting.admit(current) } {\n        unsafe { discard_unpublished(child) };', 'if let Err(code) = Ok::<(), i64>(()) {\n        unsafe { discard_unpublished(child) };'),
+    ('declared-begin-skips-accounting', 'SCHED',
+     DECLARED_NOTE + BEGIN_RIGHT,
+     DECLARED_NOTE + BEGIN_RIGHT.replace('fsd_legacy_creation(current)', 'fsd_legacy_creation_unchecked(current)')),
+    ('declared-begin-claims-without-the-right', 'SCHED',
+     'construct_declared(right, declaration, reservation, foreign)',
+     'construct_declared(unsafe { crate::syscalls::fsd_legacy_creation_unchecked(current) }.unwrap(), declaration, reservation, foreign)'),
+    ('declared-commit-skips-accounting', 'SCHED',
+     '    // Enrollment may have happened since BEGIN; the stage is dropped here.\n    unsafe { ' + GATE + '\n', ''),
+    ('second-activation-route', 'DISPATCH',
+     'unsafe fn discard_unpublished_child(', 'unsafe fn bypass(child: u64) { unsafe { activate_spawn(child) } }\nunsafe fn discard_unpublished_child('),
+    ('forged-construction', 'HANDLER',
+     'let (child, accounting) = child.publish(current);\n            let result = unsafe { publish_child(current, child, true, accounting) };',
+     'let (child, _) = child.publish(current);\n            let result = unsafe { publish_child(current, child, true, staged::SpawnAccounting::Constructed(staged::Constructed { target: unreachable!() })) };'),
+    # A declared BEGIN reserves frames only on the caller's admission authority.
+    ('declared-begin-reserves-for-anyone', 'SCHED',
+     '.reservation(unsafe { crate::syscalls::frame_reservation_authority(current) })', '.reservation(true)'),
+    ('unauthorized-begin-is-not-refused', 'SCHED',
+     '.map_err(|_| absd_kernel::syscall::ERROR_NOT_ADMITTED)?;', '.unwrap();'),
+    ('reservation-authority-without-admission', 'DISPATCH',
+     '        let _ = current;\n        false\n    }\n}\n#[cfg(feature = "frame-admission-v0")]\nunsafe fn supported_admit_self(',
+     '        let _ = current;\n        true\n    }\n}\n#[cfg(feature = "frame-admission-v0")]\nunsafe fn supported_admit_self('),
+    ('declared-construction-admits-the-raw-budget', 'CONSTRUCT',
+     'if reservation.admit(frames, pid as u32).is_err() {',
+     'if frames.admit(pid as u32, declaration.begin().frame_budget as usize).is_err() {'),
+]
+
+
+def check_publication(sources):
+    """Wiring guard for the routes the host VM substitution cannot run.
+
+    Obligation: ordinary publication routes reach publish_child, which applies
+    the FSD accounting gate before the parent handle or activation. COMMIT_R
+    has its own reservation checks. The declared route also refuses at BEGIN
+    and COMMIT so an accounted caller cannot hold an unaccounted stage. Only staged::publish
+    can name accounted construction. Native validation remains the proof that
+    the refusal is observed by a real accounted constructor.
+    """
+    dispatch, staged, handler = sources['DISPATCH'], sources['SCHED'], sources['HANDLER']
+    publish = body(dispatch, 'unsafe fn publish_child_inner(')
+    gate = 'if let Err(code) = unsafe { accounting.admit(current) } {\n        unsafe { discard_unpublished(child) };\n        return code;\n    }'
+    assert publish.count(gate) == 1, 'publication does not apply the accounting gate'
+    assert publish.index(gate) < publish.index('.insert(Object::Process(child)'), \
+        'accounting gate must precede the parent handle'
+    assert publish.count('activate_spawn(child)') == 1 and publish.index(gate) < publish.index('activate_spawn(child)'), \
+        'accounting gate must precede activation'
+    assert len(re.findall(r'\bactivate_spawn\(', dispatch)) == 1, \
+        'a syscall activates a child outside publish_child'
+    begin = body(staged, 'pub(crate) unsafe fn begin_declared(')
+    assert begin.count(BEGIN_RIGHT) == 1 and begin.index(BEGIN_RIGHT) < begin.index('construct_declared(') \
+        and begin.count('construct_declared(right, declaration, reservation, foreign)') == 1, \
+        'declared BEGIN must take the legacy creation right before claiming a child, and claim with it'
+    assert GATE in body(staged, 'pub(crate) unsafe fn complete_declared('), \
+        'declared COMMIT must pass the accounting gate'
+    assert body(staged, 'pub(crate) struct Constructed {').strip() == (
+        'pub(crate) struct Constructed {\n    target: absd_kernel::fsd_escrow::TargetIdentity,\n}'), \
+        'construction proof must keep its target private'
+    constructors = sum(len(re.findall(r'\bConstructed\s*\{', text)) for text in (dispatch, staged, handler))
+    assert constructors == 2 and body(staged, 'impl Unpublished {').count('SpawnAccounting::Constructed(Constructed {') == 1, \
+        'accounted construction is named outside staged::publish'
+    # The declared budget is the caller's own number: it becomes a frame
+    # reservation only through the caller's supported admission authority.
+    assert ' '.join(begin.split()).count(' '.join(AUTHORITY.split())) == 1, \
+        'declared BEGIN must derive its reservation from the caller\'s admission authority'
+    authority = body(dispatch, 'pub(crate) unsafe fn frame_reservation_authority(')
+    assert re.sub(r'\s+', ' ', authority).endswith(
+        '-> bool { #[cfg(feature = "frame-admission-v0")] { unsafe { frame_admission_allowed(current) } } '
+        '#[cfg(not(feature = "frame-admission-v0"))] { let _ = current; false } }'), \
+        'reservation authority exists only under supported frame admission'
+    construct = body(sources['CONSTRUCT'], 'pub(crate) unsafe fn construct_declared(')
+    assert 'reservation.admit(frames, pid as u32)' in construct and 'frames.admit(' not in construct, \
+        'declared construction must admit only the authorized reservation'
+
+
+def run_publication_guard(work):
+    sources = {'DISPATCH': (ROOT / 'src/syscalls.rs').read_text(),
+               'SCHED': FILES['SCHED'].read_text(), 'HANDLER': FILES['HANDLER'].read_text(),
+               'CONSTRUCT': CONSTRUCT.read_text()}
+    check_publication(sources)
+    for name, key, old, new in PUBLICATION_MUTANTS:
+        if sources[key].count(old) != 1:
+            raise RuntimeError(f'mutant no longer matches production: {name}')
+        try:
+            check_publication(dict(sources, **{key: sources[key].replace(old, new)}))
+        except AssertionError as error:
+            (work / f'{name}.log').write_text(str(error) + '\n')
+            print(f'RED {name}: {error}', flush=True)
+        else:
+            raise RuntimeError(f'{name}: mutant passed the publication wiring guard')
 
 
 def run_case(work, name, mutation=None):
@@ -81,6 +205,7 @@ def run_case(work, name, mutation=None):
             mutant_source = mutant_source.replace(
                 'if !unsafe { table() }.can_publish(child.pid)',
                 'if false && !unsafe { table() }.can_publish(child.pid)')
+            mutant_source = mutant_source.replace('if !child.identity.valid', 'if false && !child.identity.valid').replace('if !stage.resource.identity.valid', 'if false && !stage.resource.identity.valid')
         changed.write_text(mutant_source)
         paths[key] = changed
     # This fixture's VM/table substitution exercises legacy BEGIN/LOAD/COMMIT.
@@ -105,7 +230,7 @@ def run_case(work, name, mutation=None):
     source = case / 'fixture.rs'
     source.write_text(fixture)
     compile_result = subprocess.run(
-        ['rustc', '--edition=2024', str(source), '-o', str(case / 'fixture')],
+        ['rustc', '--edition=2024', '--cfg', 'absd_host_fixture', str(source), '-o', str(case / 'fixture')],
         text=True, capture_output=True)
     (case / 'compile.log').write_text(compile_result.stdout + compile_result.stderr)
     if compile_result.returncode:
@@ -156,7 +281,7 @@ def run_construct_dispatch(work):
             handler.write_text(source.replace(old, 'Err(code) => { unsafe { staged::discard(current) }; code },', 1))
         fixture = (ROOT / 'tests/staged-construct-dispatch.rs.in').read_text().replace('@HANDLER@', str(handler))
         source = case / 'fixture.rs'; source.write_text(fixture)
-        compiled = subprocess.run(['rustc', '--edition=2024', '--test', str(source),
+        compiled = subprocess.run(['rustc', '--edition=2024', '--test', '--cfg', 'absd_host_fixture', str(source),
                                   '--extern', f'absd_kernel={library}', '-L', f'dependency={dependency}',
                                   '-o', str(case / 'fixture')], text=True, capture_output=True)
         (case / 'compile.log').write_text(compiled.stdout + compiled.stderr)
@@ -186,7 +311,7 @@ def main():
     run_construct_dispatch(work)
     run_case(work, 'production')
     source = FILES['TERMINATE'].read_text()
-    mutant = replace(source, r'(unsafe fn drain_process_resources\(current: usize\) -> \(u64, u64\) \{\s*unsafe \{\s*crate::syscalls::fence_fsd_process\(current\);\s*)staged::discard\(current\);', r'\1')
+    mutant = replace(source, '(?m)(' + DRAIN_AFTER_FENCE + r')staged::discard\(current\);', r'\1')
     (work / 'terminate-no-discard.rs').write_text(mutant)
     try:
         check_terminate(mutant)
@@ -195,9 +320,10 @@ def main():
         print(f'RED terminate-no-discard: {error}', flush=True)
     else:
         raise RuntimeError('terminate-no-discard: mutant passed the wiring guard')
+    run_publication_guard(work)
     for name, key, pattern, replacement in MUTANTS:
         run_case(work, name, (key, pattern, replacement))
-    print(f'STAGED SPAWN HOST AND {len(MUTANTS) + 1} MUTANTS OK', flush=True)
+    print(f'STAGED SPAWN HOST AND {len(MUTANTS) + 1 + len(PUBLICATION_MUTANTS)} MUTANTS OK', flush=True)
 
 
 if __name__ == '__main__':

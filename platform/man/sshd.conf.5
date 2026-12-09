@@ -192,9 +192,21 @@ keeps serving: other sessions and new connections are not held while one
 session's program is read from the file server.
 The request is accepted at once; input typed meanwhile is kept, up to
 4096 bytes, and given to the program when it starts.
-One session starts at a time: another request meanwhile is refused with
-.Dq sshd: NAME: another session is starting; try again shortly
-and status 126.
+One session starts at a time; another request meanwhile is accepted and
+waits its turn, in arrival order, for at most 30 seconds (the login grace).
+A local console login does not join this queue: it waits only for the
+start already in progress and then starts before any waiting request (see
+.Xr local-console 7 ) ,
+except while starts are held (below), which refuses it as well.
+A waiting request's 30 seconds keep running meanwhile, so a request close
+to its limit can be refused because a local login took the turn it was
+waiting for; each console takes at most one such turn per login.
+A request still waiting then is refused with
+.Dq sshd: NAME: no session start slot within 30 s; try again
+and status 126; closing the session leaves the queue without starting
+anything.
+The 30 seconds end when its turn comes; its own start then takes up to
+10000 ticks more.
 A start that fails after it was accepted, including one that does not
 finish within 10000 ticks, prints
 .Dq sshd: NAME: REASON

@@ -236,6 +236,37 @@ fn run(mode: &str) -> Result<i32, String> {
     Ok(0)
 }
 
+/// `across NAME PORT SECONDS`: one command that stays attached while the
+/// operator changes the policy. It resolves NAME and takes a grant, prints
+/// `PROBE HOLDING`, waits, then asks for the same lookup and connection
+/// again and prints what each got. Used to show that a policy change
+/// reaches a command that was already running (scripts/net-default-grant.py).
+fn across(name: &str, port: &str, seconds: &str) -> Result<i32, String> {
+    use std::io::Write;
+    absd_runtime::link_anchor();
+    let port: u16 = port.parse().map_err(|_| "across: bad port")?;
+    let seconds: u64 = seconds.parse().map_err(|_| "across: bad seconds")?;
+    let (requests, replies) = absd_runtime::netchan::channel(0).ok_or("no network request channel: start it with net")?;
+    let mut client = Client::attach(KernelPipe { request_reader: replies, reply_writer: requests }, |_| absd_runtime::sleep_ticks(1), 5_000)
+        .map_err(|e| format!("attach: {e:?}"))?;
+    let ip = *client.resolve(name).map_err(|e| format!("resolve: {e:?}"))?.first().ok_or("resolve: no address")?;
+    let _held = client.open(Some(name), Address { ip, port }).map_err(|e| format!("open: {e:?}"))?;
+    println!("PROBE HOLDING");
+    let _ = std::io::stdout().flush();
+    let until = absd_runtime::boot_millis() + seconds * 1000;
+    while absd_runtime::boot_millis() < until {
+        absd_runtime::sleep_ticks(50);
+    }
+    let said = |e: Error| match e {
+        Error::Refused(refusal, _) => refusal.text().to_string(),
+        other => format!("{other:?}"),
+    };
+    let resolve = client.resolve(name).map(|_| "granted".to_string()).unwrap_or_else(said);
+    let open = client.open(Some(name), Address { ip, port }).map(|_| "granted".to_string()).unwrap_or_else(said);
+    println!("PROBE ACROSS resolve=[{resolve}] open=[{open}]");
+    Ok(0)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).cloned().unwrap_or_default();
@@ -243,6 +274,7 @@ fn main() {
         ("resist", [name, port, tag]) => resist(name, port, tag, false),
         ("openflood", [name, port, tag]) => resist(name, port, tag, true),
         ("exhaust", [name, port]) => exhaust(name, port),
+        ("across", [name, port, seconds]) => across(name, port, seconds),
         _ => run(&mode),
     };
     std::process::exit(match result {

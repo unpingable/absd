@@ -1,3 +1,15 @@
+/* Kernel entry from ring 3 keeps the interrupted RFLAGS.AC, which ring 3
+   can set. With SMAP enabled a set AC would suspend it for the whole entry,
+   so every gate target clears AC first. The kernel never needs AC set: it
+   reaches user memory only through its own supervisor mappings. Balanced,
+   so frame offsets after it are those of the hardware frame; valid on a
+   CPU without SMAP, where AC is only the alignment-check enable. */
+.macro clear_ac
+    pushfq
+    andq $~0x40000, (%rsp)
+    popfq
+.endm
+
 /* Closed qualification telemetry: invalidate a user interval at the first
    vector instructions, before BKL/EOI/context handling. CS offsets refer to
    the unmodified hardware frame. Preserve every scratch register used by the identity decoder. */

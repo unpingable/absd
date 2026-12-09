@@ -15,7 +15,7 @@ test -f "$kernel/Makefile"
 if [ "${ABSD_SKIP_BUILD:-0}" != 1 ]; then
     "$root/scripts/prepare-and-build.sh"
 fi
-for file in sshd.elf absd-fsd.elf absd-fsd-regenerate.elf sshtest.elf fsd-probe.elf fixture-import.elf \
+for file in sshd.elf absd-fsd.elf absd-fsd-regenerate.elf sshtest.elf fsd-probe.elf fsd-route-probe.elf fixture-import.elf \
     commands/absd-sh commands/mkdir commands/rm commands/mv; do
     test -f "$root/$file"
 done

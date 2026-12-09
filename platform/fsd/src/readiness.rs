@@ -1,7 +1,12 @@
 //! Bounded idle-wait selection and quiet-time policy for the serving loop.
 pub const MAX_HANDLES: usize = 11;
-pub const TRANSFER_BYTES: usize = 256;
-pub const MAX_TURN_TRANSFERS: usize = 64;
+/// One ready transfer of a serving turn: the kernel's largest pipe transfer.
+/// A 4 KiB ring is four of them (it was sixteen 256-byte ones).
+pub const TRANSFER_BYTES: usize = 1_024;
+/// Transfers one channel may make in a visit, replies and requests together.
+/// With `TRANSFER_BYTES` this keeps the visit's byte bound at 16 KiB.
+pub const MAX_TURN_TRANSFERS: usize = 16;
+const _: () = assert!(TRANSFER_BYTES * MAX_TURN_TRANSFERS == 16 * 1024);
 
 /// Logger grace cannot turn unresolved lease custody into a clean stop.
 pub fn stop_ready(logger_done:bool,pending_leases:usize,elapsed:u64)->Result<bool,i64>{
@@ -30,6 +35,19 @@ pub fn reply_turn(
         }
     }
     Ok(progress)
+}
+
+pub fn round_handoff(progress: bool, reply_pending: bool) -> bool {
+    progress && reply_pending
+}
+
+/// One channel's shared budget across reply and request transfers.
+pub fn transfer_budget(limit: u64, mut ticks: impl FnMut() -> u64) -> impl FnMut() -> bool {
+    let mut end = None;
+    move || {
+        let now = ticks();
+        now < *end.get_or_insert_with(|| now.saturating_add(limit))
+    }
 }
 
 /// Kernel argument 1 expires after up to two delivered ticks plus scheduling.
@@ -76,15 +94,24 @@ pub fn next_idle_start(current: usize, channels: usize) -> usize {
 #[derive(Default)]
 pub struct Quiet {
     empty_since: Option<u64>,
+    elapsed: bool,
 }
 impl Quiet {
     pub fn reset(&mut self) {
-        self.empty_since = None;
+        *self = Self::default();
     }
+
     pub fn empty(&mut self, now: u64) -> bool {
         let since = *self.empty_since.get_or_insert(now);
         // read_within(..., 1) uses the kernel's now + timeout + 1 deadline.
-        now.saturating_sub(since) >= 2
+        self.elapsed = now.saturating_sub(since) >= 2;
+        self.elapsed
+    }
+
+    /// Once elapsed, consecutive empty polls on the monotonic boot clock
+    /// stay quiet until bytes arrive or the channel resets.
+    pub fn poll_empty(&mut self, ticks: impl FnOnce() -> u64) -> bool {
+        self.elapsed || self.empty(ticks())
     }
 }
 
@@ -135,6 +162,56 @@ impl WaitPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_reply_handoffs_once_per_round() {
+        assert!(round_handoff(true, true));
+    }
+
+    #[test]
+    fn no_pending_reply_skips_handoff() {
+        assert!(!round_handoff(true, false));
+        assert!(!round_handoff(false, true));
+    }
+
+    #[test]
+    fn busy_channels_share_round_handoff() {
+        let first = round_handoff(true, true);
+        let second = round_handoff(true, true);
+        assert_eq!(usize::from(first) + usize::from(second), 2,
+            "the helper is called once per round, not once per fragment");
+    }
+
+    #[test]
+    fn transfer_budget_samples_once_per_attempt_and_stops_at_deadline() {
+        let now = core::cell::Cell::new(100);
+        let reads = core::cell::Cell::new(0);
+        let mut budget = transfer_budget(10, || {
+            reads.set(reads.get() + 1);
+            now.get()
+        });
+        assert_eq!(reads.get(), 0, "no clock read for a turn with no transfer attempts");
+        assert!(budget());
+        assert_eq!(reads.get(), 1);
+        now.set(109);
+        assert!(budget());
+        now.set(110);
+        assert!(!budget(), "a transfer or preemption can cross the deadline");
+        assert_eq!(reads.get(), 3);
+    }
+
+    #[test]
+    fn elapsed_quiet_skips_clock_until_reset() {
+        let mut quiet = Quiet::default();
+        assert!(!quiet.poll_empty(|| 100));
+        assert!(!quiet.poll_empty(|| 101));
+        assert!(quiet.poll_empty(|| 102));
+        assert!(quiet.poll_empty(|| panic!("quiet already elapsed")));
+        quiet.reset();
+        assert!(!quiet.poll_empty(|| 105));
+        assert!(!quiet.poll_empty(|| 106));
+        assert!(quiet.poll_empty(|| 107));
+    }
+
     #[test]
     fn immediate_empty_poll_is_not_a_quiet_timeout() {
         let mut quiet = Quiet::default();

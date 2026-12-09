@@ -5,6 +5,7 @@
 mod declarations;
 pub use declarations::{
     LABELS as COMPONENTS, MAX_APPLY_REQUEST, MAX_FILE, MAX_TRIAL_SECONDS, MIN_TRIAL_SECONDS,
+    NET_ACCESS,
 };
 #[derive(Clone, Debug, PartialEq, Eq)]
 // Unused in the Linux host build; used on ABSD or by other includers of this file.
@@ -27,6 +28,12 @@ pub enum Request {
     },
     Confirm(u64),
     Rollback(u64),
+    /// Install the documented default of a component that has no policy at
+    /// all. Never replaces one.
+    Migrate {
+        revision: u64,
+        component: usize,
+    },
 }
 // Unused in the Linux host build; used on ABSD or by other includers of this file.
 #[allow(dead_code)]
@@ -144,6 +151,10 @@ impl Request {
                     replacements,
                 }
             }
+            6 => Self::Migrate {
+                revision: number(&mut bytes)?,
+                component: component(&mut bytes)?,
+            },
             3 => Self::Confirm(number(&mut bytes)?),
             4 => Self::Rollback(number(&mut bytes)?),
             _ => return Err("unknown configuration operation".into()),
@@ -191,6 +202,11 @@ impl Request {
                     out.extend_from_slice(bytes);
                 }
             }
+            Self::Migrate { revision, component } => {
+                out.push(6);
+                out.extend_from_slice(&revision.to_le_bytes());
+                out.push(*component as u8);
+            }
             Self::Confirm(id) | Self::Rollback(id) => {
                 out.push(if matches!(self, Self::Confirm(_)) {
                     3
@@ -227,6 +243,10 @@ mod tests {
             },
             Request::Confirm(7),
             Request::Rollback(7),
+            Request::Migrate {
+                revision: 9,
+                component: NET_ACCESS,
+            },
         ] {
             let bytes = request.encode();
             assert_eq!(Request::decode(&bytes), Ok(request));
@@ -258,7 +278,8 @@ mod tests {
             replacements: vec![(2, b"public".to_vec())],
         };
         assert_eq!(request.encode(), b"\x05\x09\0\0\0\0\0\0\0\x02\x06\0public");
-        for (count, length) in [(1, 4108), (2, 8207), (3, 12306), (4, 16405)] {
+        // The first four lengths are the ones the four-component set had.
+        for (count, length) in [(1, 4108), (2, 8207), (3, 12306), (4, 16405), (5, 20504)] {
             let replacements: Vec<_> = (0..count)
                 .rev()
                 .map(|c| (c, vec![b'a' + c as u8; 4096]))
@@ -287,11 +308,13 @@ mod tests {
         assert!(Request::decode(&header).is_err());
         for entries in [
             vec![(0, vec![1]), (0, vec![2])],
-            vec![(4, vec![1])],
+            vec![(5, vec![1])],
+            vec![(NET_ACCESS, vec![])],
+            vec![(255, vec![1])],
             vec![(0, vec![])],
             vec![(0, vec![1; 4097])],
             vec![(0, vec![1; 65535])],
-            (0..5).map(|_| (0, vec![1])).collect(),
+            (0..6).map(|_| (0, vec![1])).collect(),
         ] {
             assert!(
                 Request::decode(
@@ -322,5 +345,21 @@ mod tests {
         let mut show = Request::Show(None).encode();
         show.push(0);
         assert!(Request::decode(&show).is_err());
+    }
+    #[test]
+    fn net_access_is_the_fifth_component_and_the_first_four_keep_their_numbers() {
+        assert_eq!(COMPONENTS, ["network", "sshd", "authorized-keys", "hostname", "net-access"]);
+        assert_eq!(NET_ACCESS, 4);
+        let request = Request::Apply {
+            revision: 9,
+            replacements: vec![(NET_ACCESS, b"absd-net-access/1\n".to_vec())],
+        };
+        assert_eq!(request.encode(), b"\x05\x09\0\0\0\0\0\0\0\x04\x12\0absd-net-access/1\n");
+        assert_eq!(Request::decode(&request.encode()), Ok(request));
+        assert_eq!(Request::decode(&[0, 4]), Ok(Request::Show(Some(NET_ACCESS))));
+        // A shell built before the component existed never sends 4; one built
+        // after it is refused by an older sshd exactly as component 5 is here.
+        assert!(Request::decode(&[0, 5]).is_err());
+        assert!(Request::decode(&[1, 5, 1, 0, b'x']).is_err());
     }
 }

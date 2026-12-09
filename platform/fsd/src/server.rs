@@ -10,6 +10,7 @@ use crate::proto::{
     self, Frame, MAX_IO, MAX_MOUNTS, Mount, Reader, derive, normalize, op, status, within,
 };
 use crate::recovery;
+use crate::route::{self, MountId, Remote, Route, Want};
 use crate::lease_status::{LeaseStatus,Reservation,Target};
 use crate::lease_request::Policy;
 use crate::release::{BOUND, HIDDEN, hidden};
@@ -125,12 +126,18 @@ enum Role {
     Logger,
     /// Init's private maintenance inspector: `crate::maintenance::DIR` only.
     Maintenance,
+    /// A file helper (`crate::route`): a spare of the session on channel
+    /// `owner` that gave up its view (`op::HELPER`). Every frame it sends is
+    /// an answer to a request the server forwarded; it is served nothing.
+    Helper { owner: usize },
     /// `withdrawn`: the registry ended the row (`withdraw_lease`). Terminal:
     /// the lease is never served again; only `fence_lease` sets `fenced`.
     Lease { reference:Reservation,target:Target,root:bool,active:bool,withdrawn:bool,fenced:bool,effects:LeaseEffects },
     /// A session's own channel and the spares reserved for its children.
     Session {
         spares: Vec<usize>,
+        request_number: u64,
+        mount_number: i64,
     },
     /// A spare of the session on channel `owner`, bound for one child.
     Spare {
@@ -163,6 +170,14 @@ struct Channel {
     mounts: Vec<Mount>,
     opens: BTreeMap<u64, Open>,
     next_open: u64,
+    /// Routed mounts in this view, and what is open under them. Handle
+    /// numbers come from `next_open`, as local opens' do.
+    routes: Vec<Route>,
+    remote: BTreeMap<u64, Remote>,
+    /// The right to ATTACH one helper's export in this view, given by the
+    /// session's DERIVE (`route::Grant`). A session's own channel needs
+    /// none; any other view without one attaches nothing.
+    grant: Option<route::Grant>,
     /// This channel's one request the server has served but not answered
     /// yet (`Held`); the channel is parked while it is set. Owned by this
     /// channel alone and cleared without a reply only when its recipient
@@ -176,7 +191,7 @@ struct Channel {
 enum Held {
     /// A success reply that promises durability: sent once cycle `ticket`
     /// (the first one begun after the request's effect) has completed.
-    Reply { ticket: u64, seq: u64, frame: Vec<u8>, commit: bool, since: u64, op: u8 },
+    Reply { ticket: u64, seq: u64, frame: proto::UnstampedFrame, commit: bool, since: u64, op: u8 },
     /// A request that ran out of blocks that commits will free: served
     /// again, once, after cycle `after` has completed.
     Redispatch { after: u64, seq: u64, body: Vec<u8>, since: u64 },
@@ -214,6 +229,16 @@ pub enum CommitWork {
     Stepped(Step),
 }
 
+/// What `Server::route` made of a request.
+enum Routed {
+    /// Nothing routed is involved: serve it from the local filesystem.
+    Local,
+    /// Answered here.
+    Reply(proto::UnstampedFrame),
+    /// Forwarded to a helper; the channel is parked for its answer.
+    Held,
+}
+
 /// Whether a served request's success promises durability (rule R4).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Durability {
@@ -223,12 +248,6 @@ enum Durability {
     WhilePending,
     /// Always held: it needs at least a flush.
     Always,
-}
-
-fn reply_status(frame: &[u8]) -> i64 {
-    frame
-        .get(proto::HEADER..proto::HEADER + 8)
-        .map_or(status::INVALID, |bytes| i64::from_le_bytes(bytes.try_into().unwrap()))
 }
 
 fn logger_path(path:&[u8])->bool {
@@ -243,13 +262,16 @@ impl Channel {
             mounts: Vec::new(),
             opens: BTreeMap::new(),
             next_open: 1,
+            routes: Vec::new(),
+            remote: BTreeMap::new(),
+            grant: None,
             held: None,
         }
     }
     /// Whether requests other than control ones are served.
     fn serves(&self) -> bool {
         match self.role {
-            Role::Unbound => false,
+            Role::Unbound | Role::Helper { .. } => false,
             Role::Control | Role::Logger | Role::Maintenance | Role::Session { .. } => true,
             Role::Spare { bound, .. } => bound,
             Role::Lease{active,fenced,..}=>active && !fenced,
@@ -349,10 +371,10 @@ fn attr_bytes(frame: Frame, attr: Attr) -> Frame {
         .u64(attr.mtime)
 }
 
-fn reply(result: Result<i64, i64>) -> Vec<u8> {
+fn reply(result: Result<i64, i64>) -> proto::UnstampedFrame {
     match result {
-        Ok(value) => Frame::reply(value).finish(),
-        Err(code) => Frame::reply(code).finish(),
+        Ok(value) => Frame::reply(value).finish_unstamped(),
+        Err(code) => Frame::reply(code).finish_unstamped(),
     }
 }
 
@@ -389,6 +411,8 @@ pub struct Server<D: Device> {
     wanted: u64,
     /// Lease reserve replies the registry released (`release_external`).
     external: Vec<Released>,
+    /// Routed mounts' helpers and forwarded requests (`crate::route`).
+    routing: route::Table,
     /// Effect-owner records and obligations; `None` until enabled.
     effects: Option<crate::effects::Ledger>,
     /// The op `effect` last accepted, for naming a target afterwards.
@@ -460,6 +484,7 @@ impl<D: Device> Server<D> {
             idle_cycle: false,
             wanted: 0,
             external: Vec::new(),
+            routing: route::Table::default(),
             effects: None,
             last_effect: None,
             settle_commit: Self::sync,
@@ -818,6 +843,85 @@ impl<D: Device> Server<D> {
     pub fn retire_logger(&mut self,channel:usize) {
         if self.channels.get(channel).is_some_and(|c|c.role==Role::Logger){self.drop_opens(channel);self.drop_held(channel);}
     }
+    /// Whether `channel` is a file helper's (`crate::route`): the loop
+    /// writes it forwarded requests and reads their answers.
+    pub fn is_helper(&self, channel: usize) -> bool {
+        self.channels.get(channel).is_some_and(|c| matches!(c.role, Role::Helper { .. }))
+    }
+    /// The helper on `channel`, if any, is over: the channel is being
+    /// taken back by its session or the session is ending. Its askers are
+    /// answered `IO` now; its mounts answer `IO` until detached.
+    fn end_helper(&mut self, channel: usize) {
+        for pending in self.routing.end_helper(channel) {
+            self.route_answer(&pending, reply(Err(status::IO)));
+        }
+    }
+    /// The next forwarded request to write to `helper`'s channel. The loop
+    /// writes it as it writes a reply, without waiting on the helper.
+    pub fn helper_outbound(&mut self, helper: usize) -> Option<Vec<u8>> {
+        self.routing.take_outbound(helper)
+    }
+    /// `helper`'s channel ended (end of file, or nobody reads it any
+    /// more): its askers are answered `IO` now, and so is every later
+    /// request under its mounts.
+    pub fn helper_dead(&mut self, helper: usize) {
+        for pending in self.routing.helper_dead(helper) {
+            self.route_answer(&pending, reply(Err(status::IO)));
+        }
+    }
+    /// The loop's look at a live helper's pipes: once only the spare's two
+    /// keepers (sshd and the session's process) hold its ends and nothing
+    /// it sent is unread, the helper process is gone, and it is ended as
+    /// [`Server::helper_dead`] does. Without this its askers would wait out
+    /// the deadline until the session reused the spare.
+    pub fn check_helper(&mut self, helper: usize, state: Option<PipeState>) -> bool {
+        if !self.is_helper(helper) || !self.routing.alive(helper) {
+            return false;
+        }
+        if !state.is_some_and(|state| state.held_by(2) && state.request_available == 0) {
+            return false;
+        }
+        self.helper_dead(helper);
+        true
+    }
+    /// Whether the loop hands `body` to the lease registry: a lease request
+    /// by its opcode, from any channel but a helper's, whose frames are
+    /// answers that start with a status, not an opcode.
+    pub fn lease_request(&self, channel: usize, body: &[u8]) -> bool {
+        !self.is_helper(channel) && matches!(body.first(), Some(&op::LEASE_CHILD) | Some(&op::LEASE_ROOT))
+    }
+    /// Answers `TIMED_OUT` to every forwarded request past its deadline.
+    /// Called once a pass; costs nothing when nothing is forwarded.
+    pub fn expire_routes(&mut self, now: u64) -> usize {
+        let expired = self.routing.expire(now);
+        for pending in &expired {
+            self.route_answer(pending, reply(Err(status::TIMED_OUT)));
+        }
+        expired.len()
+    }
+    pub fn route_stats(&self) -> route::Stats {
+        self.routing.stats
+    }
+    /// Forwarded requests not yet answered.
+    pub fn routed_pending(&self) -> usize {
+        self.routing.pending()
+    }
+    /// Forwarded requests waiting to be written to `helper`.
+    pub fn helper_queued(&self, helper: usize) -> usize {
+        self.routing.queued(helper)
+    }
+    fn route_answer(&mut self, pending: &route::Pending, frame: proto::UnstampedFrame) {
+        // A channel no longer parked for that request gets nothing.
+        self.release_external(pending.channel, pending.seq, frame);
+    }
+    /// The view on `channel` is over: its routed mounts, what it had open
+    /// under them, and any answer it was waiting for.
+    fn end_routes(&mut self, channel: usize) {
+        self.channels[channel].routes.clear();
+        self.channels[channel].remote.clear();
+        self.channels[channel].grant = None;
+        self.routing.drop_channel(channel);
+    }
     /// Handle numbers in `channel`'s open table (the REBIND report).
     pub fn open_handles(&self,channel:usize)->Vec<u64>{self.channels.get(channel).map_or(Vec::new(),|c|c.opens.keys().copied().collect())}
     pub fn logger_opens(&self)->usize {self.channels.iter().filter(|c|c.role==Role::Logger).map(|c|c.opens.len()).sum()}
@@ -845,13 +949,17 @@ impl<D: Device> Server<D> {
     }
 
     pub fn recover_config(&mut self)->Result<(),Error>{self.config.recover(&mut self.fs)}
+    /// Whether a trial needs a clock sample for its expiry check.
+    pub fn config_expiry_pending(&self) -> bool {
+        self.config.deadline.is_some()
+    }
     pub fn expire_config(&mut self,now:u64)->Result<bool,Error>{self.config.expire(&mut self.fs,now)}
     fn config_open_generations(&self)->Vec<u64>{
         let mut blocked=Vec::new();
         let Ok(dirs)=self.fs.read_dir(crate::config::ROOT) else{return blocked;};
         for (name,_) in dirs {
             let Some(id)=core::str::from_utf8(&name).ok().and_then(|s|s.strip_prefix('g')).and_then(|s|u64::from_str_radix(s,16).ok()) else{continue;};
-            let serials:Vec<u64>=(0..4).filter_map(|i|self.fs.stat(&crate::config::path(id,i)).ok().map(|a|a.serial)).collect();
+            let serials:Vec<u64>=(0..crate::config::COMPONENTS.len()).filter_map(|i|self.fs.stat(&crate::config::path(id,i)).ok().map(|a|a.serial)).collect();
             if self.channels.iter().any(|ch|ch.opens.values().any(|o|self.fs.fstat(o.fs).is_ok_and(|a|serials.contains(&a.serial)))){blocked.push(id);}
         }blocked
     }
@@ -861,7 +969,12 @@ impl<D: Device> Server<D> {
     /// path itself. Every filesystem call the dispatcher makes on a
     /// client's behalf goes through this.
     pub fn physical(&self, path: &[u8]) -> Vec<u8> {
-        if let Some(mapped)=self.config.resolve(path){return mapped;}
+        if let Some(mapped)=self.config.resolve(path){
+            // A generation without an optional component leaves that path as
+            // it was before the component existed: the image's own file, if
+            // any. An installation older than the component keeps its policy.
+            if !(crate::config::optional(path) && self.fs.stat(&mapped)==Err(Error::NotFound)) {return mapped;}
+        }
         if let Some(id) = &self.release
             && BOUND.iter().any(|root| within(path, root))
         {
@@ -929,6 +1042,7 @@ impl<D: Device> Server<D> {
     /// binding's work.
     pub fn active(&self, channel: usize) -> bool {
         self.channels[channel].serves() || self.channels[channel].draining
+            || (self.is_helper(channel) && self.routing.alive(channel))
     }
 
     /// Whether `channel` was released and may still have other holders.
@@ -967,14 +1081,23 @@ impl<D: Device> Server<D> {
 
     /// Serves one request as the loop does (docs/fsd-split-commit-20261120/CONTRACT.md): its
     /// effect is applied now and its commit left to the loop's cycles. The
-    /// reply (unstamped) is returned when it can go now; `None` when it is
-    /// held for a cycle and the channel is parked (`take_released`,
-    /// `take_retry`). CONFIG stays synchronous (contract 7a).
+    /// reply is returned with the request's sequence when it can go now.
+    /// A held reply or redispatch parks the channel until `take_released`
+    /// or `take_retry`. CONFIG stays synchronous (contract 7a).
     pub fn serve(&mut self, channel: usize, seq: u64, body: &[u8], pipes: &dyn Fn(usize) -> Option<PipeState>, now: u64) -> Option<Vec<u8>> {
-        self.serve_once(channel, seq, body, pipes, now, false)
+        self.serve_once(channel, seq, body, pipes, now, false).map(|reply| reply.stamp(seq))
     }
 
-    fn serve_once(&mut self, channel: usize, seq: u64, body: &[u8], pipes: &dyn Fn(usize) -> Option<PipeState>, now: u64, retry: bool) -> Option<Vec<u8>> {
+    fn serve_once(&mut self, channel: usize, seq: u64, body: &[u8], pipes: &dyn Fn(usize) -> Option<PipeState>, now: u64, retry: bool) -> Option<proto::UnstampedFrame> {
+        if self.is_helper(channel) {
+            self.helper_reply(channel, seq, body);
+            return None;
+        }
+        match self.route(channel, seq, body, now) {
+            Routed::Local => {}
+            Routed::Reply(frame) => return Some(frame),
+            Routed::Held => return None,
+        }
         let durability = self.durability(channel, body);
         let deferred = body.first() != Some(&op::CONFIG);
         self.fs.take_shortfall();
@@ -982,10 +1105,10 @@ impl<D: Device> Server<D> {
             self.defer = true;
             self.fs.set_deferred_commits(true);
         }
-        let reply = self.dispatch(channel, body, pipes, now);
+        let reply = self.dispatch_unstamped(channel, body, pipes, now);
         self.defer = false;
         self.fs.set_deferred_commits(false);
-        let status = reply_status(&reply);
+        let status = reply.reply_status();
         let op = body.first().copied().unwrap_or(0);
         let shortfall = self.fs.take_shortfall();
         if status == errno(Error::NoSpace) && !retry && let Some(n) = shortfall {
@@ -1168,15 +1291,14 @@ impl<D: Device> Server<D> {
     /// `seq`: queued for the loop to send. A channel no longer parked for
     /// that request (its holder is gone, or parked for a later one) gets
     /// nothing.
-    pub fn release_external(&mut self, channel: usize, answers: u64, mut frame: Vec<u8>) -> bool {
+    pub fn release_external(&mut self, channel: usize, answers: u64, frame: proto::UnstampedFrame) -> bool {
         let Some(target) = self.channels.get_mut(channel) else { return false };
         let Some(Held::External { seq, since, op }) = target.held else { return false };
         if seq != answers {
             return false;
         }
         target.held = None;
-        proto::stamp_seq(&mut frame, seq);
-        self.external.push(Released { channel, frame, since, op });
+        self.external.push(Released { channel, frame: frame.stamp(seq), since, op });
         true
     }
 
@@ -1191,10 +1313,9 @@ impl<D: Device> Server<D> {
                 let Some(Held::Reply { seq, mut frame, commit, since, op, .. }) = target.held.take() else { unreachable!() };
                 if commit {
                     // COMMIT reports the durable sequence its cycle reached.
-                    frame = Frame::reply(0).u64(sequence).finish();
+                    frame = Frame::reply(0).u64(sequence).finish_unstamped();
                 }
-                proto::stamp_seq(&mut frame, seq);
-                released.push(Released { channel, frame, since, op });
+                released.push(Released { channel, frame: frame.stamp(seq), since, op });
             }
         }
         released
@@ -1217,7 +1338,7 @@ impl<D: Device> Server<D> {
     /// `NO_SPACE`, never deferred again; a durability success is held as
     /// in [`Server::serve`].
     pub fn serve_retry(&mut self, retry: &Retry, pipes: &dyn Fn(usize) -> Option<PipeState>, now: u64) -> Option<Vec<u8>> {
-        self.serve_once(retry.channel, retry.seq, &retry.body, pipes, now, true)
+        self.serve_once(retry.channel, retry.seq, &retry.body, pipes, now, true).map(|reply| reply.stamp(retry.seq))
     }
 
     /// Something other than a client wrote the filesystem (the server's
@@ -1257,8 +1378,8 @@ impl<D: Device> Server<D> {
     }
 
     /// Serves one request `body` that arrived on `channel`; returns the
-    /// whole reply frame. `pipes` reports a channel's pipe state for the
-    /// binding checks.
+    /// whole reply frame, sequence 0. `pipes` reports a channel's pipe
+    /// state for the binding checks.
     pub fn dispatch(
         &mut self,
         channel: usize,
@@ -1266,6 +1387,18 @@ impl<D: Device> Server<D> {
         pipes: &dyn Fn(usize) -> Option<PipeState>,
         now: u64,
     ) -> Vec<u8> {
+        self.dispatch_unstamped(channel, body, pipes, now).stamp(0)
+    }
+
+    /// [`Server::dispatch`] with the reply unstamped
+    /// ([`Frame::finish_unstamped`]), for serving and holding replies.
+    fn dispatch_unstamped(
+        &mut self,
+        channel: usize,
+        body: &[u8],
+        pipes: &dyn Fn(usize) -> Option<PipeState>,
+        now: u64,
+    ) -> proto::UnstampedFrame {
         // Before: a listing must not trail a commit made outside a request
         // (lease preparation, scratch removal). After: a CLOSE, SYNC or
         // COMMIT, or a commit inside the filesystem.
@@ -1281,18 +1414,18 @@ impl<D: Device> Server<D> {
         body: &[u8],
         pipes: &dyn Fn(usize) -> Option<PipeState>,
         now: u64,
-    ) -> Vec<u8> {
+    ) -> proto::UnstampedFrame {
         let mut reader = Reader(body);
         let Some(code) = reader.u8() else {
             return reply(Err(status::INVALID));
         };
-        if self.lease_mode && matches!(code,op::BIND|op::RELEASE|op::DERIVE|op::UNDERIVE){return reply(Err(status::UNSUPPORTED));}
+        if self.lease_mode && matches!(code,op::BIND|op::RELEASE|op::DERIVE|op::UNDERIVE|op::HELPER|op::ATTACH|op::DETACH){return reply(Err(status::UNSUPPORTED));}
         match code {
             op::CONFIG if channel!=CONTROL => reply(Err(status::DENIED)),
             op::CONFIG => {
                 let blocked=self.config_open_generations();
                 match self.config.request(&mut self.fs,&mut reader,now,&blocked) {
-                    Ok(payload)=>Frame::reply(0).bytes(&payload).finish(),
+                    Ok(payload)=>Frame::reply(0).bytes(&payload).finish_unstamped(),
                     Err(error)=>reply(Err(errno(error))),
                 }
             }
@@ -1327,7 +1460,7 @@ impl<D: Device> Server<D> {
             // channel: the answer is a constant of this build.
             op::VERSION if reader.0.is_empty() => Frame::reply(0)
                 .bytes(&crate::version::encode(&crate::version::compiled()))
-                .finish(),
+                .finish_unstamped(),
             op::VERSION => reply(Err(status::INVALID)),
             _ if !self.channels[channel].serves() => {
                 self.refuse_effect(channel);
@@ -1347,9 +1480,21 @@ impl<D: Device> Server<D> {
                 let result = self.underive(channel, &mut reader);
                 reply(result)
             }
+            op::HELPER => {
+                let result = self.become_helper(channel, &mut reader);
+                reply(result)
+            }
+            op::ATTACH => {
+                let result = self.attach(channel, &mut reader);
+                reply(result)
+            }
+            op::DETACH => {
+                let result = self.detach(channel, &mut reader);
+                reply(result)
+            }
             op::MOUNTS => Frame::reply(0)
                 .mounts(&self.channels[channel].mounts)
-                .finish(),
+                .finish_unstamped(),
             op::SPACE => {
                 let geometry = self.fs.geometry();
                 Frame::reply(0)
@@ -1359,10 +1504,10 @@ impl<D: Device> Server<D> {
                     .u32(0)
                     .u64(self.fs.fs_id())
                     .u64(self.fs.sequence())
-                    .finish()
+                    .finish_unstamped()
             }
             op::COMMIT => match self.sync() {
-                Ok(()) => Frame::reply(0).u64(self.fs.sequence()).finish(),
+                Ok(()) => Frame::reply(0).u64(self.fs.sequence()).finish_unstamped(),
                 Err(error) => reply(Err(errno(error))),
             },
             op::READ_AT => self.read_at(channel, &mut reader),
@@ -1371,7 +1516,7 @@ impl<D: Device> Server<D> {
             op::CANONICAL => self.canonical(channel, &mut reader),
             op::EFFECTS if !reader.0.is_empty() => reply(Err(status::INVALID)),
             op::EFFECTS => match &self.effects {
-                Some(ledger) => Frame::reply(0).bytes(&ledger.listing(self.fs.sequence())).finish(),
+                Some(ledger) => Frame::reply(0).bytes(&ledger.listing(self.fs.sequence())).finish_unstamped(),
                 None => reply(Err(status::UNSUPPORTED)),
             },
             _ => {
@@ -1540,7 +1685,7 @@ impl<D: Device> Server<D> {
             None if target.ancestor(path) => return Err(status::READ_ONLY),
             None => return Err(status::NOT_FOUND),
         };
-        if target.opens.len() >= MAX_OPEN {
+        if target.opens.len() + target.remote.len() >= MAX_OPEN {
             return Err(status::TOO_MANY);
         }
         // Creating or truncating changes the filesystem: an effect.
@@ -1580,7 +1725,7 @@ impl<D: Device> Server<D> {
         Ok(handle as i64)
     }
 
-    fn read_at(&mut self, channel: usize, reader: &mut Reader) -> Vec<u8> {
+    fn read_at(&mut self, channel: usize, reader: &mut Reader) -> proto::UnstampedFrame {
         let result = (|| {
             let (_, open) = self.open_of(channel, reader)?;
             let offset = reader.u64().ok_or(status::INVALID)?;
@@ -1594,12 +1739,12 @@ impl<D: Device> Server<D> {
             Ok(buffer)
         })();
         match result {
-            Ok(data) => Frame::reply(data.len() as i64).bytes(&data).finish(),
+            Ok(data) => Frame::reply(data.len() as i64).bytes(&data).finish_unstamped(),
             Err(code) => reply(Err(code)),
         }
     }
 
-    fn stat(&mut self, channel: usize, code: u8, reader: &mut Reader) -> Vec<u8> {
+    fn stat(&mut self, channel: usize, code: u8, reader: &mut Reader) -> proto::UnstampedFrame {
         let result = if code == op::FSTAT {
             self.open_of(channel, reader)
                 .and_then(|(_, open)| self.fs.fstat(open.fs).map_err(errno))
@@ -1612,12 +1757,12 @@ impl<D: Device> Server<D> {
             })
         };
         match result {
-            Ok(attr) => attr_bytes(Frame::reply(0), attr).finish(),
+            Ok(attr) => attr_bytes(Frame::reply(0), attr).finish_unstamped(),
             Err(code) => reply(Err(code)),
         }
     }
 
-    fn read_dir(&mut self, channel: usize, reader: &mut Reader) -> Vec<u8> {
+    fn read_dir(&mut self, channel: usize, reader: &mut Reader) -> proto::UnstampedFrame {
         let result = Self::path(reader).and_then(|path| {
             let target = &self.channels[channel];
             let whole = target.mount_for(&path).is_some();
@@ -1629,8 +1774,13 @@ impl<D: Device> Server<D> {
                 for (index,logical) in crate::config::PATHS.iter().enumerate(){
                     if let Some(slash)=logical.iter().rposition(|&b|b==b'/')
                         && &logical[..slash]==path.as_slice(){
-                            let name=logical[slash+1..].to_vec();entries.retain(|(n,_)|*n!=name);
-                            entries.push((name,self.fs.stat(&crate::config::path(id,index)).map_err(errno)?));
+                            let name=logical[slash+1..].to_vec();
+                            let attr=self.fs.stat(&crate::config::path(id,index));
+                            // An absent optional component: the directory is as it
+                            // was, with the image's own file if there is one (OPEN agrees).
+                            if attr==Err(Error::NotFound) && crate::config::COMPONENTS[index].optional {continue;}
+                            entries.retain(|(n,_)|*n!=name);
+                            entries.push((name,attr.map_err(errno)?));
                         }
                 }entries.sort_by(|a,b|a.0.cmp(&b.0));
             }
@@ -1664,7 +1814,7 @@ impl<D: Device> Server<D> {
                 if frame.0.len() > proto::MAX_BODY {
                     return reply(Err(status::INVALID));
                 }
-                frame.finish()
+                frame.finish_unstamped()
             }
             Err(code) => reply(Err(code)),
         }
@@ -1687,7 +1837,7 @@ impl<D: Device> Server<D> {
         entries.sort_by(|a, b| a.0.cmp(&b.0));
     }
 
-    fn canonical(&mut self, channel: usize, reader: &mut Reader) -> Vec<u8> {
+    fn canonical(&mut self, channel: usize, reader: &mut Reader) -> proto::UnstampedFrame {
         let result = Self::path(reader).and_then(|path| {
             if !self.channels[channel].visible(&path) {
                 return Err(status::NOT_FOUND);
@@ -1698,9 +1848,327 @@ impl<D: Device> Server<D> {
             Ok(path)
         });
         match result {
-            Ok(path) => Frame::reply(path.len() as i64).bytes(&path).finish(),
+            Ok(path) => Frame::reply(path.len() as i64).bytes(&path).finish_unstamped(),
             Err(code) => reply(Err(code)),
         }
+    }
+
+    /// Decides whether `body` concerns a routed mount of `channel`, and if
+    /// so answers it or forwards it. Every check a helper could get wrong
+    /// is made here: what the channel may name, that nothing is written,
+    /// and how many files it holds open.
+    fn route(&mut self, channel: usize, seq: u64, body: &[u8], now: u64) -> Routed {
+        let target = &self.channels[channel];
+        if target.routes.is_empty() && target.remote.is_empty() {
+            return Routed::Local;
+        }
+        if !target.serves() {
+            return Routed::Local;
+        }
+        let mut reader = Reader(body);
+        let Some(code) = reader.u8() else { return Routed::Local };
+        let refuse = |code: i64| Routed::Reply(reply(Err(code)));
+        match code {
+            op::CLOSE | op::READ_AT | op::FSTAT | op::WRITE_AT | op::SET_LEN | op::SYNC | op::SET_READONLY | op::LOCK => {
+                let Some(handle) = reader.u64() else { return Routed::Local };
+                let Some(open) = target.remote.get(&handle).cloned() else { return Routed::Local };
+                let route = Route { path: Vec::new(), helper: open.helper, incarnation: open.incarnation, mount: open.mount, export: open.export, prefix: Vec::new(), attached: false };
+                let id = |frame: Frame| frame.u8(open.id.len() as u8).bytes(&open.id);
+                let (want, request) = match code {
+                    op::CLOSE => {
+                        self.channels[channel].remote.remove(&handle);
+                        return Routed::Reply(reply(Ok(0)));
+                    }
+                    op::SYNC => return Routed::Reply(reply(Ok(0))),
+                    op::WRITE_AT | op::SET_LEN => return refuse(status::DENIED),
+                    op::SET_READONLY => return refuse(status::READ_ONLY),
+                    op::LOCK => return refuse(status::UNSUPPORTED),
+                    op::FSTAT => (Want::Attr, id(Frame::request(route::op::GETATTR).u64(open.export))),
+                    _ => {
+                        let (Some(offset), Some(length)) = (reader.u64(), reader.u32()) else {
+                            return refuse(status::INVALID);
+                        };
+                        let length = length.min(MAX_IO as u32);
+                        (Want::Read(length), id(Frame::request(route::op::READ).u64(open.export).u64(offset).u32(length)))
+                    }
+                };
+                self.forward(&route, channel, seq, code, want, request, now)
+            }
+            op::RENAME => {
+                let (Some(_), Some(length)) = (reader.u8(), reader.u16()) else { return Routed::Local };
+                let Some(from) = reader.take(length as usize).and_then(normalize) else { return Routed::Local };
+                let Some(to) = normalize(reader.rest()) else { return Routed::Local };
+                if [&from, &to].iter().any(|path| route::covering(&target.routes, path).is_some()) {
+                    return refuse(status::READ_ONLY);
+                }
+                if [&from, &to].iter().any(|path| route::below(&target.routes, path)) {
+                    return refuse(status::BUSY);
+                }
+                Routed::Local
+            }
+            op::OPEN | op::STAT | op::READ_DIR | op::CANONICAL | op::MKDIR | op::RMDIR | op::UNLINK | op::SET_READONLY_PATH => {
+                let flags = match code {
+                    op::OPEN => match reader.u32() {
+                        Some(flags) => flags,
+                        None => return Routed::Local,
+                    },
+                    op::SET_READONLY_PATH => {
+                        if reader.u8().is_none() {
+                            return Routed::Local;
+                        }
+                        0
+                    }
+                    _ => 0,
+                };
+                let Some(path) = normalize(reader.rest()) else { return Routed::Local };
+                let Some(route) = route::covering(&target.routes, &path).cloned() else {
+                    // Removing a directory a routed mount stands in would
+                    // leave the mount with no way down to it.
+                    if code == op::RMDIR && route::below(&target.routes, &path) {
+                        return refuse(status::BUSY);
+                    }
+                    return Routed::Local;
+                };
+                let (want, helper_op) = match code {
+                    op::OPEN if flags & !1 != 0 => return refuse(status::READ_ONLY),
+                    op::OPEN if target.opens.len() + target.remote.len() >= MAX_OPEN => return refuse(status::TOO_MANY),
+                    op::OPEN => (Want::Open, route::op::LOOKUP),
+                    op::STAT => (Want::Attr, route::op::LOOKUP),
+                    op::CANONICAL => (Want::Canonical(path.clone()), route::op::LOOKUP),
+                    op::READ_DIR => (Want::ReadDir, route::op::READDIR),
+                    _ => return refuse(status::READ_ONLY),
+                };
+                let request = Frame::request(helper_op).u64(route.export).bytes(&route.relative(&path));
+                self.forward(&route, channel, seq, code, want, request, now)
+            }
+            _ => Routed::Local,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward(&mut self, route: &Route, channel: usize, seq: u64, code: u8, want: Want, request: Frame, now: u64) -> Routed {
+        let Role::Session { request_number, .. } = &mut self.channels[route.mount.session].role else {
+            return Routed::Reply(reply(Err(status::IO)));
+        };
+        match self.routing.forward(route, request_number, (channel, seq), want, request, now) {
+            Ok(()) => {
+                self.hold_external(channel, seq, now, code);
+                Routed::Held
+            }
+            Err(code) => Routed::Reply(reply(Err(code))),
+        }
+    }
+
+    /// One frame from a helper: the answer to the forwarded request its
+    /// sequence word numbers, or nothing. What the asker is told is built
+    /// here from the checked parts of the helper's answer.
+    fn helper_reply(&mut self, helper: usize, id: u64, body: &[u8]) {
+        let Some(pending) = self.routing.complete(helper, id) else { return };
+        let mut reader = Reader(body);
+        let frame = match reader.i64() {
+            Some(code) if code < 0 => Some(reply(Err(route::refusal(code)))),
+            Some(code) => self.routed_reply(&pending, code, &mut reader),
+            None => None,
+        };
+        let frame = frame.unwrap_or_else(|| {
+            self.routing.stats.malformed += 1;
+            reply(Err(status::IO))
+        });
+        self.route_answer(&pending, frame);
+    }
+
+    fn routed_reply(&mut self, pending: &route::Pending, code: i64, reader: &mut Reader) -> Option<proto::UnstampedFrame> {
+        match &pending.want {
+            Want::Open | Want::Attr | Want::Canonical(_) if code != 0 => None,
+            Want::Open => {
+                let (_, id) = route::lookup(reader)?;
+                // The mount is still in this view: a detach, a new binding
+                // or the session's end would have dropped the request.
+                let target = &mut self.channels[pending.channel];
+                if target.opens.len() + target.remote.len() >= MAX_OPEN {
+                    return Some(reply(Err(status::TOO_MANY)));
+                }
+                let handle = target.next_open;
+                target.next_open += 1;
+                target.remote.insert(handle, Remote { mount: pending.mount, helper: pending.helper, incarnation: pending.incarnation, export: pending.export, id });
+                Some(reply(Ok(handle as i64)))
+            }
+            Want::Canonical(path) => {
+                route::lookup(reader)?;
+                Some(Frame::reply(path.len() as i64).bytes(path).finish_unstamped())
+            }
+            Want::Attr => {
+                // STAT asked by LOOKUP, FSTAT by GETATTR: the identifier,
+                // when there is one, is not the asker's to see.
+                let attr = route::Attr::parse(reader)?;
+                Some(attr.encode(Frame::reply(0), pending.mount.number).finish_unstamped())
+            }
+            Want::Read(length) => {
+                let data = reader.rest();
+                (code as u64 <= u64::from(*length) && data.len() as i64 == code)
+                    .then(|| Frame::reply(code).bytes(data).finish_unstamped())
+            }
+            Want::ReadDir => {
+                let mut entries = route::entries(code, reader)?;
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut frame = Frame::reply(entries.len() as i64);
+                for (name, attr) in &entries {
+                    frame = attr.encode(frame.u16(name.len() as u16).bytes(name), pending.mount.number);
+                }
+                (frame.0.len() <= proto::MAX_BODY).then(|| frame.finish_unstamped())
+            }
+        }
+    }
+
+    /// The session a serving channel belongs to: itself for a session, its
+    /// owner for a bound spare. Nothing else may route its view.
+    fn session_of(&self, channel: usize) -> Option<usize> {
+        match self.channels[channel].role {
+            Role::Session { .. } => Some(channel),
+            Role::Spare { owner, bound: true } => Some(owner),
+            _ => None,
+        }
+    }
+
+    /// DERIVE's attach grant (`route::GRANT_ATTACH`, `u8 helper, u64 export,
+    /// u16 length, export path`): a live helper of this session, and the
+    /// part of its export the child may attach (`/` for all of it).
+    fn grant_of(&self, session: usize, reader: &mut Reader) -> Result<route::Grant, i64> {
+        let helper = self.spare_of(session, reader)?;
+        let export = reader.u64().ok_or(status::INVALID)?;
+        let length = reader.u16().ok_or(status::INVALID)? as usize;
+        let mut prefix = reader.take(length).and_then(normalize).ok_or(status::INVALID)?;
+        if self.channels[helper].role != (Role::Helper { owner: session }) {
+            return Err(status::INVALID);
+        }
+        let incarnation = self.routing.incarnation(helper).ok_or(status::IO)?;
+        if prefix == b"/" {
+            prefix.clear();
+        }
+        Ok(route::Grant { helper, incarnation, export, prefix })
+    }
+
+    /// HELPER: this bound spare gives up its view and becomes a file helper
+    /// of its session. What it had open, and any routes it was given, go;
+    /// from now on it is served nothing. The reply names its spare in the
+    /// session's DERIVE numbering, for the session's ATTACH.
+    fn become_helper(&mut self, channel: usize, reader: &mut Reader) -> Result<i64, i64> {
+        let Role::Spare { owner, bound: true } = self.channels[channel].role else {
+            return Err(status::DENIED);
+        };
+        let protocol = reader.u32().ok_or(status::INVALID)?;
+        if !reader.0.is_empty() {
+            return Err(status::INVALID);
+        }
+        if protocol != route::PROTOCOL {
+            return Err(status::UNSUPPORTED);
+        }
+        let Role::Session { spares, .. } = &self.channels[owner].role else {
+            return Err(status::IO);
+        };
+        let spare = spares.iter().position(|&spare| spare == channel).ok_or(status::IO)?;
+        self.drop_opens(channel);
+        self.end_routes(channel);
+        let target = &mut self.channels[channel];
+        target.mounts.clear();
+        target.role = Role::Helper { owner };
+        let (_, ended) = self.routing.add_helper(channel);
+        debug_assert!(ended.is_empty(), "a bound spare had no helper");
+        Ok((spare + 1) as i64)
+    }
+
+    /// ATTACH: a routed, read-only mount in the caller's own view, served by
+    /// a live helper of the caller's own session. The mount point must be a
+    /// directory the view can already see under one of its mounts, so
+    /// attaching shows it no name it could not see, and must not nest with
+    /// another routed mount or hide a local one.
+    fn attach(&mut self, channel: usize, reader: &mut Reader) -> Result<i64, i64> {
+        let session = self.session_of(channel).ok_or(status::DENIED)?;
+        let helper = self.spare_of(session, reader)?;
+        let export = reader.u64().ok_or(status::INVALID)?;
+        let path = Self::path(reader)?;
+        // The session's own view may attach any of its helpers' exports. A
+        // derived view attaches only what its DERIVE granted: that helper
+        // incarnation, that export, from the granted path down.
+        let prefix = if session == channel {
+            Vec::new()
+        } else {
+            match &self.channels[channel].grant {
+                Some(grant) if grant.helper == helper && grant.export == export
+                    && self.routing.incarnation(helper) == Some(grant.incarnation) => grant.prefix.clone(),
+                _ => return Err(status::DENIED),
+            }
+        };
+        if self.channels[helper].role != (Role::Helper { owner: session }) {
+            return Err(status::INVALID);
+        }
+        let incarnation = self.routing.incarnation(helper).ok_or(status::IO)?;
+        if !Self::valid_session_mounts(&[Mount::new(&path, false)]) {
+            return Err(status::INVALID);
+        }
+        let target = &self.channels[channel];
+        if target.mount_for(&path).is_none() {
+            return Err(status::NOT_FOUND);
+        }
+        if target.mounts.iter().any(|mount| mount.path != path && within(&mount.path, &path)) {
+            // A local mount below the mount point would be hidden by it.
+            return Err(status::BUSY);
+        }
+        if target.routes.iter().any(|route| within(&path, &route.path) || within(&route.path, &path)) {
+            return Err(status::BUSY);
+        }
+        if target.routes.len() >= route::MAX_ROUTES {
+            return Err(status::TOO_MANY);
+        }
+        match self.fs.stat(&self.physical(&path)) {
+            Ok(attr) if attr.kind == Kind::Dir => {}
+            Ok(_) => return Err(-20),
+            Err(error) => return Err(errno(error)),
+        }
+        let Role::Session { mount_number, .. } = &mut self.channels[session].role else {
+            return Err(status::IO);
+        };
+        *mount_number = mount_number.checked_add(1).ok_or(status::TOO_MANY)?;
+        let number = *mount_number;
+        let mount = MountId { session, number: number as u64 };
+        self.channels[channel].routes.push(Route { path, helper, incarnation, mount, export, prefix, attached: true });
+        Ok(number)
+    }
+
+    /// DETACH: the routed mount at `path` in the caller's view. In the view
+    /// that attached it, it ends there and in every view derived from it;
+    /// in a derived view only that view's copy goes. What was open under it
+    /// is closed, and whoever was waiting on the helper for it is answered
+    /// `IO`.
+    fn detach(&mut self, channel: usize, reader: &mut Reader) -> Result<i64, i64> {
+        let path = Self::path(reader)?;
+        let route = self.channels[channel]
+            .routes
+            .iter()
+            .find(|route| route.path == path)
+            .cloned()
+            .ok_or(status::NOT_FOUND)?;
+        let mut closed = 0;
+        if route.attached {
+            for target in &mut self.channels {
+                target.routes.retain(|r| r.mount != route.mount);
+                let before = target.remote.len();
+                target.remote.retain(|_, open| open.mount != route.mount);
+                closed += before - target.remote.len();
+            }
+            for pending in self.routing.drop_mount(route.mount) {
+                self.route_answer(&pending, reply(Err(status::IO)));
+            }
+        } else {
+            // The view keeps nothing of it: its copy, and files it opened
+            // through that copy (the mount number is the view's only one).
+            let target = &mut self.channels[channel];
+            target.routes.retain(|r| r.mount != route.mount);
+            let before = target.remote.len();
+            target.remote.retain(|_, open| open.mount != route.mount);
+            closed = before - target.remote.len();
+        }
+        Ok(closed as i64)
     }
 
     fn slot_index(&self, raw: u8) -> Result<usize, i64> {
@@ -1868,6 +2336,8 @@ impl<D: Device> Server<D> {
         }
         self.channels[slot].role = Role::Session {
             spares: spares.clone(),
+            request_number: 0,
+            mount_number: 0,
         };
         self.channels[slot].mounts = mounts.clone();
         self.reset(slot);
@@ -1893,6 +2363,8 @@ impl<D: Device> Server<D> {
     /// over, and the loop is asked to discard what predates the binding.
     fn reset(&mut self, channel: usize) {
         self.drop_opens(channel);
+        self.end_routes(channel);
+        self.end_helper(channel);
         // The target slot's previous holder is gone. CONTROL, which
         // carries this BIND's own (possibly held) reply, is never a target.
         self.drop_held(channel);
@@ -1905,7 +2377,7 @@ impl<D: Device> Server<D> {
 
     fn release(&mut self, reader: &mut Reader) -> Result<i64, i64> {
         let slot = self.slot_index(reader.u8().ok_or(status::INVALID)?)?;
-        let Role::Session { spares } = self.channels[slot].role.clone() else {
+        let Role::Session { spares, .. } = self.channels[slot].role.clone() else {
             return Err(status::INVALID);
         };
         // The session's own scratch (`/tmp/session-N`): gone with the
@@ -1927,6 +2399,8 @@ impl<D: Device> Server<D> {
             // quiesces only after that. Only a new binding (`bind`)
             // discards what predates it.
             self.drop_opens(channel);
+            self.end_routes(channel);
+            self.end_helper(channel);
             let target = &mut self.channels[channel];
             target.next_open = 1;
             target.role = Role::Unbound;
@@ -1959,7 +2433,7 @@ impl<D: Device> Server<D> {
     }
 
     fn spare_of(&self, channel: usize, reader: &mut Reader) -> Result<usize, i64> {
-        let Role::Session { spares } = &self.channels[channel].role else {
+        let Role::Session { spares, .. } = &self.channels[channel].role else {
             return Err(status::DENIED);
         };
         let index = reader.u8().ok_or(status::INVALID)? as usize;
@@ -1996,8 +2470,27 @@ impl<D: Device> Server<D> {
             }
             _ => return Err(status::INVALID),
         };
+        let grant = match reader.u8() {
+            None => None,
+            Some(route::GRANT_ATTACH) => Some(self.grant_of(channel, reader)?),
+            Some(_) => return Err(status::INVALID),
+        };
         if !reader.0.is_empty() {
             return Err(status::INVALID);
+        }
+        // Routed mounts go down only as the local mounts do, never wider
+        // than the session's own; a grant only inside what is passed down.
+        let routes = route::derive(&self.channels[channel].routes, &mounts);
+        if routes.len() > route::MAX_ROUTES {
+            return Err(status::TOO_MANY);
+        }
+        if let Some(grant) = &grant {
+            // A child holding a narrowed copy of this helper's export may be
+            // granted only what lies inside that copy.
+            let copies: Vec<&Route> = routes.iter().filter(|r| r.helper == grant.helper && r.export == grant.export).collect();
+            if !copies.iter().all(|r| r.prefix.is_empty() || within(&grant.prefix, &r.prefix)) {
+                return Err(status::DENIED);
+            }
         }
         // The keepers of a spare are the control channel's holder and the
         // session's own process; an earlier child (and anything it
@@ -2010,6 +2503,8 @@ impl<D: Device> Server<D> {
             owner: channel,
             bound: true,
         };
+        self.channels[spare].routes = routes;
+        self.channels[spare].grant = grant;
         self.channels[spare].mounts = mounts.clone();
         self.events.push(Event::Derived {
             spare,
@@ -2023,6 +2518,8 @@ impl<D: Device> Server<D> {
         let spare = self.spare_of(channel, reader)?;
         let closed = self.channels[spare].opens.len();
         self.drop_opens(spare);
+        self.end_routes(spare);
+        self.end_helper(spare);
         // The spare's holder has ended: a reply held for it has no reader
         // (composition audit D5).
         self.drop_held(spare);
@@ -2112,7 +2609,7 @@ mod authority_tests {
         let mut disk = Blank(Map::new());
         absd_fs::format(&mut disk, 7).unwrap();
         let mut server = Server::new(Fs::mount(disk, true).unwrap(), 4, Vec::new());
-        let held = |op| Some(Held::Reply { ticket: 1, seq: 1, frame: Vec::new(), commit: false, since: 0, op });
+        let held = |op| Some(Held::Reply { ticket: 1, seq: 1, frame: Frame::reply(0).finish_unstamped(), commit: false, since: 0, op });
         server.channels[2].held = held(op::MKDIR);
         server.channels[CONTROL].held = held(op::BIND);
         server.reset(2);

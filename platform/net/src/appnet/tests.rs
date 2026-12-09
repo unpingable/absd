@@ -1217,3 +1217,292 @@ mod independent_final_bucket {
         assert_eq!(client.now_ms(), 99 + RESOLVE_MS);
     }
 }
+
+// ---- the interactive default and the `any` rule (slice 2a) ----
+
+/// RESOLVE answered with `answer`, whatever resolver the policy names.
+fn lookup(broker: &mut Broker<Ep>, scope: ScopeKey, fake: &mut Fake, name: &str, answer: &[[u8; 4]]) -> Vec<u8> {
+    let frame = encode(header(RESOLVE, 0, 0), name.as_bytes());
+    match broker.request(scope, &frame, 0, true, fake) {
+        Outcome::Resolve { scope, name: asked, .. } => broker.resolved(scope, &asked, Ok((answer, 60_000)), 0, Some(([10, 0, 2, 0], 24))),
+        Outcome::Reply(bytes) => bytes,
+    }
+}
+
+fn default_policy() -> Policy {
+    policy(interactive_default(Some(QEMU_USER_RESOLVER)).as_bytes())
+}
+
+#[test]
+fn interactive_default_is_ports_80_and_443_of_any_public_name_for_operator_sessions() {
+    let p = default_policy();
+    assert!(p.installed());
+    assert_eq!(p.resolver(), Some(Address { ip: [10, 0, 2, 3], port: 53 }));
+    assert_eq!(p.bytes, 64 << 20);
+    for context in [Context::Remote, Context::Local] {
+        let mut broker = Broker::default();
+        let mut fake = Fake::default();
+        let who = broker.open_principal(context);
+        let scope = broker.begin(who, default_policy(), 0).unwrap();
+        let r = lookup(&mut broker, scope, &mut fake, "www.example.org", &[PUBLIC]);
+        assert_eq!(decode(&r).unwrap().1, &PUBLIC, "{context:?}");
+        assert_eq!(status(&open(&mut broker, scope, &mut fake, "www.example.org", PUBLIC, 443)), None, "{context:?}");
+        // Port 80 too (plain HTTP, outbound), and no other port.
+        assert_eq!(status(&open(&mut broker, scope, &mut fake, "www.example.org", PUBLIC, 80)), None, "{context:?}");
+        for port in [8080, 8443, 22] {
+            assert_eq!(status(&open(&mut broker, scope, &mut fake, "www.example.org", PUBLIC, port)), Some(Refusal::PortDenied));
+        }
+        // `any` is a name: a literal address is not covered, public or not.
+        assert_eq!(status(&open(&mut broker, scope, &mut fake, "", PUBLIC, 443)), Some(Refusal::HostDenied));
+        assert_eq!(status(&open(&mut broker, scope, &mut fake, "", [10, 0, 2, 2], 443)), Some(Refusal::HostDenied));
+        assert_eq!(fake.granted.len(), 2);
+    }
+}
+
+#[test]
+fn interactive_default_gives_services_and_boot_nothing() {
+    for context in [Context::Service, Context::Boot] {
+        let p = default_policy();
+        assert_eq!(p.check_name("www.example.org", context), Err(Refusal::HostDenied));
+        let mut broker = Broker::default();
+        let mut fake = Fake::default();
+        let who = broker.open_principal(context);
+        let scope = broker.begin(who, p, 0).unwrap();
+        let frame = encode(header(RESOLVE, 0, 0), b"www.example.org");
+        assert_eq!(status(&reply_of(broker.request(scope, &frame, 0, true, &mut fake))), Some(Refusal::HostDenied), "{context:?}");
+        assert_eq!(status(&open(&mut broker, scope, &mut fake, "www.example.org", PUBLIC, 443)), Some(Refusal::HostDenied));
+        assert_eq!(status(&open(&mut broker, scope, &mut fake, "", PUBLIC, 443)), Some(Refusal::HostDenied));
+        assert!(fake.granted.is_empty());
+    }
+}
+
+#[test]
+fn interactive_default_keeps_the_public_answers_filter() {
+    let mut broker = Broker::default();
+    let mut fake = Fake::default();
+    let who = broker.open_principal(Context::Remote);
+    let scope = broker.begin(who, default_policy(), 0).unwrap();
+    // Loopback, link-local, RFC 1918, shared and documentation space never bind.
+    for private in [[127, 0, 0, 1], [169, 254, 1, 1], [10, 0, 2, 2], [172, 16, 0, 1], [192, 168, 1, 1], [100, 64, 0, 1], [198, 51, 100, 7]] {
+        let r = lookup(&mut broker, scope, &mut fake, "rebind.example", &[private]);
+        assert_eq!(status(&r), Some(Refusal::AddressDenied), "{private:?}");
+        // Never-destinations are refused as such; the rest because nothing bound.
+        let refused = if never(private) { Refusal::AddressDenied } else { Refusal::NotResolved };
+        assert_eq!(status(&open(&mut broker, scope, &mut fake, "rebind.example", private, 443)), Some(refused), "{private:?}");
+    }
+    let r = lookup(&mut broker, scope, &mut fake, "mixed.example", &[[192, 168, 1, 1], PUBLIC]);
+    assert_eq!(decode(&r).unwrap().1, &PUBLIC);
+    assert!(fake.granted.is_empty());
+    // The machine's own network counts as private even when its numbers are public.
+    let mut broker = Broker::default();
+    let who = broker.open_principal(Context::Local);
+    let scope = broker.begin(who, default_policy(), 0).unwrap();
+    let frame = encode(header(RESOLVE, 0, 0), b"neighbour.example");
+    let Outcome::Resolve { scope, name, .. } = broker.request(scope, &frame, 0, true, &mut fake) else { panic!() };
+    let r = broker.resolved(scope, &name, Ok((&[PUBLIC], 60_000)), 0, Some(([93, 184, 216, 0], 24)));
+    assert_eq!(status(&r), Some(Refusal::AddressDenied));
+}
+
+#[test]
+fn interactive_default_without_a_resolver_refuses_lookups_by_name() {
+    let p = policy(interactive_default(None).as_bytes());
+    assert_eq!(p.resolver(), None);
+    let mut broker = Broker::default();
+    let mut fake = Fake::default();
+    let who = broker.open_principal(Context::Remote);
+    let scope = broker.begin(who, p, 0).unwrap();
+    let frame = encode(header(RESOLVE, 0, 0), b"www.example.org");
+    assert_eq!(status(&reply_of(broker.request(scope, &frame, 0, true, &mut fake))), Some(Refusal::NoResolver));
+}
+
+#[test]
+fn the_default_text_is_recognised_exactly() {
+    assert!(is_interactive_default(interactive_default(None).as_bytes()));
+    assert!(is_interactive_default(interactive_default(Some(QEMU_USER_RESOLVER)).as_bytes()));
+    assert!(is_interactive_default(interactive_default(Some([192, 0, 2, 53])).as_bytes()));
+    assert_eq!(
+        interactive_default(Some(QEMU_USER_RESOLVER)),
+        "absd-net-access/1\nresolver 10.0.2.3\nallow any 80 443 for remote\nallow any 80 443 for local\nbytes 67108864\n"
+    );
+    for other in [
+        &b""[..],
+        b"absd-net-access/1\n",
+        b"absd-net-access/1\nallow any 80 443 for remote\nallow any 80 443 for local\nbytes 67108864\nallow any 22\n",
+        b"absd-net-access/1\nallow any 443\nbytes 67108864\n",
+        // The earlier 443-only text is an ordinary policy now, not the default.
+        b"absd-net-access/1\nallow any 443 for remote\nallow any 443 for local\nbytes 67108864\n",
+        b"absd-net-access/1\nresolver 10.0.2.3:5353\nallow any 80 443 for remote\nallow any 80 443 for local\nbytes 67108864\n",
+        b"absd-net-access/1\nresolver 010.0.2.3\nallow any 80 443 for remote\nallow any 80 443 for local\nbytes 67108864\n",
+    ] {
+        assert!(!is_interactive_default(other), "{:?}", core::str::from_utf8(other));
+    }
+}
+
+#[test]
+fn a_present_file_replaces_the_default_whole() {
+    // The restricted profile: a file with only the header denies everything.
+    let p = policy(b"absd-net-access/1\n");
+    assert!(p.installed());
+    assert_eq!(p.check_name("www.example.org", Context::Remote), Err(Refusal::HostDenied));
+    let mut broker = Broker::default();
+    let mut fake = Fake::default();
+    let who = broker.open_principal(Context::Remote);
+    let scope = broker.begin(who, p, 0).unwrap();
+    assert_eq!(status(&open(&mut broker, scope, &mut fake, "www.example.org", PUBLIC, 443)), Some(Refusal::HostDenied));
+    // An exact-host file lists what it lists and nothing of the default.
+    let p = policy(b"absd-net-access/1\nresolver 192.0.2.53\nallow example.org 443\n");
+    assert_eq!(p.check_name("example.org", Context::Remote), Ok(()));
+    assert_eq!(p.check_name("www.example.org", Context::Remote), Err(Refusal::HostDenied));
+}
+
+#[test]
+fn any_rules_parse_strictly() {
+    for good in [
+        &b"absd-net-access/1\nallow any 443\n"[..],
+        b"absd-net-access/1\nallow any 80 443 for local\n",
+        b"absd-net-access/1\nallow any 443 for remote\nallow any 443 for local\n",
+        b"absd-net-access/1\nallow any 443\nallow example.org 80\n",
+    ] {
+        assert!(Policy::parse(good).is_ok(), "{:?}", core::str::from_utf8(good));
+    }
+    for (bad, line) in [
+        (&b"absd-net-access/1\nallow any\n"[..], 2),
+        // No range for `any`: it cannot be opted into private answers by rule.
+        (b"absd-net-access/1\nallow any 443 in 10.0.0.0/8\n", 2),
+        (b"absd-net-access/1\nallow any 443 for service\n", 2),
+        (b"absd-net-access/1\nallow any 443 for boot\n", 2),
+        (b"absd-net-access/1\nallow any 443\nallow any 80\n", 3),
+        (b"absd-net-access/1\nallow any 443 for local\nallow any 80\n", 3),
+        (b"absd-net-access/1\nallow Any 443\n", 2),
+        (b"absd-net-access/1\nallow any 0\n", 2),
+        (b"absd-net-access/1\nallow * 443\n", 2),
+    ] {
+        assert_eq!(Policy::parse(bad), Err(PolicyError { line }), "{:?}", core::str::from_utf8(bad));
+    }
+}
+
+#[test]
+fn a_rule_naming_a_host_replaces_any_for_that_host() {
+    let text = b"absd-net-access/1\nresolver 192.0.2.53\nallow any 443\nallow intranet.lan 8080 in 10.0.0.0/8 for remote\n";
+    let mut broker = Broker::default();
+    let mut fake = Fake::default();
+    let who = broker.open_principal(Context::Remote);
+    let scope = broker.begin(who, policy(text), 0).unwrap();
+    let r = lookup(&mut broker, scope, &mut fake, "intranet.lan", &[[10, 1, 2, 3], PUBLIC]);
+    assert_eq!(decode(&r).unwrap().1, &[10, 1, 2, 3]);
+    // The named rule's private range does not come with the wildcard's port.
+    assert_eq!(status(&open(&mut broker, scope, &mut fake, "intranet.lan", [10, 1, 2, 3], 443)), Some(Refusal::PortDenied));
+    assert_eq!(status(&open(&mut broker, scope, &mut fake, "intranet.lan", [10, 1, 2, 3], 8080)), None);
+    // Any other name: the wildcard, public answers only.
+    let r = lookup(&mut broker, scope, &mut fake, "other.lan", &[[10, 1, 2, 3]]);
+    assert_eq!(status(&r), Some(Refusal::AddressDenied));
+    // In a context the named rule does not serve, the wildcard decides.
+    let local = broker.open_principal(Context::Local);
+    let scope = broker.begin(local, policy(text), 0).unwrap();
+    let r = lookup(&mut broker, scope, &mut fake, "intranet.lan", &[[10, 1, 2, 3]]);
+    assert_eq!(status(&r), Some(Refusal::AddressDenied));
+}
+
+#[test]
+fn retiring_a_policy_fences_grants_and_strips_running_scopes() {
+    let mut broker = Broker::default();
+    let mut fake = Fake::default();
+    let who = broker.open_principal(Context::Remote);
+    let running = broker.begin(who, default_policy(), 0).unwrap();
+    lookup(&mut broker, running, &mut fake, "www.example.org", &[PUBLIC]);
+    let granted = decode(&open(&mut broker, running, &mut fake, "www.example.org", PUBLIC, 443)).unwrap().0;
+    assert_eq!((broker.total(), fake.revoked), (1, 0));
+    broker.retire(&mut fake);
+    assert_eq!((broker.total(), fake.revoked), (0, 1));
+    // The command that was running when the policy changed gets nothing more.
+    let frame = encode(header(RESOLVE, 0, 0), b"www.example.org");
+    assert_eq!(status(&reply_of(broker.request(running, &frame, 1, true, &mut fake))), Some(Refusal::NoPolicy));
+    assert_eq!(status(&open(&mut broker, running, &mut fake, "www.example.org", PUBLIC, 443)), Some(Refusal::NoPolicy));
+    assert!(status(&stream_req(&mut broker, running, &mut fake, granted, &inner(stream::READ, 16, &[]), 1)).is_some());
+    assert_eq!(fake.granted.len(), 1);
+    // The next command reads the policy now in force.
+    broker.end(running, &mut fake);
+    let next = broker.begin(who, policy(b"absd-net-access/1\n"), 2).unwrap();
+    assert_eq!(status(&reply_of(broker.request(next, &frame, 2, true, &mut fake))), Some(Refusal::HostDenied));
+}
+
+// ---- the issuer's trust statement (TRUST) ----
+
+#[test]
+fn trust_statement_has_two_exact_layouts_and_nothing_else_decodes() {
+    let pinned = Trust::Pinned { profile: [7; 32], issuer: [9; 32] };
+    assert_eq!(Trust::RootStore.encode(), [TRUST_STATEMENT, 1]);
+    assert_eq!(pinned.encode().len(), 66);
+    for trust in [Trust::RootStore, pinned] {
+        assert_eq!(Trust::decode(&trust.encode()), Some(trust));
+    }
+    let long = pinned.encode();
+    for bad in [
+        &[][..],
+        &[TRUST_STATEMENT],
+        &[TRUST_STATEMENT, 0],
+        &[TRUST_STATEMENT, 3],
+        &[TRUST_STATEMENT, 1, 0],
+        &[TRUST_STATEMENT + 1, 1],
+        &[0, 1],
+        &long[..65],
+        &[TRUST_STATEMENT, 2],
+        &[&long[..], &[0]].concat(),
+        &[&[TRUST_STATEMENT, 1][..], &long[2..]].concat(),
+    ] {
+        assert_eq!(Trust::decode(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn trust_is_stated_only_for_nothing_or_for_both_files() {
+    assert_eq!(Trust::of(None, None), Some(Trust::RootStore));
+    assert_eq!(Trust::of(Some([1; 32]), Some([2; 32])), Some(Trust::Pinned { profile: [1; 32], issuer: [2; 32] }));
+    assert_eq!(Trust::of(Some([1; 32]), None), None);
+    assert_eq!(Trust::of(None, Some([2; 32])), None);
+}
+
+#[test]
+fn trust_reply_refuses_other_versions_and_an_undecided_issuer() {
+    let stated = Some(Trust::RootStore);
+    let (h, body) = decode(&trust_reply(&[TRUST_STATEMENT], stated)).map(|(h, b)| (h, b.to_vec())).unwrap();
+    assert_eq!((h.op, h.status, Trust::decode(&body)), (TRUST, 0, stated));
+    for payload in [&[][..], &[TRUST_STATEMENT + 1], &[0], &[TRUST_STATEMENT, 0]] {
+        assert_eq!(status(&trust_reply(payload, stated)), Some(Refusal::Malformed), "{payload:?}");
+    }
+    assert_eq!(status(&trust_reply(&[TRUST_STATEMENT], None)), Some(Refusal::Unavailable));
+}
+
+#[test]
+fn an_issuer_that_does_not_know_trust_refuses_it_and_the_client_gets_no_default() {
+    // The broker alone is what an issuer older than TRUST does with the frame.
+    let (mut broker, scope, mut fake) = setup();
+    let frame = encode(header(TRUST, 0, 0), &[TRUST_STATEMENT]);
+    assert_eq!(status(&reply_of(broker.request(scope, &frame, 0, true, &mut fake))), Some(Refusal::Malformed));
+
+    struct Canned(VecDeque<u8>);
+    impl Pipe for Canned {
+        fn now_ms(&self) -> u64 { 1 }
+        fn read(&mut self, out: &mut [u8]) -> Result<Option<usize>, i64> {
+            let n = out.len().min(self.0.len());
+            for o in &mut out[..n] { *o = self.0.pop_front().unwrap(); }
+            Ok((n != 0).then_some(n))
+        }
+        fn write(&mut self, data: &[u8]) -> Result<Option<usize>, i64> { Ok(Some(data.len())) }
+    }
+    let answer = |reply: Vec<u8>| {
+        let mut bytes: VecDeque<u8> = (reply.len() as u16).to_be_bytes().into_iter().collect();
+        bytes.extend(reply);
+        Client::new(Canned(bytes), |_| {}).trust()
+    };
+    let ok = |body: &[u8]| encode(header(TRUST, 0, 0), body);
+    assert_eq!(answer(ok(&Trust::RootStore.encode())), Ok(Trust::RootStore));
+    assert_eq!(answer(refusal(TRUST, Refusal::Malformed, None)), Err(Error::Refused(Refusal::Malformed, 0)));
+    assert_eq!(answer(refusal(TRUST, Refusal::Unavailable, None)), Err(Error::Refused(Refusal::Unavailable, 0)));
+    // A success that is not exactly a statement, or that answers another
+    // operation, is not one.
+    assert_eq!(answer(ok(&[])), Err(Error::Channel(-22)));
+    assert_eq!(answer(ok(&[TRUST_STATEMENT, 2])), Err(Error::Channel(-22)));
+    assert_eq!(answer(ok(&[TRUST_STATEMENT + 1, 1])), Err(Error::Channel(-22)));
+    assert_eq!(answer(encode(header(RESOLVE, 0, 0), &Trust::RootStore.encode())), Err(Error::Channel(-22)));
+}

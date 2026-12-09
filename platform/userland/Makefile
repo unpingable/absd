@@ -40,6 +40,8 @@ CC_ABSD ?= $(error set CC_ABSD)
 POSIX_A ?= $(error set POSIX_A)
 CC := $(CC_ABSD)
 SIDEFLAGS := -DABSD_NO_MTIME -DABSD_NO_SIGNALS -DABSD_NO_UMASK
+# The C adapter returns ENOTTY for window-size queries.
+$(O)/cols.o: private SIDEFLAGS += -DABSD_COLS_NO_WINSIZE
 ABSD_AR ?= llvm-ar-18
 AR := $(ABSD_AR)
 else

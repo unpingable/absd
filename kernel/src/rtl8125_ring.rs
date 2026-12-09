@@ -311,6 +311,7 @@ impl Nic {
                 tx_frames: 0,
                 tx_refused: 0,
                 tx_errors: 0,
+                backend: crate::nic::NIC_BACKEND_UNKNOWN,
             },
             rx_next: 0,
             rx_stall: 0,

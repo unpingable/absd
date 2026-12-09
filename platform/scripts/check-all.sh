@@ -11,6 +11,7 @@ campaign_root=$(dirname "$root")
 "$root/scripts/stage-utils.sh"
 
 python3 -B -I "$root/scripts/test-cp-replacement.py"
+python3 -B -I "$root/scripts/test-utility-flags.py"
 python3 -B -I "$root/scripts/test-staged-spawn.py" --work "$root/target/staged-spawn-host"
 python3 -B -I "$root/scripts/test-process-wait.py"
 python3 -B -I "$root/scripts/test-session-tree-probe.py"
@@ -39,7 +40,10 @@ python3 -I "$root/scripts/test-civil-clock.py"
 python3 -B -I "$root/scripts/test_sqlite_clock.py"
 # #63 slice 1: the maintenance target's QEMU runner (words, shapes, judging).
 python3 -B -I "$root/scripts/test_maintenance_native.py"
+python3 -B -I "$root/scripts/test_exec_memory_consumer.py"
+python3 -B -I "$root/scripts/test_exec_memory_matrix.py"
 python3 -B -I "$root/scripts/test-authpath.py" --host
+python3 -B -I "$root/scripts/test-authpath.py" --mutants
 python3 -B -I "$root/scripts/test-authpath-packaging.py"
 python3 -B -I "$root/scripts/test-owe.py"
 python3 -B -I "$root/scripts/test-owe-packaging.py"
@@ -48,6 +52,8 @@ if [ "$ABSD_PROFILE" = full ]; then
     python3 -B -I "$root/scripts/test_nq_clock.py" --source "$(absd_source NQ)" \
         --work "$root/target/nq-clock-host" --target-dir "$root/target/nq-clock-host-target"
 fi
+# AG native matrix guest-instant oracle: host half, no QEMU and no AG source.
+python3 -B -I "$root/scripts/test_ag_native_oracle.py"
 python3 -I "$root/scripts/test-system-time.py" --work "$root/target/system-time-host"
 python3 -I "$root/scripts/test-plain-input-read.py" --work "$root/target/plain-input-read-host"
 python3 -I "$root/scripts/test-time-owner.py" --work "$root/target/time-owner-host" \
@@ -95,6 +101,15 @@ python3 -B -I "$root/scripts/test-agent-warm.py"
 python3 -B -I "$root/scripts/test-userland-tar-fixture.py"
 python3 -B -I "$root/scripts/test-warm-baseline.py"
 python3 -B -I "$root/scripts/test_native_c.py"
+python3 -B -I "$root/scripts/test_build_llvm_kit_link.py"
+python3 -B -I "$root/scripts/test_native_c_rulings.py"
+python3 -B -I "$root/scripts/test_native_c_members.py"
+python3 -B -I "$root/scripts/test_native_c_labels.py"
+python3 -B -I "$root/scripts/test_native_c_clearance.py"
+python3 -B -I "$root/scripts/test_native_c_release.py"
+python3 -B -I "$root/scripts/test_native_c_source_notices_control.py"
+python3 -B -I "$root/scripts/test_native_c_rand48_fixture.py"
+python3 -B -I "$root/scripts/test_native_awk_workflow.py"
 python3 -B -I "$root/scripts/test_ssh_stage_isolation.py"
 python3 -B -I "$root/scripts/tests/test_operator_projection.py"
 python3 -B -I "$root/scripts/tests/test_operator_tail_log.py"
@@ -102,10 +117,18 @@ python3 -B -I "$root/scripts/tests/test_plain_composition_deps.py"
 python3 -B -I "$root/scripts/tests/test_recovery_projection.py"
 python3 -B -I "$root/scripts/tests/test_sshd_projection.py"
 python3 -B -I "$root/scripts/tests/test_sshd_projection_completion.py"
+python3 -B -I "$root/scripts/qualification/accounted-conditions/test_verdicts.py"
+python3 -B -I "$root/scripts/qualification/accounted-conditions/test_drive.py"
 
 
 # Inherited host-test debt closure (#245, steward1730/1930).
 python3 -B -I "$root/scripts/qualification/composition/test-wrappers.py"
+python3 -B -I "$root/scripts/qualification/native-c-workflow/test_acquisition_compound.py"
+python3 -B -I "$root/scripts/qualification/native-c-workflow/test_acquisition_deadline.py"
+python3 -B -I "$root/scripts/qualification/native-c-workflow/test_acquisition_settlement.py"
+python3 -B -I "$root/scripts/qualification/native-c-workflow/test_timeout_headroom.py"
+python3 -B -I "$root/scripts/qualification/native-c-workflow/test_launch_settings.py"
+python3 -B -I "$root/scripts/qualification/native-c-workflow/test_freeze_check.py"
 python3 -B -I "$root/scripts/test-census-rest-floor.py"
 python3 -B -I "$root/scripts/test-operator-build-receipt.py"
 sh "$root/scripts/test-perf-accel.sh"
@@ -221,6 +244,7 @@ python3 -I "$root/scripts/test-network-inspection.py" --work "$root/target/netwo
 python3 -I "$root/scripts/test-network-address.py" --work "$root/target/network-address-host"
 python3 -I "$root/scripts/test-network-cli.py" \
     --work "$root/target/network-cli-host" --target-dir "$root/target/network-cli-host-target"
+python3 -I "$root/scripts/native-dhcp-lifecycle-tests.py"
 
 # Third-party material, licences and the dependency inventory against the
 # recorded baseline (docs/PROVENANCE.md). Fast; builds nothing.
@@ -235,6 +259,7 @@ else
 fi
 python3 -I "$root/scripts/test_provenance.py"
 python3 -I "$root/scripts/test_picolibc_provenance.py"
+python3 -B -I "$root/scripts/check-picolibc-receipt-maps.py" --self-test
 python3 -I "$root/scripts/test_document_notices.py"
 python3 -I "$root/scripts/test_fetch_notices.py"
 python3 -B -I "$root/scripts/test_gate_entry.py"
@@ -270,6 +295,7 @@ python3 -B -I "$root/scripts/test_core_fsd_recovery.py"
 python3 -B -I "$root/scripts/test_recovery_matrix_flow.py"
 python3 -B -I "$root/scripts/test_recovery_matrix_oracle.py"
 python3 -B -I "$root/scripts/test_recovery_point.py"
+python3 -B -I "$root/scripts/test-ports-collection.py"
 python3 -I "$root/scripts/test_c_kit_source.py"
 python3 -I "$root/scripts/test_c_kit_release_identity.py"
 # Census and selftest lifecycle controls use fresh host fixtures, no C-port build.
@@ -291,6 +317,7 @@ python3 -B -I "$root/scripts/test_target_host_headers.py"
 python3 -I "$root/scripts/test_kernel_artifacts.py"
 python3 -I "$root/scripts/test_selection_kernel_artifacts.py"
 python3 -I "$root/scripts/test_release_manifest.py"
+python3 -I "$root/scripts/test_restricted_input.py"
 python3 -I "$root/scripts/test_public_source_identity.py"
 python3 -I "$root/scripts/test_app_replacement_qualification.py"
 python3 -I "$root/scripts/test_app_a_vm_runner.py"
@@ -306,6 +333,7 @@ python3 -B -I "$root/scripts/test_ssh_priority_cleanup.py"
 python3 -B -I "$root/scripts/test_operator_cpus.py"
 python3 -B -I "$root/scripts/test_operator_build_diagnostics.py"
 python3 -B -I "$root/scripts/test_operator_idle_policy.py"
+python3 -B -I "$root/scripts/test_operator_rotated_tail.py"
 python3 -B -I "$root/scripts/test_operator_geometry.py"
 python3 -B -I "$root/scripts/test_operator_geometry_release.py"
 python3 -B -I "$root/scripts/test_operator_geometry_resume.py"
@@ -317,6 +345,10 @@ python3 -B -I "$root/scripts/tests/test_cports_warmup_sysinfo.py"
 python3 -B -I "$root/scripts/tests/test_cmds_sysinfo.py"
 python3 -B -I "$root/scripts/tests/test_capacity_producer.py"
 python3 -B -I "$root/scripts/tests/test_appnet_capacity.py"
+python3 -B -I "$root/scripts/tests/test_appnet_peer_close.py"
+python3 -B -I "$root/scripts/tests/test_appnet_big_diagnostic.py"
+python3 -B -I "$root/scripts/tests/test_appnet_expiry_fixture.py"
+python3 -B -I "$root/scripts/tests/test_appnet_expiry_oracle.py"
 python3 -B -I "$root/scripts/test_sysinfo_producer.py"
 python3 -B -I "$root/scripts/tests/test_sshtest_tmpdir.py" --work "$root/target/sshtest-tmpdir-host"
 python3 -B -I "$root/scripts/test_local_console_enroll.py"
@@ -331,6 +363,7 @@ python3 -B -I "$root/scripts/test-qualify-operator-binding.py"
 python3 -B -I "$root/scripts/qualification/composition/test-handoffs.py"
 python3 -B -I "$root/scripts/test_fsd_regeneration.py"
 python3 -B -I "$root/scripts/test_fixture_import_plan.py"
+python3 -B -I "$root/scripts/test_import_batches.py"
 # Symbol-demand reports are written in the C locale (byte order).
 python3 -I "$root/scripts/test_demand_locale.py"
 python3 -I "$root/scripts/test_e1000_rx.py"
@@ -338,6 +371,10 @@ python3 -I "$root/scripts/test_ssh_owner_samples.py"
 python3 -I "$root/scripts/test-health-observation.py" --host
 python3 -B -I "$root/scripts/test-alibi.py" --host
 python3 -B -I "$root/scripts/test-pager.py"
+python3 -B -I "$root/scripts/test-file-commands.py"
+python3 -B -I "$root/scripts/test-sha256sum.py"
+python3 -B -I "$root/scripts/test-du.py"
+python3 -B -I "$root/scripts/test-realpath.py"
 python3 -B -I "$root/scripts/test-spawn-cwd.py" --work "$root/.host-target/spawn-cwd"
 python3 -B -I "$root/scripts/test_media_copy.py"
 # The disk installer on sparse temporary images: layout, both GPT copies,
@@ -385,9 +422,9 @@ artifact_paths() {
         commands/printenv commands/pwd commands/uname commands/sh-probe \
         commands/mkdir commands/rm commands/mv commands/cp \
         commands/head commands/tail commands/wc commands/sha256sum \
-        commands/stat commands/df commands/sync commands/man commands/more \
+        commands/stat commands/df commands/access commands/du commands/realpath commands/sync commands/man commands/more \
         commands/date commands/uptime commands/release commands/sysinfo \
-        commands/health commands/net-status commands/terminal-size commands/sh commands/ps commands/interfaces commands/ifconfig commands/netstat commands/dmesg commands/effects commands/logs commands/owe commands/hinv commands/alibi commands/why ;;
+        commands/health commands/net-status commands/fetch commands/terminal-size commands/sh commands/ps commands/top commands/interfaces commands/ifconfig commands/netstat commands/dmesg commands/effects commands/logs commands/owe commands/hinv commands/alibi commands/why ;;
     full) printf '%s\n' \
         probe.elf exit-std.elf text-stats.elf pulse-std.elf \
         panic-std.elf ag-authority.elf pulse-journal-std.elf ag-sqlite.elf \
@@ -401,9 +438,9 @@ artifact_paths() {
         commands/pwd commands/uname commands/sh-probe commands/mkdir \
         commands/rm commands/mv commands/cp commands/head \
         commands/tail commands/wc commands/sha256sum commands/stat \
-        commands/df commands/sync commands/man commands/more commands/date \
+        commands/df commands/access commands/du commands/realpath commands/sync commands/man commands/more commands/date \
         commands/uptime commands/release commands/sysinfo commands/health \
-        commands/net-status commands/terminal-size commands/sh commands/ps commands/interfaces commands/ifconfig commands/netstat commands/dmesg commands/effects commands/logs commands/owe commands/hinv commands/alibi commands/why pulse-frame-pressure-cycle.elf pulse-frame-pressure-resolver.elf pulse-frame-pressure-resolver-test.elf ;;
+        commands/net-status commands/fetch commands/terminal-size commands/sh commands/ps commands/top commands/interfaces commands/ifconfig commands/netstat commands/dmesg commands/effects commands/logs commands/owe commands/hinv commands/alibi commands/why pulse-frame-pressure-cycle.elf pulse-frame-pressure-resolver.elf pulse-frame-pressure-resolver-test.elf ;;
     *) echo 'unsupported reproducibility profile' >&2; return 1 ;;
     esac
 }
@@ -546,6 +583,19 @@ printf '%s\n' 'ABSD SSH TERMINAL HOST TESTS OK'
 (cd "$root/ssh" && env -u RUSTFLAGS cargo +1.95.0 test --offline --locked --release \
     --target x86_64-unknown-linux-gnu --target-dir "$root/.host-target-ssh")
 printf '%s\n' 'ABSD SSHD HOST TESTS OK'
+# The plain Linux sshd itself. The tests above compile it with cfg(test),
+# which also links the dev-dependencies, so code that builds there can
+# still fail to build as the program the Linux matrix runs.
+(cd "$root/ssh" && env -u RUSTFLAGS cargo +1.95.0 build --offline --locked --release \
+    --target x86_64-unknown-linux-gnu --target-dir "$root/.host-target-ssh" --bin sshd)
+printf '%s\n' 'ABSD SSHD LINUX BUILD OK'
+# The interactive default grant and the net-access component: which policy
+# a session gets, who the default serves, revocation through the fence, the
+# five-component wire against four-component peers. Its --mutants sweep (46
+# altered copies, each rejected by a named test, about half an hour; it needs
+# the TLS fixture staged first by scripts/stage-native-tls-fixture.py) is run
+# apart from this gate.
+python3 -B -I "$root/scripts/test-net-default-grant.py" --work "$root/target/net-default-grant-host"
 # ^C resume for a shell without a session-control channel (#236), and the
 # mutants of that un-pause path, on a private copy of the ssh workspace.
 python3 -B -I "$root/scripts/test-ssh-uncontrolled-cancel.py" --work "$root/target/ssh-uncontrolled-cancel-host" --mutants
@@ -657,6 +707,13 @@ sh "$root/scripts/build-c-kit.sh"
 check_c_kit_source
 sh "$root/scripts/build-userland.sh"
 check_c_kit_source
+# The Picolibc receipt against this build's own links: provenance.py binds
+# the receipt by hash and does not relink, so a change to any member of the
+# kit's libabs.a leaves its per-port map hashes stale with every ELF equal.
+python3 -B -I "$root/scripts/check-picolibc-receipt-maps.py" \
+    --userland "${ABSD_USERLAND_BUILD:-$campaign_root/userland-build}" \
+    --kit "${ABSD_CKIT_BUILD:-$campaign_root/ckit-build}/kit" \
+    --posix "${ABSD_CPORTS_BUILD:-$campaign_root/cports-build}/lib/libabsd-posix.a"
 # userland/patch: Toybox staging and the host round-trip controls.
 sh "$root/scripts/test-userland-patch.sh" "$root/target/userland-patch-host"
 # xargs and env against a scripted runtime: the spawn unit's stop rule and

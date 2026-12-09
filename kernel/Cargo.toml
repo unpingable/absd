@@ -12,8 +12,19 @@ absd-abi = { path = "abi" }
 absd-fbcon = { path = "fbcon" }
 
 [features]
+# Host fixtures only (scripts/test-fsd-end-fence.py): bare-parent process claims.
+# The kernel binary refuses it (src/main.rs), so it always claims with a CreationRight.
+host-fixture = []
 # Explicit extracted-family qualification artifact; ordinary init excludes FPU/RT tests.
-test-init = []
+test-init = ["entry-ac-check"]
+# Test machinery, never in a release: the kernel asserts its own RFLAGS.AC is
+# clear at entries from ring 3 and counts those that arrived with AC set
+# (src/entry_ac.rs). Implied by test-init and smp-user-test; named alone only
+# for a qualification kernel such as the low-region fixture's.
+entry-ac-check = []
+# Test-init suite fixture forcing console-write retries through the real trap
+# and scheduler (B3); never in production or release builds.
+console-retry-fixture = ["test-init"]
 # Bounded QEMU Q35 FADT reset; also requires the exact boot option.
 acpi-reset-qemu = []
 # Private MWM display-owner experiment; no supported ABI promotion.
@@ -22,10 +33,28 @@ mwm-experiment = []
 native-pcm-experiment = []
 # Explicit compatibility for the verified QEMU 8.2 PCM_INFO used-length defect.
 native-pcm-qemu82 = ["native-pcm-experiment"]
+# #218 user-space device owner: five private calls (0x7fe4-0x7fe8) for the one PCI function a
+# `udev=BB:DD.F` boot word names. Experimental; no supported ABI.
+udev-experiment = ["absd-abi/udev-experiment", "delegated-frames"]
+# Frames the kernel lends without charging a process (FrameOwner::Delegated,
+# tag state 7). Implied by the two builds that lend one; never named alone.
+delegated-frames = []
+# Private cross-process memory object, Stage 1: eight private calls
+# (0x7f90-0x7f97). Experimental; no supported ABI. x86_64 only.
+memory-object-experiment = ["absd-abi/memory-object-experiment"]
+# Private runtime W^X transitions and delegated execution authority.
+# Experimental; no supported ABI. x86_64 only in this implementation.
+executable-memory-experiment = ["memory-object-experiment", "absd-abi/executable-memory-experiment"]
+# Acknowledged x86-64 multi-CPU runtime memory; Stage 1 refusal stays the default.
+runtime-memory-smp = ["memory-object-experiment"]
+# Test ISOs only: one-shot induced missing invalidation ACK. Never production.
+runtime-memory-smp-test = ["runtime-memory-smp"]
 # Isolated frame-admission experiment. No supported ABI is added.
 frame-reservation-experiment = ["frame-admission-core"]
 # Shared accounting without private dispatch.
 frame-admission-core = []
+# Lab-only #255 consumer measurements; no supported interface or policy.
+regions-measurement = ["frame-admission-core"]
 # Host fixture only: counts page-table entry reads in src/vm.rs.
 vm-read-count = []
 # Q10 test ISOs only: the emulated AHCI form in device scope and the weaker
@@ -42,6 +71,17 @@ e24-init-census = ["frame-admission-v0"]
 # Private negative controls for construction/publication, never a supported ABI.
 frame-admission-qualification = ["frame-reservation-experiment"]
 arm64 = []
+# Optional Linux x86-64 L1 personality and its native test fixture. Private
+# development only. It is also the sole opt-in for the L2 kernel ABI: calls
+# 70-77 and declared LINUX children are compiled out without it
+# (scripts/test-linux-l2-abi-gate.py).
+linux-l1 = []
+# Low-base address spaces for fixed-address foreign executables: a split root
+# whose PML4 entry 0 is process-owned, with the kernel reached only through
+# the supervisor alias slot. x86_64 BSP only; never in a default build.
+low-region = ["linux-l1"]
+# Private declared-image development fixtures; no Linux distribution claim.
+linux-l2 = []
 # Explicit local-VM follow-on gate; also requires matching FDT boot request.
 arm64-smp-qualification = ["arm64"]
 # Diagnostic image for a board's first light: after the device tree, MMU and
@@ -66,7 +106,7 @@ ap-userspace = []
 # production init profile. Never in an ordinary, operator, served or physical image.
 fault-qualification = []
 # Isolated local-VM prototype; also requires exact `smp-user-test` boot mode.
-smp-user-test = []
+smp-user-test = ["delegated-frames", "entry-ac-check"]
 # Explicit ordinary two-CPU virtual operator profile; runtime opt-in required.
 smp-operator = []
 # Dedicated diagnostic image; never enabled by the ordinary platform profile.
@@ -116,9 +156,25 @@ bench = false
 required-features = ["arm64"]
 
 [[example]]
+name = "low_region_vm"
+required-features = ["low-region"]
+
+[[example]]
 name = "frame_vm_qualification"
 required-features = ["frame-admission-core"]
 
 [[example]]
+name = "mwm_display_model"
+required-features = ["mwm-experiment"]
+
+[[example]]
 name = "large_envelope_admission"
 required-features = ["frame-admission-core"]
+
+[[example]]
+name = "arm_regions_host"
+required-features = ["frame-admission-core"]
+
+[[example]]
+name = "region_observer_vm"
+required-features = ["regions-measurement", "host-fixture"]

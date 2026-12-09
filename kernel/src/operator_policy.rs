@@ -62,6 +62,11 @@ pub fn admit_count(
     frames: bool,
     controls: bool,
 ) -> Result<Option<u8>, &'static str> {
+    let line = if cfg!(feature = "runtime-memory-smp") {
+        line.strip_prefix(b"external ").unwrap_or(line)
+    } else {
+        line
+    };
     let words = || line.split(|b| *b == b' ').filter(|w| !w.is_empty());
     if !words().any(|w| w.starts_with(b"smp-operator")) {
         return Ok(None);
@@ -110,18 +115,20 @@ pub fn admit_count(
                 | b"acpi-poweroff"
                 | b"halt-on-exit"
                 | b"nvme-write=absd"
-        ) || (controls
-            && matches!(
-                word,
-                b"smp-operator-retire-no-ack"
-                    | b"smp-operator-start-interrupt"
-                    | b"smp-operator-ap-panic-held"
-                    | b"smp-operator-ap-panic-unheld"
-                    | b"smp-operator-bsp-panic-unheld"
-                    | b"smp-operator-start-missing"
-                    | b"smp-operator-ap-backstop"
-                    | b"smp-operator-ap-panic-held-peers"
-            ));
+        ) || (cfg!(feature = "runtime-memory-smp-test")
+            && word == b"runtime-memory-missing-ack")
+            || (controls
+                && matches!(
+                    word,
+                    b"smp-operator-retire-no-ack"
+                        | b"smp-operator-start-interrupt"
+                        | b"smp-operator-ap-panic-held"
+                        | b"smp-operator-ap-panic-unheld"
+                        | b"smp-operator-bsp-panic-unheld"
+                        | b"smp-operator-start-missing"
+                        | b"smp-operator-ap-backstop"
+                        | b"smp-operator-ap-panic-held-peers"
+                ));
         if !allowed {
             return Err("option");
         }
@@ -196,7 +203,10 @@ pub fn topology(
     Ok(())
 }
 pub fn eligible(p: &Process) -> bool {
-    p.program == crate::program::IMAGE as usize
+    (p.program == crate::program::IMAGE as usize
+        || cfg!(feature = "runtime-memory-smp")
+            && p.program == crate::program::EXTERNAL_WORKLOAD as usize
+            && !p.operator_bsp_pin)
         && p.class.rt().is_none()
         && !p.handles.has_bsp_authority()
 }
@@ -964,6 +974,35 @@ mod tests {
         );
         assert_eq!(admit(b"durable=1", true, true, true), Ok(false));
     }
+    #[cfg(all(
+        feature = "runtime-memory-smp-test",
+        feature = "smp-operator",
+        feature = "frame-admission-v0"
+    ))]
+    #[test]
+    fn missing_ack_test_build_admits_its_exact_scenario_line() {
+        assert_eq!(
+            admit_compiled_count(
+                b"external durable=0 net fsd served smp-operator=2 runtime-memory-missing-ack"
+            ),
+            Ok(Some(2))
+        );
+    }
+
+    #[cfg(not(feature = "runtime-memory-smp-test"))]
+    #[test]
+    fn ordinary_operator_admission_rejects_the_missing_ack_test_word() {
+        assert_eq!(
+            admit_count(
+                b"durable=0 net fsd served smp-operator=2 runtime-memory-missing-ack",
+                true,
+                true,
+                false,
+            ),
+            Err("option")
+        );
+    }
+
     #[test]
     fn compiled_build_without_operator_request_stays_up() {
         assert_eq!(admit_compiled(b"durable=1"), Ok(false));
@@ -1063,13 +1102,82 @@ mod tests {
         ] {
             catalog.program = program as usize;
             let mut catalog_pin = Placement::EMPTY;
-            assert_eq!(catalog_pin.publish(&catalog), Ok(0));
+            let expected = if cfg!(feature = "runtime-memory-smp")
+                && program == crate::program::EXTERNAL_WORKLOAD
+            {
+                1
+            } else {
+                0
+            };
+            assert_eq!(catalog_pin.publish(&catalog), Ok(expected));
         }
         let mut rt = child(45);
         rt.class = SchedulingClass::BoundedRt(BoundedRt::new(Priority::RtLow, 0, 20, 5));
         let mut rt_pin = Placement::EMPTY;
         assert_eq!(rt_pin.publish(&rt), Ok(0));
     }
+    #[cfg(all(
+        feature = "smp-operator",
+        feature = "frame-admission-v0",
+        not(feature = "runtime-memory-smp")
+    ))]
+    #[test]
+    fn no_runtime_build_keeps_external_operator_admission_unchanged() {
+        for (line, expected) in [
+            (
+                b"durable=0 net fsd served smp-operator=2".as_slice(),
+                Ok(Some(2)),
+            ),
+            (
+                b"external durable=0 net fsd served smp-operator=2",
+                Err("mode"),
+            ),
+            (b"external durable=0 net fsd served", Ok(None)),
+            (b"durable=0 net fsd served", Ok(None)),
+            (b"durable=1", Ok(None)),
+        ] {
+            assert_eq!(admit_compiled_count(line), expected, "{line:?}");
+        }
+    }
+
+    #[cfg(all(
+        feature = "runtime-memory-smp",
+        feature = "smp-operator",
+        feature = "frame-admission-v0",
+        not(feature = "runtime-memory-smp-test")
+    ))]
+    #[test]
+    fn every_production_runtime_scenario_passes_compiled_admission() {
+        extern crate std;
+        for (scenario, cpus) in [(1, 2), (1, 4), (2, 2), (3, 2), (4, 2)] {
+            let line = std::format!("external durable=0 net fsd served smp-operator={cpus}");
+            assert_eq!(
+                admit_compiled_count(line.as_bytes()),
+                Ok(Some(cpus)),
+                "scenario {scenario}"
+            );
+        }
+    }
+
+    #[cfg(feature = "runtime-memory-smp")]
+    #[test]
+    fn runtime_external_peers_are_ap_eligible_without_console_authority() {
+        let mut process = child(77);
+        process.program = crate::program::EXTERNAL_WORKLOAD as usize;
+        process
+            .handles
+            .insert(
+                Object::Memory(crate::memory_object::MemoryId::for_tests(4)),
+                RIGHT_READ,
+            )
+            .unwrap();
+        assert!(eligible(&process));
+        let mut pin = Placement::EMPTY;
+        assert_eq!(pin.publish(&process), Ok(1));
+        process.handles.insert(Object::Console, RIGHT_READ).unwrap();
+        assert!(!eligible(&process));
+    }
+
     #[test]
     fn slot_reuse_needs_exact_retirement_and_publication() {
         let first = child(100);

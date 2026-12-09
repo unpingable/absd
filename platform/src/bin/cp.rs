@@ -113,11 +113,11 @@ fn main() {
     #[cfg(target_os = "absd")]
     absd_runtime::link_anchor();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let recursive = cmd_flags::take("cp", &mut args, &["-r"])
+    let recursive = cmd_flags::take("cp", &mut args, &["-r", "-R"])
         .iter()
-        .any(|flag| flag == "-r");
+        .any(|flag| flag == "-r" || flag == "-R");
     if args.len() < 2 {
-        eprintln!("cp: usage: cp [-r] SOURCE DEST | cp [-r] SOURCE... DIRECTORY");
+        eprintln!("cp: usage: cp [-R] SOURCE DEST | cp [-R] SOURCE... DIRECTORY");
         std::process::exit(2);
     }
     let dest = PathBuf::from(args.pop().unwrap());

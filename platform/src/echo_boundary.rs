@@ -1,12 +1,12 @@
 //! Private finite qualification helpers. No production Echo authority changes.
 #[cfg(test)]
 use crate::{
-    FRAME_MAX, Link, LinkReading,
+    FRAME_MAX, Link, LinkReading, NicBackend,
     echo::{self, Endpoint, Owner, Pipe},
 };
 #[cfg(not(test))]
 use absd_net::{
-    FRAME_MAX, Link, LinkReading,
+    FRAME_MAX, Link, LinkReading, NicBackend,
     echo::{self, Endpoint, Owner, Pipe},
 };
 use std::{cell::Cell, rc::Rc, vec::Vec};
@@ -58,6 +58,9 @@ pub struct CountedLink<L> {
 impl<L: Link> Link for CountedLink<L> {
     fn mac(&self) -> [u8; 6] {
         self.inner.mac()
+    }
+    fn backend(&self) -> NicBackend {
+        self.inner.backend()
     }
     fn fill_entropy(&mut self, bytes: &mut [u8]) -> Result<(), i64> {
         self.inner.fill_entropy(bytes)

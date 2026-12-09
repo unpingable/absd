@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd October 8, 2026
+.Dd November 29, 2026
 .Dt RG 1
 .Os ABSD
 .Sh NAME
@@ -16,13 +16,14 @@
 .Fl
 .Sh DESCRIPTION
 .Nm
-is ripgrep 15.2.0, built unmodified from its published source.
+is ripgrep 15.2.0, built from its published source with one carried patch
+to its grep-cli dependency (how it tells that standard input is a pipe;
+see below).
 It searches the named files, or the named directories recursively, for
 lines matching a regular expression and prints them.
 It is the search tool for directory trees;
 .Xr grep 1
-(sbase) searches files and standard input with POSIX regular expressions
-and reads a pipe without being told.
+(sbase) searches files and standard input with POSIX regular expressions.
 .Pp
 What has been qualified on ABSD (the matrix in
 .Pa scripts/cmds-matrix.py ) :
@@ -35,8 +36,9 @@ with the usual flags
 and
 .Fl e ;
 .It
-standard input, when the path is written as
-.Ql - ;
+standard input in a pipeline with the path written as
+.Ql - ,
+or with no path at an interactive prompt;
 .It
 the exit status: 0 when a line matched, 1 when none did, 2 for an error
 (a missing path, a bad flag, no pattern), which the shell reports as
@@ -55,17 +57,25 @@ been exercised here; it is not refused, but it is not qualified either.
 .Sh DIFFERENCES FROM LINUX
 .Bl -bullet
 .It
-Standard input is searched only when named as
-.Ql - .
 Without a path,
 .Nm
-cannot tell on ABSD that its standard input is a pipe (ripgrep's test for
-that exists only for Unix and Windows) and searches the working directory
-instead.
-So write
-.Ql cat f | rg pattern - ,
-never
-.Ql cat f | rg pattern .
+searches standard input when
+.Xr absd-sh 1
+supplies a pipeline or an input redirection.
+This also works when
+.Nm
+is in the middle of a pipeline or its output is redirected.
+A lone
+.Ql rg pattern
+at an interactive prompt searches the working directory.
+For inherited input, the port uses any foreground stream information
+provided by the runtime. Without that information, such as when started
+by
+.Xr env 1
+in the accounted profile, it searches the working directory.
+Name
+.Ql -
+to explicitly search standard input.
 .It
 There are no threads.
 .Nm
@@ -117,8 +127,8 @@ absd$ rg -l --sort path operator /home/operator
 .Pp
 Standard input, in a pipeline:
 .Bd -literal -offset indent
-absd$ cat /etc/network.conf | rg -i address -
-absd$ rg -o "row 000[0-9][0-9]" /etc/big.txt | wc -l
+absd$ cat /etc/network.conf | rg -i address
+absd$ rg -o "row 000[0-9][0-9]" < /etc/big.txt | wc -l
 .Ed
 .Pp
 From the host, in one command, with the exit status as ripgrep's:

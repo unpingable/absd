@@ -44,6 +44,7 @@ from served_ram import served_qemu
 from e1000_rx import wait_rx_setup, RxSetupFailed
 from served_kernel import kernel_make
 from served_kernel import FILE_SERVER_SLOTS
+import served_kernel
 import storage_fence_state
 import absd_fs  # noqa: E402
 import absd_inputs  # noqa: E402
@@ -56,7 +57,7 @@ IMAGE_BYTES = 24 * 1024 * 1024
 DEVICE_SECTORS = IMAGE_BYTES // 512
 COMMANDS = ["echo", "pwd", "ls", "cat", "printenv", "uname"]
 # Additional filesystem tools and read-only diagnostics, installed when built.
-EXTRA_COMMANDS = ["mkdir", "rm", "mv", "net-status", "logs", "ifconfig", "dmesg"]
+EXTRA_COMMANDS = ["mkdir", "rm", "mv", "net-status", "logs", "ifconfig", "dmesg", "access"]
 # The manual's reader; its pages come from manual() below.
 MAN_COMMAND = "man"
 MAN_ROOT = "/share/man"
@@ -265,8 +266,10 @@ class AbsdTarget:
         (b"cd /etc\r", b"cd /etc\r\n\x1b[?2004l\x1b[?2004habsd$ "),
         (b"pwx\x7fd\r", b"pwx\x08 \x08d\r\n\x1b[?2004l/etc\r\n\x1b[?2004habsd$ "),
         # Managed configuration (F1: 69addb46, 26940979) shows its /etc
-        # components beside the image's motd: hostname, network.conf, sshd.conf.
-        (b"ls\r", b"ls\r\n\x1b[?2004lhostname\r\nmotd\r\nnetwork.conf\r\nsshd.conf\r\n\x1b[?2004habsd$ "),
+        # components beside the image's motd: hostname, network.conf, sshd.conf,
+        # and net-access.conf, which a machine whose image brings no policy
+        # is given as the stored interactive default (config(8)).
+        (b"ls\r", b"ls\r\n\x1b[?2004lhostname\r\nmotd\r\nnet-access.conf\r\nnetwork.conf\r\nsshd.conf\r\n\x1b[?2004habsd$ "),
         (b"cat motd\r", b"cat motd\r\n\x1b[?2004l" + MOTD.replace(b"\n", b"\r\n") + b"\x1b[?2004habsd$ "),
         (b"sshtest exit 5\r", b"sshtest exit 5\r\n\x1b[?2004labsd-sh: sshtest: exit status 5\r\n\x1b[?2004habsd$ "),
         (b"status\r", b"status\r\n\x1b[?2004l5\r\n\x1b[?2004habsd$ "),
@@ -438,7 +441,7 @@ class AbsdTarget:
     # Declared owner records change at startup or on transitions.
     # Their exact writable-file shapes stay in comparisons; only changing
     # content and serial are excluded, never the log subtree.
-    OWNER_SAMPLES = {"/var/log/network-status": 512, "/var/log/network-recovery": 128,
+    OWNER_SAMPLES = {"/var/log/fsd-recovery": 160, "/var/log/network-status": 512, "/var/log/network-recovery": 128,
                      storage_fence_state.PATH: storage_fence_state.SECTOR,
                      storage_fence_state.RESUME_PATH: storage_fence_state.SECTOR}
     # The recovery ledger and facts (absd_fsd::recovery): charged by the
@@ -499,6 +502,19 @@ class AbsdTarget:
 
     # -- running sshd ----------------------------------------------------------
 
+    def boot_accounted(self, iso):
+        """Whether `iso` (a `make durable-iso` product of this kernel tree)
+        carries the accounted FSD profile, as served_kernel's policy selected
+        it from the boot's options (its grub.cfg) and the caller's choice."""
+        cfg = self.kernel / "build" / "durable" / pathlib.Path(iso).stem.replace("absd-durable-", "iso-") / "boot" / "grub" / "grub.cfg"
+        # A substituted ISO (host fixtures) has no staging tree: the legacy
+        # expectation, as before the policy existed; a fixture that models
+        # an accounted boot sets fsd_slots itself.
+        if not cfg.is_file():
+            return False
+        line = next((l for l in cfg.read_text().splitlines() if "multiboot2 " in l), "")
+        return served_kernel.fsd_accounted(line, os.environ.get(served_kernel.FSD_PROFILE_VARIABLE, "")) == "1"
+
     def sshd_iso(self, regenerate=False):
         server = self.root / ("absd-fsd-regenerate.elf" if regenerate else "absd-fsd.elf")
         return self.iso(0, self.root / "sshd.elf", options="net fsd", server=server)
@@ -547,7 +563,7 @@ class AbsdTarget:
             raise Failed(f"no host key line:\n{text[-2000:]}")
         public = m.group(2)
         # sshd holds no block handle; the file server made or found the key.
-        if not file_server_storage(text, getattr(self, "fsd_slots", FILE_SERVER_SLOTS)):
+        if not file_server_storage(text, getattr(self, "fsd_slots", 0 if self.boot_accounted(iso) else FILE_SERVER_SLOTS)):
             raise Failed(f"sshd storage is not the file server's:\n{text[-2000:]}")
         server = re.search(r"FSD HOST KEY (GENERATED|PRESENT) ", self.serial())
         if not server or "FSD READY" not in self.serial():

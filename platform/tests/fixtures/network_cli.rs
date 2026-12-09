@@ -24,7 +24,7 @@ pub mod observation {
 fn seed_network(fs:&mut Fs<Disk>){
     use absd_fsd::{net_status::{Record,Origin,Carrier,Listener},recovery};
     let boot=*b"01010101010101010101010101010101";
-    let mut record=Record {boot,recovery:7,start:50,end:60,ipv4_source:absd_fsd::net_status::Ipv4Source::Requested,address:[10,0,2,15],prefix:24,gateway:Some([10,0,2,2]),carrier:Carrier::Up,disabled:Some(false),origin:Origin::File,listener:Listener::Listening,port:22};
+    let mut record=Record {boot,recovery:7,start:50,end:60,ipv4_source:absd_fsd::net_status::Ipv4Source::Requested,address:[10,0,2,15],prefix:24,gateway:Some([10,0,2,2]),carrier:Carrier::Up,disabled:Some(false),origin:Origin::File,listener:Listener::Listening,port:22,appnet:None};
     match std::env::var("SAMPLE_MODE").as_deref() {
         Ok("effective") => record.ipv4_source=absd_fsd::net_status::Ipv4Source::Engine,
         Ok("no-gateway") => {

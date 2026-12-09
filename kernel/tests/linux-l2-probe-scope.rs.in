@@ -1,0 +1,69 @@
+// Run the real declared-call wrapper and allocation scope. The scheduler is
+// replaced at the allocation/publication boundaries; COMMIT models another
+// CPU allocating during the qualification gap by observing the live quota.
+#![allow(dead_code)]
+extern crate self as absd_kernel;
+#[path = "@INJECTION@"] mod injection;
+mod syscall { @CONSTANTS@ }
+mod declared_image { pub struct Declaration; }
+const MAX_PROCESSES: usize = 2;
+struct Process { pid: u64, may_spawn: bool }
+struct Table { entries: [Process; MAX_PROCESSES] }
+static mut TABLE: Table = Table { entries: [Process { pid: 7, may_spawn: true }, Process { pid: 8, may_spawn: true }] };
+unsafe fn table() -> &'static mut Table { unsafe { &mut *core::ptr::addr_of_mut!(TABLE) } }
+mod vm {
+    pub struct Frames { quota: Option<usize> }
+    impl Frames {
+        pub fn quota(&self) -> Option<usize> { self.quota }
+        pub fn set_quota(&mut self, value: Option<usize>) { self.quota = value; }
+    }
+    static mut FRAMES: Frames = Frames { quota: None };
+    pub unsafe fn frames() -> &'static mut Frames { unsafe { &mut *core::ptr::addr_of_mut!(FRAMES) } }
+}
+mod handler {
+    use super::*;
+    use syscall::*;
+    static mut DECLARED_QUOTA: injection::OneShot<MAX_PROCESSES> = injection::OneShot::new();
+    mod staged {
+        use super::*;
+        pub unsafe fn validate_declared(_: usize, _: u64) -> Result<(), i64> { Ok(()) }
+        pub unsafe fn discard(_: usize) {}
+        pub unsafe fn begin_declared(_: usize, _: declared_image::Declaration) -> Result<u64, i64> {
+            match unsafe { vm::frames() }.quota() {
+                Some(0) => Err(ERROR_NO_MEMORY),
+                Some(3) => Ok(123),
+                other => panic!("allocation did not receive its probe: {other:?}"),
+            }
+        }
+    }
+    @CALL@
+    @BEGIN@
+    unsafe fn declared_inner(current: usize, op: u64, _: u64, _: u64, _: u64) -> Result<i64, i64> {
+        if op == SYS_SPAWN_DECLARED_BEGIN {
+            unsafe { begin_declared_with_probe(current, declared_image::Declaration) }.map(|token| token as i64)
+        } else {
+            assert_eq!(unsafe { vm::frames() }.quota(), None, "a nonallocating call exposed its probe to a publication gap");
+            Ok(0)
+        }
+    }
+}
+#[test]
+fn only_begin_allocation_consumes_or_exposes_a_ceiling() {
+    use syscall::*;
+    unsafe {
+        for op in [SYS_SPAWN_DECLARED_COMMIT, SYS_SPAWN_DECLARED_LOAD, SYS_SPAWN_DECLARED_ABORT] {
+            assert_eq!(handler::declared_call(0, SYS_SPAWN_DECLARED_BEGIN, 3, 0, SPAWN_DECLARED_ALLOCATION_FAIL_PROBE), SPAWN_DECLARED_IMAGE_V1);
+            assert_eq!(handler::declared_call(0, op, 123, 0, 0), 0);
+            assert_eq!(handler::declared_call(0, SYS_SPAWN_DECLARED_BEGIN, 1, 0, 0), 123);
+            assert_eq!(vm::frames().quota(), None);
+        }
+        assert_eq!(handler::declared_call(0, SYS_SPAWN_DECLARED_BEGIN, 0, 0, SPAWN_DECLARED_ALLOCATION_FAIL_PROBE), SPAWN_DECLARED_IMAGE_V1);
+        assert_eq!(handler::declared_call(0, SYS_SPAWN_DECLARED_BEGIN, 1, 0, 0), ERROR_NO_MEMORY);
+        assert_eq!(vm::frames().quota(), None, "allocation refusal left a live ceiling");
+        assert_eq!(handler::declared_call(0, SYS_SPAWN_DECLARED_BEGIN, 0, 0, SPAWN_DECLARED_ALLOCATION_FAIL_PROBE), SPAWN_DECLARED_IMAGE_V1);
+        vm::frames().set_quota(Some(3));
+        assert_eq!(handler::declared_call(0, SYS_SPAWN_DECLARED_BEGIN, 1, 0, 0), 123);
+        assert_eq!(vm::frames().quota(), Some(3), "probe replaced someone else's ceiling");
+        vm::frames().set_quota(None);
+    }
+}

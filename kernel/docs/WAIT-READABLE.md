@@ -13,16 +13,23 @@ always issue the call. See the platform's `wait_readable(2)` manual.
 
 Copy 1 through 11 little-endian u64 handle values once from readable user
 memory. The result is a positional mask, including duplicate positions. Every
-member must resolve to a current Pipe or Console handle with READ rights.
-Validate the entire set before returning any readiness. Pipe data or zero
-writers is level-ready; Console buffered input is ready. No bytes are consumed
-and a later read may block or fail. Invalid/stale/type is -9, missing READ -1,
-invalid count or overflowing deadline -22, and invalid user range -14.
+member must resolve to a current Pipe, Console, KeyboardRead or Nic handle with
+READ rights. Validate the entire set before returning any readiness. Pipe data
+or zero writers is level-ready; Console buffered input is ready. A Nic is ready
+when an accepted frame is queued or the device is disabled. One accepted frame
+is retained in a kernel slot for the following receive. No bytes are lost while
+the NIC is enabled, and a later read may block or fail. Once the NIC is disabled
+every receive, immediate or blocked, returns -5 and empties the slot: a retained
+frame is discarded like the frames still on the ring.
+Invalid/stale/type is -9, missing READ -1, invalid count or overflowing
+deadline -22, and invalid user range -14.
 
-Timeout zero is indefinite. `u64::MAX` polls, returning zero when idle. Other
-values expire at checked `now + timeout_ticks + 1`, in delivered timer ticks,
-with -110. The first serialized data/error/timeout completion wins. There is
-no preference for data at a simultaneous deadline and no wall-clock promise.
+Timeout zero is indefinite, except that a set containing a Nic is refused -22:
+NIC waits must be finite or poll-only. `u64::MAX` polls, returning zero when
+idle. Other values expire at checked `now + timeout_ticks + 1`, in delivered
+timer ticks, with -110. The first serialized data/error/timeout completion
+wins. There is no preference for data at a simultaneous deadline and no
+wall-clock promise.
 Every completion re-resolves full handle and Pipe generations. A stale or
 revoked member fails the entire wait even if another is ready. Stop or task
 retirement clears the fixed wait state; stopped or CPU-owned tasks cannot wake.
@@ -33,8 +40,21 @@ atomic level; a wake scan acquires kernel serialization before publishing a
 runnable task. The scheduler rechecks after CPU departure and for authority
 changes. An indefinite readable wait keeps a single-CPU boot alive only if
 its captured set still contains a Console handle with READ rights. Pipe-only
-wait cycles do not keep that boot alive. Finite deadlines, existing Console,
-StopFence and RT liveness remain unchanged.
+wait cycles do not keep that boot alive. Nic members confer no new indefinite
+liveness because they are refused in that mode. Finite deadlines, existing
+Console, StopFence and RT liveness remain unchanged.
+
+Nic readiness arrives by a device event: a frame the NIC accepts, or the
+device becoming disabled. No pipe mutator, keyboard site or other kernel call
+site produces Nic readiness, so a design that wakes readable waiters only from
+the waiters a mutator site names would never wake one. (A mutator on the BSP
+that happens to run the full readable scan today can discover Nic readiness
+too; nothing relies on it.) Nic waiters are therefore found by polling:
+the BSP's full readable scan on every scheduler pass reads the device,
+and every Nic wait is finite, so a missed poll costs at most the deadline. A
+replacement of that scan by candidate sets must keep this property by polling
+Nic waiters in every readable phase, as it polls Console waiters, rather than
+waiting for a mutator site to name them.
 
 ## Consumers and composition
 
@@ -70,8 +90,11 @@ object identity. A future kernel replacement must quiesce/fence the waiter and
 complete/refuse it, or reconstruct its explicit handle array and deadline
 against authorized successor generations. Native Rust layout is not a transfer
 schema. No new live replacement, hardware transfer, downgrade guarantee or
-post-effect rollback is implemented. No callbacks, allocation in the wait path,
-write-readiness or general event API is added.
+post-effect rollback is implemented. NIC device access remains BSP-only. An
+AP wake scan inspects only the retained-frame slot and never reads the device;
+the BSP rescans on every scheduler pass and every NIC wait is finite. Readiness
+retains one accepted frame in that slot for the following receive. No
+callbacks, allocation in the wait path, write-readiness or general event API is added.
 
 ## Wake-call ownership audit on the intended base
 

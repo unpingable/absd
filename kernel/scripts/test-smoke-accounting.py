@@ -12,6 +12,16 @@ def expression(source, name):
     start = source.index('let ' + name + ' =')
     return source[start:source.index(';', start)+1]
 
+def check_builder_refusals():
+    source = (ROOT/'src/syscalls.rs').read_text()
+    body = source[source.index('unsafe fn syscall_map'):source.index('unsafe fn syscall_unmap')]
+    returns = list(re.finditer(r'return ERROR_NO_MEMORY;', body))
+    assert returns, 'no map refusal paths found'
+    for match in returns:
+        prefix = body[max(0, match.start()-400):match.start()]
+        assert 'builder_heap::refused' in prefix, 'map refusal bypasses builder telemetry: ' + prefix[-160:]
+    print(f'BUILDER REFUSAL TELEMETRY OK paths={len(returns)}')
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--work', type=Path)
@@ -48,6 +58,7 @@ def main():
         values[left],values[right]=map(int,re.search(key+r'=(\d+)/(\d+)',data).groups())
     values['cell_refusals']=cell+child_cell; values['pipe_refusals']=pipe
     source=(ROOT/'src/suite.rs').read_text()
+    check_builder_refusals()
     stats_source=(ROOT/'src/sched.rs').read_text()
     for field in values:
         assert re.search(r'pub '+field+r': u64,',stats_source), 'actual RuntimeStats field type changed: '+field

@@ -1,0 +1,88 @@
+--- a/fold.c
++++ b/fold.c
+@@ -15,0 +16,17 @@
++static size_t
++nextcol(size_t col, unsigned char byte, int runelen)
++{
++	if (bflag)
++		return col + runelen;
++	switch (byte) {
++	case '\b':
++		return col - (col > 0);
++	case '\r':
++		return 0;
++	case '\t':
++		return col + (8 - col % 8);
++	default:
++		return col + !iscntrl(byte);
++	}
++}
++
+@@ -17,2 +34,4 @@
+-foldline(struct line *l, const char *fname) {
+-	size_t i, col, last, spacesect, len;
++foldline(struct line *l, const char *fname)
++{
++	size_t i = 0, col = 0, last = 0, blank = 0, wrap, next, len;
++	unsigned char byte;
+@@ -22,15 +41,3 @@
+-	for (i = 0, last = 0, col = 0, spacesect = 0; i < l->len; i += runelen) {
+-		if (col >= width && ((l->data[i] != '\r' && l->data[i] != '\b') || bflag)) {
+-			if (bflag && col > width)
+-				i -= runelen;	/* never split a character */
+-			len = ((sflag && spacesect) ? spacesect : i) - last;
+-			if (fwrite(l->data + last, 1, len, stdout) != len)
+-				eprintf("fwrite <stdout>:");
+-			if (l->data[i] != '\n')
+-				putchar('\n');
+-			if (sflag && spacesect)
+-				i = spacesect;
+-			last = i;
+-			col = 0;
+-			spacesect = 0;
+-		}
++	/* getline includes any final newline; preserve it without counting it. */
++	while (i < l->len && l->data[i] != '\n') {
++		byte = l->data[i];
+@@ -40,18 +47,11 @@
+-		if (sflag && isblankrune(r))
+-			spacesect = i + runelen;
+-		if (!bflag && iscntrl(l->data[i])) {
+-			switch(l->data[i]) {
+-			case '\b':
+-				col -= (col > 0);
+-				break;
+-			case '\r':
+-				col = 0;
+-				break;
+-			case '\t':
+-				col += (8 - (col % 8));
+-				if (col >= width)
+-					i--;
+-				break;
+-			}
+-		} else {
+-			col += bflag ? runelen : 1;
++		next = nextcol(col, byte, runelen);
++		if (next > width && i > last &&
++		    (bflag || (byte != '\b' && byte != '\r'))) {
++			wrap = blank > last ? blank : i;
++			len = wrap - last;
++			if (fwrite(l->data + last, 1, len, stdout) != len)
++				eprintf("fwrite <stdout>:");
++			putchar('\n');
++			i = last = wrap;
++			col = blank = 0;
++			continue;
+@@ -58,0 +59,5 @@
++		/* At an empty line even an oversized whole rune or tab advances. */
++		col = next;
++		i += runelen;
++		if (sflag && isblankrune(r))
++			blank = i;
+@@ -60,2 +65,3 @@
+-	if (l->len - last)
+-		fwrite(l->data + last, 1, l->len - last, stdout);
++	len = l->len - last;
++	if (len && fwrite(l->data + last, 1, len, stdout) != len)
++		eprintf("fwrite <stdout>:");

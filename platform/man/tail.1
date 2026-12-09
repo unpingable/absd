@@ -1,4 +1,4 @@
-.Dd November 3, 2026
+.Dd December 6, 2026
 .Dt TAIL 1
 .Os ABSD
 .Sh NAME
@@ -6,51 +6,91 @@
 .Nd print the end of files
 .Sh SYNOPSIS
 .Nm
-.Op Fl n Ar lines | Fl c Ar bytes
+.Oo Fl n Ar lines | Fl c Ar bytes | Fl Ns Ar lines | Cm + Ns Ar lines Oc
+.Op Fl f
+.Op Fl -
 .Op Ar file ...
+.Nm
+.Fl -help
 .Sh DESCRIPTION
 Print the last ten lines of each file by default.
 Named files are sought backwards from their ends so only the tail needs
 to cross the file server.
-Standard input is read completely into memory before selecting its tail.
-There is no follow mode
-.Pq Fl f .
+Standard input is read to end of file. Only the requested trailing bytes
+or lines are retained. Memory use in line mode depends on line lengths.
+With
+.Fl f
+(or
+.Fl -follow ) ,
+read one named regular file, then poll the open object for more data.
+A detectable shrink resumes reading at the beginning of that object.
+If the path is renamed or replaced, the open object remains the source.
+A truncate and regrow between polls can go undetected.
+Use Ctrl-C to stop a foreground follow.
+Use
+.Xr logs 1
+for native journal following.
 .Pp
 .Fl n Ar count
 selects lines;
 .Fl c Ar count
 selects bytes.
 Counts are nonnegative decimal integers; zero selects no data.
+A count written with a leading plus sign, such as
+.Ql -n +2 ,
+instead starts at that line or byte, numbered from 1, and prints through
+the end of the input;
+.Ql +0
+and
+.Ql +1
+both print all of it.
 Repeated count options are accepted with the last one taking effect.
-Options must precede paths; there is no
-.Ql --
-terminator and no attached-count syntax such as
-.Ql -n3 .
+Options precede paths.
 Use
-.Ql ./-name
-for a dash-leading file name.
+.Ql --
+to end option parsing.
+An attached count such as
+.Ql -n3
+is accepted.
+Use a leading
+.Ql -3
+as shorthand for
+.Ql -n 3 ,
+or
+.Ql +3
+for
+.Ql -n +3 .
+Use
+.Ql --
+before a file operand named like either shorthand.
+The follow flag can share an argument with a count option, as in
+.Ql -fn3
+or
+.Ql "-fn 3" .
 .Pp
-With no files, read standard input.
-An explicit
+With no files or with a
 .Ql -
-is a file name, not standard input.
+operand, read standard input.
+Use
+.Ql ./-
+to open a file whose name is a single dash.
 With multiple files, print a
 .Ql ==> file <==
 header for each file processed, separated by blank lines.
 Files must be readable through this process's view; nothing is modified.
 Input errors on named files are diagnosed on standard error and processing
 continues.
-An error while processing standard input sets status 1 without a diagnostic.
+Input and output errors are reported on standard error.
 .Sh EXIT STATUS
 0 for successful processing; 1 for an observed read or copy failure;
 2 for invalid options or counts.
 .Sh EXAMPLES
 .Bd -literal -offset indent
-tail -n 3 /var/log/sshd
+tail -3 /var/log/sshd
+tail +2 build.log
 cat /etc/network.conf | tail -c 20
+tail -fn5 build.log
 .Ed
-.Sh CAVEATS
-Final output-flush failures are not reflected reliably in this command's status.
 .Sh SEE ALSO
 .Xr cat 1 ,
 .Xr filesystem 7

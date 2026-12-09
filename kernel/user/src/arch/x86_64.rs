@@ -1,3 +1,4 @@
+#[cfg(not(test))]
 pub unsafe fn syscall3(number: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     let raw: i64;
     unsafe {
@@ -5,6 +6,24 @@ pub unsafe fn syscall3(number: u64, a0: u64, a1: u64, a2: u64) -> i64 {
         in("rsi") a1, in("rdx") a2, options(nostack, preserves_flags));
     }
     raw
+}
+/// Sets or clears RFLAGS.AC, which ring 3 may do. With CR0.AM clear, as
+/// ABSD leaves it, AC changes nothing in ring 3; it matters only to a
+/// kernel entry, which must not inherit it (SMAP).
+pub fn set_alignment_check(set: bool) {
+    unsafe {
+        if set {
+            core::arch::asm!("pushfq", "or qword ptr [rsp], 0x40000", "popfq");
+        } else {
+            core::arch::asm!("pushfq", "and qword ptr [rsp], -0x40001", "popfq");
+        }
+    }
+}
+/// Whether RFLAGS.AC is set now.
+pub fn alignment_check() -> bool {
+    let flags: u64;
+    unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
+    flags & 0x40000 != 0
 }
 pub fn halt_after_exit() {
     unsafe {

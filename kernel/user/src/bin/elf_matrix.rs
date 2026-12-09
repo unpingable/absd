@@ -708,7 +708,7 @@ fn run(console: absd_user::Console, input: u64) -> Result<(u32, u32), &'static s
                 Op::Store(DATA_VA + 4, 0x33),
                 Op::Check(DATA_VA + 4, 0x5555_5533),
             ][..],
-            OK,
+            NOEXEC,
         ),
     ] {
         img.template(ops);
@@ -716,7 +716,8 @@ fn run(console: absd_user::Console, input: u64) -> Result<(u32, u32), &'static s
         run.img(name, &img, expected)?;
     }
     // Write-then-execute in an R+W+X segment: `mov edi, 42; exit` stored at
-    // runtime, then jumped to. Permitted by the current policy.
+    // runtime, then jumped to. The region W^X contract refuses construction
+    // before either operation can execute.
     let stub = [0xbfu8, 42, 0, 0, 0, 0xb8, 3, 0, 0, 0, 0xcd, 0x80];
     let mut ops = [Op::Jump(0); 13];
     for (index, byte) in stub.iter().enumerate() {
@@ -725,7 +726,7 @@ fn run(console: absd_user::Console, input: u64) -> Result<(u32, u32), &'static s
     ops[12] = Op::Jump(DATA_VA + 0x100);
     img.template(&ops);
     img.ph_field(1, 4, (R | W | X) as u64);
-    run.img("perm-rwx-write-exec", &img, OK)?;
+    run.img("perm-rwx-write-exec", &img, NOEXEC)?;
 
     // Entry points.
     for (name, entry, expected) in [

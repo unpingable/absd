@@ -500,3 +500,25 @@ fn page()->Vec<u8>{
         assert_eq!(status,Some(0));assert!(closed);
     }
 }
+// #263: a shell's session control channel as `read_request` looks at it. The
+// fixture's bounded read of an empty requests pipe is the timed read, which
+// on ABSD holds every session's pass for its tick or two.
+#[test] fn native_idle_shell_control_is_looked_at_and_not_read(){
+    let(mut conn,_spawn)=controlled_child();
+    let child=conn.session.child.as_mut().unwrap();
+    child.foreground=None;child.control=Some(Control::new((1,2)));
+    with_state(|s|{s.request_reads=0;s.request_infos=0;});
+    let start=clock_now();
+    for look in 0..5 {
+        assert_eq!(child.control_request(start+CONTROL_LOOK*look),Ok(None));
+        assert_eq!(child.control_request(start+CONTROL_LOOK*look+Duration::from_millis(5)),Ok(None));
+    }
+    with_state(|s|assert_eq!((s.request_reads,s.request_infos),(0,5),"one look per interval; an empty pipe is not read"));
+    // A request is read at the next look, and the shell's exit still ends the channel.
+    with_state(|s|s.requests.extend(control::encode(control::LIST,&[]).unwrap()));
+    assert_eq!(child.control_request(start+CONTROL_LOOK*5),Ok(Some(ControlRequest::List)));
+    with_state(|s|assert_eq!(s.request_reads,1));
+    with_state(|s|s.exited=true);
+    assert_eq!(child.control_request(start+CONTROL_LOOK*6),Err("the shell closed it".to_string()));
+    assert!(child.control.is_none());
+}

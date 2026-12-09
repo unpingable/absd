@@ -192,6 +192,8 @@ impl RegionDevice {
 
 // Every whole-block run the library issues must fit one kernel request.
 const _: () = assert!(absd_fs::MAX_RUN_SECTORS <= layout::MAX_RUN_SECTORS);
+// And every extent the longest read the kernel takes anywhere.
+const _: () = assert!(absd_fs::MAX_EXTENT_SECTORS <= layout::MAX_EXTENT_SECTORS);
 
 impl RegionDevice {
     /// Region-relative `sector` for `bytes` of run, or the span is refused.
@@ -215,6 +217,20 @@ impl Device for RegionDevice {
     fn read_run(&mut self, sector: u64, buffer: &mut [u8]) -> Result<(), Error> {
         self.span(sector, buffer.len())?;
         layout::read_run_raw(self.block, self.region.first + sector, buffer).map_err(code)
+    }
+
+    /// One kernel request for the whole extent, or `Ok(false)` where the
+    /// kernel's backend takes no read longer than a run.
+    fn read_extent(&mut self, sector: u64, buffer: &mut [u8]) -> Result<bool, Error> {
+        let sectors = (buffer.len() / SECTOR) as u64;
+        if !buffer.len().is_multiple_of(SECTOR) || sectors > layout::MAX_EXTENT_SECTORS {
+            return Err(Error::Invalid);
+        }
+        match sector.checked_add(sectors) {
+            Some(end) if end <= self.region.sectors => {}
+            _ => return Err(Error::Invalid),
+        }
+        layout::read_extent_raw(self.block, self.region.first + sector, buffer).map_err(code)
     }
 
     /// One kernel request for the whole run, unless an armed machine stop,

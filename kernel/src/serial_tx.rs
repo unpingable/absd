@@ -86,8 +86,17 @@ impl Tx {
     /// this instant. The first busy status ends the call: every status read
     /// either sends at least one byte or is the last read.
     pub fn pump(&mut self, uart: &mut impl Uart) -> usize {
+        self.pump_while(uart, || true)
+    }
+
+    /// [`pump`](Self::pump) that asks `more` before each line-status read
+    /// and stops when it says no. Each byte costs a port write, which a
+    /// virtual UART can make slow even when it always reports room: the
+    /// caller bounds the time spent here, and the rest stays queued, in
+    /// order, for a later pump.
+    pub fn pump_while(&mut self, uart: &mut impl Uart, mut more: impl FnMut() -> bool) -> usize {
         let mut sent = 0;
-        while self.len != 0 {
+        while self.len != 0 && more() {
             let room = uart.room();
             if room == 0 {
                 break;
@@ -98,6 +107,18 @@ impl Tx {
             }
         }
         sent
+    }
+
+    /// Queues one byte behind any pending ones without pumping. A full FIFO
+    /// refuses the byte and counts it lost; queued bytes are never evicted.
+    pub fn enqueue(&mut self, byte: u8) -> bool {
+        if self.len == CAPACITY {
+            self.lost += 1;
+            return false;
+        }
+        self.bytes[(self.head + self.len) % CAPACITY] = byte;
+        self.len += 1;
+        true
     }
 
     /// Queues one byte behind any pending ones and pumps. A full FIFO refuses
@@ -929,6 +950,44 @@ mod tests {
             !tx.report_final(21, &log),
             "an unchanged count is not repeated"
         );
+    }
+
+    #[test]
+    fn pump_while_stops_when_asked_and_keeps_order() {
+        let mut tx = tx();
+        let mut port = Port::new();
+        port.room = 16;
+        let bytes = payload(500);
+        for &b in &bytes {
+            assert!(tx.enqueue(b));
+        }
+        let mut asks = 0;
+        // Three line-status observations, then no.
+        let sent = tx.pump_while(&mut port, || {
+            asks += 1;
+            asks <= 3
+        });
+        assert_eq!((sent, port.reads, asks), (48, 3, 4));
+        assert_eq!(port.wire, bytes[..48]);
+        port.stalled = true;
+        assert_eq!(
+            tx.pump_while(&mut port, || true),
+            0,
+            "a busy UART ends the call"
+        );
+        port.stalled = false;
+        assert_eq!(tx.pump_while(&mut port, || true), 452);
+        assert_eq!(port.wire, bytes);
+    }
+
+    #[test]
+    fn enqueue_refuses_and_counts_once_full() {
+        let mut tx = tx();
+        for _ in 0..CAPACITY {
+            assert!(tx.enqueue(b'a'));
+        }
+        assert!(!tx.enqueue(b'b'));
+        assert_eq!((tx.pending(), tx.lost()), (CAPACITY, 1));
     }
 
     #[test]

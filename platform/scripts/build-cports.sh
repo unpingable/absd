@@ -17,6 +17,18 @@ up=${ABSD_CPORTS_UPSTREAM:-$camp/upstream}
 # The shared kit must be this checkout's, built cleanly (scripts/c_kit_source.py).
 python3 -I "$root/scripts/c_kit_source.py" kit "$root" "$kit"
 test -f "$out/stage.txt" || sh "$root/scripts/stage-cports.sh"
+expected_stage=$(sh "$root/scripts/stage-cports.sh" --describe)
+if ! printf '%s\n' "$expected_stage" | cmp -s - "$out/stage.txt"; then
+    echo "build-cports: stage.txt does not match cports/programs.tsv. Run scripts/stage-cports.sh with the same build and upstream directories." >&2
+    exit 1
+fi
+tab=$(printf '\t')
+while IFS="$tab" read -r name version archive top expected; do
+    if [ ! -f "$up/$name/linux/$expected" ] || [ ! -f "$up/$name/absd/$expected" ]; then
+        echo "build-cports: staged input $name/$expected is missing under $up. Run scripts/stage-cports.sh with the same build and upstream directories." >&2
+        exit 1
+    fi
+done < "$out/stage.txt"
 products=$(grep -h '^PRODUCTS +=' "$root"/cports/build/*.mk | awk '{print $3}')
 mk() { make --no-print-directory -f "$root/cports/build/Makefile" ROOT="$root" CAMP="$camp" UP="$up" OUT="$out" CC_ABSD="$kit/bin/absd-cc" SIDE="$1" all; }
 mkdir -p "$out/repro"

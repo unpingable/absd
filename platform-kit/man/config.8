@@ -1,0 +1,232 @@
+.Dd November 6, 2026
+.Dt CONFIG 8
+.Os ABSD
+.Sh NAME
+.Nm config
+.Nd inspect, trial transport, or immediately apply operator configuration
+.Sh SYNOPSIS
+.Nm
+.Cm show
+.Op Ar component
+.Nm
+.Cm check Ar component file
+.Nm
+.Cm try Ar revision component file
+.Op Ar seconds
+.Nm
+.Cm apply Ar revision component file
+.Op Ar component file ...
+.Nm
+.Cm confirm Ar id
+.Nm
+.Cm rollback Ar id
+.Sh DESCRIPTION
+.Nm
+is an authenticated operator shell builtin.
+Components are
+.Cm network , sshd , authorized-keys ,
+and
+.Cm hostname .
+It uses the existing network.conf and sshd.conf parsers, OpenSSH public
+Ed25519 authorized keys, and a hostname of at most 253 ASCII bytes,
+with nonempty DNS-style labels of at most 63 bytes.
+Candidate files contain 1 through 4096 bytes.
+Apply accepts one through four distinct component/file pairs. Repeated or
+unknown components, incomplete pairs, and excess inputs are refused before
+any files are opened. Every input must be readable and bounded before a
+request is sent. Omitted components keep their current desired input.
+The shell reads the named file with its existing filesystem authority.
+Native commands receive no configuration administration capability.
+.Pp
+.Cm show
+reports the selector revision, stored confirmed and pending generation IDs,
+observed active generation, runtime availability, monotonic time remaining,
+and storage errors. With a component it also prints its desired input.
+Stored selection and observed working configuration are separate facts.
+.Cm check
+validates the complete profile with the proposed component; it changes nothing.
+.Cm try
+requires the revision printed by a fresh show, validates every component,
+and persists a complete candidate before changing the runtime.
+The confirmation period defaults to 60 seconds and must be 5 through 300.
+Invalid, stale, busy, or unresolved requests are refused before activation.
+.Pp
+Only network and SSH port changes are trialable. Authorized-key changes and
+SSHD authentication/admission policy changes are refused before persistence;
+use explicit immediate apply for them.
+Network address and SSH port trials end existing remote sessions and their
+supervised commands, fence the old listener, and activate the candidate
+only after the owned transport is quiescent. Active application endpoints
+cause refusal; retry after their owners close them.
+The time owner retires its own query once before each transport transition.
+New document-network grants are temporarily unavailable while a transport
+trial is unconfirmed, during drain/restore, or while confirmation is UNKNOWN.
+Existing application leases retain their original bounded progress and expiry;
+they are not forcibly revoked by this admission rule.
+Key, hostname, authentication-timeout, idle-timeout, authentication-try limit,
+and connection-capacity changes retain already authenticated sessions.
+Connection-capacity Apply refreshes the listener backlog without ending
+accepted sockets; the new admission limit controls subsequent sessions.
+.Pp
+.Cm apply
+requires the current revision and overlays all supplied files on one desired
+profile. It validates every component before making one Apply request to the
+file server, records its
+explicit SSH/local operator basis, and durably selects a new confirmed
+generation before runtime activation. It has no provisional generation,
+confirmation deadline, or automatic rollback. New authentication, including
+already accepted unauthenticated connections, and new application network
+leases are fenced until the selected configuration is observed and activated.
+After activation only the selected keys admit new sessions. Existing
+authenticated sessions, their children and delegated effects retain their
+previously admitted authority; this command does not revoke descendants.
+Network or port Apply uses the same explicit transport drain as a trial,
+but cannot restore old authority automatically; use a timed trial when
+recoverable transport testing is intended.
+.Pp
+Remote confirmation requires a new authenticated session accepted under the
+candidate generation. The session that requested the trial cannot confirm it.
+Reconnect to the candidate address and port using an admitted candidate key,
+run show, then confirm its pending ID. An authenticated local operator may
+confirm with an explicit recorded local basis.
+.Pp
+Disconnecting does not cancel the timer. Without confirmation the owner
+reverts to its cached confirmed configuration at the monotonic deadline;
+wall-clock changes cannot extend it. On an admitted filesystem mount after
+reboot, a pending candidate is discarded before external service starts.
+Unclean-storage admission and hardware failure retain their existing recovery
+requirements; this command does not claim recovery from an unreadable disk.
+.Pp
+.Cm rollback
+cancels only the current pending ID. It cannot reactivate an older confirmed
+key generation. To restore earlier contents, submit them as a new validated
+Apply with the current revision and an explicit operator basis.
+.Ss Local next-boot recovery
+When networking is unavailable or startup configuration is malformed, the
+authenticated local console can explicitly Apply a valid replacement.
+Show reports observed-active unavailable and next-boot-required.
+No live activation is claimed. Apply records basis explicit-local-next-boot;
+reboot through the ordinary authenticated reboot command after the durable
+Apply is observed. It is not reverted by a timeout or reboot. A transport
+trial remains provisional and must be confirmed separately.
+Every component must validate; if more than one stored component is invalid,
+a single-component replacement is refused with all offending components listed.
+Malformed stored input remains readable for repair.
+.Pp
+If live activation fails, the owner attempts the cached known-good runtime
+once. If that restore also fails, it stops live activation and new network
+admission, reports observed-active unavailable, and freezes configuration
+mutations. Inspect the failure using the local console and reboot through
+the ordinary authenticated command into the stored known-good selection.
+This outcome does not claim that networking has recovered.
+An immediate Apply activation failure instead freezes live configuration and
+new admission immediately. Its durable selection remains selected for local
+inspection and ordinary reboot. The owner never restores potentially revoked
+old keys as a response to an Apply failure.
+.Ss Storage and unknown outcomes
+Candidates, the confirmed generation, and one previous generation are bounded.
+Open handles to an obsolete generation can prevent cleanup and cause refusal.
+The selector is committed after file contents. Failed writes or missing
+acknowledgments never report success. If confirmation might have committed,
+the owner reads the actual selector. Until that observation succeeds it keeps
+the candidate path and keys, freezes mutations, and reports UNKNOWN; it does
+not resurrect possibly revoked keys on the ordinary timeout path.
+.Pp
+Only the four named configuration paths use this generation mapping.
+Legacy enrollment refuses a managed selector; rotate selected keys through
+this command or the generation-aware halted reconfigure tool.
+Time service configuration remains startup-only. This is not an atomic
+transaction over every machine setting or arbitrary filesystem file.
+Managed state installs a required-reader selection marker before any
+configuration selector. Older selection readers refuse before authentication.
+Current release selection and rollback preserve the marker and require FSD
+protocol 3. A legacy cached selection is refused; rebuild its cache by selecting
+with the matching release and kernel. Managed migration and replacement restore
+over an existing managed target refuse until authority can be preserved.
+Mixed FSD protocol generations refuse; rebuild the server and clients together.
+.Pp
+A session-control I/O failure after a request starts closes that conversation
+and ends the operator shell. A full request may already have been processed;
+a timeout does not establish completion. Reconnect or use a fresh local
+operator session and inspect show before deciding on explicit recovery.
+There is no automatic retry or rollback. Local input or size refusal before
+sending, and an explicit configuration refusal, leave the shell available.
+.Pp
+An Apply error or missing acknowledgment is UNKNOWN, not confirmation. Until
+GET can read the actual selector, mutations and new authentication remain
+fenced while cached active state remains unchanged. A healthy lost reply can
+resolve to the new confirmed selection or prove that the old selection stayed
+selected. An unexpected selection stays fenced. A device failure poisons the
+current filesystem mount; recovery may require local reboot and storage
+admission before any selector can be observed. No cached response establishes
+durability after that failure. Session generation is still stamped at TCP
+accept, rather than authentication; the descendant/lineage correction needs
+separate kernel admission and is not claimed here.
+.Sh EXAMPLES
+To change the hostname while keeping byte-identical SSH settings, copy the
+selected inputs to an owned writable directory rather than reconstructing
+them from a status summary:
+.Bd -literal -offset indent
+mkdir /home/operator/config-copy
+cp /etc/hostname /home/operator/config-copy/hostname.original
+cp /etc/sshd.conf /home/operator/config-copy/sshd.original
+sha256sum /etc/hostname /home/operator/config-copy/hostname.original
+sha256sum /etc/sshd.conf /home/operator/config-copy/sshd.original
+echo test-host > /home/operator/config-copy/hostname.desired
+config check hostname /home/operator/config-copy/hostname.desired
+config check sshd /home/operator/config-copy/sshd.original
+config show
+config apply 2 hostname /home/operator/config-copy/hostname.desired sshd /home/operator/config-copy/sshd.original
+config show
+uname -n
+.Ed
+Replace 2 with the revision from the immediately preceding show.
+Compare both hash pairs before Apply. From a fresh independent session,
+inspect show and uname, then compare the current /etc/sshd.conf hash with
+the saved original. An acknowledgment alone does not prove activation.
+To restore the hostname, obtain another fresh revision and Apply the saved
+hostname.original as a new selection; there is no timed rollback.
+An authority or transport change requires its own reachability and recovery
+checks.
+.Pp
+If both network and SSH configuration are invalid, an authenticated local
+operator can prepare both corrected files and repair them together:
+.Bd -literal -offset indent
+config show
+config apply 42 network /tmp/network.conf sshd /tmp/sshd.conf
+.Ed
+Use the actual current revision reported by show in place of 42.
+A single-component attempt remains refused while any other component is
+invalid. A bad or unreadable second file selects neither replacement.
+When the observed runtime is unavailable this operation records local
+next-boot recovery; reboot is required and no live listener is claimed.
+.Pp
+To select new public keys and an SSH admission policy together:
+.Bd -literal -offset indent
+config apply 43 authorized-keys /tmp/authorized_keys sshd /tmp/sshd.conf
+.Ed
+Use the fresh current revision, keep the existing authenticated session
+until the result is understood, and establish a new session to check the
+selected policy. Existing sessions and their admitted effects retain their
+previous authority. Apply has no timed rollback. A durability or activation
+failure may leave the outcome UNKNOWN or the runtime frozen; inspect show
+and use the documented local recovery path instead of blindly retrying.
+.Sh FILES
+.Bl -tag -width /ssh/authorized_keys
+.It Pa /etc/network.conf
+IPv4 configuration.
+.It Pa /etc/sshd.conf
+SSH service settings.
+.It Pa /ssh/authorized_keys
+Public operator keys.
+.It Pa /etc/hostname
+Hostname reported by uname.
+.It Pa /absd/config
+Owner-private generation files, selector, and confirmation basis.
+.El
+.Sh SEE ALSO
+.Xr absd-sh 1 ,
+.Xr uname 1 ,
+.Xr network.conf 5 ,
+.Xr sshd.conf 5 ,
+.Xr afterboot 8

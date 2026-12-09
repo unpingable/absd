@@ -1,0 +1,15 @@
+/home/operator/c-proof-de097ab005a98824/program.cc-301
+/home/operator/c-proof-de097ab005a98824/program.cc-301/1.bc
+/home/operator/c-proof-de097ab005a98824/program.cc-301/1.bc
+/home/operator/c-proof-de097ab005a98824/program.cc-301/1.o
+/home/operator/c-proof-de097ab005a98824/program.cc-301/1.o
+/home/operator/c-proof-de097ab005a98824/program.cc-301/2-b06886d4.bc.tmp
+/home/operator/c-proof-de097ab005a98824/program.cc-301/2-b06886d4.bc.tmp
+{"v":1,"snapshot":"per-slot","slot":0,"pid":1,"ppid":0,"state":"waiting","wait":"pipe","handles":24,"cpu":null,"image":"init","image_index":0,"exit":null,"fault_vector":null,"declared_name":null,"incarnation":65,"binding":"unbound","bound_root_pid":null,"bound_root_incarnation":null}
+{"v":1,"snapshot":"per-slot","slot":1,"pid":2,"ppid":1,"state":"waiting","wait":"readable","handles":20,"cpu":null,"image":"file-server","image_index":38,"exit":null,"fault_vector":null,"declared_name":null,"incarnation":66,"binding":"unbound","bound_root_pid":null,"bound_root_incarnation":null}
+{"v":1,"snapshot":"per-slot","slot":2,"pid":3,"ppid":1,"state":"waiting","wait":"nic","handles":35,"cpu":null,"image":"boot-worker","image_index":30,"exit":null,"fault_vector":null,"declared_name":null,"incarnation":67,"binding":"unbound","bound_root_pid":null,"bound_root_incarnation":null}
+{"v":1,"snapshot":"per-slot","slot":3,"pid":4,"ppid":1,"state":"runnable","wait":"-","handles":6,"cpu":null,"image":"logd","image_index":44,"exit":null,"fault_vector":null,"declared_name":null,"incarnation":68,"binding":"unbound","bound_root_pid":null,"bound_root_incarnation":null}
+{"v":1,"snapshot":"per-slot","slot":4,"pid":301,"ppid":3,"state":"waiting","wait":"child","handles":15,"cpu":null,"image":"filesystem-image","image_index":4294967295,"exit":null,"fault_vector":null,"declared_name":"absd-sh","incarnation":365,"binding":"bound","bound_root_pid":301,"bound_root_incarnation":365}
+{"v":1,"snapshot":"per-slot","slot":5,"pid":476,"ppid":3,"state":"waiting","wait":"pipe","handles":14,"cpu":null,"image":"filesystem-image","image_index":4294967295,"exit":null,"fault_vector":null,"declared_name":"absd-sh","incarnation":540,"binding":"bound","bound_root_pid":476,"bound_root_incarnation":540}
+{"v":1,"snapshot":"per-slot","slot":6,"pid":478,"ppid":476,"state":"running","wait":"-","handles":7,"cpu":0,"image":"filesystem-image","image_index":4294967295,"exit":null,"fault_vector":null,"declared_name":"ps","incarnation":542,"binding":"bound","bound_root_pid":476,"bound_root_incarnation":540}
+{"v":1,"snapshot":"per-slot","slot":7,"pid":440,"ppid":301,"state":"runnable","wait":"-","handles":8,"cpu":null,"image":"filesystem-image","image_index":4294967295,"exit":null,"fault_vector":null,"declared_name":"cc1-fe-o0","incarnation":504,"binding":"bound","bound_root_pid":301,"bound_root_incarnation":365}

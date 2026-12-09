@@ -1,7 +1,7 @@
 //! Configuration admission and runtime transition state owned by SSHD. The
 //! store owns persistence; the SSHD loop owns the NIC and observed active state.
 use crate::{
-    config_request::{COMPONENTS, Request},
+    config_request::{COMPONENTS, NET_ACCESS, Request},
     etc, keys,
 };
 use absd_fsd::{
@@ -41,6 +41,31 @@ pub struct Info {
 pub trait Store {
     fn call(&mut self, request: &[u8]) -> Result<Info, String>;
 }
+
+/// The guest-tick budget of one configuration exchange, and of settling it
+/// after a timeout: the private conversation's own default
+/// (`runtime/src/fsd.rs` PRIVATE_EXCHANGE_TICKS). The boot-time call commits
+/// through the file server and was observed at 2.6-3.0 s on a loaded KVM
+/// host, against the earlier 3000-tick budget.
+pub const EXCHANGE_TICKS: u64 = 5000;
+pub const TIMEOUT: i64 = -110;
+
+/// One configuration exchange on sshd's own file-server channel. A timed-out
+/// exchange is settled by reconciling that exact saved request (no new
+/// operation is submitted), so the channel stays usable for every later
+/// request and session start; its reply, when it arrives within the second
+/// budget, is the answer. Any other refusal is returned as it was.
+#[allow(dead_code)]
+pub fn settled_exchange(
+    request: impl FnOnce(u64) -> Result<(i64, Vec<u8>), i64>,
+    reconcile: impl FnOnce(u64) -> Result<(i64, Vec<u8>), i64>,
+) -> Result<(i64, Vec<u8>), String> {
+    match request(EXCHANGE_TICKS) {
+        Err(TIMEOUT) => reconcile(EXCHANGE_TICKS)
+            .map_err(|code| format!("configuration channel: timed out, then reconcile refused {code}")),
+        other => other.map_err(|code| format!("configuration channel: {code}")),
+    }
+}
 // Unused in the Linux host build; used on ABSD or by other includers of this file.
 #[allow(dead_code)]
 pub fn decode_info(bytes: &[u8]) -> Result<Info, String> {
@@ -79,6 +104,56 @@ pub fn decode_info(bytes: &[u8]) -> Result<Info, String> {
 // Unused in the Linux host build; used on ABSD or by other includers of this file.
 #[allow(dead_code)]
 pub fn validate(snapshot: &Snapshot) -> Result<(), String> {
+    let mut errors = required_errors(snapshot);
+    // Absent is valid and grants nothing. A policy that does not parse is
+    // refused here, so `config` never stores one.
+    if let Some(error) = net_access_error(&snapshot.0[NET_ACCESS]) {
+        errors.push(error);
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+/// Why `bytes` is not a policy, if it is not. The policy engine is linked
+/// where the issuer is: on ABSD, and in host tests.
+#[cfg(any(target_os = "absd", test))]
+fn net_access_error(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    absd_net::appnet::Policy::parse(bytes).err().map(|error| {
+        if error.line == 0 {
+            "net-access: not a policy file (size or encoding)".into()
+        } else {
+            format!("net-access: line {} invalid", error.line)
+        }
+    })
+}
+/// The Linux reference build of sshd has no application network, no issuer
+/// and no configuration owner in use; it does not link the policy engine.
+#[cfg(not(any(target_os = "absd", test)))]
+fn net_access_error(bytes: &[u8]) -> Option<String> {
+    unchecked_net_access_error(bytes)
+}
+/// What a configuration already stored must satisfy for the machine to run
+/// it: the four components sshd cannot serve without. A stored `net-access`
+/// that does not parse (an image can bring one) is not among them. It
+/// denies every application network request and stays readable, and the
+/// operator repairs it with an ordinary Apply, remotely too; it must not
+/// freeze configuration the way a broken address or key file does.
+// Unused in the Linux host build; used on ABSD or by other includers of this file.
+#[allow(dead_code)]
+fn validate_stored(snapshot: &Snapshot) -> Result<(), String> {
+    let errors = required_errors(snapshot);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+fn required_errors(snapshot: &Snapshot) -> Vec<String> {
     let mut errors = Vec::new();
     if let Err(error) = etc::parse_network(&snapshot.0[0]) {
         errors.push(format!("network: {error}"));
@@ -97,11 +172,7 @@ pub fn validate(snapshot: &Snapshot) -> Result<(), String> {
     if let Err(error) = etc::parse_hostname(&snapshot.0[3]) {
         errors.push(format!("hostname: {error}"));
     }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("; "))
-    }
+    errors
 }
 
 // Unused in the Linux host build; used on ABSD or by other includers of this file.
@@ -126,6 +197,17 @@ pub struct Owner {
     pub runtime_available: bool,
     pub validation_error: bool,
     pub admission_blocked: bool,
+    /// Counts changes of the active application network policy. The issuer
+    /// retires every scope begun under an earlier count.
+    pub net_access_epoch: u64,
+    /// The image's own `/etc/net-access.conf` on an installation whose
+    /// configuration predates the component. In force while the component is
+    /// absent, so that installation keeps its policy as it was. Never stored.
+    legacy_net_access: Vec<u8>,
+    /// That file exists (possibly unusable): the operator chose a policy.
+    legacy_explicit: bool,
+    /// What `config migrate` installs. Empty: no default on this machine.
+    default_net_access: Vec<u8>,
     private_filter: bool,
     apply_expected: Option<u64>,
     transport_reply: Option<(Phase, u64, u64)>,
@@ -146,6 +228,10 @@ impl Owner {
             runtime_available: false,
             validation_error: false,
             admission_blocked: true,
+            net_access_epoch: 0,
+            legacy_net_access: Vec::new(),
+            legacy_explicit: false,
+            default_net_access: Vec::new(),
             private_filter: false,
             apply_expected: None,
             transport_reply: None,
@@ -166,6 +252,10 @@ impl Owner {
             runtime_available: true,
             validation_error: false,
             admission_blocked: false,
+            net_access_epoch: 0,
+            legacy_net_access: Vec::new(),
+            legacy_explicit: false,
+            default_net_access: Vec::new(),
             private_filter: false,
             apply_expected: None,
             transport_reply: None,
@@ -184,7 +274,7 @@ impl Owner {
             owner.desired = snapshot.clone();
             owner.active = snapshot.clone();
             owner.good = snapshot.clone();
-            match validate(&snapshot) {
+            match validate_stored(&snapshot) {
                 Ok(()) => owner.active_id = info.state.ok_or("missing initialized selector")?.good,
                 Err(error) => {
                     owner.validation_error = true;
@@ -197,6 +287,103 @@ impl Owner {
             owner.error = Some(error);
         }
         owner
+    }
+
+    /// [`Owner::open`] for a machine whose image may bring no
+    /// `net-access.conf`. `default` is then the policy the first generation
+    /// is created with, exactly as the built-in address and hostname are:
+    /// stored, shown by `config show net-access`, replaced by `config apply`.
+    ///
+    /// The default is a grant, so it exists only where it can be revoked. If
+    /// the store did not take it (an existing generation without the
+    /// component, or storage that could not be read or written), the
+    /// component stays absent and every application network request is
+    /// refused. A file the image did bring is kept either way, as before.
+    ///
+    /// A file that is empty or too large to be a component cannot be
+    /// stored. It was never a valid policy and it refused everything before
+    /// the component existed, so it still does: it is left out of the
+    /// configuration (so the other four are created), it counts as the
+    /// operator's explicit policy, and neither the default nor a migration
+    /// takes its place.
+    ///
+    /// `file_exists` is whether the machine has an `/etc/net-access.conf` at
+    /// all, which its bytes cannot say when there are none.
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
+    pub fn open_machine(store: &mut dyn Store, mut legacy: Snapshot, file_exists: bool, default: &[u8]) -> Self {
+        if legacy.0[NET_ACCESS].len() > config::MAX_FILE {
+            legacy.0[NET_ACCESS].clear();
+        }
+        let brought = file_exists || !legacy.0[NET_ACCESS].is_empty();
+        let file = legacy.0[NET_ACCESS].clone();
+        if !brought {
+            legacy.0[NET_ACCESS] = default.to_vec();
+        }
+        let mut owner = Self::open(store, legacy);
+        if owner.state.is_none_or(|state| state.good == 0) && !brought {
+            for snapshot in [&mut owner.desired, &mut owner.active, &mut owner.good] {
+                snapshot.0[NET_ACCESS].clear();
+            }
+        }
+        if owner.active.0[NET_ACCESS].is_empty() {
+            // No stored policy: a configuration created before the component
+            // existed, or a file that could not be stored. The machine is not
+            // given the default, and the file it has stays its policy.
+            owner.legacy_net_access = file;
+            owner.legacy_explicit = brought;
+        }
+        owner.default_net_access = default.to_vec();
+        owner
+    }
+
+    /// [`Owner::open_machine`] where a policy file exists exactly when it
+    /// has bytes.
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
+    pub fn open_interactive(store: &mut dyn Store, legacy: Snapshot, default: &[u8]) -> Self {
+        let exists = !legacy.0[NET_ACCESS].is_empty();
+        Self::open_machine(store, legacy, exists, default)
+    }
+
+    /// The application network policy in force: the active configuration's
+    /// component, or without one the image's own file on an installation
+    /// older than the component. Empty means no policy at all.
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
+    pub fn net_access(&self) -> &[u8] {
+        if self.active.0[NET_ACCESS].is_empty() {
+            &self.legacy_net_access
+        } else {
+            &self.active.0[NET_ACCESS]
+        }
+    }
+
+    /// `config migrate REV net-access` as the Apply it becomes, or why not.
+    /// Only a machine with no policy at all is migrated: a stored policy and
+    /// the image's own file are the operator's, and a policy that refuses
+    /// everything is as much a policy as any other.
+    fn migration(&self, component: usize) -> Result<Vec<(usize, Vec<u8>)>, String> {
+        if component != NET_ACCESS {
+            return Err("only net-access has a default to migrate to".into());
+        }
+        if !self.desired.0[NET_ACCESS].is_empty() {
+            return Err("net-access already has a policy; migrate never replaces one, including one that refuses everything; use config apply to change it".into());
+        }
+        if self.legacy_explicit {
+            return Err("this machine's /etc/net-access.conf is its policy; migrate never replaces one; use config apply to change it".into());
+        }
+        if self.default_net_access.is_empty() {
+            return Err("no default policy is available here; use config apply".into());
+        }
+        Ok(vec![(NET_ACCESS, self.default_net_access.clone())])
+    }
+
+    fn set_active(&mut self, snapshot: Snapshot) {
+        if snapshot.0[NET_ACCESS] != self.active.0[NET_ACCESS] {
+            self.net_access_epoch += 1;
+        }
+        self.active = snapshot;
     }
 
     #[cfg(any(target_os = "absd", test))]
@@ -224,7 +411,7 @@ impl Owner {
     fn absorb(&mut self, info: Info) -> Result<(), String> {
         let state = info.state.ok_or("configuration selector disappeared")?;
         let snapshot = info.snapshot.ok_or("configuration snapshot disappeared")?;
-        let validation = self.validate_candidate(&snapshot);
+        let validation = validate_stored(&snapshot).and_then(|()| self.validate_transport(&snapshot));
         self.state = Some(state);
         self.desired = snapshot;
         self.deadline = info.deadline;
@@ -380,6 +567,24 @@ impl Owner {
             self.error.as_deref().unwrap_or("ok")
         );
         match component {
+            // "No policy" and "a policy that refuses" are different states,
+            // and say so: the second is shown below as the text it is.
+            Some(NET_ACCESS) if self.desired.0[NET_ACCESS].is_empty() => {
+                if !self.legacy_net_access.is_empty() {
+                    format!(
+                        "{header}net-access: not stored in the configuration; this machine's own /etc/net-access.conf is in force:\n{}",
+                        String::from_utf8_lossy(&self.legacy_net_access)
+                    )
+                } else if self.legacy_explicit {
+                    format!("{header}net-access: not stored in the configuration; this machine's own /etc/net-access.conf is empty or too large to be a policy; every application network request is refused\n")
+                } else {
+                    format!("{header}net-access: no policy; every application network request is refused; config migrate REV net-access installs the interactive default\n")
+                }
+            }
+            Some(NET_ACCESS) => format!(
+                "{header}net-access policy (explicit; it decides every application network request):\nnet-access desired input:\n{}",
+                String::from_utf8_lossy(&self.desired.0[NET_ACCESS])
+            ),
             Some(index) => format!(
                 "{header}{} desired input:\n{}",
                 COMPONENTS[index],
@@ -428,6 +633,11 @@ impl Owner {
         let state = self
             .state
             .ok_or("configuration storage unavailable; no changes applied")?;
+        let migrated = matches!(request, Request::Migrate { .. });
+        let request = match request {
+            Request::Migrate { revision, component } => Request::Apply { revision, replacements: self.migration(component)? },
+            other => other,
+        };
         match request {
             Request::Try {
                 revision,
@@ -440,6 +650,9 @@ impl Owner {
                 }
                 if COMPONENTS.get(component) == Some(&"hostname") {
                     return Err("hostname changes cannot use a timed trial; use explicit immediate apply".into());
+                }
+                if component == NET_ACCESS {
+                    return Err("application network policy changes cannot use a timed trial; use explicit immediate apply".into());
                 }
                 if revision != state.revision {
                     return Err("stale configuration revision".into());
@@ -537,7 +750,8 @@ impl Owner {
                 self.phase=if self.runtime_available {Phase::Apply} else {Phase::Stable};
                 self.error=None;self.validation_error=false;
                 self.remember_transport_reply(origin);
-                Ok(format!("configuration {} immediate apply committed basis={}; {}\n",state.next,
+                Ok(format!("{}configuration {} immediate apply committed basis={}; {}\n",
+                    if migrated {"net-access had no policy; the interactive default is installed\n"} else {""},state.next,
                     if !self.runtime_available {"explicit-local-next-boot"} else if origin.local {"explicit-local-operator"} else {"explicit-ssh-session"},
                     if self.runtime_available {"no timed trial or automatic rollback; runtime activation pending"} else {"NEXT BOOT required; observed runtime unavailable"}))
             }
@@ -753,18 +967,31 @@ impl Owner {
     #[allow(dead_code)]
     pub fn applied(&mut self, id: u64) {
         if self.phase == Phase::Apply {
-            self.active_id=id;self.active=self.desired.clone();self.good=self.desired.clone();
+            self.active_id=id;self.set_active(self.desired.clone());self.good=self.desired.clone();
             self.phase=Phase::Stable;self.deadline=None;self.apply_expected=None;
         } else if self.phase == Phase::Drain {
             self.active_id = id;
-            self.active = self.desired.clone();
+            self.set_active(self.desired.clone());
             self.phase = Phase::Trial;
         } else if self.phase == Phase::Restore {
             self.active_id = id;
-            self.active = self.good.clone();
+            self.set_active(self.good.clone());
             self.phase = Phase::Stable;
             self.deadline = None;
         }
+    }
+}
+
+/// The answer of a build without the policy engine: absent is valid, as
+/// everywhere, and any policy is refused, since nothing here can check one.
+// Not compiled for ABSD, and placed after everything that is, so that the
+// ABSD programs keep their bytes; host tests run it directly.
+#[cfg(not(target_os = "absd"))]
+fn unchecked_net_access_error(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        None
+    } else {
+        Some("net-access: this build has no policy engine and accepts no policy".into())
     }
 }
 
@@ -772,9 +999,48 @@ impl Owner {
 mod tests {
     use super::*;
     use base64::Engine;
+
+    #[test]
+    fn a_timed_out_configuration_exchange_is_settled_not_left_fenced() {
+        use std::cell::RefCell;
+        // In time: no reconcile.
+        let calls = RefCell::new(Vec::new());
+        let got = settled_exchange(
+            |t| { calls.borrow_mut().push(("request", t)); Ok((0, b"ok".to_vec())) },
+            |t| { calls.borrow_mut().push(("reconcile", t)); Err(-22) },
+        );
+        assert_eq!(got, Ok((0, b"ok".to_vec())));
+        assert_eq!(*calls.borrow(), [("request", EXCHANGE_TICKS)]);
+        // Timed out: the same saved exchange is reconciled, and its reply is the answer.
+        calls.borrow_mut().clear();
+        let got = settled_exchange(
+            |t| { calls.borrow_mut().push(("request", t)); Err(TIMEOUT) },
+            |t| { calls.borrow_mut().push(("reconcile", t)); Ok((0, b"late".to_vec())) },
+        );
+        assert_eq!(got, Ok((0, b"late".to_vec())));
+        assert_eq!(*calls.borrow(), [("request", EXCHANGE_TICKS), ("reconcile", EXCHANGE_TICKS)]);
+        // Reconcile refused: reported, naming both.
+        let got = settled_exchange(|_| Err(TIMEOUT), |_| Err(-116));
+        assert_eq!(got, Err("configuration channel: timed out, then reconcile refused -116".into()));
+        // Any other refusal: no reconcile, the old text.
+        let got = settled_exchange(|_| Err(-116), |_| panic!("not a timeout"));
+        assert_eq!(got, Err("configuration channel: -116".into()));
+        assert_eq!(EXCHANGE_TICKS, 5000);
+    }
+    // The body of `net_access_error` in a build without the policy engine
+    // (the plain Linux sshd, which scripts/check-all.sh builds).
+    #[test]
+    fn a_build_without_the_policy_engine_refuses_every_policy() {
+        assert_eq!(unchecked_net_access_error(b""), None);
+        let error = "net-access: this build has no policy engine and accepts no policy";
+        let policies: [&[u8]; 4] = [b"\n", b"#\n", b"allow example.org 443\n", b"\0"];
+        for policy in policies {
+            assert_eq!(unchecked_net_access_error(policy).as_deref(), Some(error));
+        }
+    }
     fn snapshot() -> Snapshot {
         let key = base64::engine::general_purpose::STANDARD.encode(keys::public_blob(&[7; 32]));
-        Snapshot([
+        Snapshot::required([
             b"address 10.0.2.15\nnetmask 255.255.255.0\n".to_vec(),
             b"port 22\n".to_vec(),
             format!("ssh-ed25519 {key}\n").into_bytes(),
@@ -1544,7 +1810,7 @@ mod cold_recovery_tests {
     }
     fn setup() -> (Owner, ColdStore) {
         let key = base64::engine::general_purpose::STANDARD.encode(keys::public_blob(&[7; 32]));
-        let snapshot = Snapshot([
+        let snapshot = Snapshot::required([
             b"address invalid\n".to_vec(),
             b"port 22\n".to_vec(),
             format!("ssh-ed25519 {key}\n").into_bytes(),

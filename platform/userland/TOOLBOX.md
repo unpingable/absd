@@ -26,8 +26,9 @@ Since those pins the catalog has gained the `sponge` C port: 39 ports, 31
 of them C, for 80 names and 79 installed paths. The release image builder
 also installs [`https-fetch`](../docs/NATIVE-HTTPS-FETCH.md) when it is
 given that client's build receipt, which makes 81 names and 80 paths. Like
-`https-document` it is outside the default catalog, and it fetches nothing
-until the image carries a network grant and a pinned issuer.
+`https-document` it is outside the default catalog. It needs the session's
+network grant, which a newly installed machine has for port 443, and
+trusts its built-in root store unless the image pins an issuer.
 
 The catalog is consumed by image construction, manual coverage and the
 operator matrix. Both exact-pair operator matrices checked the installed
@@ -232,7 +233,7 @@ unverified. Writable test files belong below the operator's own home directory.
 | List interfaces and link state | `interfaces` | Usable, E1 | `interfaces`; negotiated speed, jack mapping and duplex explicitly unknown | Existing; #148; hardware #146 deferred |
 | Inspect configured address/route/listener | `net-status` | Usable retained observation, E1 | `net-status`; inspect age/stale notice; retained data is not current reachability | Existing; network owner |
 | Probe an arbitrary TCP peer or DNS answer | standalone network probe programs, no installed `nc`/`dig` | Implemented, not exposed (test/demo programs), S | `ls /bin`; no ordinary composed-system probe command or operator grant | Native candidate; network owner, deferred here |
-| Fetch an HTTP document | optional `https-document`, no general `curl` | Implemented, not exposed in this actual image, S | Inspect image catalog and `ABSD_HTTPS_DOCUMENT`; optional named workload is not an arbitrary HTTP client | Existing optional facility; broader client deferred |
+| Fetch an HTTP document | `fetch` (run as `net fetch URL [FILE]`, [fetch(1)](../man/fetch.1)) from the catalog after the pins above; optional `https-document`; no general `curl` | Installed, S; plain HTTP only and labelled unauthenticated. A new machine's default `net-access` policy allows ports 80 and 443 of public names; other ports need the operator's own rule | `net fetch http://HOST/ \| sha256sum`; a refusal names the policy decision; verify what was fetched against a digest obtained another way | Existing #225 client; HTTPS with a root store is separate work |
 | Inspect filesystem capacity | `df`, `sysinfo` | Usable, E1 | `df`; reports served filesystem accounting, not host disk space | Existing; do not rebuild |
 | Inspect file size and metadata | `stat`, `ls` | Usable exposure, S; individual metadata cases unverified | `stat notes.sh; stat missing`; refuse missing paths; no Unix UID/GID/mode or mount inventory claim | Existing; #53 |
 | Find large directories | no `du`; sbase needs unresolved `fdopendir`, `fstatat`, `openat` | Absent; upstream implementation cannot link with current adapter | Existing demand row is deterministic negative; no guessed allocated-block accounting | Compatible port deferred pending adapter consumer |

@@ -9,6 +9,8 @@ extern crate self as absd_user;
 const FORMAT_IMPORT: bool = false;
 const FSD_ACCOUNTED:bool=false;
 const MAX_WRITE: usize = 256;
+const BATCH_INPUT_SELECTOR: &[u8] = b"absd-batch-module-v1";
+const BATCH_WAIT_TICKS: u64 = 1_800_000;
 static TRACE:Mutex<Vec<&'static str>>=Mutex::new(Vec::new());
 static mut LOCAL:bool=false;
 #[derive(Clone,Copy)]struct Console;
@@ -23,7 +25,7 @@ impl Pipe{
 #[derive(Clone,Copy)]enum Party{Plain,Worker(u64),Reader}
 #[derive(Clone,Copy)]struct Outcome;
 #[derive(Clone,Copy)]struct SpawnHandleCopy;
-impl SpawnHandleCopy{fn new(_:u64,_:u64)->Self{Self}fn console(_:u64,_:u64)->Self{Self}}
+impl SpawnHandleCopy{fn new(_:u64,_:u64)->Self{Self}fn console(_:u64,_:u64)->Self{Self}fn execute_memory()->Self{Self}}
 struct CapturedStderr(u64);
 mod program{pub const EXTERNAL_WORKLOAD:u64=30;}
 mod broker{pub fn enabled()->bool{false}}
@@ -38,7 +40,7 @@ fn served()->bool{true}fn fsd_boot()->bool{true}fn worker_nic()->u64{1}
 fn duplicate(n:u64,_:u64)->Result<u64,()>{Ok(n)}fn close(_:u64)->Result<(),()>{Ok(())}
 fn split_pipe(_:Console)->Result<(u64,u64),&'static str>{Ok((12,13))}
 fn service_pipe(_:Console,_:u64)->Result<Pipe,()>{Pipe::create()}
-fn spawn_worker_brokered(_:Console,_:u64,_:u64,_:&[SpawnHandleCopy],_:u64,_:u64,_:u64)->Result<Child,&'static str>{TRACE.lock().unwrap().push("worker_spawn");Ok(Child(3))}
+fn spawn_worker_brokered(_:Console,_:u64,_:u64,_:&[SpawnHandleCopy],_:u64,_:u64,_:u64,_:bool)->Result<Child,&'static str>{TRACE.lock().unwrap().push("worker_spawn");Ok(Child(3))}
 fn spawn_many_copy(_:u64,_:&[SpawnHandleCopy])->Result<Child,()>{panic!("unexpected unrecorded worker")}
 fn service_record(_:Console,_:u64,_:u64,_:u64,_:&[u8]){}
 fn logd_bootstrap(_:Console){TRACE.lock().unwrap().push("logger_bootstrap")}

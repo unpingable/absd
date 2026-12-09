@@ -6,16 +6,31 @@
 //! freely; the kernel preserves x87/XMM state across every switch.
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
 mod allocator;
 pub mod broker;
+pub mod child_guard;
 pub mod civil_clock;
+pub mod declared;
+pub mod elf_image;
 pub mod kernel_log;
 mod keyboard;
 pub use keyboard::{
     KeyboardReader, KeyboardSession, keyboard_admin_open, keyboard_claim, keyboard_designate_self,
     keyboard_revoke,
 };
+pub mod foreign;
+pub mod freebsd;
+pub mod freebsd_elf;
+pub mod freebsd_stack;
 pub mod ledger;
+pub mod linux;
+pub mod linux_elf;
+pub mod linux_file;
+pub mod linux_stack;
+pub mod linux_syscalls;
 #[cfg(feature = "mwm-session")]
 pub mod mwm_canvas;
 #[cfg(feature = "mwm-session")]
@@ -40,6 +55,7 @@ pub mod mwm_session_policy;
 pub mod mwm_successor;
 #[cfg(feature = "mwm-session")]
 pub mod mwm_terminal;
+pub mod random;
 pub mod semantic_trace;
 
 pub use allocator::MapAllocator;
@@ -56,19 +72,20 @@ use absd_abi::syscall::{
     SYS_BLOCK_WRITE_MANY, SYS_MACHINE_RECOVER, SYS_MACHINE_RESTART, SYS_MACHINE_STOP,
     SYS_PIPE_INFO, SYS_SPAWN_IMAGE, SpawnImageRequest,
 };
-pub use absd_abi::syscall::{BLOCK_MAX_TRANSFER_SECTORS, BlockTransfer};
+pub use absd_abi::syscall::{BLOCK_MAX_READ_SECTORS, BLOCK_MAX_TRANSFER_SECTORS, BlockTransfer};
 pub use absd_abi::syscall::{
     BLOCK_SECTOR_BYTES, MACHINE_RIGHT_RECOVER, MACHINE_RIGHT_RESTART, MACHINE_RIGHT_STOP,
     STOP_CODE_MAX, STOP_CODE_MIN,
 };
 use absd_abi::syscall::{
     ERROR_AGAIN, ERROR_BAD_HANDLE, ERROR_FAULT, ERROR_INVALID, ERROR_NO_CARRIER, ERROR_NO_CHILD,
-    ERROR_NO_MEMORY, ERROR_NOT_FOUND, ERROR_NOT_IMPLEMENTED, ERROR_PID_EXHAUSTED, ERROR_PIPE,
-    ERROR_RIGHTS, ERROR_STALE, ERROR_TIMEOUT, ERROR_TOO_MANY_HANDLES, RESOURCE_CENSUS_BYTES,
-    SYS_CELL_CREATE, SYS_CELL_READ, SYS_CELL_TRANSITION, SYS_CELL_WAIT, SYS_CLOSE, SYS_DUPLICATE,
-    SYS_EXIT, SYS_GETPID, SYS_INFO, SYS_KILL, SYS_MAP, SYS_PIPE_CREATE, SYS_READ,
-    SYS_RESOURCE_CENSUS, SYS_SLEEP, SYS_SPAWN, SYS_SPAWN_MANY_COPY, SYS_TIME, SYS_TRANSFER,
-    SYS_UNMAP, SYS_WAIT, SYS_WRITE, SYS_YIELD, TRANSFER_READ, TRANSFER_WRITE,
+    ERROR_NO_MEMORY, ERROR_NOT_ADMITTED, ERROR_NOT_FOUND, ERROR_NOT_IMPLEMENTED,
+    ERROR_PID_EXHAUSTED, ERROR_PIPE, ERROR_RIGHTS, ERROR_STALE, ERROR_TIMEOUT,
+    ERROR_TOO_MANY_HANDLES, RESOURCE_CENSUS_BYTES, SYS_CELL_CREATE, SYS_CELL_READ,
+    SYS_CELL_TRANSITION, SYS_CELL_WAIT, SYS_CLOSE, SYS_DUPLICATE, SYS_EXIT, SYS_GETPID, SYS_INFO,
+    SYS_KILL, SYS_MAP, SYS_PIPE_CREATE, SYS_PROTECT, SYS_READ, SYS_RESOURCE_CENSUS, SYS_SLEEP,
+    SYS_SPAWN, SYS_SPAWN_MANY_COPY, SYS_TIME, SYS_TRANSFER, SYS_UNMAP, SYS_WAIT, SYS_WRITE,
+    SYS_YIELD, TRANSFER_READ, TRANSFER_WRITE,
 };
 pub use absd_abi::syscall::{
     INFO_STATE_LIVE, INFO_STATE_TERMINAL, INFO_STATE_WAITING, ProcessInfo, SPAWN_CONSOLE,
@@ -152,6 +169,8 @@ pub enum Error {
     Invalid,
     TooManyHandles,
     NotImplemented,
+    /// The caller lacks an authority the call needs (frame admission).
+    NotAdmitted,
     /// The kernel has no representable PID left, despite having a free slot.
     PidExhausted,
     /// The object moved past the version a conditional transition expected.
@@ -183,6 +202,7 @@ impl Error {
             Self::Invalid => ERROR_INVALID,
             Self::TooManyHandles => ERROR_TOO_MANY_HANDLES,
             Self::NotImplemented => ERROR_NOT_IMPLEMENTED,
+            Self::NotAdmitted => ERROR_NOT_ADMITTED,
             Self::PidExhausted => ERROR_PID_EXHAUSTED,
             Self::Stale => ERROR_STALE,
             Self::BrokenPipe => ERROR_PIPE,
@@ -205,6 +225,7 @@ impl Error {
             ERROR_INVALID => Self::Invalid,
             ERROR_TOO_MANY_HANDLES => Self::TooManyHandles,
             ERROR_NOT_IMPLEMENTED => Self::NotImplemented,
+            ERROR_NOT_ADMITTED => Self::NotAdmitted,
             ERROR_PID_EXHAUSTED => Self::PidExhausted,
             ERROR_STALE => Self::Stale,
             ERROR_PIPE => Self::BrokenPipe,
@@ -237,14 +258,25 @@ fn result(raw: i64) -> Result<u64, Error> {
 /// `a0..a2` must be valid for the requested syscall; pointer arguments must
 /// stay valid until the call returns.
 pub unsafe fn syscall3(number: u64, a0: u64, a1: u64, a2: u64) -> i64 {
-    unsafe { arch::syscall3(number, a0, a1, a2) }
+    #[cfg(not(test))]
+    {
+        unsafe { arch::syscall3(number, a0, a1, a2) }
+    }
+    #[cfg(test)]
+    {
+        syscall3_test::dispatch(number, a0, a1, a2)
+    }
 }
 #[cfg(target_arch = "x86_64")]
 #[path = "arch/x86_64.rs"]
 mod arch;
+#[cfg(target_arch = "x86_64")]
+pub use arch::{alignment_check, set_alignment_check};
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64.rs"]
 mod arch;
+#[cfg(test)]
+mod syscall3_test;
 
 /// Handle to the process-local console object, handed to a program in
 /// `RDI` at entry. Handles are opaque values that only the owning process's
@@ -304,6 +336,28 @@ impl Console {
         let length = bytes.len().min(MAX_WRITE) as u64;
         let raw = unsafe { syscall3(SYS_WRITE, self.0, bytes.as_ptr() as u64, length) };
         result(raw).map(|written| written as usize)
+    }
+    /// Writes until the piece is complete, the sink writes short, or a call
+    /// fails. A failure after progress returns that short count.
+    pub fn write_count(self, mut bytes: &[u8]) -> Result<usize, Error> {
+        let mut total = 0;
+        while !bytes.is_empty() {
+            let offered = bytes.len().min(MAX_WRITE);
+            match self.write_once(bytes) {
+                Ok(written) if written <= offered => {
+                    total += written;
+                    bytes = &bytes[written..];
+                    if written < offered {
+                        break;
+                    }
+                }
+                Ok(_) if total == 0 => return Err(Error::Invalid),
+                Ok(_) => break,
+                Err(error) if total == 0 => return Err(error),
+                Err(_) => break,
+            }
+        }
+        Ok(total)
     }
     /// Writes all of `bytes` in `MAX_WRITE` chunks.
     /// Writes all of `bytes`. A console backed by a pipe may take only
@@ -510,7 +564,8 @@ pub fn spawn_many_copy(program: u64, copies: &[SpawnHandleCopy]) -> Result<Child
 
 /// Starts a multi-start child from a static ELF64 image in this process's
 /// memory (`spawn_image`), with the same ordered handle copies as
-/// `spawn_many_copy`. `flags` may carry only `SPAWN_NO_SPAWN`.
+/// `spawn_many_copy`. `flags` may carry `SPAWN_NO_SPAWN`,
+/// `SPAWN_PARENT_BOUND_V1` and, in a `linux-l1` kernel, `SPAWN_LINUX`.
 pub fn spawn_image(image: &[u8], copies: &[SpawnHandleCopy], flags: u64) -> Result<Child, Error> {
     let request = SpawnImageRequest {
         image: image.as_ptr() as u64,
@@ -759,9 +814,10 @@ impl Block {
     }
 
     /// Reads `buffer.len() / BLOCK_SECTOR_BYTES` consecutive sectors from
-    /// `lba` in one kernel request (`1..=BLOCK_MAX_TRANSFER_SECTORS`). The
-    /// buffer must be a whole number of sectors; on an error its content is
-    /// unspecified.
+    /// `lba` in one kernel request (`1..=BLOCK_MAX_TRANSFER_SECTORS`, and up
+    /// to `BLOCK_MAX_READ_SECTORS` where the device's backend takes a longer
+    /// read; one that does not answers `Error::Invalid`). The buffer must be
+    /// a whole number of sectors; on an error its content is unspecified.
     pub fn read_sectors(self, lba: u64, buffer: &mut [u8]) -> Result<(), Error> {
         let request = Self::transfer(lba, buffer.len())?.to_bytes();
         result(unsafe {
@@ -898,6 +954,12 @@ pub fn close(handle: u64) -> Result<(), Error> {
 /// Maps `pages` zeroed anonymous pages from the process heap window.
 pub fn map(pages: u64) -> Result<*mut u8, Error> {
     result(unsafe { syscall3(SYS_MAP, pages, 0, 0) }).map(|address| address as *mut u8)
+}
+
+/// Moves runtime anonymous pages between read-write (false) and read-execute
+/// (true). The process must hold the spawn-time execute-memory grant.
+pub fn protect(address: *mut u8, pages: u64, executable: bool) -> Result<(), Error> {
+    result(unsafe { syscall3(SYS_PROTECT, address as u64, pages, executable as u64) }).map(|_| ())
 }
 
 /// Returns `pages` pages previously obtained from `map`.

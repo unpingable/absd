@@ -16,6 +16,7 @@ use crate::{CONTROL, Inbox, PipeState, Server, Taken};
 
 #[path = "effects_tests.rs"]
 mod effects_tests;
+use crate::access;
 
 #[derive(Clone)]
 struct Disk(Rc<RefCell<BTreeMap<u64, [u8; SECTOR]>>>);
@@ -88,7 +89,7 @@ fn network_sample_day_count_is_bounded_and_preserves_startup_history() {
     let objects=fs.object_count();let blocks=fs.free_blocks();
     let mut record=Record {boot:*b"0123456789abcdef0123456789abcdef",recovery:7,start:0,end:0,ipv4_source:crate::net_status::Ipv4Source::Requested,
         address:[10,0,2,15],prefix:24,gateway:Some([10,0,2,2]),carrier:Carrier::Up,
-        disabled:Some(false),origin:Origin::Defaults,listener:Listener::Listening,port:22};
+        disabled:Some(false),origin:Origin::Defaults,listener:Listener::Listening,port:22,appnet:None};
     let mut read=[0;BYTES];
     // 18,000 periodic writes plus readiness conservatively exceed 24h at
     // the pinned PIT divisor 1193 / 1193181.67 Hz. This is a publication-count
@@ -1056,6 +1057,210 @@ fn derived_lists_compare_effective_access_across_nested_mounts() {
     ] {
         assert_eq!(h.status(1, derive(&allowed)), 0);
     }
+}
+
+#[test]
+fn access_run_parser_preserves_argv_and_refuses_upgrade_or_missing_narrowing() {
+    let run = access::parse_run(&["--ro", "project", "--", "cat", "one", "--rw", "two"]).unwrap();
+    assert_eq!(run.program, "cat");
+    assert_eq!(run.args, ["one", "--rw", "two"]);
+    assert_eq!(run.selections, [access::Selection::ReadOnly("project".into())]);
+    assert_eq!(access::program_path("cat"), "/bin/cat");
+    assert_eq!(access::program_path("/bin/cat"), "/bin/cat");
+    assert_eq!(access::program_path("tools/cat"), "tools/cat");
+    for args in [
+        vec!["--rw", "/home/operator", "--", "cat"],
+        vec!["--ro", "/home/operator", "cat"],
+        vec!["--ro", "/home/operator", "--"],
+        vec!["--", "cat"],
+        vec!["--hide"],
+        vec!["--unknown", "x", "--", "cat"],
+    ] {
+        assert!(access::parse_run(&args).is_err(), "accepted {args:?}");
+    }
+}
+
+#[test]
+fn access_normalizes_and_projects_longest_path_visibility() {
+    assert_eq!(access::normalize("a/./b/../c", "/home/operator").unwrap(), b"/home/operator/a/c");
+    assert_eq!(access::normalize("/a//b/", "/ignored").unwrap(), b"/a/b");
+    assert!(access::normalize("", "/home/operator").is_err());
+    let mounts = [
+        Mount::new(b"/home/operator", true),
+        Mount::new(b"/home/operator/private", false),
+        Mount::new(b"/bin", false),
+    ];
+    assert_eq!(access::visibility(&mounts, b"/home/operator/private/f"), access::Visibility::ReadOnly);
+    assert_eq!(access::visibility(&mounts, b"/home/operator/other"), access::Visibility::ReadWrite);
+    assert_eq!(access::visibility(&mounts, b"/home"), access::Visibility::TraverseOnly);
+    assert_eq!(access::visibility(&mounts, b"/etc"), access::Visibility::Hidden);
+    assert_eq!(access::visibility(&mounts, b"/home/operator/privateer"), access::Visibility::ReadWrite);
+    let shown = access::render_mounts(&mounts);
+    assert!(shown.contains("source: FSD MOUNTS on this process's own channel"));
+    assert!(shown.contains("scope: this process only; longest normalized mount path wins"));
+    assert!(shown.contains("object-read-only: separate per-object flag; use access show PATH"));
+    assert!(shown.contains("visible-ancestor: /\n"), "{shown}");
+    assert!(shown.contains("visible-ancestor: /home\n"), "{shown}");
+    assert!(!shown.contains("visible-ancestor: /home/operator\n"), "{shown}");
+    assert!(shown.contains("hidden: paths outside listed mounts and these ancestor directories"), "{shown}");
+    let nested = shown.find("/home/operator/private ro").unwrap();
+    let outer = shown.find("/home/operator rw").unwrap();
+    assert!(nested < outer, "path precedence was not visible:\n{shown}");
+}
+
+#[test]
+fn access_read_only_narrows_the_whole_region_and_preserves_siblings() {
+    let parent = vec![
+        Mount::new(b"/home/operator", true),
+        Mount::new(b"/home/operator/a/b", false),
+        Mount::new(b"/home/operator/a/b/write", true),
+        Mount::new(b"/bin", false),
+    ];
+    let selections = [access::Selection::ReadOnly("/home/operator/a".into())];
+    let child = access::narrow(&parent, &selections, "/").unwrap();
+    assert_eq!(access::visibility(&child, b"/home/operator/a/b/write/f"), access::Visibility::ReadOnly);
+    assert_eq!(access::visibility(&child, b"/home/operator/a/other"), access::Visibility::ReadOnly);
+    assert_eq!(access::visibility(&child, b"/home/operator/sibling"), access::Visibility::ReadWrite);
+    assert_eq!(access::visibility(&child, b"/bin/cat"), access::Visibility::ReadOnly);
+    assert_eq!(child.len(), 5);
+    assert!(child.iter().all(|mount| mount.path != b"/home/operator/a/b/write" || !mount.writable));
+
+    let root = access::narrow(&parent, &[access::Selection::ReadOnly("/".into())], "/").unwrap();
+    assert!(root.iter().all(|mount| !mount.writable));
+}
+
+#[test]
+fn access_hide_removes_only_a_representable_top_level_mount_region() {
+    let parent = vec![
+        Mount::new(b"/home/operator", true),
+        Mount::new(b"/home/operator/private", false),
+        Mount::new(b"/bin", false),
+    ];
+    let child = access::narrow(&parent, &[access::Selection::Hide("/home/operator".into())], "/").unwrap();
+    assert_eq!(child, [Mount::new(b"/bin", false)]);
+    for path in ["/home/operator/private", "/home", "/etc"] {
+        assert!(access::narrow(&parent, &[access::Selection::Hide(path.into())], "/").is_err(), "hid unsupported {path}");
+    }
+    let covered = [Mount::new(b"/home", true), Mount::new(b"/home/operator", true)];
+    assert!(access::narrow(&covered, &[access::Selection::Hide("/home/operator".into())], "/").is_err());
+    let hidden = access::narrow(&parent, &[access::Selection::Hide("/".into())], "/").unwrap();
+    assert!(hidden.is_empty());
+}
+
+#[test]
+fn access_narrowing_refuses_hidden_paths_and_mount_list_overflow() {
+    let parent = [Mount::new(b"/bin", false)];
+    for selection in [access::Selection::ReadOnly("/etc".into()), access::Selection::Hide("/etc".into())] {
+        assert!(access::narrow(&parent, &[selection], "/").is_err());
+    }
+    let parent: Vec<Mount> = (0..proto::MAX_MOUNTS)
+        .map(|index| Mount::new(format!("/m{index}").as_bytes(), true))
+        .collect();
+    let error = access::narrow(&parent, &[access::Selection::ReadOnly("/m0/new".into())], "/").unwrap_err();
+    assert!(error.contains("at most 8"), "{error}");
+}
+
+#[test]
+fn access_fsd_read_only_child_enforces_write_and_rename_denial_without_parent_or_sibling_change() {
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    let parent = vec![Mount::new(b"/home/operator", true), Mount::new(b"/bin", false)];
+    assert_eq!(h.bind(1, &[2], &parent), 0);
+    assert_eq!(h.bind(3, &[4], &parent), 0);
+    assert_eq!(h.path_op(1, op::MKDIR, b"/home/operator/cports"), 0);
+    assert_eq!(h.path_op(1, op::MKDIR, b"/home/operator/cports/posix"), 0);
+    assert_eq!(h.write_file(1, b"/home/operator/cports/posix/access", b"parent-before"), 0);
+    let child = access::narrow(&parent, &[access::Selection::ReadOnly("/home/operator/cports".into())], "/").unwrap();
+    let derive = Frame::request(op::DERIVE).u8(1).u8(derive::LIST).mounts(&child).finish();
+    assert_eq!(h.status(1, derive), 0);
+    assert_eq!(h.read_all(2, b"/home/operator/cports/posix/access").unwrap(), b"parent-before");
+    assert_eq!(h.write_file(2, b"/home/operator/cports/posix/access", b"child"), status::READ_ONLY);
+    assert_eq!(h.rename(2, b"/home/operator/cports/posix/access", b"/home/operator/cports/posix/moved", false), status::READ_ONLY);
+    assert_eq!(h.read_all(1, b"/home/operator/cports/posix/access").unwrap(), b"parent-before");
+    assert_eq!(h.write_file(1, b"/home/operator/cports/posix/access", b"parent-after"), 0);
+    assert_eq!(h.write_file(3, b"/home/operator/cports/posix/sibling", b"sibling"), 0);
+    assert_eq!(h.read_all(2, b"/home/operator/cports/posix/access").unwrap(), b"parent-after");
+    assert_eq!(h.read_all(3, b"/home/operator/cports/posix/sibling").unwrap(), b"sibling");
+}
+
+#[test]
+fn access_fsd_nested_writable_island_is_read_only_after_region_narrowing() {
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    let parent = vec![
+        Mount::new(b"/home/operator", true),
+        Mount::new(b"/home/operator/cports", false),
+        Mount::new(b"/home/operator/cports/posix", true),
+    ];
+    assert_eq!(h.bind(1, &[2], &parent), 0);
+    assert_eq!(h.write_file(1, b"/home/operator/cports/posix/island", b"before"), 0);
+    let child = access::narrow(&parent, &[access::Selection::ReadOnly("/home/operator/cports".into())], "/").unwrap();
+    let derive = Frame::request(op::DERIVE).u8(1).u8(derive::LIST).mounts(&child).finish();
+    assert_eq!(h.status(1, derive), 0);
+    assert_eq!(h.read_all(2, b"/home/operator/cports/posix/island").unwrap(), b"before");
+    assert_eq!(h.write_file(2, b"/home/operator/cports/posix/island", b"after"), status::READ_ONLY);
+    assert_eq!(h.write_file(1, b"/home/operator/cports/posix/island", b"parent"), 0);
+}
+
+#[test]
+fn access_fsd_broadening_refusal_preserves_binding_and_underive_cleans_up() {
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    let parent = vec![Mount::new(b"/etc", false)];
+    assert_eq!(h.bind(1, &[2], &parent), 0);
+    let read_only = Frame::request(op::DERIVE).u8(1).u8(derive::LIST).mounts(&parent).finish();
+    assert_eq!(h.status(1, read_only), 0);
+    assert_eq!(h.read_all(2, b"/etc/motd").unwrap(), b"hello\n");
+    let broaden = Frame::request(op::DERIVE)
+        .u8(1).u8(derive::LIST).mounts(&[Mount::new(b"/etc", true)]).finish();
+    assert_eq!(h.status(1, broaden), status::DENIED);
+    assert_eq!(h.read_all(2, b"/etc/motd").unwrap(), b"hello\n");
+    assert_eq!(h.write_file(2, b"/etc/motd", b"no"), status::READ_ONLY);
+    assert_eq!(h.status(1, Frame::request(op::UNDERIVE).u8(1).finish()), 0);
+    assert_eq!(h.read_all(2, b"/etc/motd"), Err(status::DENIED));
+    assert_eq!(h.read_all(1, b"/etc/motd").unwrap(), b"hello\n");
+}
+
+#[test]
+fn access_fsd_hidden_region_is_unavailable_only_to_the_derived_child() {
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    let parent = vec![Mount::new(b"/home/operator", true), Mount::new(b"/bin", false)];
+    assert_eq!(h.bind(1, &[2], &parent), 0);
+    assert_eq!(h.bind(3, &[], &parent), 0);
+    assert_eq!(h.path_op(1, op::MKDIR, b"/home/operator/cports"), 0);
+    assert_eq!(h.path_op(1, op::MKDIR, b"/home/operator/cports/posix"), 0);
+    assert_eq!(h.write_file(1, b"/home/operator/cports/posix/hidden", b"parent"), 0);
+    let child = access::narrow(&parent, &[access::Selection::Hide("/home/operator".into())], "/").unwrap();
+    let derive = Frame::request(op::DERIVE).u8(1).u8(derive::LIST).mounts(&child).finish();
+    assert_eq!(h.status(1, derive), 0);
+    assert_eq!(h.read_all(2, b"/home/operator/cports/posix/hidden"), Err(status::NOT_FOUND));
+    assert_eq!(h.read_all(2, b"/bin/ls").unwrap(), b"ELF ls");
+    assert_eq!(h.read_all(1, b"/home/operator/cports/posix/hidden").unwrap(), b"parent");
+    assert_eq!(h.write_file(3, b"/home/operator/cports/posix/sibling", b"sibling"), 0);
+}
+
+#[test]
+fn access_cli_and_path_report_distinguish_mount_access_from_object_read_only() {
+    assert_eq!(access::parse_cli(&["show"]).unwrap(), access::Cli::Show(None));
+    assert_eq!(access::parse_cli(&["show", "/etc/motd"]).unwrap(), access::Cli::Show(Some("/etc/motd".into())));
+    assert!(matches!(access::parse_cli(&["run", "--ro", "/etc", "--", "cat"]), Ok(access::Cli::Run(_))));
+    for args in [vec![], vec!["show", "one", "two"], vec!["unknown"]] {
+        assert!(access::parse_cli(&args).is_err(), "accepted {args:?}");
+    }
+    let mounts = [Mount::new(b"/home/operator", true), Mount::new(b"/bin", false)];
+    let report = access::render_path(&mounts, "file", "/home/operator", Some(false)).unwrap();
+    assert!(report.contains("path: /home/operator/file\n"), "{report}");
+    assert!(report.contains("session-access: read-write\n"), "{report}");
+    assert!(report.contains("object-read-only: no\n"), "{report}");
+    assert!(report.contains("source: FSD MOUNTS and STAT on this process's own channel"), "{report}");
+    let flagged = access::render_path(&mounts, "/home/operator/file", "/", Some(true)).unwrap();
+    assert!(flagged.contains("session-access: read-write\n"), "{flagged}");
+    assert!(flagged.contains("object-read-only: yes\n"), "{flagged}");
+    let hidden = access::render_path(&mounts, "/etc/motd", "/", None).unwrap();
+    assert!(hidden.contains("session-access: hidden\n"), "{hidden}");
+    assert!(hidden.contains("object-read-only: unknown (path is hidden)\n"), "{hidden}");
+    assert!(access::render_path(&mounts, "/bin/cat", "/", None).is_err());
 }
 
 #[test]
@@ -2892,7 +3097,7 @@ fn configuration_owner_admits_initial_snapshot_without_lending_session_write_rig
 }
 
 fn configuration_snapshot(label: &[u8])->crate::config::Snapshot {
-    crate::config::Snapshot([label.to_vec(),b"port 22\n".to_vec(),b"public keys only\n".to_vec(),b"absd\n".to_vec()])
+    crate::config::Snapshot::required([label.to_vec(),b"port 22\n".to_vec(),b"public keys only\n".to_vec(),b"absd\n".to_vec()])
 }
 fn configuration_selection(fs:&mut Fs<Disk>){
     if fs.stat(b"/absd").is_err(){fs.mkdir(b"/absd").unwrap();}
@@ -3188,7 +3393,7 @@ fn configuration_apply_faults_never_expose_pending_and_get_refuses_poisoned_stor
         let selected=recovered.snapshot(&mut reboot,state.good).unwrap();
         if state.good==before.next {
             committed+=1;
-            assert_eq!(selected,crate::config::Snapshot([b"immediate".to_vec(),b"port 2201\n".to_vec(),b"new explicit authority\n".to_vec(),b"new-host\n".to_vec()]));
+            assert_eq!(selected,crate::config::Snapshot::required([b"immediate".to_vec(),b"port 2201\n".to_vec(),b"new explicit authority\n".to_vec(),b"new-host\n".to_vec()]));
         } else { assert_eq!(selected,configuration_snapshot(b"old")); }
     }
     assert!(committed>0,"must witness selection committed despite failed acknowledgment");
@@ -4596,4 +4801,408 @@ fn every_fsd_opcode_names_one_operation() {
     let collided = source.replacen("pub const REBIND: u8 = 38;", "pub const REBIND: u8 = 37;", 1);
     assert_ne!(collided, source);
     assert_eq!(shared_opcode(&declared_ops(&collided)), Some(("EFFECTS", "REBIND", 37)));
+}
+
+// ---- the optional net-access component (slice 2a) ----
+
+const NET_DEFAULT: &[u8] = b"absd-net-access/1\nresolver 10.0.2.3\nallow any 80 443 for remote\nallow any 80 443 for local\nbytes 67108864\n";
+const NET_DENY: &[u8] = b"absd-net-access/1\n";
+
+/// A snapshot as a peer built before the component existed writes it:
+/// exactly four length-prefixed entries.
+fn four_entry_bytes(files: [&[u8]; 4]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for file in files {
+        out.extend_from_slice(&(file.len() as u16).to_le_bytes());
+        out.extend_from_slice(file);
+    }
+    out
+}
+/// The decoder such a peer has: four entries, and its callers refuse a tail.
+fn four_entry_decode(bytes: &[u8]) -> Option<[Vec<u8>; 4]> {
+    let mut r = Reader(bytes);
+    let mut files: [Vec<u8>; 4] = core::array::from_fn(|_| Vec::new());
+    for file in &mut files {
+        let len = r.u16()? as usize;
+        if len > crate::config::MAX_FILE {
+            return None;
+        }
+        *file = r.take(len)?.to_vec();
+    }
+    r.0.is_empty().then_some(files)
+}
+fn configuration_with_net(label: &[u8], net: &[u8]) -> crate::config::Snapshot {
+    let mut snapshot = configuration_snapshot(label);
+    snapshot.0[crate::config::NET_ACCESS] = net.to_vec();
+    snapshot
+}
+fn configuration_apply_snapshot(store: &mut crate::config::Store, fs: &mut Fs<Disk>, snapshot: &crate::config::Snapshot) -> Result<Vec<u8>, Error> {
+    let state = store.state.unwrap();
+    let mut out = vec![crate::config::APPLY];
+    out.extend_from_slice(&state.revision.to_le_bytes());
+    out.push(1);
+    out.extend_from_slice(&7u64.to_le_bytes());
+    snapshot.encode(&mut out);
+    store.request(fs, &mut Reader(&out), 100, &[])
+}
+
+#[test]
+fn component_declaration_keeps_the_first_four_and_appends_one_optional() {
+    use crate::config::{COMPONENTS, LABELS, NAMES, NET_ACCESS, PATHS, REQUIRED};
+    assert_eq!(LABELS, ["network", "sshd", "authorized-keys", "hostname", "net-access"]);
+    assert_eq!(NAMES, ["network.conf", "sshd.conf", "authorized_keys", "hostname", "net-access.conf"]);
+    assert_eq!(PATHS[..4], [&b"/etc/network.conf"[..], b"/etc/sshd.conf", b"/ssh/authorized_keys", b"/etc/hostname"]);
+    assert_eq!(PATHS[NET_ACCESS], b"/etc/net-access.conf");
+    assert_eq!((REQUIRED, NET_ACCESS), (4, 4));
+    assert_eq!(COMPONENTS.iter().map(|c| c.optional).collect::<Vec<_>>(), [false, false, false, false, true]);
+}
+
+#[test]
+fn snapshot_wire_is_the_four_entry_form_until_an_optional_component_is_present() {
+    use crate::config::Snapshot;
+    let files: [&[u8]; 4] = [b"address x\n", b"port 22\n", b"public keys only\n", b"absd\n"];
+    let old = four_entry_bytes(files);
+    // Old writer, new reader: the component is absent (empty).
+    let decoded = Snapshot::decode(&mut Reader(&old)).unwrap();
+    assert_eq!(decoded, Snapshot::required(files.map(<[u8]>::to_vec)));
+    assert!(decoded.0[crate::config::NET_ACCESS].is_empty());
+    // New writer with it absent, old reader: byte-for-byte what the old writer sends.
+    let mut again = Vec::new();
+    decoded.encode(&mut again);
+    assert_eq!(again, old);
+    assert_eq!(four_entry_decode(&again).unwrap(), files.map(<[u8]>::to_vec));
+    // New writer with it present: one more entry, which an old reader refuses whole.
+    let mut present = decoded.clone();
+    present.0[crate::config::NET_ACCESS] = NET_DENY.to_vec();
+    let mut bytes = Vec::new();
+    present.encode(&mut bytes);
+    let mut expected = old.clone();
+    expected.extend_from_slice(&(NET_DENY.len() as u16).to_le_bytes());
+    expected.extend_from_slice(NET_DENY);
+    assert_eq!(bytes, expected);
+    assert_eq!(four_entry_decode(&bytes), None, "an old reader must not take a five-entry snapshot as four");
+    assert_eq!(Snapshot::decode(&mut Reader(&bytes)).unwrap(), present);
+    // One encoding per snapshot: an empty fifth entry, a short one and an oversized one are refused.
+    let mut empty_tail = old.clone();
+    empty_tail.extend_from_slice(&0u16.to_le_bytes());
+    assert_eq!(Snapshot::decode(&mut Reader(&empty_tail)), Err(Error::Invalid));
+    for cut in 1..=2 + NET_DENY.len() - 1 {
+        assert_eq!(Snapshot::decode(&mut Reader(&bytes[..old.len() + cut])), Err(Error::Invalid), "cut {cut}");
+    }
+    let mut oversized = old.clone();
+    oversized.extend_from_slice(&((crate::config::MAX_FILE + 1) as u16).to_le_bytes());
+    oversized.extend_from_slice(&vec![b'x'; crate::config::MAX_FILE + 1]);
+    assert_eq!(Snapshot::decode(&mut Reader(&oversized)), Err(Error::Invalid));
+    // Anything after the last known component is left for the caller, which refuses it.
+    let mut six = bytes.clone();
+    six.extend_from_slice(&[1, 0, b'x']);
+    let mut r = Reader(&six);
+    assert_eq!(Snapshot::decode(&mut r).unwrap(), present);
+    assert_eq!(r.0, [1, 0, b'x']);
+}
+
+#[test]
+fn store_refuses_a_snapshot_with_an_unknown_sixth_entry_before_any_effect() {
+    let disk = image();
+    let mut fs = Fs::mount(disk.clone(), true).unwrap();
+    let mut store = crate::config::Store::default();
+    configuration_init(&mut store, &mut fs);
+    let state = store.state.unwrap();
+    let before = disk.0.borrow().clone();
+    let mut out = vec![crate::config::APPLY];
+    out.extend_from_slice(&state.revision.to_le_bytes());
+    out.push(1);
+    out.extend_from_slice(&7u64.to_le_bytes());
+    configuration_with_net(b"six", NET_DENY).encode(&mut out);
+    out.extend_from_slice(&[1, 0, b'x']);
+    assert_eq!(store.request(&mut fs, &mut Reader(&out), 100, &[]), Err(Error::Invalid));
+    assert_eq!(store.state, Some(state));
+    assert_eq!(*disk.0.borrow(), before);
+}
+
+#[test]
+fn a_generation_staged_without_net_access_reads_absent_and_leaves_the_image_file_in_force() {
+    use crate::config::{NET_ACCESS, path};
+    for legacy in [true, false] {
+        let disk = image();
+        let mut h = Harness::new(&disk);
+        // An installation older than the component, with or without its own policy file.
+        if legacy {
+            put(&mut h.server.fs, b"/etc/net-access.conf", NET_DENY);
+        }
+        assert_eq!(h.bind(1, &[], &[Mount::new(b"/etc", false)]), 0);
+        // The four-entry INIT an older sshd sends.
+        configuration_init(&mut h.server.config, &mut h.server.fs);
+        let good = h.server.config.selected().unwrap();
+        assert_eq!(h.server.fs.stat(&path(good, NET_ACCESS)), Err(Error::NotFound), "no file is invented");
+        assert!(h.server.config.snapshot(&mut h.server.fs, good).unwrap().0[NET_ACCESS].is_empty());
+        // The path is what it was before the component existed.
+        let names = h.names(1, b"/etc").unwrap();
+        if legacy {
+            assert_eq!(h.read_all(1, b"/etc/net-access.conf").unwrap(), NET_DENY, "the installation keeps its policy");
+        } else {
+            assert_eq!(h.open(1, 1, b"/etc/net-access.conf"), status::NOT_FOUND);
+        }
+        assert_eq!(names.iter().filter(|n| n.as_slice() == b"net-access.conf").count(), usize::from(legacy), "{names:?}");
+        for required in [&b"network.conf"[..], b"sshd.conf", b"hostname"] {
+            assert!(names.contains(&required.to_vec()), "{names:?}");
+        }
+        // A session cannot create or change it through the alias.
+        assert_eq!(h.open(1, 2 | 8, b"/etc/net-access.conf"), status::READ_ONLY);
+        assert_eq!(h.server.fs.stat(&path(good, NET_ACCESS)), Err(Error::NotFound));
+        // The reply an old sshd reads back is still the four-entry form.
+        let (code, payload) = h.call(CONTROL, Frame::request(op::CONFIG).u8(crate::config::GET).finish());
+        assert_eq!(code, 0);
+        assert!(four_entry_decode(&payload[1 + crate::config::STATE_BYTES + 8..]).is_some());
+        // Once a policy is applied it is the generation's, and the image's file is no longer read.
+        configuration_apply_snapshot(&mut h.server.config, &mut h.server.fs, &configuration_with_net(b"old", NET_DEFAULT)).unwrap();
+        assert_eq!(h.read_all(1, b"/etc/net-access.conf").unwrap(), NET_DEFAULT);
+        assert_eq!(h.names(1, b"/etc").unwrap().iter().filter(|n| n.as_slice() == b"net-access.conf").count(), 1);
+        // And a recovery of that store accepts both generations as complete.
+        drop(h);
+        let mut fs = Fs::mount(disk, true).unwrap();
+        let mut recovered = crate::config::Store::default();
+        recovered.recover(&mut fs).unwrap();
+        assert_eq!(recovered.state.unwrap().previous, good);
+    }
+}
+
+#[test]
+fn net_access_is_staged_selected_and_dropped_with_its_generation() {
+    use crate::config::{NET_ACCESS, path};
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    configuration_init(&mut h.server.config, &mut h.server.fs);
+    assert_eq!(h.bind(1, &[], &[Mount::new(b"/etc", false)]), 0);
+    let first = h.server.config.selected().unwrap();
+    configuration_apply_snapshot(&mut h.server.config, &mut h.server.fs, &configuration_with_net(b"old", NET_DEFAULT)).unwrap();
+    let granted = h.server.config.selected().unwrap();
+    assert_ne!(granted, first);
+    assert_eq!(crate::config::read(&mut h.server.fs, &path(granted, NET_ACCESS), 4096).unwrap(), NET_DEFAULT);
+    assert_eq!(h.read_all(1, b"/etc/net-access.conf").unwrap(), NET_DEFAULT);
+    assert!(h.names(1, b"/etc").unwrap().contains(&b"net-access.conf".to_vec()));
+    assert_eq!(h.open(1, 2, b"/etc/net-access.conf"), status::READ_ONLY);
+    // The other four are what they were: the component rides beside them.
+    let snapshot = h.server.config.snapshot(&mut h.server.fs, granted).unwrap();
+    assert_eq!(snapshot.0[..4], configuration_snapshot(b"old").0[..4]);
+    // Revocation is one more generation, selected last.
+    configuration_apply_snapshot(&mut h.server.config, &mut h.server.fs, &configuration_with_net(b"old", NET_DENY)).unwrap();
+    let revoked = h.server.config.selected().unwrap();
+    assert_eq!(h.read_all(1, b"/etc/net-access.conf").unwrap(), NET_DENY);
+    let state = h.server.config.state.unwrap();
+    assert_eq!((state.good, state.previous, state.pending), (revoked, granted, 0));
+    // A four-entry writer (an older sshd) cannot drop a stored policy: refused, nothing written.
+    let before = disk.0.borrow().clone();
+    let mut out = vec![crate::config::APPLY];
+    out.extend_from_slice(&state.revision.to_le_bytes());
+    out.push(1);
+    out.extend_from_slice(&7u64.to_le_bytes());
+    out.extend_from_slice(&four_entry_bytes([b"old", b"port 22\n", b"public keys only\n", b"renamed\n"]));
+    assert_eq!(h.server.config.request(&mut h.server.fs, &mut Reader(&out), 100, &[]), Err(Error::Denied));
+    assert_eq!(h.server.config.state, Some(state));
+    assert_eq!(*disk.0.borrow(), before, "refused before any write");
+    assert_eq!(h.read_all(1, b"/etc/net-access.conf").unwrap(), NET_DENY);
+    assert_eq!(h.read_all(1, b"/etc/hostname").unwrap(), b"absd\n");
+}
+
+#[test]
+fn net_access_cannot_change_in_a_timed_trial() {
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    configuration_init(&mut h.server.config, &mut h.server.fs);
+    configuration_apply_snapshot(&mut h.server.config, &mut h.server.fs, &configuration_with_net(b"old", NET_DENY)).unwrap();
+    let state = h.server.config.state.unwrap();
+    let before = disk.0.borrow().clone();
+    for net in [NET_DEFAULT, b""] {
+        let mut request = Frame::request(op::CONFIG).u8(crate::config::TRY).u64(state.revision).u16(5).0;
+        configuration_with_net(b"new transport", net).encode(&mut request);
+        assert_eq!(h.status(CONTROL, Frame(request).finish()), status::DENIED);
+        assert_eq!(h.server.config.state, Some(state));
+        assert_eq!(*disk.0.borrow(), before, "refusal must precede persistence");
+    }
+    // The same trial with the policy unchanged is admitted.
+    let mut request = Frame::request(op::CONFIG).u8(crate::config::TRY).u64(state.revision).u16(5).0;
+    configuration_with_net(b"new transport", NET_DENY).encode(&mut request);
+    assert_eq!(h.status(CONTROL, Frame(request).finish()), 0);
+}
+
+#[test]
+fn an_open_net_access_file_holds_its_generation_like_the_other_four() {
+    use crate::config;
+    let disk = image();
+    let mut h = Harness::new(&disk);
+    configuration_init(&mut h.server.config, &mut h.server.fs);
+    configuration_apply_snapshot(&mut h.server.config, &mut h.server.fs, &configuration_with_net(b"old", NET_DEFAULT)).unwrap();
+    assert_eq!(h.bind(1, &[], &[Mount::new(b"/etc", false)]), 0);
+    let held = h.server.config.selected().unwrap();
+    let handle = h.open(1, 1, b"/etc/net-access.conf");
+    assert!(handle > 0);
+    // Two more generations retire `held`; the third change must collect it and cannot.
+    for label in [&b"a"[..], b"b"] {
+        let state = h.server.config.state.unwrap();
+        let mut body = vec![config::APPLY];
+        body.extend_from_slice(&state.revision.to_le_bytes());
+        body.push(1);
+        body.extend_from_slice(&7u64.to_le_bytes());
+        configuration_with_net(label, NET_DENY).encode(&mut body);
+        assert_eq!(h.status(CONTROL, Frame::request(op::CONFIG).bytes(&body).finish()), 0);
+    }
+    let state = h.server.config.state.unwrap();
+    assert!(![state.good, state.previous].contains(&held));
+    let mut body = vec![config::APPLY];
+    body.extend_from_slice(&state.revision.to_le_bytes());
+    body.push(1);
+    body.extend_from_slice(&7u64.to_le_bytes());
+    configuration_with_net(b"c", NET_DENY).encode(&mut body);
+    let request = Frame::request(op::CONFIG).bytes(&body).finish();
+    assert_eq!(h.status(CONTROL, request.clone()), status::AGAIN);
+    assert_eq!(h.server.config.state, Some(state), "a held generation blocks allocation, as for the other four");
+    assert_eq!(h.status(1, Frame::request(op::CLOSE).u64(handle as u64).finish()), 0);
+    assert_eq!(h.status(CONTROL, request), 0);
+    assert_eq!(h.server.fs.stat(&config::directory(held)), Err(Error::NotFound));
+}
+
+#[test]
+fn a_revocation_interrupted_at_any_write_selects_the_whole_old_or_the_whole_new_snapshot() {
+    let base = image();
+    let mut fs = Fs::mount(base.clone(), true).unwrap();
+    let mut initial = crate::config::Store::default();
+    configuration_init(&mut initial, &mut fs);
+    let granted = configuration_with_net(b"old", NET_DEFAULT);
+    configuration_apply_snapshot(&mut initial, &mut fs, &granted).unwrap();
+    fs.sync().unwrap();
+    drop(fs);
+    let mut revoked = configuration_with_net(b"old", NET_DENY);
+    revoked.0[3] = b"renamed\n".to_vec();
+    let probe = configuration_fault_copy(&base);
+    let mut fs = Fs::mount(probe.clone(), true).unwrap();
+    let mut store = crate::config::Store::default();
+    store.recover(&mut fs).unwrap();
+    probe.count.set(0);
+    configuration_apply_fault(&mut store, &mut fs, &revoked).unwrap();
+    let boundaries = probe.count.get();
+    drop(fs);
+    let (mut old, mut new) = (0, 0);
+    for failure in 0..boundaries {
+        let disk = configuration_fault_copy(&base);
+        let mut fs = Fs::mount(disk.clone(), true).unwrap();
+        let mut store = crate::config::Store::default();
+        store.recover(&mut fs).unwrap();
+        disk.count.set(0);
+        disk.at.set(Some(failure));
+        assert!(configuration_apply_fault(&mut store, &mut fs, &revoked).is_err());
+        disk.at.set(None);
+        drop(fs);
+        let mut reboot = Fs::mount(disk, true).unwrap();
+        let mut recovered = crate::config::Store::default();
+        recovered.recover(&mut reboot).unwrap();
+        let selected = recovered.snapshot(&mut reboot, recovered.selected().unwrap()).unwrap();
+        // Never the new hostname with the old grant, nor the reverse.
+        if selected == granted { old += 1 } else if selected == revoked { new += 1 } else { panic!("mixed snapshot at failure {failure}: {selected:?}") }
+    }
+    assert!(old > 0 && boundaries > 0);
+    std::println!("NET-ACCESS APPLY STORAGE BOUNDARIES tested={boundaries} old={old} new={new}");
+}
+fn configuration_apply_fault(store: &mut crate::config::Store, fs: &mut Fs<ConfigurationFaultDisk>, snapshot: &crate::config::Snapshot) -> Result<Vec<u8>, Error> {
+    let state = store.state.unwrap();
+    let mut out = vec![crate::config::APPLY];
+    out.extend_from_slice(&state.revision.to_le_bytes());
+    out.push(1);
+    out.extend_from_slice(&7u64.to_le_bytes());
+    snapshot.encode(&mut out);
+    store.request(fs, &mut Reader(&out), 100, &[])
+}
+
+#[test]
+fn an_interrupted_first_net_access_apply_leaves_the_legacy_file_or_the_whole_new_policy() {
+    // An installation older than the component, on its own policy file. The
+    // first Apply of net-access is cut at every write and flush. After the
+    // reboot the path a session and sshd read is the legacy file while the
+    // old generation is selected, and the applied policy once the new one
+    // is: never the default, never nothing, never a mixture.
+    let legacy: &[u8] = b"absd-net-access/1\nresolver 10.0.2.3\nallow example.org 443 for remote\n";
+    let base = image();
+    let mut fs = Fs::mount(base.clone(), true).unwrap();
+    put(&mut fs, b"/etc/net-access.conf", legacy);
+    let mut initial = crate::config::Store::default();
+    configuration_init(&mut initial, &mut fs);
+    let old = initial.selected().unwrap();
+    fs.sync().unwrap();
+    drop(fs);
+    let mut applied = configuration_with_net(b"old", NET_DENY);
+    applied.0[3] = b"renamed\n".to_vec();
+    let probe = configuration_fault_copy(&base);
+    let mut fs = Fs::mount(probe.clone(), true).unwrap();
+    let mut store = crate::config::Store::default();
+    store.recover(&mut fs).unwrap();
+    probe.count.set(0);
+    configuration_apply_fault(&mut store, &mut fs, &applied).unwrap();
+    let boundaries = probe.count.get();
+    drop(fs);
+    let (mut kept, mut replaced) = (0, 0);
+    for failure in 0..=boundaries {
+        let disk = configuration_fault_copy(&base);
+        let mut fs = Fs::mount(disk.clone(), true).unwrap();
+        let mut store = crate::config::Store::default();
+        store.recover(&mut fs).unwrap();
+        disk.count.set(0);
+        // `boundaries` itself is the uninterrupted control.
+        disk.at.set((failure < boundaries).then_some(failure));
+        let outcome = configuration_apply_fault(&mut store, &mut fs, &applied);
+        assert_eq!(outcome.is_err(), failure < boundaries);
+        disk.at.set(None);
+        drop(fs);
+        // The machine after the power loss: a new file server over the same sectors.
+        let mut h = Harness::new(&disk.disk);
+        h.server.recover_config().unwrap();
+        assert_eq!(h.bind(1, &[], &[Mount::new(b"/etc", false)]), 0);
+        let selected = h.server.config.selected().unwrap();
+        let policy = h.read_all(1, b"/etc/net-access.conf").unwrap();
+        let hostname = h.read_all(1, b"/etc/hostname").unwrap();
+        if selected == old {
+            kept += 1;
+            assert_eq!(policy, legacy, "failure {failure}: the legacy policy is in force until the Apply commits");
+            assert_eq!(hostname, b"absd\n", "failure {failure}");
+        } else {
+            replaced += 1;
+            assert_eq!(policy, NET_DENY, "failure {failure}");
+            assert_eq!(hostname, b"renamed\n", "failure {failure}");
+        }
+        assert_eq!(h.names(1, b"/etc").unwrap().iter().filter(|n| n.as_slice() == b"net-access.conf").count(), 1);
+    }
+    assert!(kept > 0 && replaced > 0, "kept={kept} replaced={replaced}");
+    std::println!("LEGACY NET-ACCESS APPLY BOUNDARIES tested={boundaries} legacy={kept} applied={replaced}");
+}
+
+/// The file server's read cache (`Fs::set_read_cache`, enabled by the
+/// serving binary): READ_AT answers are the same bytes with it, a re-read
+/// is served from it, and a write by another session is seen at once.
+#[test]
+fn read_at_through_the_read_cache_is_coherent_across_sessions() {
+    let mut cached = Harness::new(&image());
+    let mut plain = Harness::new(&image());
+    cached.server.fs.set_read_cache(8);
+    let first: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    let second: Vec<u8> = (0..20_000u32).map(|i| (i % 241) as u8).collect();
+    for h in [&mut cached, &mut plain] {
+        assert_eq!(h.bind(1, &[], &session_mounts(b"s1")), 0);
+        assert_eq!(h.bind(2, &[], &session_mounts(b"s2")), 0);
+        assert_eq!(h.write_file(1, b"/home/operator/big", &first), 0);
+        assert_eq!(h.read_all(2, b"/home/operator/big").unwrap(), first);
+        assert_eq!(h.read_all(2, b"/home/operator/big").unwrap(), first);
+    }
+    let stats = cached.server.fs.read_cache_stats();
+    assert!(stats.hits >= 5 && stats.blocks <= 8, "{stats:?}");
+    assert_eq!(plain.server.fs.read_cache_stats(), absd_fs::ReadCacheStats::default());
+    for h in [&mut cached, &mut plain] {
+        let handle = h.open(1, 2, b"/home/operator/big");
+        let write = Frame::request(op::WRITE_AT).u64(handle as u64).u64(3_000).bytes(&second[..9_000]).finish();
+        assert_eq!(h.status(1, write), 9_000);
+        let mut want = first.clone();
+        want[3_000..12_000].copy_from_slice(&second[..9_000]);
+        assert_eq!(h.read_all(2, b"/home/operator/big").unwrap(), want);
+        assert_eq!(h.path_op(1, op::UNLINK, b"/home/operator/big"), 0);
+        assert_eq!(h.write_file(1, b"/home/operator/other", &second), 0);
+        assert_eq!(h.read_all(2, b"/home/operator/other").unwrap(), second);
+    }
 }

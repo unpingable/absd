@@ -221,7 +221,7 @@ class Matrix:
         self.importer = pathlib.Path(args.importer).resolve()
         self.probe = pathlib.Path(args.probe).resolve()
         self.commands = pathlib.Path(args.commands).resolve()
-        self.expected = pathlib.Path(args.expected).read_text()
+        self.expected = pathlib.Path(args.expected).read_text() if args.expected else ""
         self.work = pathlib.Path(args.work).resolve()
         self.qemu = args.qemu
         self.work.mkdir(parents=True, exist_ok=True)

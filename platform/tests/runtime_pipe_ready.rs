@@ -13,7 +13,7 @@ unsafe fn syscall3(number: u64, handle: u64, record: u64, direction: u64) -> i64
     assert!(direction == 2 || direction == 3);
     let request = unsafe { std::slice::from_raw_parts(record as *const u64, 3) };
     let count = request[1] as usize;
-    assert!(count <= 256 && count > 0);
+    assert!(count <= 1024 && count > 0);
     assert_eq!(request[2], 0);
     CALLS.with(|calls| {
         calls
@@ -38,25 +38,25 @@ fn exact_poll_negotiation_refuses_old_or_unexpected_kernel_reply() {
     }
 }
 #[test]
-fn transfers_are_one_zero_timeout_poll_of_at_most_256_bytes() {
-    for length in [1, 255, 256, 257, 1024] {
+fn transfers_are_one_zero_timeout_poll_of_at_most_1024_bytes() {
+    for length in [1, 256, 1023, 1024, 1025, 4096] {
         let mut bytes = vec![0; length];
-        let count = length.min(256);
+        let count = length.min(1024);
         assert_eq!(pipe_ready::read(71, &mut bytes), Ok(count));
         assert_eq!(&bytes[..count], vec![0xa5; count]);
         assert_eq!(&bytes[count..], vec![0; length - count]);
         assert_eq!(pipe_ready::write(72, &bytes), Ok(count));
     }
-    assert_eq!(CALLS.with(|calls| calls.borrow().len()), 10);
+    assert_eq!(CALLS.with(|calls| calls.borrow().len()), 12);
 }
 #[test]
 fn unready_and_gone_results_return_without_retry_and_invalid_counts_refuse() {
     let mut bytes = [0; 512];
-    for result in [-11, -32, -9, 0, 1, 256, 257] {
+    for result in [-11, -32, -9, 0, 1, 512, 513] {
         RESULT.with(|value| value.set(Some(result)));
         let expected = if result < 0 {
             Err(result)
-        } else if result > 256 {
+        } else if result > 512 {
             Err(-5)
         } else {
             Ok(result as usize)

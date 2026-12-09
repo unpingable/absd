@@ -273,6 +273,241 @@ fn loops_functions_positional_and_isolated_substitution() {
     assert_eq!(out, "one two\nthree\n1\n3\n9\n3\nmatched\n");
     assert_eq!(shell.cwd, ws.0.to_str().unwrap());
 }
+
+#[test]
+fn return_reports_explicit_and_previous_command_status() {
+    let ws = Workspace::new();
+    let script = r#"
+        zero() { return 0; echo WRONG; }
+        widest() { return 00255; echo WRONG; }
+        saved() { /bin/sh -c 'exit 42'; s=$?; return "$s"; echo WRONG; }
+        previous() { widest; return; echo WRONG; }
+        entry() { return; echo WRONG; }
+        zero; echo zero:$?
+        widest; echo widest:$?
+        saved; echo saved:$?
+        previous; echo previous:$?
+        false; entry; echo entry:$?
+    "#;
+    assert_eq!(
+        run(&mut ws.shell(), script),
+        (
+            0,
+            "zero:0\nwidest:255\nsaved:42\nprevious:255\nentry:1\n".into(),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn return_unwinds_loops_and_tested_lists_to_the_call_site() {
+    let ws = Workspace::new();
+    let script = r#"
+        set -e
+        first() { for i in a b; do return; echo WRONG; done; echo WRONG; }
+        f() {
+            while true; do
+                for i in a b; do false || return 17 && echo WRONG; done
+                echo WRONG
+            done
+            echo WRONG
+        }
+        g() { until return 0; do echo WRONG; done; echo WRONG; }
+        h() { ! return 21; echo WRONG; }
+        set -- parent
+        false || first ignored || echo first:$?:$1
+        false && echo WRONG
+        for i in a b; do f ignored || echo f:$?:$1; break; done
+        g && echo g:$?
+        h || echo h:$?
+    "#;
+    assert_eq!(
+        run(&mut ws.shell(), script),
+        (
+            0,
+            "first:1:parent\nf:17:parent\ng:0\nh:21\n".into(),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn return_from_function_triggers_unsuppressed_errexit() {
+    let ws = Workspace::new();
+    let mut shell = ws.shell();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let flow = shell.run_line(
+        "set -e; f() { return 7; }; f; echo WRONG",
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(
+        (flow, shell.status, out.as_slice()),
+        (Flow::Exit(7), 7, &[][..]),
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+}
+
+#[test]
+fn return_from_dot_file_triggers_unsuppressed_errexit() {
+    let ws = Workspace::new();
+    ws.put("child", "return 7; echo WRONG\n");
+    let mut shell = ws.shell();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let flow = shell.run_line("set -e; . ./child; echo WRONG", &mut out, &mut err);
+    assert_eq!(
+        (flow, shell.status, out.as_slice()),
+        (Flow::Exit(7), 7, &[][..]),
+        "stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
+}
+
+#[test]
+fn return_ends_only_the_innermost_function_or_dot_file() {
+    let ws = Workspace::new();
+    ws.put("inner", "echo inner:$1; return 11; echo WRONG\n");
+    ws.put(
+        "outer",
+        ". inner inner-arg || echo dot:$?:$1; f || echo f:$?:$1; flag=set; return 12; echo WRONG\n",
+    );
+    ws.put("previous", "return; echo WRONG\n");
+    ws.put("empty", "");
+    let script = r#"
+        set -- original
+        f() { return 13; echo WRONG; }
+        g() { . outer outer-arg || echo outer:$?:$1; return 14; echo WRONG; }
+        g function-arg || echo g:$?:$1:$flag
+        false; . previous || echo previous:$?
+        false; . empty; echo empty:$?
+    "#;
+    assert_eq!(
+        run(&mut ws.shell(), script),
+        (
+            0,
+            "inner:inner-arg\ndot:11:outer-arg\nf:13:outer-arg\nouter:12:function-arg\ng:14:original:set\nprevious:1\nempty:0\n".into(),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn return_in_subshell_or_substitution_keeps_parent_scope() {
+    let ws = Workspace::new();
+    let script = r#"
+        body() ( return 31; echo WRONG )
+        f() {
+            x=parent
+            ( x=child; return 32; echo WRONG ) || echo subshell:$?:$x
+            captured=$(echo child; return 33; echo WRONG) || echo capture:$?:$captured
+            body || echo compound:$?
+            return 34
+            echo WRONG
+        }
+        f || echo f:$?
+    "#;
+    assert_eq!(
+        run(&mut ws.shell(), script),
+        (
+            0,
+            "subshell:32:parent\ncapture:33:child\ncompound:31\nf:34\n".into(),
+            String::new()
+        )
+    );
+}
+
+#[test]
+fn return_outside_a_function_or_dot_is_a_recoverable_error() {
+    let ws = Workspace::new();
+    let mut shell = ws.shell();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        shell.run_line("set -e; return 19", &mut out, &mut err),
+        Flow::Continue
+    );
+    assert_eq!(shell.status, 2);
+    assert!(out.is_empty());
+    let err = String::from_utf8(err).unwrap();
+    assert!(
+        err.contains("return: outside a function or dot script"),
+        "{err}"
+    );
+    assert_eq!(
+        run(&mut shell, "return || echo recovered:$?; echo alive"),
+        (0, "recovered:2\nalive\n".into(), err)
+    );
+}
+
+#[test]
+fn return_from_fresh_script_cannot_borrow_function_scope() {
+    let ws = Workspace::new();
+    ws.put("child", "#!/bin/sh\nreturn 9 || echo script:$?\n");
+    let (status, out, err) = run(
+        &mut ws.shell(),
+        r#"f() { sh -c 'return 8 || echo command:$?'; ./child; return 7; }; f || echo f:$?"#,
+    );
+    assert_eq!(
+        (status, out.as_str()),
+        (0, "command:2\nscript:2\nf:7\n"),
+        "{err}"
+    );
+    assert_eq!(
+        err.matches("return: outside a function or dot script")
+            .count(),
+        2,
+        "{err}"
+    );
+}
+
+#[test]
+fn return_rejects_malformed_operands_without_unwinding() {
+    let ws = Workspace::new();
+    for operand in [
+        "''",
+        "' 1'",
+        "'1 '",
+        "+1",
+        "-1",
+        "1x",
+        "0x10",
+        "１",
+        "256",
+        "999999999999999999999",
+    ] {
+        let script =
+            format!("f() {{ return {operand} || echo invalid:$?; return 9; }}; f || echo f:$?");
+        let (status, out, err) = run(&mut ws.shell(), &script);
+        assert_eq!(
+            (status, out.as_str()),
+            (0, "invalid:2\nf:9\n"),
+            "{script}: {err}"
+        );
+        assert!(
+            err.contains("return: expected a decimal status from 0 to 255"),
+            "{script}: {err}"
+        );
+    }
+    let (status, out, err) = run(
+        &mut ws.shell(),
+        "f() { return 1 2 || echo invalid:$?; return 9; }; f || echo f:$?",
+    );
+    assert_eq!((status, out.as_str()), (0, "invalid:2\nf:9\n"), "{err}");
+    assert!(err.contains("return: too many arguments"), "{err}");
+}
+
+#[test]
+fn return_does_not_bypass_trap_preflight() {
+    let ws = Workspace::new();
+    let (status, out, err) = run(
+        &mut ws.shell(),
+        "f() { return 0; }; f; echo WRONG > touched; trap 'return' EXIT",
+    );
+    assert_eq!((status, out.as_str()), (2, ""));
+    assert!(err.contains("unsupported builtin `trap`"), "{err}");
+    assert!(!ws.0.join("touched").exists());
+}
+
 #[test]
 fn script_and_compound_redirects_include_native_children() {
     let ws = Workspace::new();
@@ -483,7 +718,7 @@ fn operator_replay_script_is_parsed_by_production_language() {
 fn unsupported_control_builtins_fail_before_any_program_effect() {
     let ws = Workspace::new();
     for name in [
-        "return", "read", "trap", "exec", "eval", "wait", "local", "getopts", "ulimit", "umask",
+        "read", "trap", "exec", "eval", "wait", "local", "getopts", "ulimit", "umask",
         "jobs", "fg", "bg",
     ] {
         let (status, out, err) = run(
@@ -530,7 +765,7 @@ fn unsupported_ast_forms_are_refused_before_redirections_or_earlier_commands() {
 #[test]
 fn inline_script_errors_become_status_for_the_callers_conditional() {
     let ws = Workspace::new();
-    ws.put("bad", "echo WRONG\nreturn 1\n");
+    ws.put("bad", "echo WRONG\ntrap 'echo WRONG' EXIT\n");
     for call in ["sh bad", ". bad"] {
         let (status, out, err) = run(
             &mut ws.shell(),

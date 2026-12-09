@@ -45,6 +45,23 @@ fn end_boot() -> ! {
 #[cfg(feature = "test-init")]
 const FRAMES_PER_PROCESS_BOUND: usize = 24;
 
+// Read by the host oracle from the exact kernel it is judging. These are
+// build expectations, independent of the counters observed in the guest.
+#[cfg(feature = "test-init")]
+#[used]
+#[unsafe(link_section = ".absd_bsp_profile")]
+static BSP_SUITE_PROFILE: [u64; 8] = [
+    u64::from_le_bytes(*b"ABSDBSP2"),
+    MAX_PROCESSES as u64,
+    crate::smp_app_pressure::BSP_ACTOR_FRAMES as u64,
+    FRAMES_PER_PROCESS_BOUND as u64,
+    USER_HEAP_PAGES,
+    smoke_handle_refusals(0),
+    // The two client fill/reap cohorts each lose one refusal per reserved slot.
+    smoke_handle_refusals(0) - smoke_handle_refusals(1),
+    cfg!(feature = "smp-user-test") as u64,
+];
+
 #[cfg(feature = "test-init")] // #188 slice 0: suite verdict only
 const MIN_STRESS_SPAWNS: u64 = 200;
 
@@ -55,7 +72,7 @@ const KERNEL_STACK_MARGIN: u64 = 2048;
 // Exact default-suite refusal ledger. Keep workload terms separate: this is
 // independent of the serial counter observed at the end of a boot.
 #[cfg(feature = "test-init")]
-fn smoke_handle_refusals(reserve: u64) -> u64 {
+const fn smoke_handle_refusals(reserve: u64) -> u64 {
     use absd_kernel::syscall::{MAX_PROCESS_SLOTS, MAX_SPAWN_HANDLES};
     let demonstration = 5 + 2 + 1 + 2; // hello-a, cell, bogus spawn, readonly
     let multi = 2 + 2 * 2 + 2; // source/escalation, two ordinary children, composition
@@ -84,7 +101,7 @@ fn smoke_handle_refusals(reserve: u64) -> u64 {
 }
 
 #[cfg(feature = "test-init")] // #188 slice 0: suite verdict only
-fn smoke_pipe_pressure_handle_refusals() -> u64 {
+const fn smoke_pipe_pressure_handle_refusals() -> u64 {
     // All other objects are closed; init retains Console and Machine. The
     // syscall checks handle vacancy before global object-table availability.
     if absd_kernel::syscall::MAX_PROCESS_HANDLES - 2 <= absd_kernel::object::MAX_PIPES {
@@ -468,7 +485,10 @@ pub unsafe fn finish_process_suite() -> ! {
             // Each pipe cycle reaches the first of the handle/object bounds.
             && stats.pipe_refusals == smoke_pipe_pressure_object_refusals()
             && stats.sleeps >= 1
-            && stats.timeouts == 13
+            // The console-retry fixture case adds one timed pipe read that
+            // must time out (user/src/test_init/console_retry.rs).
+            && stats.timeouts
+                == 13 + u64::from(cfg!(all(feature = "console-retry-fixture", target_arch = "x86_64")))
             && stats.idle_entries >= 1;
             // stack-grow crosses nine lazy boundaries from the initial two mapped
             // pages; overflow independently maps every remaining reserved page
@@ -553,6 +573,9 @@ pub unsafe fn finish_process_suite() -> ! {
             serial::write("PROCESS RECLAIM OK\n");
             serial::write("PROCESS STRESS OK\n");
             serial::write("USER PROCESSES OK\n");
+            crate::user_frames::report();
+            #[cfg(all(feature = "test-init", target_arch = "x86_64"))]
+            crate::entry_ac::report();
             serial::write("USER SCHEDULER OK\n");
             serial::write("ABSD BOOT OK\n");
             end_boot()

@@ -6,12 +6,29 @@ Callers own workload semantics, complete shapes and same-boot quiescent sampling
 import fsd_capacity
 import copy
 import re
+import time
 
 import console_join
 
 SSH_FIELDS = ('slots', 'pool', 'net_sockets', 'net_closing', 'processes',
               'handles', 'pipes', 'cells', 'frames', 'heap_pages_peak')
 FSD_FIELDS = ('bound', 'opens', 'draining', 'heap_pages_peak')
+
+
+# Further readings Confirmed may take to find two consecutive equal ones.
+CONFIRM_READINGS = 5
+# Readings contradicted by the next quiescent line (C KIT WARM TRANSIENT and the
+# like) that one run may absorb. sshd's quiescent line reads the frame count once;
+# in the second post-Preview 3 deck's serial 4 of 108 such readings were 5 frames
+# high, never two in a row. A high reading costs one transient when it is the first
+# of a confirmation and two when it is the confirming one. Replayed over that
+# serial, of 1.66 million runs of four confirmations (starts at least 8 readings
+# apart) 0.86 per cent saw more than 3 and 0.06 per cent more than 4, so 4 keeps
+# that margin; above it fails. By simulation a product whose readings are high
+# 20 per cent of the time passes 77 per cent of runs instead of 81 without the
+# bound, and at 50 per cent 14 instead of 17 (single readings, the rule before
+# confirmation: 61 and 19).
+TRANSIENT_BOUND = 4
 
 
 class BaselineError(RuntimeError):
@@ -64,6 +81,39 @@ def validate(sample):
     require(fsd['rotated_logs'] <= 2 and fsd['fs_objects'] >= fsd['rotated_logs'], 'invalid rotated log count')
     require(ssh['frames'] >= ssh['heap_pages_peak'] + fsd['heap_pages_peak'], 'negative residual frames')
     return sample
+
+
+class Confirmed:
+    """A group's capacity as two consecutive agreeing quiescent readings.
+
+    `read` returns one quiescent capacity pair; `between` opens one session so
+    that the next reading is a new quiescent line, not the same one read twice.
+    A reading the next one contradicts is a transient: it is counted, passed to
+    `emit` and the later reading is confirmed in turn. More than `bound`
+    transients over the whole run, or no agreement within `readings` further
+    readings, fails; there is never a last-reading fallback. One instance per
+    run: the count is the run's."""
+    def __init__(self, read, between, emit, label, bound=TRANSIENT_BOUND, readings=CONFIRM_READINGS):
+        self.read, self.between, self.emit, self.label = read, between, emit, label
+        self.bound, self.readings = bound, readings
+        self.transients = 0
+
+    def __call__(self):
+        last = self.read()
+        for _ in range(self.readings):
+            time.sleep(1)
+            self.between()
+            now = self.read()
+            if fingerprint(now) == fingerprint(last):
+                return now
+            self.transients += 1
+            self.emit({'first': last, 'next': now, 'transients': self.transients, 'bound': self.bound})
+            require(self.transients <= self.bound,
+                    f'{self.label} TRANSIENT BOUND: {self.transients} readings contradicted by the next quiescent '
+                    f'line in this run, above the bound of {self.bound}')
+            last = now
+        raise BaselineError(f'{self.label} CAPACITY UNSETTLED: no two consecutive quiescent readings agreed '
+                            f'within {self.readings} confirmations')
 
 
 def fingerprint(sample):

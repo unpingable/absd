@@ -20,9 +20,9 @@ use std::vec::Vec;
 const PAGE_SIZE: usize = 4096;
 const MIN_GROW_PAGES: usize = 4;
 const MAX_MAP_PAGES: usize = 64;
-// Current syscall ABI heap window (abi/src/layout.rs): 32 MiB. This bounds
-// one pooled growth attempt; partial successful maps remain reusable.
-const MAX_GROW_PAGES: usize = 8192;
+// Heap window (abi/src/layout.rs USER_HEAP_PAGES): 768 MiB. Only a loop-end
+// bound for one pooled growth; real limits are the kernel's refusals.
+const MAX_GROW_PAGES: usize = 196608;
 
 #[repr(C)]
 struct FreeNode {
@@ -116,6 +116,43 @@ impl AllocatorState {
             }
             self.hint = node;
         }
+    }
+
+    /// Removes `[address, address + size)` from the free list, which must lie
+    /// wholly inside one free node; leftover prefix and suffix stay listed.
+    unsafe fn remove_range(&mut self, address: usize, size: usize) -> bool {
+        self.fit_before.fill(ptr::null_mut());
+        self.hint = ptr::null_mut();
+        let end = address + size;
+        let mut link = &mut self.head as *mut *mut FreeNode;
+        unsafe {
+            while !(*link).is_null() {
+                let node = *link;
+                let node_end = node as usize + (*node).size;
+                if (node as usize) <= address && end <= node_end {
+                    let next = (*node).next;
+                    let suffix = node_end - end;
+                    let mut after = next;
+                    if suffix > 0 {
+                        let tail = end as *mut FreeNode;
+                        tail.write(FreeNode { size: suffix, next });
+                        after = tail;
+                    }
+                    if (node as usize) < address {
+                        (*node).size = address - node as usize;
+                        (*node).next = after;
+                    } else {
+                        *link = after;
+                    }
+                    return true;
+                }
+                if node as usize > address {
+                    return false;
+                }
+                link = &mut (*node).next;
+            }
+        }
+        false
     }
 
     unsafe fn take_first_fit(&mut self, size: usize, align: usize) -> *mut u8 {
@@ -326,6 +363,11 @@ unsafe impl GlobalAlloc for MapAllocator {
             return ptr::null_mut();
         };
         let pages = max(rounded / PAGE_SIZE, MIN_GROW_PAGES);
+        // The kernel commits frames at map time and pooled pages are never
+        // returned, so a request that cannot fit the window maps nothing.
+        if pages > MAX_GROW_PAGES {
+            return ptr::null_mut();
+        }
         crate::heap_diag(size, pages);
         if pages <= MAX_MAP_PAGES {
             let region = crate::map(pages as u64);
@@ -343,8 +385,14 @@ unsafe impl GlobalAlloc for MapAllocator {
         // reached, fill one page at a time until fit or bounded refusal.
         // Successful maps make monotonic progress while this lock is held;
         // failed attempts strictly lower the chunk cap, ending at one page.
+        // Every chunk this attempt maps is chained through two words stored
+        // at offset 16 of the chunk (past its free-list node), so a refused
+        // attempt can unmap exactly what it mapped and leave the mapped total
+        // as it was: the kernel's frames are eager, and pooled pages are
+        // never returned otherwise. No block is carved from them until a fit.
         let mut mapped = 0usize;
         let mut chunk_cap = MAX_MAP_PAGES;
+        let mut chain = 0usize;
         while mapped < MAX_GROW_PAGES {
             let chunk = pages
                 .saturating_sub(mapped)
@@ -354,17 +402,32 @@ unsafe impl GlobalAlloc for MapAllocator {
             let region = crate::map(chunk as u64);
             if region.is_null() {
                 if chunk == 1 {
-                    return ptr::null_mut();
+                    break;
                 }
                 chunk_cap = chunk / 2;
                 continue;
             }
-            unsafe { guard.state().add_region(region as usize, chunk * PAGE_SIZE) };
+            unsafe {
+                guard.state().add_region(region as usize, chunk * PAGE_SIZE);
+                ((region as usize + 16) as *mut [usize; 2]).write([chain, chunk]);
+            }
+            chain = region as usize;
             mapped += chunk;
             let available = unsafe { guard.state().take_first_fit(size, align) };
             if !available.is_null() {
                 return available;
             }
+        }
+        while chain != 0 {
+            let [previous, chunk] = unsafe { ((chain + 16) as *const [usize; 2]).read() };
+            let bytes = chunk * PAGE_SIZE;
+            unsafe {
+                if guard.state().remove_range(chain, bytes) && !crate::try_unmap(chain as *mut u8, chunk as u64) {
+                    // Still mapped and free: keep it listed.
+                    guard.state().add_region(chain, bytes);
+                }
+            }
+            chain = previous;
         }
         ptr::null_mut()
     }

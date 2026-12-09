@@ -404,10 +404,21 @@ def lex_astral_char_literal():
 import contextlib
 import io
 import os
+import re
 import shutil
 import tempfile
 
 KERNEL = os.environ.get("ABSD_KERNEL_RUN", "")
+
+
+def kernel_default_heap_pages():
+    """The default-feature USER_HEAP_PAGES literal in the kernel's layout.rs
+    (the definition cfg-gated off builder-profile), read from source."""
+    with open(os.path.join(KERNEL, "abi/src/layout.rs"), encoding="utf-8") as handle:
+        found = re.findall(r'#\[cfg\(not\(feature = "builder-profile"\)\)\]\n'
+                           r"pub const USER_HEAP_PAGES: u64 = (\d+);", handle.read())
+    assert len(found) == 1, found
+    return int(found[0])
 PLATFORM = GATE.parent.parent
 KERNEL_FILES = sorted({rel for _f, rel in gate.KERNEL_DEFS}
                       | {rel for _f, rel, _p in gate.KERNEL_SITES})
@@ -524,11 +535,15 @@ def control_2_doc_only_edit():
 
 @kernel_test
 def control_3_heap_window_pages_changed():
-    code, lines = control([("kernel", "abi/src/layout.rs", "pub const USER_HEAP_PAGES: u64 = 8192;",
-                            "pub const USER_HEAP_PAGES: u64 = 4096;")])
+    code, lines = control([("kernel", "abi/src/layout.rs",
+                            f"pub const USER_HEAP_PAGES: u64 = {kernel_default_heap_pages()};",
+                            "pub const USER_HEAP_PAGES: u64 = 98304;")])
     assert code == 1, lines
-    assert facts(lines, "MISMATCH") == {"runtime/src/allocator.rs:25": ["USER_HEAP_PAGES"],
-                                        "docs/C-INTERFACE.md:145": ["USER_HEAP_PAGES"]}, lines
+    # The runtime's growth bound is now an equal copy of the window, so it
+    # mismatches with the doc row; the kernel cannot shrink below its 8192-page
+    # service prefix.
+    assert facts(lines, "MISMATCH") == {"docs/C-INTERFACE.md:145": ["USER_HEAP_PAGES"],
+                                        "runtime/src/allocator.rs:25": ["USER_HEAP_PAGES"]}, lines
     return lines
 
 
@@ -573,8 +588,8 @@ def runtime_image_bound_anchor_is_checked():
 @kernel_test
 def missing_copy_is_unknown_not_ok():
     # A copy whose anchor no longer matches (here a removed doc row) is UNKNOWN.
-    code, lines = control([("platform", "docs/C-INTERFACE.md", "| heap window | 32 MiB per process;",
-                            "| heap window | about 32 MiB per process;")])
+    code, lines = control([("platform", "docs/C-INTERFACE.md", "| heap window | 768 MiB per process;",
+                            "| heap window | about 768 MiB per process;")])
     assert code == 2, lines
     assert sorted(facts(lines, "UNKNOWN")) == ["docs/C-INTERFACE.md"], lines
 
@@ -660,8 +675,11 @@ MISMATCH_128 = (f"ABI FACTS MISMATCH mismatch=2 unknown=0 checked={CHECKED} "
                 f"narrower={NARROWER + 1}")
 UNKNOWN_MAP = f"ABI FACTS UNKNOWN unknown=3 checked={CHECKED - 3} narrower={NARROWER}"
 COMPILER_BINDINGS = sum(b[0] != "MAX_LOAD_SEGMENTS" for b in gate.BINDINGS)
+# Narrower copies of compiler-derived facts are unknown, not narrower, when the
+# compiler facts are unavailable; only the loader-segment copies stay counted.
+NARROWER_STATIC = sum(len(v) for v in EXPECTED_NARROWER.values() if "MAX_LOAD_SEGMENTS" in v)
 UNKNOWN_COMPILER = (f"ABI FACTS UNKNOWN unknown={COMPILER_BINDINGS} "
-                    f"checked={CHECKED - COMPILER_BINDINGS} narrower={NARROWER}")
+                    f"checked={CHECKED - COMPILER_BINDINGS} narrower={NARROWER_STATIC}")
 
 
 def kernel_anchor_line(rel, anchor):

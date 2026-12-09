@@ -15,6 +15,54 @@ pub trait Transport {
     fn write(&mut self,bytes:&[u8],ticks:u64)->Result<usize,i64>;
     fn read(&mut self,bytes:&mut[u8],ticks:u64)->Result<usize,i64>;
 }
+/// A request awaiting the sequence of its conversation.
+pub enum RequestFrame {
+    /// A locally built request, still awaiting its first checksum.
+    Built(proto::Frame),
+    /// Bytes supplied through a raw request API, to be restamped.
+    Framed(Vec<u8>),
+}
+
+impl From<proto::Frame> for RequestFrame {
+    fn from(frame: proto::Frame) -> Self {
+        Self::Built(frame)
+    }
+}
+
+impl From<Vec<u8>> for RequestFrame {
+    fn from(frame: Vec<u8>) -> Self {
+        Self::Framed(frame)
+    }
+}
+
+impl RequestFrame {
+    pub fn has_valid_length(&self) -> bool {
+        let length = match self {
+            Self::Built(frame) => frame.0.len().saturating_add(proto::TRAILER),
+            Self::Framed(frame) => frame.len(),
+        };
+        (proto::HEADER + 1 + proto::TRAILER..=proto::MAX_FRAME).contains(&length)
+    }
+
+    pub fn opcode(&self) -> Option<u8> {
+        match self {
+            Self::Built(frame) => frame.0.get(proto::HEADER),
+            Self::Framed(frame) => frame.get(proto::HEADER),
+        }.copied()
+    }
+
+    /// Serialize the request with its assigned sequence. Call after checking its length.
+    pub fn stamp(self, seq: u64) -> Vec<u8> {
+        match self {
+            Self::Built(frame) => frame.finish_seq(seq),
+            Self::Framed(mut frame) => {
+                proto::stamp_seq(&mut frame, seq);
+                frame
+            }
+        }
+    }
+}
+
 struct Pending {frame:Vec<u8>,written:usize,seq:u64,inbox:Inbox,original_deadline:u64,live:bool}
 /// One bounded unit of a resumable conversation (#234).
 #[derive(Debug,PartialEq,Eq)]
@@ -72,23 +120,24 @@ impl Client {
     /// Sequence, exact request offset, original deadline. Reconciliation
     /// never rewrites this deadline or the kernel reservation's deadline.
     pub fn pending(&self)->Option<(u64,usize,u64)>{self.pending.as_ref().map(|p|(p.seq,p.written,p.original_deadline))}
-    pub fn request(&mut self,wire:&mut impl Transport,frame:Vec<u8>,seq:u64,budget:u64)->Result<(i64,Vec<u8>),i64>{
+    pub fn request(&mut self,wire:&mut impl Transport,frame:impl Into<RequestFrame>,seq:u64,budget:u64)->Result<(i64,Vec<u8>),i64>{
         if budget==0{return Err(-22);}
         let deadline=wire.ticks().saturating_add(budget);
         self.request_before(wire,frame,seq,deadline)
     }
-    pub fn request_before(&mut self,wire:&mut impl Transport,frame:Vec<u8>,seq:u64,deadline:u64)->Result<(i64,Vec<u8>),i64>{
+    pub fn request_before(&mut self,wire:&mut impl Transport,frame:impl Into<RequestFrame>,seq:u64,deadline:u64)->Result<(i64,Vec<u8>),i64>{
         self.start(frame,seq,deadline)?;
         self.drive(wire,deadline)
     }
     /// Validate and stamp a request without any I/O. A conversation in
     /// flight under its live owner refuses with -11; a timed-out or
     /// fenced one with -116, as before.
-    pub fn start(&mut self,mut frame:Vec<u8>,seq:u64,deadline:u64)->Result<(),i64>{
+    pub fn start(&mut self,frame:impl Into<RequestFrame>,seq:u64,deadline:u64)->Result<(),i64>{
         if self.blocked{return Err(REFUSED);}
         if let Some(pending)=&self.pending{return Err(if pending.live{AGAIN}else{REFUSED});}
-        if seq==0 || frame.len()<proto::HEADER+1+proto::TRAILER || frame.len()>proto::MAX_FRAME{return Err(-22);}
-        proto::stamp_seq(&mut frame,seq);
+        let frame = frame.into();
+        if seq==0 || !frame.has_valid_length(){return Err(-22);}
+        let mut frame = frame.stamp(seq);
         // A delimited channel carries requests as it carries replies.
         if self.framing.is_some(){frame=crate::delimit::encode(&frame);}
         self.pending=Some(Pending{frame,written:0,seq,inbox:core::mem::take(&mut self.rest),original_deadline:deadline,live:true});
@@ -131,8 +180,9 @@ impl Client {
         let result=(||{
             let pending=self.pending.as_mut().ok_or(-22)?;
             loop {
-                let wait=deadline.saturating_sub(wire.ticks());
-                if let Some(reply)=unit(pending,&mut self.stale,&mut self.framing,wire,wait,deadline)?{return Ok(reply);}
+                // The unit samples time just before applying the deadline.
+                // Blocking callers allow the full remaining budget.
+                if let Some(reply)=unit(pending,&mut self.stale,&mut self.framing,wire,u64::MAX,deadline)?{return Ok(reply);}
             }
         })();
         match &result {

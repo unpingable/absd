@@ -80,12 +80,23 @@ multiboot_entry:
     mov $pd, %eax
     or $0x3, %eax
     mov %eax, pdpt
+    /* Every 2 MiB page wholly past the kernel image is no-execute from the
+       first instruction with paging on (NXE is set before PG below). The
+       pages that hold low memory and the image stay coarse here; kernel_map
+       gives them their final permissions as the first act of kernel_main. */
+    mov $__kernel_end, %edx
+    add $0x1fffff, %edx
+    shr $21, %edx                    /* first directory entry past the image */
     xor %ecx, %ecx
 1:
     mov %ecx, %eax
     shl $21, %eax
     or $0x83, %eax                   /* present, writable, huge */
     mov %eax, pd(,%ecx,8)
+    cmp %edx, %ecx
+    jb 2f
+    movl $0x80000000, pd+4(,%ecx,8)  /* NX */
+2:
     inc %ecx
     cmp $512, %ecx
     jne 1b
@@ -182,9 +193,67 @@ gdt64_pointer:
 .global breakpoint_stub
 .type breakpoint_stub, @function
 breakpoint_stub:
+    clear_ac
     nway_epoch 8
     movb $1, BSP_CPU_LOCAL+{cpu_breakpoint_seen}(%rip)
+    split_iretq
+
+/* NMI and machine check run on their own IST stacks: they ignore IF, so
+   one can arrive in ring 0 right after SYSCALL, while RSP is still the
+   process's. While Rust has armed the boot-time probe a ring-0 arrival
+   records its stack pointer and returns; otherwise both take the common
+   path, where a ring-0 arrival is fatal and a ring-3 one ends the process. */
+.global nmi_stub
+.type nmi_stub, @function
+nmi_stub:
+    clear_ac
+    testb $3, 8(%rsp)                /* RIP, CS */
+    jnz 1f
+    cmpb $0, BSP_CPU_LOCAL+{cpu_fault_stack_probe}(%rip)
+    je 1f
+    movb $0, BSP_CPU_LOCAL+{cpu_fault_stack_probe}(%rip)
+    movq %rsp, BSP_CPU_LOCAL+{cpu_fault_stack_probe_rsp}(%rip)
     iretq
+1:
+    pushq $0
+    pushq $2
+    jmp exception_common
+
+.global machine_check_stub
+.type machine_check_stub, @function
+machine_check_stub:
+    clear_ac
+    testb $3, 8(%rsp)
+    jnz 1f
+    cmpb $0, BSP_CPU_LOCAL+{cpu_fault_stack_probe}(%rip)
+    je 1f
+    movb $0, BSP_CPU_LOCAL+{cpu_fault_stack_probe}(%rip)
+    movq %rsp, BSP_CPU_LOCAL+{cpu_fault_stack_probe_rsp}(%rip)
+    iretq
+1:
+    pushq $0
+    pushq $18
+    jmp exception_common
+
+/* fault_stack_probe(machine_check): raise vector 2 or 18 from ring 0 with
+   RSP at an address nothing maps, then restore. See cpu::probe_fault_stack. */
+.global fault_stack_probe
+.type fault_stack_probe, @function
+fault_stack_probe:
+    pushfq
+    cli
+    movq %rsp, %r11
+    movabs $0x0000400000000000, %rsp
+    testq %rdi, %rdi
+    jnz 1f
+    int $2
+    jmp 2f
+1:
+    int $18
+2:
+    movq %r11, %rsp
+    popfq
+    ret
 
 /* Vector 14 keeps its own entry so the boot-time controlled kernel fault can
    recover; it is honoured only while Rust has armed kernel_fault_expected.
@@ -193,6 +262,7 @@ breakpoint_stub:
 .global page_fault_stub
 .type page_fault_stub, @function
 page_fault_stub:
+    clear_ac
     nway_epoch 16
     testb $3, 16(%rsp)               /* error, RIP, CS */
     jnz .Luser_stack_fault
@@ -200,9 +270,11 @@ page_fault_stub:
     je .Lpage_fault_common
     movb $0, BSP_CPU_LOCAL+{cpu_kernel_fault_expected}(%rip)
     movb $1, BSP_CPU_LOCAL+{cpu_page_fault_seen}(%rip)
+    pushq (%rsp)                     /* the error code, for whoever armed it */
+    popq KERNEL_FAULT_ERROR(%rip)
     movq $page_fault_recover, 8(%rsp) /* error code, then saved RIP */
     addq $8, %rsp
-    iretq
+    split_iretq
 .Lpage_fault_common:
     pushq $14
     jmp exception_common
@@ -230,6 +302,10 @@ page_fault_stub:
     pushq %r15
     cld
     fxsave BSP_CPU_LOCAL+{cpu_user_fpu}(%rip)
+    movq %rsp, %rdi                  /* frame base, before any exit branch */
+    subq $8, %rsp
+    call user_pagefault_entry
+    addq $8, %rsp
     subq $8, %rsp
     call bsp_kernel_enter
     addq $8, %rsp
@@ -268,7 +344,7 @@ page_fault_stub:
     popq %rcx
     popq %rax
     addq $8, %rsp                    /* discard hardware error only */
-    iretq
+    split_iretq
 .Luser_stack_fault_refused:
     fxrstor BSP_CPU_LOCAL+{cpu_user_fpu}(%rip)
     subq $8, %rsp
@@ -307,6 +383,7 @@ page_fault_recover:
 .macro exception_stub vector, has_error
 .type exception_stub_\vector, @function
 exception_stub_\vector:
+    clear_ac
 .if \has_error == 0
     pushq $0
 .endif
@@ -425,12 +502,14 @@ exception_common:
 .global spurious_interrupt_stub
 .type spurious_interrupt_stub, @function
 spurious_interrupt_stub:
+    clear_ac
     nway_epoch 8
-    iretq
+    split_iretq
 
 .global syscall_stub
 .type syscall_stub, @function
 syscall_stub:
+    clear_ac
     nway_epoch 8
     pushq %rax
     pushq %rcx
@@ -455,7 +534,47 @@ syscall_stub:
     movq %rax, %r12
     call bsp_kernel_leave
     movq %r12, %rax
-    movq %rax, %cr3
+    load_user_root %rax
+    jmp restore_user_frame
+
+/* Linux x86-64 SYSCALL: RCX/R11 are return RIP/RFLAGS and R10 is arg4.
+   Synthesize the same iret/GPR frame as int 0x80 before entering Rust. */
+.global linux_syscall_stub
+.type linux_syscall_stub, @function
+linux_syscall_stub:
+    movq %rsp, BSP_CPU_LOCAL+{cpu_linux_user_rsp}(%rip)
+    movq BSP_CPU_LOCAL+{cpu_tss_rsp0}(%rip), %rsp
+linux_syscall_stub_on_kernel_stack:
+    pushq $0x33
+    pushq BSP_CPU_LOCAL+{cpu_linux_user_rsp}(%rip)
+    pushq %r11
+    pushq $0x2b
+    pushq %rcx
+    nway_epoch 8
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    cld
+    fxsave BSP_CPU_LOCAL+{cpu_user_fpu}(%rip)
+    call bsp_kernel_enter
+    movq %rsp, %rdi
+    call user_linux_syscall_dispatch
+    movq %rax, %r12
+    call bsp_kernel_leave
+    movq %r12, %rax
+    load_user_root %rax
     jmp restore_user_frame
 
 /* Terminal disposition must not run on the exiting process's kernel stack
@@ -466,6 +585,7 @@ enter_kernel_context_and_reap:
     cli
     movq $boot_pml4, %rax
     movq %rax, %cr3
+    forget_user_root
     leaq BSP_CPU_LOCAL+{cpu_entry_stack_top}(%rip), %rsp
     movq %rsp, BSP_CPU_LOCAL+{cpu_tss_rsp0}(%rip)
     call reap_current_and_schedule
@@ -474,6 +594,7 @@ enter_kernel_context_and_reap:
 .global double_fault_stub
 .type double_fault_stub, @function
 double_fault_stub:
+    clear_ac
     nway_epoch 16
     movb $1, BSP_CPU_LOCAL+{cpu_double_fault_seen}(%rip)
     movq $8, %rdi
@@ -491,6 +612,7 @@ double_fault_stub:
 .global serial_stub
 .type serial_stub, @function
 serial_stub:
+    clear_ac
     nway_epoch 8
     pushq %rax
     pushq %rcx
@@ -521,7 +643,7 @@ serial_stub:
     popq %rdx
     popq %rcx
     popq %rax
-    iretq
+    split_iretq
 
 /* IRQ14: the primary IDE channel finished a command. The block driver
    polls the status register after waking, so the stub only acknowledges
@@ -529,6 +651,7 @@ serial_stub:
 .global block_stub
 .type block_stub, @function
 block_stub:
+    clear_ac
     nway_epoch 8
     pushq %rax
     incq block_interrupts(%rip)
@@ -536,7 +659,7 @@ block_stub:
     outb %al, $0xa0
     outb %al, $0x20
     popq %rax
-    iretq
+    split_iretq
 
 /* Kernel-only AP completion wakes a BSP parked in hlt. The handler only
    acknowledges the LAPIC; process-table completion is polled later under
@@ -544,6 +667,7 @@ block_stub:
 .global bsp_ap_ack_stub
 .type bsp_ap_ack_stub, @function
 bsp_ap_ack_stub:
+    clear_ac
     nway_epoch 8
     pushq %rax
     pushq %rcx
@@ -572,13 +696,14 @@ bsp_ap_ack_stub:
     popq %rdx
     popq %rcx
     popq %rax
-    iretq
+    split_iretq
 
 /* USB MSI-X: BSP-only, no kernel lock, foreground owns all event TRBs.
    Retain this gate and handler for late delivery after controller stop. */
 .global xhci_interrupt_stub
 .type xhci_interrupt_stub, @function
 xhci_interrupt_stub:
+    clear_ac
     nway_epoch 8
     pushq %rax
     pushq %rcx
@@ -607,11 +732,12 @@ xhci_interrupt_stub:
     popq %rdx
     popq %rcx
     popq %rax
-    iretq
+    split_iretq
 
 .global timer_stub
 .type timer_stub, @function
 timer_stub:
+    clear_ac
     nway_epoch 8
     pushq %rax
     pushq %rcx
@@ -657,7 +783,7 @@ restore_user_frame:
     popq %rdx
     popq %rcx
     popq %rax
-    iretq
+    split_iretq
 
 .global resume_user_context
 .type resume_user_context, @function
@@ -679,7 +805,7 @@ resume_user_context:
     addq $8, %rsp
     movq %r15, %r8
     leaq BSP_CPU_LOCAL+{cpu_return_frame}(%rip), %rsp
-    movq %r8, %cr3
+    load_user_root %r8
     fxrstor BSP_CPU_LOCAL+{cpu_user_fpu}(%rip)
     popq %r15
     popq %r14
@@ -696,7 +822,7 @@ resume_user_context:
     popq %rdx
     popq %rcx
     popq %rax
-    iretq
+    split_iretq
 
 /* A scheduling entry saves the outgoing frame before reaching here. Abandon
    every Rust call frame on that task's stack, then leave both its CR3 and
@@ -708,12 +834,14 @@ enter_cpu_switch:
     leaq BSP_CPU_LOCAL+{cpu_transition_stack_top}(%rip), %rsp
     movq $boot_pml4, %rax
     movq %rax, %cr3
+    forget_user_root
     leaq BSP_CPU_LOCAL+{cpu_entry_stack_top}(%rip), %rax
     movq %rax, BSP_CPU_LOCAL+{cpu_tss_rsp0}(%rip)
     call commit_cpu_switch
     ud2
 
 .purgem nway_epoch
+.purgem clear_ac
 .purgem require_nx
 
 .purgem ap_local

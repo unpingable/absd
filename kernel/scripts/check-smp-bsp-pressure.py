@@ -2,9 +2,13 @@
 """Closed receipt oracle for BSP init work under AP userspace pressure."""
 
 import argparse
+from dataclasses import dataclass
 import importlib.util
 import re
+import struct
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # Isolated callers omit the script directory; trust only this local directory.
@@ -31,6 +35,39 @@ U64_MAX = (1 << 64) - 1
 # (`FRAMES TRACKED usable=...`, src/whole_ram.rs) shares the `FRAMES ` prefix
 # but is not a summary; matching it broke the terminal-summary chronology.
 FRAME_SUMMARY = 'FRAMES baseline='
+
+
+@dataclass(frozen=True)
+class SuiteProfile:
+    actor_frames: int
+    frames_per_process: int
+    heap_pages: int
+    refusals_without_actors: int
+    refusals_per_reserved_slot: int
+    smp_user_test: bool
+
+    @property
+    def frame_baseline(self):
+        # src/smp_user.rs, SHARED_FRAME: one shared qualification page,
+        # charged to no process and never freed.
+        return int(self.smp_user_test)
+
+
+def read_suite_profile(kernel):
+    """Read the compiled test-init expectations, independently of serial output."""
+    with tempfile.TemporaryDirectory() as directory:
+        section = Path(directory) / 'profile'
+        subprocess.run(['objcopy', '--dump-section', f'.absd_bsp_profile={section}',
+                        str(kernel), str(Path(directory) / 'kernel')], check=True)
+        need(section.is_file(), 'kernel is missing its BSP suite profile')
+        data = section.read_bytes()
+    layout = struct.Struct('<8s7Q')
+    need(len(data) == layout.size, 'kernel BSP suite profile size mismatch')
+    tag, slots, *expectations, smp_user_test = layout.unpack(data)
+    need(tag == b'ABSDBSP2' and slots == MAX_PROCESS_SLOTS and all(expectations),
+         'kernel BSP suite profile identity or process capacity mismatch')
+    need(smp_user_test in (0, 1), 'invalid BSP suite qualification feature')
+    return SuiteProfile(*expectations, bool(smp_user_test))
 
 
 def check_timer_calibration(lines, cpus, calibrated_index):
@@ -113,10 +150,12 @@ def check_output_frame(lines):
     return begins[0], ends[0][0], offset
 
 
-def check_lines(lines, cpus, mode, expected_peak=None):
+def check_lines(lines, cpus, mode, expected_peak=None, profile=None):
     need(cpus in (2, 4, 6), 'unsupported guest CPU count')
     need(mode in ('external', 'durable', 'suite'), 'unsupported BSP workload mode')
+    need(mode != 'suite' or profile is not None, 'compiled BSP suite profile required')
     reserved = 2 * (cpus - 1)
+    actor_frames_each = profile.actor_frames if profile else 33
 
     config = selected(lines, 'SMP BSP PRESSURE CONFIG ')
     need(len(config) == 1, 'BSP pressure configuration missing/duplicate')
@@ -165,7 +204,7 @@ def check_lines(lines, cpus, mode, expected_peak=None):
          'BSP per-actor frame reservation census count mismatch')
     frame_roles = set()
     for index, _, ff in frame_reservations:
-        need(ff.keys() == {'role', 'pid', 'frames'} and ff.get('frames') == '33',
+        need(ff.keys() == {'role', 'pid', 'frames'} and ff['frames'] == str(actor_frames_each),
              'BSP per-actor frame reservation fields/bound mismatch')
         role = number(ff.get('role'), 'reserved actor role')
         pid = number(ff.get('pid'), 'reserved actor PID')
@@ -284,7 +323,7 @@ def check_lines(lines, cpus, mode, expected_peak=None):
         need(len(counters) == 1
              and number(refusal_summary.get('events'), 'suite refusal event count')
              == number(counters[0][2].get('handle'), 'suite handle refusal counter')
-             == 190 - 2 * reserved,
+             == profile.refusals_without_actors - profile.refusals_per_reserved_slot * reserved,
              'suite BSP refusal events differ from the exact handle-refusal census')
         ready_rows = selected(lines, 'SUPERVISOR STUCK READY ')
         need(len(ready_rows) == 1, 'supervisor STUCK readiness witness missing/duplicate')
@@ -437,20 +476,25 @@ def check_lines(lines, cpus, mode, expected_peak=None):
              'suite frame allocation summary lacks baseline/peak/final')
         for key in ('baseline', 'peak', 'final'):
             number(fr[key], f'FRAMES {key}')
-        need(fr['baseline'] == '0' and fr['final'] == '0',
-             'suite frame allocation did not return to zero baseline')
-        need(number(fr['peak'], 'FRAMES peak') >= 0,
-             'suite frame allocation peak is negative')
+        need(fr['baseline'] == str(profile.frame_baseline),
+             'suite frame allocation baseline differs from the declared fixture reservation')
+        need(fr['final'] == fr['baseline'],
+             'suite frame allocation did not return to its baseline')
+        # src/suite.rs reports the allocator high-water mark in FRAMES.
+        # Its BSP receipt and frame ceiling both use the peak above baseline.
+        workload_peak = number(fr['peak'], 'FRAMES peak') - profile.frame_baseline
+        need(workload_peak >= 0, 'suite frame allocation peak is below baseline')
         ordinary_slots = MAX_PROCESS_SLOTS - reserved
-        ordinary_bound = ordinary_slots * 24 + 8192
-        total_bound = ordinary_bound + 33 * reserved
-        need(fb == {'reserved': str(reserved), 'actor-frames': str(33 * reserved),
+        ordinary_bound = ordinary_slots * profile.frames_per_process + profile.heap_pages
+        actor_frames = actor_frames_each * reserved
+        total_bound = ordinary_bound + actor_frames
+        need(fb == {'reserved': str(reserved), 'actor-frames': str(actor_frames),
                     'ordinary-slots': str(ordinary_slots),
                     'ordinary-bound': str(ordinary_bound),
-                    'total-bound': str(total_bound), 'peak': fr['peak'],
+                    'total-bound': str(total_bound), 'peak': str(workload_peak),
                     'ignored': '0'},
              'suite BSP frame bound derivation/peak/ignored accounting mismatch')
-        need(number(fr['peak'], 'FRAMES peak') <= total_bound,
+        need(workload_peak <= total_bound,
              'suite frame allocation peak exceeds derived BSP bound')
     else:
         need(not frame_bounds, 'non-suite BSP workload emitted suite frame-bound receipt')
@@ -548,17 +592,17 @@ def check_lines(lines, cpus, mode, expected_peak=None):
          'boot completed before terminal BSP/AP evidence')
 
 
-def require_reject(name, lines, mutate, cpus, mode, expected_peak):
+def require_reject(name, lines, mutate, cpus, mode, expected_peak, profile):
     changed = mutate(lines[:])
     need(changed != lines, f'negative receipt fixture did not change: {name}')
     try:
-        check_lines(changed, cpus, mode, expected_peak)
+        check_lines(changed, cpus, mode, expected_peak, profile)
     except (AssertionError, KeyError, ValueError, StopIteration, IndexError):
         return
     raise AssertionError(f'accepted BSP pressure negative receipt control: {name}')
 
 
-def negative_controls(lines, cpus, mode, expected_peak):
+def negative_controls(lines, cpus, mode, expected_peak, profile=None):
     def first(rows, prefix):
         return next(i for i, line in enumerate(rows) if line.startswith(prefix))
 
@@ -676,7 +720,7 @@ def negative_controls(lines, cpus, mode, expected_peak):
 
     def out_of_range_peak(rows):
         i = first(rows, 'SMP BSP SUMMARY ')
-        rows[i] = re.sub(r'peak-slots=\d+', 'peak-slots=17', rows[i], count=1)
+        rows[i] = re.sub(r'peak-slots=\d+', f'peak-slots={MAX_PROCESS_SLOTS + 1}', rows[i], count=1)
         return rows
 
     def refusal_hist_duplicate(rows):
@@ -755,7 +799,30 @@ def negative_controls(lines, cpus, mode, expected_peak):
 
     def underreserved_actor_frames(rows):
         i = first(rows, 'SMP BSP FRAME RESERVATION ')
-        rows[i] = rows[i].replace('frames=33', 'frames=32', 1); return rows
+        rows[i] = re.sub(r'frames=(\d+)', lambda m: f'frames={int(m[1]) - 1}', rows[i], count=1)
+        return rows
+
+    def consistent_underreservation(rows):
+        indices = [i for i, _ in enumerate(rows) if rows[i].startswith('SMP BSP FRAME RESERVATION ')]
+        for i in indices:
+            rows[i] = re.sub(r'frames=(\d+)', lambda m: f'frames={int(m[1]) - 1}', rows[i], count=1)
+        bound = first(rows, 'SMP BSP FRAME BOUND ')
+        rows[bound] = re.sub(r'(actor-frames|total-bound)=(\d+)',
+                             lambda m: f'{m[1]}={int(m[2]) - len(indices)}', rows[bound])
+        return rows
+
+    def consistent_missing_refusal(rows):
+        def decrement(row, field):
+            return re.sub(rf'{field}=(\d+)', lambda m: f'{field}={int(m[1]) - 1}', row, count=1)
+
+        index = next(i for i, _, fields in selected(rows, 'SMP BSP REFUSAL pid=')
+                     if int(fields['count']) > 1)
+        rows[index] = decrement(rows[index], 'count')
+        summary = first(rows, 'SMP BSP REFUSAL SUMMARY ')
+        rows[summary] = decrement(rows[summary], 'events')
+        counters = first(rows, 'COUNTERS ')
+        rows[counters] = decrement(rows[counters], 'handle')
+        return rows
 
     def wrong_derived_frame_bound(rows):
         i = first(rows, 'SMP BSP FRAME BOUND ')
@@ -763,8 +830,11 @@ def negative_controls(lines, cpus, mode, expected_peak):
         return rows
 
     def frame_peak_disagrees(rows):
+        i = first(rows, FRAME_SUMMARY)
+        raw_peak = int(re.search(r'\bpeak=(\d+)', rows[i])[1])
         i = first(rows, 'SMP BSP FRAME BOUND ')
-        rows[i] = re.sub(r'peak=\d+', 'peak=1', rows[i], count=1)
+        wrong_peak = raw_peak if profile.smp_user_test else raw_peak + 1
+        rows[i] = re.sub(r'peak=\d+', f'peak={wrong_peak}', rows[i], count=1)
         return rows
 
     def negative_frame_peak(rows):
@@ -777,9 +847,14 @@ def negative_controls(lines, cpus, mode, expected_peak):
     def missing_frame_bound(rows):
         rows.pop(first(rows, 'SMP BSP FRAME BOUND ')); return rows
 
-    def nonzero_final_frames(rows):
+    def wrong_frame_baseline(rows, count):
         i = first(rows, FRAME_SUMMARY)
-        rows[i] = re.sub(r'final=\d+', 'final=1', rows[i], count=1)
+        rows[i] = re.sub(r'\b(baseline|final)=\d+', rf'\g<1>={count}', rows[i])
+        return rows
+
+    def mismatched_final_frames(rows):
+        i = first(rows, FRAME_SUMMARY)
+        rows[i] = re.sub(r'\bfinal=\d+', f'final={1 - profile.frame_baseline}', rows[i], count=1)
         return rows
 
     def bound_before_counters(rows):
@@ -833,14 +908,20 @@ def negative_controls(lines, cpus, mode, expected_peak):
             ('incorrect derived ordinary frame bound', wrong_derived_frame_bound),
             ('frame peak disagrees with allocation summary', frame_peak_disagrees),
             ('missing suite frame bound', missing_frame_bound),
-            ('nonzero final frame allocation', nonzero_final_frames),
+            ('baseline and final both two', lambda rows: wrong_frame_baseline(rows, 2)),
+            ('final frame allocation differs from baseline', mismatched_final_frames),
             ('frame bound before counters', bound_before_counters),
             ('frame bound after boot success', bound_after_boot),
             ('negative FRAMES peak', negative_frame_peak),
             ('missing supervisor STUCK readiness', missing_stuck_ready),
             ('supervisor STUCK readiness after init kill', ready_after_kill),
             ('missing generation-4 STUCK refusal', missing_stuck_refusal),
+            ('consistent but under-reserved actor charges', consistent_underreservation),
+            ('consistent but incomplete refusal census', consistent_missing_refusal),
         ])
+        if not profile.smp_user_test:
+            mutations.append(('one retained frame without qualification',
+                              lambda rows: wrong_frame_baseline(rows, 1)))
     else:
         def unexpected_frame_bound(rows):
             actor_frames = 33 * (2 * (cpus - 1))
@@ -856,7 +937,7 @@ def negative_controls(lines, cpus, mode, expected_peak):
         mutations.append(('unexpected suite frame bound in non-suite mode',
                           unexpected_frame_bound))
     for name, mutate in mutations:
-        require_reject(name, lines, mutate, cpus, mode, expected_peak)
+        require_reject(name, lines, mutate, cpus, mode, expected_peak, profile)
     return len(mutations)
 
 
@@ -866,13 +947,19 @@ def main():
     parser.add_argument('--placement', type=Path, required=True)
     parser.add_argument('--cpus', type=int, choices=(2, 4, 6), required=True)
     parser.add_argument('--mode', choices=('external', 'durable', 'suite'), required=True)
-    parser.add_argument('--expected-peak', type=int, choices=range(1, 17),
+    parser.add_argument('--kernel', type=Path, help='exact test-init kernel ELF, required for suite mode')
+    parser.add_argument('--expected-peak', type=int, choices=range(1, MAX_PROCESS_SLOTS + 1),
                         help='optional exact peak-slot census from the selected platform fixture')
     args = parser.parse_args()
+    if args.mode == 'suite' and args.kernel is None:
+        parser.error('--kernel is required for suite mode')
+    if args.mode != 'suite' and args.kernel is not None:
+        parser.error('--kernel is only used in suite mode')
     lines = args.serial.read_text(errors='replace').splitlines()
     check_placement(args.placement, args.cpus)
-    check_lines(lines, args.cpus, args.mode, args.expected_peak)
-    count = negative_controls(lines, args.cpus, args.mode, args.expected_peak)
+    profile = read_suite_profile(args.kernel) if args.kernel is not None else None
+    check_lines(lines, args.cpus, args.mode, args.expected_peak, profile)
+    count = negative_controls(lines, args.cpus, args.mode, args.expected_peak, profile)
     print(f'SMP BSP PRESSURE oracle OK cpus={args.cpus} mode={args.mode} '
           f'actors={2 * (args.cpus - 1)} negative-controls={count}')
 

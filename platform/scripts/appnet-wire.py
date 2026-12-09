@@ -95,11 +95,14 @@ def _oracle_require(condition, message=None):
 
 
 import argparse
+import errno
 import hashlib
 import http.server
 import importlib.util
 import json
+import os
 import pathlib
+import queue
 import random
 import re
 import select
@@ -138,10 +141,415 @@ BIG = bytes(random.Random(226).getrandbits(8) for _ in range(2 << 20))
 DRIP_SECONDS = 90
 
 
+class BigDiagnostics:
+    """Opt-in host-leg observations. These records do not judge teardown."""
+
+    def __init__(self, path, expiry_window=None, *, exhaust_only=False):
+        self.expiry_window = expiry_window
+        self.exhaust_only = exhaust_only
+        self.expiry_closed = threading.Event()
+        self.exhaust_started = None
+        self.retained_ordinal = None
+        self.path = pathlib.Path(path)
+        os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        self.lock = threading.Lock()
+        self.requests = {}
+        self.starts = {}
+        self.admission_failures = set()
+        self.ordinal = 0
+        self.selection = None
+        self.pending = queue.SimpleQueue()
+        self.finished = False
+        self.write_error = None
+        self.writer = threading.Thread(target=self.persist, daemon=True)
+        self.writer.start()
+
+    def write_row(self, stream, row):
+        stream.write(json.dumps(row, sort_keys=True) + "\n")
+        stream.flush()
+
+    def persist(self):
+        try:
+            with self.path.open("a", encoding="utf-8") as stream:
+                while (row := self.pending.get()) is not None:
+                    self.write_row(stream, row)
+        except OSError as error:
+            self.write_error = error
+
+    def record(self, identity, event, *, observed_ns=None, **detail):
+        with self.lock:
+            if not self.finished:
+                self.enqueue(identity, event, observed_ns, detail)
+
+    def enqueue(self, identity, event, observed_ns, detail):
+        stamp = time.monotonic_ns() if observed_ns is None else observed_ns
+        self.pending.put(dict(identity, event=event, monotonic_ns=stamp, **detail))
+
+    def begin(self, sock):
+        with self.lock:
+            if self.finished or self.exhaust_only and self.exhaust_started is None:
+                return None
+            self.ordinal += 1
+            ordinal = self.ordinal
+            started = time.monotonic_ns()
+            self.starts[ordinal] = started
+            identity = {"request": ordinal}
+            try:
+                identity.update(local=sock.getsockname(), peer=sock.getpeername())
+                if self.expiry_window is not None and self.exhaust_started is not None and self.retained_ordinal is None:
+                    self.retained_ordinal = ordinal
+                    watch = ExpiryPeerWatch(self, identity, sock, started, self.expiry_window)
+                else:
+                    watch = BigPeerWatch(self, identity, sock)
+            except (OSError, RuntimeError) as error:
+                self.admission_failures.add(ordinal)
+                self.enqueue(identity, "observer-admission-error", started, {
+                    "error_type": type(error).__name__, "errno": getattr(error, "errno", None),
+                })
+                return None
+            self.enqueue(identity, "request", started, {})
+            self.requests[sock] = watch
+        return watch
+
+    def stop_observing(self, sock):
+        with self.lock:
+            watch = self.requests.get(sock)
+        if watch is not None:
+            watch.stop()
+        return watch
+
+    def local_closed(self, sock, watch, observed_ns):
+        watch.thread.join()
+        with self.lock:
+            if not self.finished:
+                if not watch.observed:
+                    self.enqueue(watch.identity, "no-peer-event-before-local-close", observed_ns, {})
+                self.enqueue(watch.identity, "local-close", observed_ns, {})
+            self.requests.pop(sock, None)
+            if watch.identity["request"] == self.retained_ordinal:
+                self.expiry_closed.set()
+
+    def begin_exhaust(self):
+        with self.lock:
+            started = time.monotonic_ns()
+            self.exhaust_started = started
+            self.retained_ordinal = None
+            self.expiry_closed.clear()
+            self.enqueue({}, "exhaust-begin", started, {})
+        return started
+
+    def end_exhaust(self, started):
+        ended = time.monotonic_ns()
+        with self.lock:
+            self.exhaust_started = None
+            eligible = [ordinal for ordinal, begin in self.starts.items() if started <= begin <= ended]
+            unique = len(eligible) == 1 and eligible[0] not in self.admission_failures
+            selected = eligible[0] if unique else None
+            self.selection = selected
+            self.enqueue({}, "exhaust-selection", ended, {
+                "status": "unique" if selected is not None else "incomplete",
+                "started_ns": started, "ended_ns": ended,
+                "eligible_requests": eligible, "selected_request": selected,
+            })
+
+    def finish_expiry(self):
+        with self.lock:
+            started = self.starts.get(self.selection)
+        if started is not None:
+            deadline = started + int((LIFETIME_S + 3.5) * 1e9)
+            self.expiry_closed.wait(max(0, (deadline - time.monotonic_ns()) / 1e9))
+        if not self.finish(wait_seconds=1):
+            return False, "expiry trace drain timed out"
+        if self.write_error is not None:
+            return False, "expiry trace write failed"
+        try:
+            with self.path.open("rb") as stream:
+                trace = stream.read(131073)
+            if len(trace) > 131072 or not trace.endswith(b"\n"):
+                return False, "expiry trace incomplete"
+            return expiry_witness([json.loads(line) for line in trace.splitlines()])
+        except (OSError, ValueError):
+            return False, "expiry trace unreadable"
+
+    def finish(self, wait_seconds=None):
+        with self.lock:
+            if self.finished:
+                return not self.writer.is_alive()
+            active = sorted(watch.identity["request"] for watch in self.requests.values())
+            complete = self.selection is not None and not active and not self.admission_failures
+            self.enqueue({}, "diagnostic-terminal", None, {
+                "status": "complete" if complete else "incomplete",
+                "selected_request": self.selection, "active_requests": active,
+                "observer_admission_failures": sorted(self.admission_failures),
+            })
+            self.finished = True
+            self.pending.put(None)
+        self.writer.join(wait_seconds)
+        if self.write_error is not None:
+            print(f"appnet /big diagnostics incomplete: {self.write_error}", file=sys.stderr)
+        return not self.writer.is_alive()
+
+    @staticmethod
+    def write_status(error):
+        return "write-reset" if error.errno == errno.ECONNRESET else "write-error"
+
+
+class BigPeerWatch:
+    """Observe readiness before local close without recv or reading SO_ERROR."""
+
+    def __init__(self, diagnostics, identity, sock):
+        self.diagnostics = diagnostics
+        self.identity = identity
+        self.sock = sock
+        self.fd = sock.fileno()
+        self.stopped = threading.Event()
+        self.observed = False
+        self.poller = select.poll()
+        self.poller.register(self.fd, select.POLLRDHUP | select.POLLHUP | select.POLLERR)
+        self.thread = threading.Thread(target=self.observe, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stopped.set()
+
+    def record(self, event, **detail):
+        self.diagnostics.record(self.identity, event, **detail)
+
+    def observe(self):
+        while not self.stopped.is_set():
+            events = self.poller.poll(25)
+            if events and not self.stopped.is_set():
+                _, flags = events[0]
+                try:
+                    tcp_state = self.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 1)[0]
+                except OSError as error:
+                    if not self.stopped.is_set():
+                        self.observed = True
+                        self.record("peer-inspection-error", readiness=flags, errno=error.errno)
+                    return
+                observed_ns = time.monotonic_ns()
+                if self.stopped.is_set():
+                    return
+                if flags & (select.POLLERR | select.POLLNVAL):
+                    event = "peer-error-unclassified"
+                elif flags & select.POLLRDHUP and tcp_state == 8:  # Linux TCP_CLOSE_WAIT
+                    event = "peer-write-eof"
+                else:
+                    event = "peer-hangup-unclassified"
+                self.observed = True
+                self.record(event, observed_ns=observed_ns, readiness=flags, tcp_state=tcp_state)
+                return
+
+
+def expiry_bracket(lower, upper, opening, closing):
+    if upper < opening:
+        return "early"
+    if lower > closing:
+        return "late"
+    if opening <= lower <= upper <= closing:
+        return "within"
+    return "straddling"
+
+
+def expiry_witness(rows):
+    """Accept only a finalized, unique, same-socket pre-cleanup reset bracket."""
+    def require(condition, message):
+        if not condition:
+            raise ValueError(message)
+
+    def one(records, kind):
+        matched = [row for row in records if row["event"] == kind]
+        require(len(matched) == 1, f"expected one {kind}")
+        return matched[0]
+
+    def stamp(row):
+        value = row["monotonic_ns"]
+        require(type(value) is int and value >= 0, "invalid monotonic timestamp")
+        return value
+
+    try:
+        begin = one(rows, "exhaust-begin")
+        selection = one(rows, "exhaust-selection")
+        terminal = one(rows, "diagnostic-terminal")
+        ordinal = selection["selected_request"]
+        require(type(ordinal) is int and ordinal > 0 and selection["status"] == "unique" and
+                selection["eligible_requests"] == [ordinal], "exhaust request is not unique")
+        require(terminal is rows[-1] and terminal["status"] == "complete" and
+                terminal["selected_request"] == ordinal and terminal["active_requests"] == [] and
+                terminal["observer_admission_failures"] == [], "expiry trace is not finalized")
+        start, end = stamp(begin), stamp(selection)
+        require(selection["started_ns"] == start <= end == selection["ended_ns"], "exhaust boundaries disagree")
+        registrations = [row for row in rows if row["event"] in ("request", "observer-admission-error")]
+        eligible = [row for row in registrations if start <= stamp(row) <= end]
+        request = one(eligible, "request")
+        require(len(eligible) == 1 and request["request"] == ordinal, "unrelated exhaust request")
+        require(sum(row["request"] == ordinal for row in registrations) == 1,
+                "selected exhaust ordinal was registered more than once")
+        for endpoint in (request["local"], request["peer"]):
+            require(type(endpoint) is list and len(endpoint) == 2 and endpoint[0] == "127.0.0.1" and
+                    type(endpoint[1]) is int and 1 <= endpoint[1] <= 65535, "invalid private socket identity")
+        events = [row for row in rows if row.get("request") == ordinal]
+        require(all((row["local"], row["peer"]) == (request["local"], request["peer"]) for row in events),
+                "exhaust socket identity changed")
+        invalid = {"observer-admission-error", "expiry-inspection-error", "peer-inspection-error",
+                   "expiry-peer-unclassified", "expiry-local-cancel", "expiry-cancel-error",
+                   "expiry-write-cancelled", "write-error", "peer-error-unclassified",
+                   "peer-hangup-unclassified", "no-peer-event-before-local-close"}
+        require(not any(row["event"] in invalid for row in events), "expiry observer or local cleanup failed")
+        reset = one(events, "expiry-peer-reset")
+        closed = one(events, "local-close")
+        writer = one(events, "write-begin")
+        born, lower, upper = stamp(request), reset["lower_ns"], reset["upper_ns"]
+        require(type(lower) is int and type(upper) is int and upper == stamp(reset) and
+                expiry_bracket(lower, upper, born + (LIFETIME_S - 3) * 10**9,
+                               born + (LIFETIME_S + 3) * 10**9) == reset["window"] == "within",
+                "reset bracket is outside the expiry window")
+        require(upper <= end, "reset was observed after the exhaust command returned")
+        require(born <= stamp(writer) <= upper < stamp(closed) <= stamp(terminal) and end <= stamp(terminal),
+                "reset and local close ordering disagree")
+        if reset["source"] == "stock-writer":
+            failure = one(events, "write-reset")
+            require(failure["errno"] == errno.ECONNRESET and stamp(failure) == upper and
+                    not any(row["event"] == "write-complete" for row in events), "unproven stock writer reset")
+        else:
+            require(reset["source"] == "socket-error" and
+                    stamp(writer) <= stamp(one(events, "write-complete")) <= upper and
+                    not any(row["event"] == "write-reset" for row in events), "unproven post-write socket reset")
+        return True, f"request={ordinal} reset_bracket_s=[{(lower-born)/1e9:.6f},{(upper-born)/1e9:.6f}]"
+    except (KeyError, TypeError, ValueError) as error:
+        return False, str(error)
+
+
+class ExpiryPeerWatch(BigPeerWatch):
+    """Hold one private exhaust socket and observe only its host TCP leg."""
+
+    def __init__(self, diagnostics, identity, sock, started, window):
+        self.lifecycle = threading.Lock()
+        self.released = threading.Event()
+        self.writer_finished = False
+        self.cancelled = False
+        self.fin_seen = False
+        self.last_clear = started
+        self.opening, self.closing = (started + int(edge * 1e9) for edge in window)
+        # A small cleanup margin is outside the acceptance window. It never qualifies.
+        self.cancel_at = self.closing + 100_000_000
+        super().__init__(diagnostics, identity, sock)
+        self.owner_timer = threading.Timer(self.remaining(), self.cancel)
+        self.owner_timer.daemon = True
+        try:
+            self.owner_timer.start()
+        except RuntimeError:
+            self.stopped.set()
+            raise
+
+    def remaining(self):
+        return max(0, (self.cancel_at - time.monotonic_ns()) / 1e9)
+
+    def stop(self):
+        super().stop()
+        self.owner_timer.cancel()
+
+    def wait_after_write(self):
+        if not self.released.wait(self.remaining()):
+            self.cancel()
+
+    def record_reset(self, stamp, source):
+        lower = self.last_clear
+        self.observed = True
+        self.record("expiry-peer-reset", observed_ns=stamp, source=source,
+                    lower_ns=lower, upper_ns=stamp,
+                    window=expiry_bracket(lower, stamp, self.opening, self.closing))
+
+    def writer_result(self, error):
+        """Record the stock result and return whether it still counts as a stock error."""
+        stamp = time.monotonic_ns()
+        with self.lifecycle:
+            if self.cancelled:
+                self.record("expiry-write-cancelled", observed_ns=stamp,
+                            errno=None if error is None else error.errno)
+                return False
+            if error is None:
+                self.record("write-complete", observed_ns=stamp)
+                self.writer_finished = True
+                return False
+            self.record(self.diagnostics.write_status(error), observed_ns=stamp, errno=error.errno)
+            if error.errno == errno.ECONNRESET:
+                self.record_reset(stamp, "stock-writer")
+            self.released.set()
+            return True
+
+    def observe(self):
+        try:
+            self.watch_until_released()
+        except OSError as error:
+            if not self.stopped.is_set() and not self.cancelled:
+                self.record("expiry-inspection-error", errno=error.errno)
+            # The socket owner, not this observer, still enforces the cutoff.
+
+    def watch_until_released(self):
+        while not self.stopped.is_set() and not self.released.is_set():
+            sampled_from = time.monotonic_ns()
+            events = self.poller.poll(25)
+            stamp = time.monotonic_ns()
+            if self.stopped.is_set() or self.released.is_set() or self.cancelled:
+                return
+            if not events:
+                self.last_clear = sampled_from
+                continue
+            _, flags = events[0]
+            if flags & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                if self.writer_finished:
+                    self.observe_pending_error(flags)
+                    return
+            elif flags & select.POLLRDHUP and not self.fin_seen:
+                self.fin_seen = True
+                state = self.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 1)[0]
+                # CLOSE_WAIT needs no further FIN readiness notification.
+                self.poller.modify(self.fd, select.POLLERR | select.POLLHUP)
+                with self.lifecycle:
+                    if self.stopped.is_set() or self.cancelled:
+                        return
+                    if state == 8:
+                        self.observed = True
+                        self.last_clear = sampled_from
+                        self.record("peer-write-eof", observed_ns=stamp, readiness=flags, tcp_state=state)
+            # Level-triggered readiness may persist until the writer returns.
+            self.released.wait(0.025)
+
+    def cancel(self):
+        """Stamp the local cutoff before any shutdown, without waiting for observation."""
+        with self.lifecycle:
+            if self.cancelled or self.stopped.is_set() or self.released.is_set():
+                return
+            self.cancelled = True
+            self.record("expiry-local-cancel")
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError as error:
+            self.record("expiry-cancel-error", errno=error.errno)
+        finally:
+            self.released.set()
+
+    def observe_pending_error(self, flags):
+        # Only a completed successful writer may leave the error to observation.
+        error = self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        stamp = time.monotonic_ns()
+        with self.lifecycle:
+            if self.stopped.is_set() or self.cancelled:
+                return
+            if error == errno.ECONNRESET:
+                self.record_reset(stamp, "socket-error")
+            else:
+                self.observed = True
+                self.record("expiry-peer-unclassified", readiness=flags, errno=error)
+            self.released.set()
+
+
 class Fixture:
     """The independent Linux side: two HTTP servers and a DNS server."""
 
-    def __init__(self):
+    def __init__(self, big_diagnostics=None):
+        self.big_diagnostics = big_diagnostics
         self.accepted = {"http": 0, "deny": 0}
         self.questions = []
         self.drip_closed = threading.Event()
@@ -211,11 +619,25 @@ class Fixture:
                     # A small send buffer keeps the write blocked, so the
                     # guest's teardown is seen when it happens (r6 W2).
                     self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+                    diagnostics = fixture.big_diagnostics
+                    watch = diagnostics.begin(self.connection) if diagnostics is not None else None
+                    if watch is not None:
+                        watch.record("write-begin")
+                    retained = isinstance(watch, ExpiryPeerWatch)
                     try:
-                        return self.send(200, BIG)
-                    except OSError:
-                        fixture.big_closes.append(time.monotonic())
-                        return
+                        self.send(200, BIG)
+                    except OSError as error:
+                        if not retained or watch.writer_result(error):
+                            fixture.big_closes.append(time.monotonic())
+                        if watch is not None and not retained:
+                            watch.record(diagnostics.write_status(error), errno=error.errno)
+                    else:
+                        if retained:
+                            watch.writer_result(None)
+                            watch.wait_after_write()
+                        elif watch is not None:
+                            watch.record("write-complete")
+                    return
                 if self.path == "/drip" or self.path.startswith("/drip?tag="):
                     tag = self.path.partition("?tag=")[2] or None
                     self.send_response(200)
@@ -253,7 +675,21 @@ class Fixture:
                     return
                 self.send(404, b"no\n")
 
-        server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        server_type = socketserver.ThreadingTCPServer
+        if self.big_diagnostics is not None:
+            class DiagnosticServer(socketserver.ThreadingTCPServer):
+                def shutdown_request(self, request):
+                    diagnostics = fixture.big_diagnostics
+                    watch = diagnostics.stop_observing(request)
+                    observed_ns = time.monotonic_ns()
+                    try:
+                        super().shutdown_request(request)
+                    finally:
+                        if watch is not None:
+                            diagnostics.local_closed(request, watch, observed_ns)
+
+            server_type = DiagnosticServer
+        server = server_type(("127.0.0.1", 0), Handler)
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return server
@@ -951,11 +1387,20 @@ def main():
     ap.add_argument("--probe", help="appnet-probe.elf")
     ap.add_argument("--qemu", default=om.oi.QEMU)
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--big-diagnostics", type=pathlib.Path,
+                    help="write private /big host-leg observations to a new file")
+    ap.add_argument("--retain-expiry-peer", action="store_true",
+                    help="legacy opt-in spelling for private expiry traces")
     args = ap.parse_args()
+    if args.retain_expiry_peer and (args.selftest or args.big_diagnostics is None):
+        ap.error("--retain-expiry-peer requires an actual private diagnostic output")
     if args.selftest:
         return selftest()
     work = pathlib.Path(args.work).resolve()
-    fixture = Fixture()
+    expiry_window = (LIFETIME_S - 3, LIFETIME_S + 3)
+    trace_path = args.big_diagnostics or (work / "big-expiry-oracle.jsonl")
+    diagnostics = BigDiagnostics(trace_path, expiry_window, exhaust_only=args.big_diagnostics is None)
+    fixture = Fixture(big_diagnostics=diagnostics)
     m = Wire(args, work)
     journal = None
     url = f"http://{NAME}:{fixture.http_port}"
@@ -1040,14 +1485,14 @@ def main():
         # inert (every READ refused, nothing moves) and is released at its
         # lifetime; the fixture sees that connection torn down then.
         mark = journal.sync()
-        starts, closes = len(fixture.big_starts), len(fixture.big_closes)
-        rc, out, err = m.ssh(f"true; net /home/operator/appnet-probe exhaust {NAME} {fixture.http_port}", timeout=180)
+        exhaust_started = diagnostics.begin_exhaust()
+        try:
+            rc, out, err = m.ssh(f"true; net /home/operator/appnet-probe exhaust {NAME} {fixture.http_port}", timeout=180)
+        finally:
+            diagnostics.end_exhaust(exhaust_started)
         got = re.search(rb"PROBE EXHAUST bytes=(\d+) inert_reads=(\d+) moved_after=(\d+) ended=\"([^\"]*)\" "
                         rb"after_ms=(\d+)", err)
         time.sleep(3)
-        # Timed from this connection's own start at the fixture (r6 W1).
-        begun = fixture.big_starts[starts] if len(fixture.big_starts) > starts else time.monotonic()
-        torn = [t - begun for t in fixture.big_closes[closes:]]
         refused = journal.count("APPNET REFUSED op=3 status=8", mark)
         if got:
             bytes_, inert, moved, ended, after = (int(got.group(1)), int(got.group(2)), int(got.group(3)),
@@ -1055,10 +1500,10 @@ def main():
         m.check("an exhausted grant left open is inert: every further READ refused by the budget, nothing moved",
                 rc == 0 and got is not None and 0 < bytes_ <= 262144 and inert >= 3 and moved == 0
                 and refused >= inert, f"rc={rc} {err[-300:]!r} budget_refusals_logged={refused}")
+        peer_reset, peer_detail = diagnostics.finish_expiry()
         m.check("and it is released at its lifetime (refused 'lifetime over'; the fixture's connection torn down)",
                 got is not None and "lifetime over" in ended and LIFETIME_S - 2 <= after <= LIFETIME_S + 4
-                and any(LIFETIME_S - 3 <= t <= LIFETIME_S + 3 for t in torn),
-                f"{err[-300:]!r} torn_after_request_s={[round(t, 1) for t in torn]}")
+                and peer_reset, f"{err[-300:]!r} {peer_detail}")
         if got:
             print(f"  (exhausted grant: {bytes_} bytes, {inert} inert READs, released at {after:.1f} s)")
         rc, out, err = m.ssh("true; net echo hi")
@@ -1275,10 +1720,13 @@ def main():
         print(f"APPNET WIRE work kept for forensics: {work}", file=sys.stderr)
         sys.exit(1)
     finally:
-        if journal:
-            journal.stop()
-        if m.boot:
-            m.boot.kill()
+        try:
+            if journal:
+                journal.stop()
+            if m.boot:
+                m.boot.kill()
+        finally:
+            diagnostics.finish(wait_seconds=1)
     print(f"APPNET WIRE OK checks={m.checks}")
 
 

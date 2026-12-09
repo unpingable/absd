@@ -8,6 +8,10 @@ pub const SYS_SPAWN: u64 = 5;
 pub const SYS_WAIT: u64 = 6;
 pub const SYS_MAP: u64 = 7;
 pub const SYS_UNMAP: u64 = 8;
+/// `protect(address, pages, protection)`: runtime anonymous pages only.
+/// 0 selects read-write and 1 selects read-execute. The opt-in executable
+/// memory experiment also accepts 2 (read-only) and 3 (no access).
+pub const SYS_PROTECT: u64 = 83;
 pub const SYS_CLOSE: u64 = 9;
 pub const SYS_CELL_CREATE: u64 = 10;
 pub const SYS_CELL_READ: u64 = 11;
@@ -75,9 +79,11 @@ pub const SYS_WALL_CLOCK: u64 = 30;
 /// `spawn_image(request, flags, 0)`: like `spawn_many_copy`, but the program
 /// is a static ELF64 image in the caller's own memory instead of a catalog
 /// index. `request` points to a [`SpawnImageRequest`] record; `flags` may
-/// carry only `SPAWN_NO_SPAWN`; the third argument is reserved and must be
-/// zero. The kernel copies and validates the image with the same loader the
-/// catalog uses; the child is multi-start. See `docs/PROCESS-STARTUP.md`.
+/// carry `SPAWN_NO_SPAWN`, `SPAWN_PARENT_BOUND_V1` and, in a `linux-l1`
+/// kernel only, `SPAWN_LINUX`, and no other bit; the third argument is
+/// reserved and must be zero. The kernel copies and validates the image
+/// with the same loader the catalog uses; the child is multi-start. See
+/// `docs/PROCESS-STARTUP.md`.
 pub const SYS_SPAWN_IMAGE: u64 = 31;
 /// Size of the [`SpawnImageRequest`] record in userspace memory.
 pub const SPAWN_IMAGE_REQUEST_BYTES: usize = 32;
@@ -118,6 +124,8 @@ pub const FSD_TARGET_BYTES: usize = 48;
 /// Current-process association status, all arguments zero. Returns zero
 /// without an association, exact FSD_ACCOUNT_V1 for a live full generation,
 /// or an error for a closing/stale association. No lease or resource is granted.
+/// With `(address, FSD_ACCOUNT_USAGE_V1, 0)` it also writes the caller's own
+/// account occupancy (see `FSD_ACCOUNT_USAGE_V1`).
 pub const SYS_FSD_ACCOUNT_MODE: u64 = 58;
 /// Allocate an ordinary pipe for the caller-owned unattached Created target.
 pub const SYS_CONSTRUCTION_PIPE: u64 = 59;
@@ -156,12 +164,21 @@ pub const FSD_FINISHED_V1: i64 = 0x465344460001;
 pub const FSD_RESERVATION_BYTES: usize = 16;
 pub const FSD_RESERVATION_V1: i64 = 0x465344520001;
 pub const FSD_ACCOUNT_V1: i64 = 0x465344410001;
+/// `fsd_account_mode(address, FSD_ACCOUNT_USAGE_V1, 0)`: the caller's own
+/// account occupancy, written as `FSD_ACCOUNT_USAGE_BYTES` (ten LE words:
+/// records, record limit, leases, lease limit, then used and per-account
+/// quota of the Ordinary, Fsd and Startup pipe classes). Returns
+/// `FSD_ACCOUNT_V1` after writing, zero (nothing written) without an
+/// association, or the plain call's errors. Reports, never reserves.
+pub const FSD_ACCOUNT_USAGE_V1: u64 = 0x465341550001;
+pub const FSD_ACCOUNT_USAGE_BYTES: usize = 80;
 
 pub const FSD_CONSTRUCTOR_V1: i64 = 0x465344430001;
 pub const FSD_ISSUER_V1: i64 = 0x465344490001;
 pub const SPAWN_CONSTRUCT_V1: i64 = 0x535047330001;
-/// Four LE words [prefix, prefix_bytes, image_bytes, ordinary_count].
-pub const SPAWN_CONSTRUCT_REQUEST_BYTES: usize = 32;
+/// Five LE words [prefix, prefix_bytes, image_bytes, ordinary_count, rights].
+/// `rights` may contain only RIGHT_EXECUTE_MEMORY; zero requests no grant.
+pub const SPAWN_CONSTRUCT_REQUEST_BYTES: usize = 40;
 pub const SPAWN_ATTACH_REQUEST_BYTES: usize = 16;
 pub const SPAWN_BEGIN_REQUEST_BYTES: usize = 40;
 pub const SPAWN_LOAD_REQUEST_BYTES: usize = 24;
@@ -190,6 +207,10 @@ pub const SPAWN_CRASH_RECORD_V1: i64 = 0x4352_5348_0001;
 /// `SPAWN_CRASH_RECORD_INHERIT`; any other answer means it does not.
 pub const SPAWN_CRASH_RECORD_INHERIT_PROBE: u64 = 0x4352_5349;
 pub const SPAWN_CRASH_RECORD_INHERIT_V1: i64 = 0x4352_5349_0001;
+/// construct(0, 0, SPAWN_EXECUTE_MEMORY_PROBE) negotiates the spawn-time
+/// process execute-memory request. An old kernel refuses the nonzero word.
+pub const SPAWN_EXECUTE_MEMORY_PROBE: u64 = 0x4558_4543;
+pub const SPAWN_EXECUTE_MEMORY_V1: i64 = 0x4558_4543_0001;
 
 /// A spawn's crash-record request (#231), split off its flags.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -450,13 +471,27 @@ pub const SYS_ABI_VERSION: u64 = 42;
 /// these calls answers `-38`. Completion means the device accepted the
 /// sectors, not that they are durable: `block_flush` is still the only
 /// barrier, and the rights are those of `block_read`/`block_write`.
+///
+/// A read may ask for more: up to [`BLOCK_MAX_READ_SECTORS`], still one
+/// device command and still all or nothing for the caller. Whether a device
+/// takes a read above `BLOCK_MAX_TRANSFER_SECTORS` depends on its backend
+/// (ATA bus-master DMA and the RAM module do; one that moves data through
+/// a single bounce page, or ATA PIO, does not): such a request, with a
+/// valid buffer and a live handle, is refused with `-22` and no transfer
+/// command is issued, as by a kernel older than the longer bound, and the
+/// caller reads the span in `BLOCK_MAX_TRANSFER_SECTORS` requests instead. Writes keep the smaller
+/// bound on every backend.
 pub const SYS_BLOCK_READ_MANY: u64 = 43;
 pub const SYS_BLOCK_WRITE_MANY: u64 = 44;
 /// Read-only device identity and effect counts for a maintenance block handle.
 pub const SYS_BLOCK_MAINTENANCE_INFO: u64 = 47;
 pub const MAINTENANCE_INFO_BYTES: usize = 256;
-/// Largest `block_*_many` request: one 4 KiB page of sectors.
+/// Largest `block_write_many` request, and the largest `block_read_many`
+/// request every backend takes: one 4 KiB page of sectors.
 pub const BLOCK_MAX_TRANSFER_SECTORS: u64 = 8;
+/// Largest `block_read_many` request a backend may take: 64 KiB, the span
+/// of one contiguous file extent read in one command.
+pub const BLOCK_MAX_READ_SECTORS: u64 = 128;
 /// Size of the [`BlockTransfer`] record in userspace memory.
 pub const BLOCK_TRANSFER_BYTES: usize = 16;
 
@@ -634,6 +669,24 @@ pub const SPAWN_CRASH_RECORD: u64 = 1 << 38;
 /// and never starts at a caller that lacks it. Accepted by the same calls as
 /// `SPAWN_CRASH_RECORD`; asking for both is refused with ERROR_INVALID.
 pub const SPAWN_CRASH_RECORD_INHERIT: u64 = 1 << 39;
+/// `spawn_image` only: execute the image under the explicitly selected Linux
+/// x86-64 personality and issue the parent its FOREIGN supervision right.
+pub const SPAWN_LINUX: u64 = 1 << 40;
+/// `spawn_many_copy` and `spawn_reserved_copy` only: the child may create
+/// processes only by accounted construction. Legacy spawn and unaccounted
+/// construction are refused to it for its whole life; accounted root
+/// construction still requires it to be the registered root constructor.
+/// This holds in every kernel build: the kernel refuses every legacy
+/// process-creating syscall to the child (`spawn`, `spawn_many_copy`,
+/// `spawn_image`, `spawn_reserved_copy`, staged spawn without construction,
+/// and the private experiment spawns) with ERROR_RIGHTS at one entry gate.
+/// Set by the parent before the child can run, never cleared; it narrows
+/// and grants nothing. Every other spawn call, and any kernel predating it,
+/// refuses the bit with ERROR_INVALID.
+pub const SPAWN_ACCOUNTED_ONLY: u64 = 1 << 41;
+/// CONSTRUCT-only record-version flag: append the process rights word. Without
+/// it the request keeps its original four-word, 32-byte layout.
+pub const SPAWN_CONSTRUCT_EXECUTE_MEMORY: u64 = 1 << 44;
 pub const SPAWN_PROGRAM_MASK: u64 = (1 << 32) - 1;
 /// Maximum number of handles copied by one `spawn_many_copy` operation.
 /// This wire-vector bound is independent of per-process handle occupancy.
@@ -647,6 +700,10 @@ pub const SPAWN_HANDLE_COPY_BYTES: usize = 24;
 /// The copied handle replaces the child's default console. At most one
 /// record in an operation may carry this flag.
 pub const SPAWN_HANDLE_COPY_CONSOLE: u64 = 1;
+/// This record is a spawn-time process-rights request, not a handle copy.
+/// Its source is zero and its only right is RIGHT_EXECUTE_MEMORY. It produces
+/// no child handle and does not occupy a position in the child's handle vector.
+pub const SPAWN_HANDLE_COPY_PROCESS_RIGHTS: u64 = 2;
 
 /// One explicitly copy-only handle transfer requested at spawn. The parent
 /// keeps `source`; the child receives a distinct handle with `rights`.
@@ -673,6 +730,15 @@ impl SpawnHandleCopy {
             source,
             rights,
             flags: SPAWN_HANDLE_COPY_CONSOLE,
+        }
+    }
+
+    /// Request run-time executable-memory authority for the child itself.
+    pub const fn execute_memory() -> Self {
+        Self {
+            source: 0,
+            rights: RIGHT_EXECUTE_MEMORY,
+            flags: SPAWN_HANDLE_COPY_PROCESS_RIGHTS,
         }
     }
 
@@ -752,6 +818,52 @@ pub const RIGHT_WRITE: u64 = 1;
 pub const RIGHT_WAIT: u64 = 1 << 1;
 pub const RIGHT_READ: u64 = 1 << 2;
 pub const RIGHT_KILL: u64 = 1 << 3;
+/// Read and answer one outstanding foreign syscall for this exact process.
+pub const RIGHT_FOREIGN: u64 = 1 << 4;
+// Bits 5-7 are the supervision rights in `declared_image`.
+/// Allocated for granting a memory object onward. No operation checks it
+/// yet and no object admits it, so no handle can carry it.
+pub const RIGHT_GRANT: u64 = 1 << 8;
+/// Spawn-time process authority to change runtime anonymous pages between
+/// read-write and read-execute. It never propagates through a handle copy.
+pub const RIGHT_EXECUTE_MEMORY: u64 = 1 << 9;
+pub const FOREIGN_WIRE_VERSION: u64 = 1;
+pub const PERSONALITY_NATIVE: u64 = 0;
+pub const PERSONALITY_LINUX: u64 = 1;
+pub const SYS_FOREIGN_READ: u64 = 68;
+pub const SYS_FOREIGN_REPLY: u64 = 69;
+/// Current-process saved thread pointer: query 0, set 1, read 2.
+pub const SYS_THREAD_POINTER: u64 = 70;
+pub const THREAD_POINTER_QUERY: u64 = 0;
+pub const THREAD_POINTER_SET: u64 = 1;
+pub const THREAD_POINTER_READ: u64 = 2;
+pub const THREAD_POINTER_V1: i64 = 0x5450_5356_0001;
+/// Supervised set: (child handle with bit 7, value, outstanding request id).
+pub const SYS_SUPERVISED_THREAD_POINTER: u64 = 71;
+/// Declared-image construction uses the same token ownership rules as spawn.
+pub const SYS_SPAWN_DECLARED_BEGIN: u64 = 72;
+pub const SYS_SPAWN_DECLARED_LOAD: u64 = 73;
+pub const SYS_SPAWN_DECLARED_COMMIT: u64 = 74;
+pub const SYS_SPAWN_DECLARED_ABORT: u64 = 75;
+/// Supervised back/release: (child handle with bit 6, mutation record, request id).
+/// One record names at most `declared_image::MAX_MUTATION_PAGES` (512) pages;
+/// a larger one is `ERROR_INVALID` even with the private V1 version/probe.
+/// Atomicity covers one record: a later chunk failure leaves earlier chunks
+/// mapped. RELEASE retains backing history, so it cannot undo those chunks
+/// for a whole-range retry. Only the failed chunk remains retryable.
+pub const SYS_REGION_MUTATION: u64 = 76;
+pub const SYS_SUPERVISED_MEMORY: u64 = 77;
+pub const SUPERVISED_MEMORY_V1: u64 = 1;
+pub const SUPERVISED_MEMORY_CHECK_WRITE_V1: u64 = 2;
+pub const SUPERVISED_MEMORY_HEADER_BYTES: usize = 24;
+pub const REGION_MUTATION_PROBE: u64 = 0x5245_4c52;
+pub const REGION_MUTATION_MAP_FAIL_PROBE: u64 = 0x5246_4c52;
+pub const SPAWN_DECLARED_IMAGE_PROBE: u64 = 0x4449_4d47;
+pub const SPAWN_DECLARED_IMAGE_V1: i64 = 0x4449_4d47_0001;
+pub const SPAWN_INITIAL_STACK_PROBE: u64 = 0x5354_4143;
+pub const SPAWN_INITIAL_STACK_V1: i64 = 0x5354_4143_0001;
+/// Test-build-only declared-allocation failure selection, never a production probe.
+pub const SPAWN_DECLARED_ALLOCATION_FAIL_PROBE: u64 = 0x4641_494c;
 /// `cell_read` stores `{version, value}` at the caller's supplied address.
 pub const CELL_RECORD_BYTES: usize = 16;
 /// Largest single `map` request, in pages.
@@ -768,12 +880,25 @@ pub const ERROR_BAD_HANDLE: i64 = -9;
 pub const ERROR_NO_CHILD: i64 = -10;
 pub const ERROR_AGAIN: i64 = -11;
 pub const ERROR_NO_MEMORY: i64 = -12;
+/// The caller lacks an authority the call needs that no handle right names.
+/// A declared BEGIN returns it, and creates nothing, when the build reserves
+/// frames for children and the caller holds no frame-admission authority.
+pub const ERROR_NOT_ADMITTED: i64 = -13;
 pub const ERROR_FAULT: i64 = -14;
 pub const ERROR_INVALID: i64 = -22;
 pub const ERROR_TOO_MANY_HANDLES: i64 = -24;
 /// A write to a pipe that no handle can read from any more.
 pub const ERROR_PIPE: i64 = -32;
 pub const ERROR_NOT_IMPLEMENTED: i64 = -38;
+
+/// Registry-reserved calls stay unimplemented until their owning change lands.
+pub const fn reserved_syscall_result(number: u64) -> Option<i64> {
+    match number {
+        81 | 82 => Some(ERROR_NOT_IMPLEMENTED),
+        _ => None,
+    }
+}
+
 /// No further PID can be represented by the kernel's resource-owner field.
 pub const ERROR_PID_EXHAUSTED: i64 = -75;
 /// `nic_send` only: the transmit bound expired while the link had no
@@ -1086,6 +1211,15 @@ mod tests {
         assert_eq!(SPAWN_CRASH_RECORD_INHERIT, 1 << 39);
         assert_eq!(SPAWN_CRASH_RECORD_INHERIT_V1, 0x4352_5349_0001);
         assert_eq!(SPAWN_CRASH_RECORD_INHERIT & SPAWN_PROGRAM_MASK, 0);
+        assert_eq!(SPAWN_ACCOUNTED_ONLY, 1 << 41);
+        assert_eq!(SPAWN_ACCOUNTED_ONLY & SPAWN_PROGRAM_MASK, 0);
+        let execute = SpawnHandleCopy::execute_memory();
+        assert_eq!(execute.source, 0);
+        assert_eq!(execute.rights, RIGHT_EXECUTE_MEMORY);
+        assert_eq!(execute.flags, SPAWN_HANDLE_COPY_PROCESS_RIGHTS);
+        assert_eq!(SPAWN_HANDLE_COPY_PROCESS_RIGHTS, 2);
+        assert_eq!(SPAWN_EXECUTE_MEMORY_PROBE, 0x4558_4543);
+        assert_eq!(SPAWN_EXECUTE_MEMORY_V1, 0x4558_4543_0001);
         assert_eq!(
             [
                 KEYBOARD_OPEN_ADMIN,
@@ -1097,6 +1231,21 @@ mod tests {
         );
         assert_eq!(WAIT_READABLE_MAX, 11);
         assert_eq!(WAIT_READABLE_POLL, u64::MAX);
+    }
+
+    #[test]
+    fn execute_memory_construct_uses_allocated_spawn_flag() {
+        assert_eq!(SPAWN_CONSTRUCT_EXECUTE_MEMORY, 1 << 44);
+        assert_eq!(SPAWN_CONSTRUCT_EXECUTE_MEMORY & (1 << 43), 0);
+    }
+
+    #[test]
+    fn runtime_protect_does_not_claim_reserved_syscalls() {
+        assert_eq!(SYS_PROTECT, 83);
+        for number in [81, 82] {
+            assert_eq!(reserved_syscall_result(number), Some(ERROR_NOT_IMPLEMENTED));
+        }
+        assert_eq!(reserved_syscall_result(SYS_PROTECT), None);
     }
 
     #[test]
@@ -1155,6 +1304,7 @@ mod tests {
                 51
             ]
         );
+        assert_eq!(SYS_PROTECT, 83);
         assert_eq!(
             [
                 ERROR_RIGHTS,

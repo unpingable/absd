@@ -17,3 +17,9 @@ builder-large-envelope = ["builder-profile"]
 # #115 builder class heap: a 512 MiB heap window for the durable self-host
 # worker's subtree only (see layout.rs). Never a default.
 builder-class-heap = ["builder-profile"]
+# #218 private device window above the ordinary heap (see layout.rs).
+udev-experiment = []
+# Private memory-object experiment (see src/memory.rs). No supported ABI.
+memory-object-experiment = []
+# Private runtime-executable-memory records. No supported ABI.
+executable-memory-experiment = []

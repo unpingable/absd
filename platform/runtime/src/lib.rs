@@ -28,6 +28,7 @@ mod startup_delivery;
 mod construction;
 pub mod child_endpoints;
 pub mod process;
+pub mod process_profile;
 pub mod observation;
 #[cfg(feature = "native-pcm-delegate")]
 mod playback_grant;
@@ -72,6 +73,7 @@ const SYS_GETPID: u64 = 4;
 const SYS_CLOSE: u64 = 9;
 const SYS_MAP: u64 = 7;
 const SYS_UNMAP: u64 = 8;
+const SYS_PROTECT: u64 = 83;
 const SYS_CELL_READ: u64 = 11;
 const SYS_CELL_TRANSITION: u64 = 12;
 const SYS_READ: u64 = 15;
@@ -503,7 +505,7 @@ pub fn block_handle() -> u64 {
     BLOCK.load(Ordering::Relaxed)
 }
 
-pub(crate) fn map(pages: u64) -> *mut u8 {
+pub fn map(pages: u64) -> *mut u8 {
     let result = unsafe { syscall3(SYS_MAP, pages, 0, 0) };
     if result < 0 {
         return core::ptr::null_mut();
@@ -513,10 +515,16 @@ pub(crate) fn map(pages: u64) -> *mut u8 {
     result as *mut u8
 }
 
+/// Raw result of changing runtime anonymous pages between read-write (false)
+/// and read-execute (true). The caller must hold the spawn-time grant.
+pub fn protect(address: *mut u8, pages: u64, executable: bool) -> i64 {
+    unsafe { syscall3(SYS_PROTECT, address as u64, pages, executable as u64) }
+}
+
 // Only dedicated allocations call this, with their exact owned map range.
 // Refusal is an allocator invariant failure: do not adjust accounting or
 // reuse uncertain storage. The existing abort path exits without allocation.
-pub(crate) fn unmap(address: *mut u8, pages: u64) {
+pub fn unmap(address: *mut u8, pages: u64) {
     if !try_unmap(address, pages) {
         __absd_std_exit(101);
     }
@@ -852,6 +860,11 @@ unsafe extern "C" fn __absd_start(console: u64, handles: *const u64, count: usiz
         }
     }
     name.push(0);
+    // init's `--fsd-client=v1` (accounted profile) selects this process's FSD
+    // transport; it is not an argument of the program, so it neither reaches
+    // argv nor replaces the build-time arguments below.
+    let fsd_client_marker = words.iter().any(|word|word.as_slice()==b"--fsd-client=v1\0");
+    words.retain(|word|word.as_slice()!=b"--fsd-client=v1\0");
     // A startup record with arguments replaces the build-time arguments;
     // the name stays the build-time one unless the record names it.
     if words.is_empty()
@@ -869,7 +882,7 @@ unsafe extern "C" fn __absd_start(console: u64, handles: *const u64, count: usiz
     // channel uses the same stricter transport without gaining an account.
     if fsd::active(){
         let private=match construction::account_mode(){
-            Ok(accounted)=>accounted || words.iter().any(|word|word.as_slice()==b"--fsd-client=v1\0"),
+            Ok(accounted)=>accounted || fsd_client_marker,
             Err(code)=>fsd::private_client_refused(code),
         };
         if private && let Err(code)=fsd::enable_private_channel(){
@@ -881,7 +894,6 @@ unsafe extern "C" fn __absd_start(console: u64, handles: *const u64, count: usiz
             && let Err(code)=fsd::delimit_private_replies(){
             fsd::private_client_refused(code);
         }
-        words.retain(|word|word.as_slice()!=b"--fsd-client=v1\0");
     }
     let mut argv: alloc::vec::Vec<*const u8> = alloc::vec::Vec::with_capacity(words.len() + 2);
     argv.push(name.as_ptr());
@@ -1163,3 +1175,22 @@ pub mod netchan;
 mod write_limit;
 pub use keyboard::{KeyboardReader, keyboard_admin_open, keyboard_control, keyboard_designate_self,
     keyboard_claim, keyboard_revoke};
+
+/// Whether standard input is a stream for a program to read when it is
+/// given no file (ripgrep's "stdin is readable"; grep-cli asks this through
+/// patches/grep-cli-0.1.12-absd-stdin.patch): 1 only when this process has
+/// an input handle and the owner's foreground Hello attests it is a stream,
+/// not the terminal; 0 otherwise: no input handle, terminal input, no
+/// endpoint (nothing attested, so stdin may still be the terminal, as under
+/// the C `env`), or a Hello that cannot be read. 0 is upstream's answer.
+/// A private helper, not isatty or fstat: ABSD has no descriptors to stat.
+/// Rust programs only: the C kit's runtime (`c-entry`) does not carry it,
+/// so no C program's bytes change with it; it is last in this file so it
+/// moves no panic location of code the C kit links.
+#[cfg(not(feature = "c-entry"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn __absd_stdin_is_stream() -> i32 {
+    let stream = INPUT.load(Ordering::Relaxed) != 0
+        && matches!(foreground::stdin_kind(), Ok(Some(foreground::InputKind::Stream)));
+    stream as i32
+}

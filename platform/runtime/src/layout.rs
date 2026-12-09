@@ -9,7 +9,7 @@
 //! from the descriptor alone. There are no names, paths, or directories:
 //! regions are numbered and kinded.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::{
     SYS_BLOCK_FLUSH, SYS_BLOCK_INFO, SYS_BLOCK_READ, SYS_BLOCK_READ_MANY, SYS_BLOCK_WRITE,
@@ -20,6 +20,9 @@ pub const SECTOR_BYTES: usize = 512;
 /// Largest `read_run_raw`/`write_run_raw` request: the kernel's bound, one
 /// page of sectors.
 pub const MAX_RUN_SECTORS: u64 = 8;
+/// Largest `read_extent_raw` request, where the kernel's backend takes
+/// reads that long (the kernel's `BLOCK_MAX_READ_SECTORS`).
+pub const MAX_EXTENT_SECTORS: u64 = 128;
 /// Bytes in a full run.
 pub const RUN_BYTES: usize = MAX_RUN_SECTORS as usize * SECTOR_BYTES;
 /// The kernel's answer to a syscall it does not have.
@@ -130,6 +133,75 @@ pub fn read_run_raw(block: u64, lba: u64, buffer: &mut [u8]) -> Result<(), i64> 
         read_raw(block, lba + index as u64, sector.try_into().unwrap())?;
     }
     Ok(())
+}
+
+/// The longest read `read_extent_raw` issues as one request: it starts at
+/// `MAX_EXTENT_SECTORS` and is lowered each time a read that long is
+/// refused (`-22`: the backend's own bound; or `-38`), to half the
+/// refused length as a power of two, down to `MAX_RUN_SECTORS`, where no
+/// extent is tried any more in this process. Nothing here knows a
+/// backend's bound in advance: a backend that takes 16, 32 or 64 sectors
+/// is used at that length (one whose bound is not a power of two, at the
+/// power of two below it). The value only falls. A caller sees at most
+/// four refused requests while it falls from 128 to 8; callers on other
+/// threads that loaded the old value at the same moment each see their
+/// own, so the count is per caller, not per process. The file server has
+/// one thread.
+static LONG_READ_SECTORS: AtomicU64 = AtomicU64::new(MAX_EXTENT_SECTORS);
+
+/// The longest read `read_extent_raw` currently issues as one request;
+/// `MAX_RUN_SECTORS` once the kernel takes nothing longer.
+pub fn long_read_sectors() -> u64 {
+    LONG_READ_SECTORS.load(Ordering::Relaxed)
+}
+
+/// Reads `buffer.len() / SECTOR_BYTES` consecutive sectors, more than
+/// `MAX_RUN_SECTORS` and at most `MAX_EXTENT_SECTORS`, from `lba` in as
+/// few kernel requests as the backend's longest read allows: one where it
+/// takes the whole extent. `Ok(false)` means this kernel or backend takes
+/// no read longer than a run and nothing was read: the caller reads the
+/// same sectors in runs. A refusal moves nothing, so the request is
+/// retried at half the length; a refusal part way through an extent (a
+/// backend that stopped taking long reads) finishes the extent at the
+/// shorter length. On an error the buffer's content is unspecified.
+pub fn read_extent_raw(block: u64, lba: u64, buffer: &mut [u8]) -> Result<bool, i64> {
+    let sectors = (buffer.len() / SECTOR_BYTES) as u64;
+    if !buffer.len().is_multiple_of(SECTOR_BYTES) || sectors <= MAX_RUN_SECTORS || sectors > MAX_EXTENT_SECTORS {
+        return Err(MALFORMED);
+    }
+    if single_sector_only() {
+        return Ok(false);
+    }
+    let mut done = 0u64;
+    while done < sectors {
+        let limit = long_read_sectors();
+        let count = (sectors - done).min(limit);
+        let chunk = &mut buffer[done as usize * SECTOR_BYTES..(done + count) as usize * SECTOR_BYTES];
+        if count <= MAX_RUN_SECTORS {
+            if limit <= MAX_RUN_SECTORS && done == 0 {
+                return Ok(false);
+            }
+            read_run_raw(block, lba + done, chunk)?;
+            done += count;
+            continue;
+        }
+        let mut record = [0u8; 16];
+        record[..8].copy_from_slice(&(lba + done).to_le_bytes());
+        record[8..].copy_from_slice(&count.to_le_bytes());
+        let raw = unsafe {
+            syscall3(SYS_BLOCK_READ_MANY, block, record.as_ptr() as u64, chunk.as_mut_ptr() as u64)
+        };
+        if raw == NOSYS || raw == MALFORMED {
+            // Not taken at this length: nothing moved. Halve, to a power
+            // of two, and try the same sectors again.
+            let lower = if raw == NOSYS { MAX_RUN_SECTORS } else { (count.next_power_of_two() / 2).max(MAX_RUN_SECTORS) };
+            LONG_READ_SECTORS.fetch_min(lower, Ordering::Relaxed);
+            continue;
+        }
+        check(raw)?;
+        done += count;
+    }
+    Ok(true)
 }
 
 /// Writes `buffer.len() / SECTOR_BYTES` consecutive sectors (at most

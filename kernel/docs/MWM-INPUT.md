@@ -64,6 +64,30 @@ delivered and cannot be recalled or have effects undone. One pending edge
 per client is bounded; a second unsent edge replaces backlog with RESET and
 the latest SYNC rather than replaying presses. Unknown baseline stays unknown.
 
+That replacement is the answer to a client whose input Pipe is full, and a
+client that acts on presses loses the ones it covers. One HID report can
+publish several transitions at one tick (a key released as the next goes
+down, or Shift with a letter), and a turn reads up to four records, so the
+loop must not leave an edge unsent while the Pipe has room. The slice-4
+session loop (`mwm_session_guest.rs`) therefore writes each peer's pending
+messages after every accepted keyboard record, and again once per turn, until
+the router is idle or the Pipe lacks 96 bytes. An edge is then replaced only
+when the Pipe was full when the next one arrived, and an edge accepted before
+a focus cut in the same turn reaches the client that had focus. The router's
+state stays one RESET, one SYNC and one edge per client, so a peer receives
+at most three messages per accepted record and three more at the end of the
+turn. The alternative, a per-client edge queue, would add router state and
+still drop a queued edge at a focus cut (absd-coord#164).
+
+When the Pipe is full, nothing wakes MWM as the client makes room: pending
+messages leave on the next turn that keyboard or frame readiness starts. A
+press that arrives while a RESET or SYNC is still unsent is part of the
+synced state and is not delivered as an edge.
+
+The slice-3 successor loop (`mwm_successor_guest.rs`) is unchanged and still
+attempts one input message per peer per turn. Its producer reads only held
+state, which the SYNC carries.
+
 MWM observes input Pipe space and readers without blocking, then writes one
 complete 96-byte record only when space is at least 96. The sole writer's
 space cannot shrink before that write except through reader closure. Partial
@@ -75,7 +99,8 @@ creates a replacement channel. The fixture's second pair uses that ordinary
 spawn path while retaining the original physical lease and continuity.
 
 Every normal pump turn services at most four keyboard records, visits each
-frame peer once, and attempts at most one input message per peer. Buffered
+frame peer once, and attempts at most one input message per peer (the
+session loop: at most three per accepted record, as above). Buffered
 frame tails/queued frames keep the loop runnable. Otherwise the wait set has
 at most three READ handles: keyboard or pending-enrollment Console, plus two
 frame Pipes. Zero timeout remains indefinite when no real deadline exists;

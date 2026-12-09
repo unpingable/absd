@@ -16,6 +16,10 @@ impl Link for End {
     fn mac(&self) -> [u8; 6] {
         [2, 0, 0, 0, 0, self.1 as u8 + 1]
     }
+    // The production setting on the default NIC: the full receive burst.
+    fn backend(&self) -> absd_net::NicBackend {
+        absd_net::NicBackend::E1000
+    }
     fn now_ms(&self) -> u64 {
         self.0.borrow().now
     }

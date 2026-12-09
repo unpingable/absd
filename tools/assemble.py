@@ -2,9 +2,9 @@
 """Assemble the ABSD public source tree from pinned development revisions.
 
     assemble.py build OUT [--config assembly.toml] [--report DIR]
-                          [--require-publishable]
+                          [--require-publishable] [--exam-complete FILE --exam-sha256 HEX]
     assemble.py commit OUT -m MESSAGE [--staging] [--identity "NAME <EMAIL>"]
-    assemble.py archive OUT FILE [--prefix DIR/]
+    assemble.py archive OUT FILE [--prefix DIR/] [--report ASSEMBLY.md]
 
 `build` replaces the contents of OUT (keeping OUT/.git) with the tree the
 configuration describes, writes OUT/SOURCE-MANIFEST.toml and
@@ -30,7 +30,14 @@ tree the last build produced, and a tree that is not publishable only with
 --staging and never on `main`. It needs an explicit Git identity (given, or
 configured) and reports success only when HEAD holds that tree. `archive`
 writes the committed tree as a gzip tar and reports success only when the
-file, read back, is that tree.
+file, read back, is that tree. With --report it adds the filename and SHA-256
+to the report stamped by build.
+
+A discharge with `exam_complete = "COMPLETE.json"` requires the examiner's
+schema_version 1 JSON record and a separately supplied SHA-256. Its
+`source_tree` names the assembled Git tree excluding the staging marker and
+`manifest_sha256` names SOURCE-MANIFEST.toml. The inputs affect the report
+and publication verdict without affecting the examined tree.
 
 Licensing decisions belong to each component's provenance.toml and
 scripts/provenance.py; this tool runs them and carries what they record.
@@ -45,6 +52,7 @@ import importlib.util
 import io
 import json
 import os
+import posixpath
 import pwd
 import re
 import shutil
@@ -54,6 +62,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+from collections import Counter
 from pathlib import Path
 import check_inputs
 
@@ -74,11 +83,12 @@ HOST = socket.gethostname().split(".")[0]
 # helper carries it); the tracker is not. It is a finding of its own kind so
 # that each place it stays needs an accept row with a reason and a line count.
 TRACKER_NAME = "-".join(("absd", "coord"))
+DEVELOPMENT_PATH = re.compile(r"/data/git|\.campaign-local|\.lanes/")
 GENERIC = [
     ("home-path", re.compile(r"/home/(?!operator/)[a-z][a-z0-9_-]*/\.[a-z]|/Users/[A-Za-z]|" + re.escape(str(Path.home())))),
     ("assembler-user", re.compile(rf"(?<![A-Za-z0-9]){re.escape(USER)}(?![A-Za-z0-9])", re.I)),
     ("assembler-host", re.compile(rf"(?<![A-Za-z0-9]){re.escape(HOST)}(?![A-Za-z0-9])", re.I)),
-    ("development-path", re.compile(r"/data/git|\.campaign-local|\.lanes/")),
+    ("development-path", DEVELOPMENT_PATH),
     ("private-address", re.compile(
         r"(?<![\d.])(?:192\.168\.\d{1,3}\.\d{1,3}|10\.(?!0\.2\.)\d{1,3}\.\d{1,3}\.\d{1,3}"
         r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?![\d.])")),
@@ -93,6 +103,140 @@ GENERIC = [
 
 
 UNWAIVABLE = {"private-coordination", "private-tracker-url"}
+PATH_ROOT_KINDS = frozenset(("HARD path-root", "REVIEW path-root"))
+
+# Match literal POSIX path tokens in prose and source. A slash in a relative
+# name, URL route, interpolation suffix or closing tag is not a root.
+# Compiler search-path options may introduce an attached absolute path.
+ABSOLUTE_PATH = re.compile(
+    r"(?:(?<![\w./~$\\@%+<\])}-])(?:-[ILBF])?(?!(?<=:)//)|(?<=file://))"
+    r"(/+[\w.-]+(?:/+[\w.+@%=-]+)*)")
+BINARY_ABSOLUTE_PATH = re.compile(ABSOLUTE_PATH.pattern, re.ASCII)
+HOST_PATH = re.compile(
+    r"^((?:/gojira|/mnt/absd|/tank/nfs|/(?:var/)?tmp/claude-\d+|/run/user/\d+/cc-socks"
+    r"|/home/jbeck)(?=/|$)|/data/absd-)")
+HOST_SCRATCH_PREFIXES = tuple(
+    f"{directory}/{prefix}"
+    for directory in ("/tmp", "/var/tmp")
+    for prefix in ("absd-", "codex-", "c3-", "cart-deploy-gate-", "w1-r7-eligibility.")
+)
+USER_RUNTIME = "/run/user"
+TMP_REFERENCE = "/tmp/absd-reference"  # AG and Nightshift replay tree (platform/fixtures/ag-native/README.md).
+EXACT_TMP_FIXTURES = frozenset((
+    "/tmp/absd-patch-evil.c",  # Guest patch refusal target (platform/scripts/check-userland.py).
+    "/tmp/absd-proof-123",  # Fake SNTP peer state directory (platform/scripts/native-sntp-matrix-tests.py).
+    "/tmp/absd-proof-123/chronyd.pid",  # Expected pidfile in the same SNTP peer test.
+))
+SYSTEM_PATHS = frozenset((
+    "/bin",  # Essential commands and interpreters.
+    "/sbin",  # System administration commands.
+    "/usr",  # System programs, libraries, headers and shared data.
+    "/lib",  # System libraries and loader paths.
+    "/lib64",  # 64-bit system libraries and loader paths.
+    "/etc",  # System and service configuration.
+    "/dev",  # System device namespace.
+    "/proc",  # Process and kernel interfaces.
+    "/sys",  # Kernel device and attribute interfaces.
+    "/run",  # Volatile service state, excluding the per-user runtime namespace.
+    "/var",  # Variable service state, logs and spool.
+    "/boot",  # Boot files and loader configuration.
+    "/opt",  # Add-on software installations.
+))
+ABSD_PATHS = frozenset((
+    "/absd",  # Reproducible source remap (platform/cports/build/Makefile:25).
+    "/ssh",  # SSH enrollment and state (platform/docs/ENROLLMENT.md).
+    "/share",  # ABSD FSD release-bound shared resources (platform/fsd/src/release.rs:27).
+    "/releases",  # Release and generation presentation (platform/docs/RELEASE.md).
+    "/owners",  # Broker-assigned owner storage (kernel/scripts/broker-policy-test.txt).
+    "/runtime",  # Launch profiles and runtime images (kernel/docs/USERSPACE.md).
+    "/ag",  # AG service storage and blobs (platform/docs/FILESYSTEM.md).
+    "/nightshift",  # Nightshift service database and inputs (platform/scripts/nightshift-matrix.py).
+    "/nq",  # NQ configuration, admissions and store (platform/scripts/nq-matrix.py).
+    "/observe",  # Observe configuration and state (platform/scripts/observe-matrix.py).
+    "/pulse",  # Pulse configuration and durable state (platform/scripts/pulse-matrix.py).
+    "/cargo/registry",  # Reproducible Cargo source remap (platform/README.md).
+))
+GUEST_AND_FIXTURE_PATHS = frozenset((
+    "/home/operator",  # Default ABSD guest operator home (QUICKSTART.md).
+    "/home/alice",  # Alice's home in the FSD routing tests (platform/fsd/src/route_tests.rs).
+    "/home/bob",  # Bob's separate home in the same FSD routing tests.
+    "/home/op",  # Operator home in FSD wire vectors (platform/fsd/src/wire_golden_tests.rs).
+    "/home/dev",  # Fake home in provenance fixtures (platform/scripts/test_provenance.py).
+    "/home/absd",  # Compatibility probe account (platform/compat/data/passwd.txt).
+    "/srv/absd-reference",  # NQ reference service tree (platform/fixtures/nightshift-pipeline/README-linux.md).
+    TMP_REFERENCE,
+    "/root/absd-app-replacement",  # App A state in the outer guest (platform/scripts/app-a-vm-runner.py).
+    "/root/absd-e-custody",  # App E receipts in the outer guest (platform/scripts/app-a-vm-runner.py).
+    "/data/occurrence",  # App A runner argument fixture (platform/scripts/test_app_a_vm_runner.py).
+    "/data/tree",  # Imported compatibility probe tree (platform/compat/cases.tsv).
+    "/data/file",  # Filesystem open and write fixture (platform/fs/src/tests.rs).
+    "/mnt/input",  # Read-only input ISO in the outer guest (platform/docs/APP-A-VM-RUNNER.md).
+    "/build-root",  # Public relocation placeholder for qualification workflow and receipt paths.
+    "/build/cache.XXXXXX",  # POSIX mkdtemp test template (platform/c/posix/tests/host/test_mkdtemp.c).
+    "/path/to",  # Substitution placeholder in operator commands (platform/docs/OPERATOR-RUNBOOK.md).
+    "/absolute",  # Absolute path placeholder and tar test member (platform/userland/test_tar.py).
+))
+PUBLIC_PATHS = SYSTEM_PATHS | ABSD_PATHS | GUEST_AND_FIXTURE_PATHS
+# Directory names may stand alone. Their descendants need a narrower prefix.
+SHARED_ANCESTORS = frozenset((
+    "/home",  # Conventional account-home parent.
+    "/data",  # Compatibility probe working directory and generic storage-budget label.
+    "/mnt",  # Conventional mount parent.
+    "/root",  # Conventional superuser home.
+    "/srv",  # Conventional service-data parent.
+    "/tmp",  # Conventional temporary directory name.
+))
+
+
+def hard_path_root(path, development_checked):
+    if hard := HOST_PATH.match(path):
+        return hard[1]
+    if not development_checked and (dev := DEVELOPMENT_PATH.search(path + "/")):
+        return dev[0].rstrip("/")
+    if path.startswith(HOST_SCRATCH_PREFIXES):
+        depth = 4 if path.startswith("/var/tmp/") else 3
+        scratch = "/".join(path.split("/", depth)[:depth])
+        if scratch != TMP_REFERENCE and path not in EXACT_TMP_FIXTURES:
+            return scratch
+    return None
+
+
+def review_path_root(path):
+    if path == USER_RUNTIME or path.startswith(USER_RUNTIME + "/"):
+        return USER_RUNTIME
+    if path not in ("", "/..", "/...") and not path.startswith(HOST_SCRATCH_PREFIXES):
+        parts = path.split("/")
+        prefixes = ["/".join(parts[:depth]) for depth in range(2, len(parts) + 1)]
+        if path not in SHARED_ANCESTORS and PUBLIC_PATHS.isdisjoint(prefixes):
+            depth = 2 if prefixes[0] in SHARED_ANCESTORS else 1
+            return prefixes[depth - 1]
+    return None
+
+
+def path_root_findings(line, *, hard_only=False):
+    tokenizer = BINARY_ABSOLUTE_PATH if hard_only else ABSOLUTE_PATH
+    for match in tokenizer.finditer(line):
+        path = re.sub(r"/+", "/", match[1]) if "//" in match[1] else match[1]
+        if path.endswith(".") and not path.endswith(".."):
+            path = path[:-1]
+        development_checked = DEVELOPMENT_PATH.search(match[1]) is not None
+        normalized = posixpath.normpath(path)
+        # Check the original spelling as well as the resolved root.
+        hard = hard_path_root(path, development_checked)
+        if not hard and normalized != path:
+            hard = hard_path_root(normalized, development_checked)
+        if hard:
+            yield "HARD path-root", hard
+            continue
+        if development_checked or hard_only:
+            continue  # GENERIC counts development-path on the original spelling.
+        # A traversal into a public tree can still spell an unfamiliar root.
+        original_root = review_path_root(path)
+        if original_root:
+            yield "REVIEW path-root", original_root
+        if normalized not in (path, "/") and (root := review_path_root(normalized)):
+            if root != original_root:
+                yield "REVIEW path-root", root
 
 
 class Problem(Exception):
@@ -303,36 +447,46 @@ def is_public(component):
 
 
 def private_scan(config, out, prov):
-    """Generic patterns, the optional private-pattern file, credential shapes.
-    Binary files are searched as bytes for the same patterns."""
+    """Generic patterns, path roots, optional private patterns, credential shapes.
+    Binary files search bytes for generic and private patterns and HARD roots."""
     extra = prov.private_patterns()
     patterns = GENERIC + [("private-name", re.compile(p.pattern, p.flags | re.I)) for p in (extra or [])]
     by_name = {c["name"]: c for c in config["component"]}
     accepted = []
     for rule in config.get("accept", []):
-        if UNWAIVABLE & set(rule["kinds"]):
+        kinds = set(rule["kinds"])
+        if UNWAIVABLE & kinds:
             raise Problem("private coordination findings cannot be waived")
+        if PATH_ROOT_KINDS & kinds and "line_sha256" not in rule:
+            raise Problem("a path-root exception must bind the matching line hashes")
         if "public" in rule and not is_public(by_name[rule["public"]]):
             continue  # the claim "already public" does not hold: the rule accepts nothing
         if "line_sha256" in rule and len(rule["kinds"]) != 1:
             raise Problem("hash-bound private exception must name exactly one pattern kind")
+        if rule.get("if_present") and "line_sha256" not in rule:
+            raise Problem("an optional private exception must bind the matching line hashes")
         accepted.append(dict(rule, used=0, observed={}))
-    hits, waived = [], []
-    for path in sorted(p for p in out.rglob("*") if p.is_file() and ".git" not in p.relative_to(out).parts):
+    hits, waived, path_roots = [], [], {}
+    for path in sorted(p for p in out.rglob("*") if (p.is_symlink() or p.is_file())
+                       and ".git" not in p.relative_to(out).parts):
         rel = str(path.relative_to(out))
         if rel == MARKER:
             continue
-        data = path.read_bytes()
+        data = os.fsencode(os.readlink(path)) if path.is_symlink() else path.read_bytes()
         binary = prov.is_binary(data)
         if binary:
             lines = data.decode("latin-1").split("\n")
         else:
             text = data.decode("utf-8", "replace")
             lines = text.splitlines()
-        matching_lines = {}
+        matching_lines, root_lines = {}, {}
         for kind, pattern in patterns:
             matching_lines.setdefault(kind, set()).update(
                 index for index, line in enumerate(lines) if pattern.search(line))
+        for index, line in enumerate(lines):
+            for kind, root in path_root_findings(line, hard_only=binary):
+                matching_lines.setdefault(kind, set()).add(index)
+                root_lines.setdefault(kind, {}).setdefault(root, set()).add(index)
         if binary and prov.KEY_NAMES.search(rel):
             # A filename-only binary match has no text-line identity.
             matching_lines["credential"] = {None}
@@ -344,30 +498,80 @@ def private_scan(config, out, prov):
                 if any(match.start() < end and match.end() > offset for match in spans):
                     matching_lines.setdefault("credential", set()).add(index)
                 offset = end
-        counts = {kind: len(indices) for kind, indices in matching_lines.items() if indices}
-        line_hashes = {kind: [hashlib.sha256(lines[index].encode("utf-8")).hexdigest()
-                             for index in sorted(i for i in indices if i is not None)]
-                       for kind, indices in matching_lines.items() if indices}
-        for kind, n in counts.items():
-            rule = next((a for a in accepted if kind in a["kinds"] and matches(rel, a["paths"])), None)
-            if rule:
-                rule["used"] += n
+        for kind, indices in matching_lines.items():
+            if not indices:
+                continue
+            rules = (a for a in accepted if kind in a["kinds"] and matches(rel, a["paths"]))
+            unaccepted = indices
+            for rule in rules:
+                waived_indices = unaccepted
                 if "line_sha256" in rule:
-                    rule["observed"][rel] = line_hashes.get(kind, [])
-            (waived if rule else hits).append((rel, kind, n, rule["reason"] if rule else ""))
+                    hashes = {i: hashlib.sha256(lines[i].encode("utf-8")).hexdigest()
+                              for i in sorted(index for index in unaccepted if index is not None)}
+                    if kind in PATH_ROOT_KINDS:
+                        # Categories may share a file. Spend each occurrence once.
+                        remaining = Counter(rule["line_sha256"].get(rel, []))
+                        waived_indices = set()
+                        for index, digest in hashes.items():
+                            if remaining[digest] > 0:
+                                remaining[digest] -= 1
+                                waived_indices.add(index)
+                    if waived_indices:
+                        rule["observed"][rel] = [digest for i, digest in hashes.items() if i in waived_indices]
+                if waived_indices:
+                    rule["used"] += len(waived_indices)
+                    waived.append((rel, kind, len(waived_indices), rule["reason"]))
+                    unaccepted = unaccepted - waived_indices
+                if not unaccepted or kind not in PATH_ROOT_KINDS:
+                    break
+            if unaccepted:
+                hits.append((rel, kind, len(unaccepted), ""))
+                for root, numbers in root_lines.get(kind, {}).items():
+                    if new_lines := numbers & unaccepted:
+                        path_roots.setdefault((rel, kind), {})[root] = {i + 1 for i in new_lines}
     # An accepted rule states how many lines it was written for; more is new.
     over = [f"{a['reason']}: {a['used']} lines, accepted for {a['lines']}" for a in accepted if a["used"] > a["lines"]]
     # Optional exact per-path sequences bind matching UTF-8 lines without their
     # terminators. A count alone cannot refuse substitution on an existing line.
     for rule in accepted:
-        if "line_sha256" in rule and rule["observed"] != rule["line_sha256"]:
-            changed = sorted(path for path in rule["observed"].keys() | rule["line_sha256"].keys()
-                             if rule["observed"].get(path) != rule["line_sha256"].get(path))
+        if "line_sha256" not in rule:
+            continue
+        observed, expected = rule["observed"], rule["line_sha256"]
+        if rule.get("if_present"):
+            expected = {path: hashes for path, hashes in expected.items() if path in observed}
+        changed = sorted(path for path in observed.keys() | expected.keys()
+                         if observed.get(path) != expected.get(path))
+        if changed:
             over.append(f"{rule['reason']}: matching line hashes differ: {', '.join(changed)}")
-    return hits, waived, over, extra is not None
+    return hits, waived, over, extra is not None, path_roots
 
 
-def source_verdicts(config):
+def examination(row, out, source_tree, complete, expected):
+    name = row["exam_complete"]
+    if complete is None or expected is None:
+        return None, f"supply {name} and its SHA-256"
+    if name != "COMPLETE.json" or Path(complete).name != name:
+        return None, "expected an examination COMPLETE.json record"
+    try:
+        data = Path(complete).read_bytes()
+    except OSError:
+        return None, f"{name} is unreadable"
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != expected:
+        return None, f"{name} SHA-256 differs from the supplied digest"
+    try:
+        record = json.loads(data)
+    except ValueError:
+        return None, f"{name} is not valid JSON"
+    if not isinstance(record, dict) or type(record.get("schema_version")) is not int or record["schema_version"] != 1:
+        return None, f"{name} is not a schema_version 1 examination record"
+    manifest = hashlib.sha256((out / "SOURCE-MANIFEST.toml").read_bytes()).hexdigest()
+    if record.get("source_tree") != source_tree or record.get("manifest_sha256") != manifest:
+        return None, f"{name} names a different source tree or manifest"
+    return f"{row['reason']} Examination record: {name}, SHA-256 {digest}.", None
+
+
+def source_verdicts(config, out=None, source_tree=None, exam_complete=None, exam_sha256=None):
     """Each component's own readiness report, run in a clean checkout of its
     pin. An open obligation the configuration lists under `discharged` is
     one the development repository cannot close and the assembled tree
@@ -378,7 +582,13 @@ def source_verdicts(config):
     there, so the clean checkout gets that component's pinned files at that
     path, as the build's staging step would put them."""
     rows = []
-    discharged = {(d["component"], d["obligation"]): d["reason"] for d in config.get("discharged", [])}
+    discharged = {}
+    for row in config.get("discharged", []):
+        key = row["component"], row["obligation"]
+        if key in discharged:
+            raise Problem(f"duplicate discharge: {key[0]}:{key[1]}")
+        discharged[key] = (examination(row, out, source_tree, exam_complete, exam_sha256)
+                           if "exam_complete" in row else (row["reason"], None))
     by_name = {c["name"]: c for c in config["component"]}
     for component in config["component"]:
         if not component.get("readiness"):
@@ -419,8 +629,8 @@ def source_verdicts(config):
             if re.match(r"File-level licensing .*: pass;", bullet):
                 continue
             found = re.match(r"([A-Z][A-Z0-9-]+): ", bullet)
-            reason = discharged.get((component["name"], found.group(1))) if found else None
-            (answered if reason else open_items).append((bullet, reason))
+            reason, pending = discharged.get((component["name"], found.group(1)), (None, None)) if found else (None, None)
+            (answered if reason else open_items).append((bullet, reason or pending))
         rows.append((component["name"], verdicts, open_items, answered))
     return rows
 
@@ -493,6 +703,7 @@ def manifest(config, records):
         lines.append("[[component]]")
         for key in ("name", "role", "source", "commit", "commit_date", "source_tree", "path", "tree"):
             lines.append(f"{key} = {q(record[key])}")
+        lines.append(f"dest = {q(record['path'])}")
         lines.append(f"files = {record['files']}")
         lines.append(f"excluded_files = {record['excluded_files']}")
         if record["license"]:
@@ -615,8 +826,9 @@ def build(args):
 
     prov_path = next(out / c["dest"] / "scripts/provenance.py" for c in config["component"] if c.get("readiness"))
     pins = pin_checks(config, out)
-    hits, waived, over, had_private = private_scan(config, out, tool(prov_path))
-    sources = source_verdicts(config)
+    hits, waived, over, had_private, path_roots = private_scan(config, out, tool(prov_path))
+    sources = source_verdicts(config, out, first, getattr(args, "exam_complete", None),
+                              getattr(args, "exam_sha256", None))
     notices = notice_check(config, out)
 
     for key in ("held", "not_run"):
@@ -649,7 +861,11 @@ def build(args):
              f"Private-pattern file read: {'yes' if had_private else 'no (generic patterns only)'}."
              f" Unaccepted: {sum(n for _, _, n, _ in hits)} lines in {len({h[0] for h in hits})} files."
              f" Accepted by rule: {sum(n for _, _, n, _ in waived)} lines in {len({h[0] for h in waived})} files.", ""]
-    text += [f"- {rel}: {kind} x{n}" for rel, kind, n, _ in hits]
+    for rel, kind, n, _ in hits:
+        label = "HARD development-path" if kind == "development-path" else kind
+        text.append(f"- {rel}: {label} x{n}")
+        for root, numbers in sorted(path_roots.get((rel, kind), {}).items()):
+            text.append(f"  - {root}: lines {', '.join(map(str, sorted(numbers)))}")
     text += [f"- over the accepted count: {line}" for line in over]
     if waived:
         text += ["", "Accepted:", ""]
@@ -661,7 +877,7 @@ def build(args):
     text += ["", f"## SOURCE: {'NO_KNOWN_BLOCKER' if ok['SOURCE'] else 'NOT_READY'}", ""]
     for name, verdicts, open_items, answered in sources:
         text += [f"- {name}: its own report says " + ", ".join(f"{k} {v}" for k, v in verdicts.items())]
-        text += [f"  - open: {bullet}" for bullet, _ in open_items]
+        text += [f"  - open: {bullet}" + (f" ({pending})" if pending else "") for bullet, pending in open_items]
         text += [f"  - answered by this assembly ({reason}): {bullet}" for bullet, reason in answered]
     notice_verdict = "PASS" if notices["ok"] else "NOT_CLEAR"
     if not notices["configured"]:
@@ -678,7 +894,8 @@ def build(args):
     text += [f"- {name} is not clear" for name, good in ok.items() if not good]
     report = Path(args.report or f"{out}-report")
     report.mkdir(parents=True, exist_ok=True)
-    (report / "ASSEMBLY.md").write_text("\n".join(text) + "\n")
+    report_data = ("\n".join(text) + "\n").encode("utf-8")
+    (report / "ASSEMBLY.md").write_bytes(report_data)
     (report / "NOTICES-CHECK.json").write_text(json.dumps(notices, indent=2, sort_keys=True) + "\n")
     (report / "excluded.txt").write_text(
         "".join(f"{name}\t{path}\n" for name, paths in dropped.items() for path in paths))
@@ -690,7 +907,8 @@ def build(args):
         (out / MARKER).write_text(
             "# Not for publication\n\nThis tree is a staging assembly. It must not be published or\n"
             "redistributed: the checks below have not passed.\n\n" + "\n".join(why) + "\n")
-    stamp.write_text(f"{first} {'publishable' if publishable else 'staging'}\n")
+    stamp.write_text(f"{first} {'publishable' if publishable else 'staging'}\n"
+                     f"{hashlib.sha256(report_data).hexdigest()}\n")
     print("\n".join(line for line in text if line.startswith("## ")))
     print(f"report: {report}/ASSEMBLY.md")
     if args.require_publishable and not publishable:
@@ -704,7 +922,7 @@ def commit(args):
     stamp = out / ".git" / STAMP
     if not stamp.exists():
         raise Problem("no completed build of this tree (run build first)")
-    tree, verdict = stamp.read_text().split()
+    tree, verdict = stamp.read_text().splitlines()[0].split()
     if tree_id(out, without=[MARKER]) != tree:
         raise Problem("the tree has changed since the last build")
     branch = git("symbolic-ref", "--short", "HEAD", cwd=out)
@@ -763,9 +981,12 @@ def archive(args):
     stamp = out / ".git" / STAMP
     if not stamp.exists():
         raise Problem("no completed build of this tree (run build first)")
-    built = stamp.read_text().split()[0]
+    stamp_lines = stamp.read_text().splitlines()
+    built, verdict = stamp_lines[0].split()
     if tree_id(out, without=[MARKER]) != built:
         raise Problem("the tree has changed since the last build")
+    if os.path.lexists(out / MARKER) != (verdict == "staging"):
+        raise Problem("the publication marker differs from the last build verdict")
     if subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD^{commit}"], cwd=out, capture_output=True).returncode:
         raise Problem("nothing is committed in this tree (run commit first)")
     tree = git("rev-parse", "HEAD^{tree}", cwd=out)
@@ -773,6 +994,14 @@ def archive(args):
         raise Problem("HEAD is not the assembled tree (run commit after the last build)")
     if os.path.lexists(target):
         raise Problem(f"{target} exists")
+    report = getattr(args, "report", None)
+    if report:
+        report = Path(report)
+        report_data = report.read_bytes()
+        if len(stamp_lines) != 2 or hashlib.sha256(report_data).hexdigest() != stamp_lines[1]:
+            raise Problem("the archive report differs from the one stamped by build")
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", target.name):
+            raise Problem("the bound archive needs a simple filename")
     data = git("archive", "--format=tar", f"--prefix={prefix}", "HEAD", cwd=out, text=False)
     try:
         with target.open("xb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", filename="", mtime=0) as packed:
@@ -786,6 +1015,10 @@ def archive(args):
             extra = sorted(p.name for p in Path(scratch).iterdir()) if prefix else []
             if written != tree or (prefix and extra != [prefix.split("/")[0]]):
                 raise Problem(f"the archive holds tree {written}, the assembled tree is {tree}")
+        with target.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if report:
+            report.write_bytes(report_data + f"\nArchive SHA256: {digest}  {target.name}\n".encode())
     except tarfile.ReadError:
         # What `git archive` writes when every path is left out: not a tar at all.
         target.unlink(missing_ok=True)
@@ -793,7 +1026,6 @@ def archive(args):
     except BaseException:
         target.unlink(missing_ok=True)
         raise
-    digest = hashlib.sha256(target.read_bytes()).hexdigest()
     print(f"{digest}  {target.name}\ntree {tree} commit {git('rev-parse', 'HEAD', cwd=out)}")
     return 0
 
@@ -807,6 +1039,8 @@ def main():
     p.add_argument("--repos", default=str(HERE / "repos.local.toml"))
     p.add_argument("--report")
     p.add_argument("--require-publishable", action="store_true")
+    p.add_argument("--exam-complete", type=Path)
+    p.add_argument("--exam-sha256")
     p = sub.add_parser("commit")
     p.add_argument("out")
     p.add_argument("-m", "--message", required=True)
@@ -816,10 +1050,11 @@ def main():
     p.add_argument("out")
     p.add_argument("file")
     p.add_argument("--prefix")
+    p.add_argument("--report", help="bind the archive SHA-256 in the exact ASSEMBLY.md produced by build")
     args = parser.parse_args()
     try:
         return {"build": build, "commit": commit, "archive": archive}[args.command](args)
-    except Problem as problem:
+    except (OSError, Problem) as problem:
         print(f"assemble: {problem}", file=sys.stderr)
         return 3
 

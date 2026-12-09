@@ -9,6 +9,31 @@ pub struct Retained {
     pub age: u64,
 }
 
+/// The two application network lines of `net-status`: where the policy in
+/// force came from, and live grants against capacity. `None` for a sample
+/// older than version 3, which says nothing of either.
+// Unused by some includers of this file.
+#[allow(dead_code)]
+pub fn application_lines(record: &Record) -> Option<[String; 2]> {
+    use absd_fsd::net_status::AppPolicy;
+    let appnet = record.appnet?;
+    let from = if appnet.generation == 0 {
+        "configuration not generation-managed".to_string()
+    } else {
+        format!("configuration generation {}", appnet.generation)
+    };
+    let policy = match appnet.policy {
+        AppPolicy::Default => format!("built-in interactive default (any name, ports 80 and 443), {from}"),
+        AppPolicy::File => format!("/etc/net-access.conf, {from}"),
+        AppPolicy::None => format!("no policy, {from}; every request refused; config migrate REV net-access installs the default"),
+        AppPolicy::Invalid => format!("/etc/net-access.conf invalid, {from}; every request refused"),
+    };
+    Some([
+        format!("application network: {policy}"),
+        format!("application grants: {} live of {} at sample", appnet.live, appnet.capacity),
+    ])
+}
+
 /// The acquisition's byte source. A byte limit alone is not a time deadline;
 /// callers that need one supply a transport that bounds every operation.
 pub trait ByteSource {

@@ -8,14 +8,17 @@ import re
 import unittest
 
 CLEAN = 'SERVED FRAME ACCOUNTING records=0 total=0 used=0 idle=0 status=ok'
+# Default geometry, from native_service_frame_bound() in src/regions.rs.
+SERVED_INIT_FRAMES = 24635
 
 
-def check(text, case, service='init', frames=16427, error=-12, usable_bytes=None, minimum_bytes=None):
+def check(text, case, service='init', frames=SERVED_INIT_FRAMES, error=-12, usable_bytes=None, minimum_bytes=None):
     lines = text.splitlines()
     def require(condition, message):
         if not condition:
             raise ValueError(message)
-    require(not re.search(r'(?i)panicked|kernel panic', text), 'panic is not a refusal')
+    require(not re.search(r'ABSD PANIC|KERNEL FAULT vector=|panicked|kernel panic', text, re.I),
+            'kernel distress invalidates the receipt')
     accounting = [line for line in lines if line.startswith('SERVED FRAME ACCOUNTING ')]
     if case == 'clean':
         require(accounting == [CLEAN], 'missing, repeated or dirty terminal accounting')
@@ -42,7 +45,11 @@ def check(text, case, service='init', frames=16427, error=-12, usable_bytes=None
         require(f'SERVED FRAME ADMISSION REFUSED service={service} frames={frames} error={error}' in lines,
                 'missing exact admission refusal')
         step = {'init': 'frame self admission', 'fsd': 'file server spawn', 'sshd': 'external workload spawn'}[service]
-        require(f'init: FAILED at {step}' in lines, 'missing existing init failure')
+        failure = f'init: FAILED at {step}'
+        generation = '1' if service == 'sshd' else 'none'
+        require(failure in lines or any(re.fullmatch(
+            rf'{re.escape(failure)} generation={generation} phase=(?:mode-(?:8|9|15|18)|served-recovery)',
+            line) for line in lines), 'missing existing init failure')
         require('SSH LISTENING' not in text and 'WORKLOAD OK' not in text, 'refusal downgraded to ready/success')
     elif case == 'finalizer-refusal':
         require('SERVED SHUTDOWN FINALIZE FAILED step=finalize spawn' in lines, 'missing ordinary finalizer refusal')
@@ -57,6 +64,23 @@ def check(text, case, service='init', frames=16427, error=-12, usable_bytes=None
 
 
 class Oracles(unittest.TestCase):
+    def test_admission_refusal_cannot_hide_kernel_distress(self):
+        current = ('SERVED FRAME ADMISSION REFUSED service=init frames=24635 error=-12\n'
+                   'init: FAILED at frame self admission generation=none phase=mode-8\n')
+        check(current, 'admission-refusal')
+        for distress in ('ABSD PANIC: page fault in kernel', 'KERNEL FAULT vector=14'):
+            with self.subTest(distress=distress), self.assertRaises(ValueError):
+                check(current + distress + '\n', 'admission-refusal')
+
+    def test_default_init_refusal_uses_current_commitment(self):
+        current = ('SERVED FRAME ADMISSION REFUSED service=init frames=24635 error=-12\n'
+                   'init: FAILED at frame self admission\n')
+        check(current, 'admission-refusal')
+        historical = current.replace('frames=24635', 'frames=16427')
+        with self.assertRaises(ValueError):
+            check(historical, 'admission-refusal')
+        check(historical, 'admission-refusal', frames=16427)
+
     def test_accounting_cannot_pass_on_idle_alone_or_restart(self):
         check(CLEAN + '\nWORKLOAD OK\n', 'clean')
         with self.assertRaises(ValueError):
@@ -79,7 +103,7 @@ class Oracles(unittest.TestCase):
             check(refusal, 'ram-refusal', usable_bytes=1)
         with self.assertRaises(ValueError):
             check(refusal + 'SSH LISTENING', 'ram-refusal')
-        for service, total, step in [('init',16427,'frame self admission'), ('fsd',9333,'file server spawn'), ('sshd',9434,'external workload spawn')]:
+        for service, total, step in [('init',SERVED_INIT_FRAMES,'frame self admission'), ('fsd',9333,'file server spawn'), ('sshd',9434,'external workload spawn')]:
             text = f'SERVED FRAME ADMISSION REFUSED service={service} frames={total} error=-38\ninit: FAILED at {step}\n'
             check(text, 'admission-refusal', service, total, -38)
             with self.assertRaises(ValueError):
@@ -97,7 +121,7 @@ if __name__ == '__main__':
     parser.add_argument('log', type=Path, nargs='?')
     parser.add_argument('--case', choices=['clean','accounting-failure','ram-refusal','admission-refusal','finalizer-refusal','private'])
     parser.add_argument('--service', choices=['init','fsd','sshd'], default='init')
-    parser.add_argument('--frames', type=int, default=16427)
+    parser.add_argument('--frames', type=int, default=SERVED_INIT_FRAMES)
     parser.add_argument('--error', type=int, default=-12)
     parser.add_argument('--usable-bytes', type=int)
     parser.add_argument('--minimum-bytes', type=int)

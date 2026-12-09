@@ -3,12 +3,12 @@ ABSD kernel and init	kernel repository, pinned commit	first-party	included			MIS
 GNU Unifont	15.1.01	host-package	included	OFL-1.1	OFL-1.1	unifont-15.1.01.NOTICE,OFL-1.1.txt	image	Unifont 15.1.01 font/precompiled/unifont-15.1.01.pcf.gz, converted by grub-mkfont 2.12-1ubuntu7.3; unicode.pf2 2411806 bytes, SHA256 662eb86fc1ea89635e4bba8413590b79eb714ade5a2b5a5aa3dc5cf5f53a4463
 GRUB	host package grub-common	host-package	included	GPL-3.0-or-later	GPL-3.0-or-later	copyright,GPL-3	image	boot images, modules and locale catalogues copied by grub-mkrescue
 Intel e1000 shared code (kernel I219 driver)	FreeBSD 833d39bd2e38421a14ea489a956261a0fa993fbc	kernel-adapted	included	BSD-3-Clause	BSD-3-Clause	i219-intel-BSD-3-Clause.NOTICE	image	absd-kernel 101c61d82534b8c25b7295eb5a2fcd0e72cc5b3a src/i219.rs, adapted from e1000_ich8lan.c, e1000_phy.c and if_em.c; header lines 1-33 copied verbatim
-LLVM compiler-rt builtins	clang 18 (host package libclang-rt-18-dev)	host-package	compiler-input	Apache-2.0 WITH LLVM-exception	Apache-2.0 WITH LLVM-exception	llvm-project.LICENSE	image	libclang_rt.builtins-x86_64.a from clang -print-resource-dir, last on the c/bin/absd-cc link line; the canonical current-port relinks select no member of it in any of the userland/PORTS.tsv ports
+LLVM compiler-rt builtins	clang 18 (host package libclang-rt-18-dev)	host-package	compiler-input	Apache-2.0 WITH LLVM-exception	Apache-2.0 WITH LLVM-exception	llvm-project.LICENSE	image	libclang_rt.builtins-x86_64.a from clang -print-resource-dir, last on the c/bin/absd-cc link line; the canonical current-port relinks select no member of it in any of the userland/PORTS.tsv ports. The held native C composition ships the archive and its tools link floattixf.c.o and floatuntixf.c.o (artifact native-c-toolchain).
 absd-broker	0.1.0	first-party	linked		n/a		commands,ports,sftp,sshd	broker
 absd-enroll	0.1.0	first-party	linked		n/a		sshd	ssh/enroll
 absd-fs	0.1.0	first-party	linked		n/a		commands,ports,sftp,sshd	fs
 absd-fsd	0.1.0	first-party	linked		n/a		commands,ports,sftp,sshd	fsd
-absd-net	0.1.0	first-party	linked		n/a		sshd	net
+absd-net	0.1.0	first-party	linked		n/a		commands,sshd	net
 absd-netstack	0.1.0	first-party	not-built		n/a			netstack
 absd-release	0.1.0	first-party	linked		n/a		commands,ports,sftp,sshd	release
 absd-runtime	0.1.0	first-party	linked		n/a		commands,ports,sftp,sshd	runtime
@@ -44,14 +44,14 @@ base64	0.22.1	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	s
 base64-simd	0.8.0	registry	linked	MIT	MIT	MISSING	ports	339abbe78e73178762e23bea9dfd08e697eb3f3301cd4be981c0f78ba5859195
 base64ct	1.8.3	registry	not-built		n/a			2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06
 bigdecimal	0.4.10	registry	linked	MIT/Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	ports	4d6867f1565b3aad85681f1015055b087fcfd840d6aeee6eee7f2da317603695
-bitflags	1.3.2	registry	linked	MIT/Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a
+bitflags	1.3.2	registry	linked	MIT/Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,sshd	bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a
 bitflags	2.13.1	registry	not-built		n/a			b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da
 block-buffer	0.10.4	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,ports,sftp,sshd	3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71
 block-buffer	0.12.1	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa
 bstr	1.13.0	registry	linked	MIT OR Apache-2.0	MIT	COPYING,LICENSE-APACHE,LICENSE-MIT	ports	1f7dc094d718f2e1c1559ad110e27eeaae14a5465d3d56dd6dbd793079fbd530
 bstr	1.13.1	registry	linked	MIT OR Apache-2.0	MIT	COPYING,LICENSE-APACHE,LICENSE-MIT	ports	6bb31b46c14244e20ee9984b11bf5c992b91fb6939fea616e3512c8baecdbe5f
 bumpalo	3.20.3	registry	not-built		n/a			72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649
-byteorder	1.5.0	registry	linked	Unlicense OR MIT	MIT	COPYING,LICENSE-MIT,UNLICENSE	sshd	1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b
+byteorder	1.5.0	registry	linked	Unlicense OR MIT	MIT	COPYING,LICENSE-MIT,UNLICENSE	commands,sshd	1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b
 cc	1.2.67	registry	not-built		n/a			e17dd265a7d0f31ef544e1b20e03add05d3b45b491b633b10d67145d2acc1a38
 cc	1.4.4	registry	not-built		n/a			0ad534f4357a5264cce5019c989cf66a4f0dc4e0d1b1d15f8aacec0ff7360273
 cc	1.4.5	registry	build-only		n/a		std	005ec2760ca554fae18df7a11195552ec576cd665632a881bc011d5bb2fd4d80
@@ -140,10 +140,10 @@ grep-pcre2	0.1.10	registry	not-built		n/a			b752bb6f57dd3716e55b63a33ca05b5825c3
 grep-printer	0.3.1	registry	linked	Unlicense OR MIT	MIT	LICENSE-MIT,UNLICENSE	ports	fd76035e87871f51c1ee5b793e32122b3ccf9c692662d9622ef1686ff5321acb
 grep-regex	0.1.14	registry	linked	Unlicense OR MIT	MIT	LICENSE-MIT,UNLICENSE	ports	0ce0c256c3ad82bcc07b812c15a45ec1d398122e8e15124f96695234db7112ef
 grep-searcher	0.1.17	registry	linked	Unlicense OR MIT	MIT	LICENSE-MIT,UNLICENSE	ports	72348823a0eafc4bc2e9051064f28b5b42cc100b571b3a35d67918d711efcbc6
-hash32	0.3.1	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606
+hash32	0.3.1	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,sshd	47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606
 hashbrown	0.16.1	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	std	841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100
 hashbrown	0.17.1	registry	not-built		n/a			ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a
-heapless	0.9.3	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	25ba4bd83f9415b58b4ed8dc5714c76e626a105be4646c02630ad730ad3b5aa4
+heapless	0.9.3	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,sshd	25ba4bd83f9415b58b4ed8dc5714c76e626a105be4646c02630ad730ad3b5aa4
 heck	0.5.0	registry	build-only		n/a		sshd	2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea
 hex	0.4.3	registry	not-built		n/a			7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70
 hmac	0.13.0	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f
@@ -181,7 +181,7 @@ linux-raw-sys	0.12.1	registry	not-built		n/a			32a66949e030da00e8c7d4434b251670a
 litemap	0.8.3	registry	linked	Unicode-3.0	Unicode-3.0	LICENSE	ports	47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae
 log	0.4.33	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	ports	0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad
 log	0.4.34	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6
-managed	0.8.0	registry	linked	0BSD	0BSD	LICENSE-0BSD.txt	sshd	0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d
+managed	0.8.0	registry	linked	0BSD	0BSD	LICENSE-0BSD.txt	commands,sshd	0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d
 memchr	2.8.3	registry	linked	Unlicense OR MIT	MIT	COPYING,LICENSE-MIT,UNLICENSE	commands,ports	cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98
 memmap2	0.9.11	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	ports	d1219ed1b7f229ee7104d281dd01d6802fe28bb6e95d292942c4daacdeb798c0
 miniz_oxide	0.8.9	registry	not-built		n/a			1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316
@@ -285,13 +285,13 @@ signature	3.0.0	registry	linked	Apache-2.0 OR MIT	MIT	LICENSE-APACHE,LICENSE-MIT
 simd-adler32	0.3.10	registry	not-built		n/a			3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea
 slab	0.4.12	registry	not-built		n/a			0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5
 smallvec	1.15.2	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	ports	8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90
-smoltcp	0.14.0	registry	linked	0BSD	0BSD	LICENSE-0BSD.txt	sshd	
+smoltcp	0.14.0	registry	linked	0BSD	0BSD	LICENSE-0BSD.txt	commands,sshd	
 snafu	0.9.2	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	sshd	e45cb604038abb7b926b679887b3226d8d0f23874b66623625a0454be425a4b7
 snafu-derive	0.9.2	registry	build-only		n/a		sshd	287f59010008f0d7cf5e3b03196d666c1acc46c8d3e9cf34c28a1a7157601e72
 ssh-cipher	0.3.0	registry	not-built		n/a			d801accda99469cde6d73da741422610fdf6508a72d9a69d1b55cb241c720597
 ssh-encoding	0.3.0	registry	not-built		n/a			7b54d0ed0498daf3f78d82e00e28c8eec9d75a067c4cfbcc7a0f7d0f4077749e
 ssh-key	0.7.0-rc.11	registry	not-built		n/a			f9a32fae177b74a22aa9c5b01bf7e68b33545be32d9e381e248058d2adc15ce3
-stable_deref_trait	1.2.1	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	ports,sshd	6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596
+stable_deref_trait	1.2.1	registry	linked	MIT OR Apache-2.0	MIT	LICENSE-APACHE,LICENSE-MIT	commands,ports,sshd	6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596
 statrs	0.18.0	registry	not-built		n/a			2a3fe7c28c6512e766b0874335db33c94ad7b8f9054228ae1c2abd47ce7d335e
 std	0.0.0	toolchain	linked	MIT OR Apache-2.0	MIT	(toolchain notice set)	std	rust-src 1.95.0 with patches/rust-1.95.0-absd-std.patch
 std_detect	0.1.5	toolchain	linked	MIT OR Apache-2.0	MIT	(toolchain notice set)	std	rust-src 1.95.0 with patches/rust-1.95.0-absd-std.patch

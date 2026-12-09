@@ -50,7 +50,7 @@ REVIEWED = {
     # Re-pin 2026-11-12 (served-ram-probe): the 128M ram_below_minimum probe image uses the
     # release feature set (sshd_iso(release=True)); 128M, marker and checks unchanged.
     # Independent review: archived-runs/served-ram-probe-20261112/REPIN-REVIEW.md
-    "scripts/served-matrix.py": "0f040f36e4bb306a1ae47e71336a491cfa4e6a4f",
+    "scripts/served-matrix.py": "446c2a8bbb5afc4d91eb643e8b38d908e6ccd766",
     # Exact eight-mount oracle accepted by steward Claude git-0a, 2026-11-06 03:06Z.
     # outbox/20261106T0306Z-steward-mount-oracle-accept-01a1aa64.md
     # Acceptance record SHA256 eb847dee6010c10f19c874753ee701e5d7a2877ebe87150c860107478d5497ba.
@@ -97,7 +97,22 @@ REVIEWED = {
     # The unquoted-Tab echo step expects an empty line: Tab only separates words.
     # The continuation prompt step expects sshd's paste-on sequence before "> ".
     # The ^C step under cat expects the foreground-cancel handshake of interrupt().
-    "scripts/ssh_absd.py": "bf13386a8b037e196117ab9529c5103bef21103c",
+    # net-slice2a-20261127: the PTY oracle's managed /etc listing gains
+    # net-access.conf, the stored interactive default of a machine whose image
+    # brings no policy. Only that pty_shell_steps entry and its comment change,
+    # composed onto the post-Preview 3 batch (blob bf13386a plus that entry).
+    # Independent review: ACCEPT. The entry: archived slice 2a review
+    # (VERDICT.md item 5, VERDICT-R3.md). The composed pin:
+    # archived REVIEW-DELTA-ede084b1.md section 2.
+    # Re-pin 2026-11-29 (opus-accounted-default-20261129, owner GO accounted default): served-matrix.py
+    # follows the policy-selected FSD profile (file-server start record; accounted session end is the
+    # kernel end intent, sent=0); ssh_absd.py derives the storage slots= expectation from the boot's
+    # profile. Whole-file pins; independent review pending with that lane.
+    # access-261 (W4 compose 2026-12-04): EXTRA_COMMANDS also installs /bin/access,
+    # added to the blob above; nothing else changes. Review with the W4 composition.
+    # #250 boot recovery projection, paired with check-storage-fence-frozen.py.
+    # W4 rebase 2026-12-05: access-261 plus the fsd-recovery OWNER_SAMPLES entry.
+    "scripts/ssh_absd.py": "d8ada4b0a5f18efa964b645b57b9bd031148f5ea",
 }
 RUN, GHOST, SERVED, SSH = REVIEWED
 BASE_FIXTURES = {

@@ -73,9 +73,11 @@ cp "$root/target/x86_64-unknown-absd/release/broker_echo" "$root/broker-echo.elf
 # into the guest filesystem through init's pipe.
 rm -rf "$root/commands"
 mkdir -p "$root/commands"
-for command in echo pwd ls cat printenv uname mkdir rm mv cp head tail wc sha256sum stat df sync man more date uptime release sysinfo health net-status terminal-size ps interfaces ifconfig netstat dmesg effects logs owe hinv alibi; do
+for command in echo pwd ls cat printenv uname mkdir rm mv cp head tail wc sha256sum stat df access du realpath sync man more date uptime release sysinfo health net-status fetch terminal-size ps top interfaces ifconfig netstat dmesg effects logs owe hinv alibi; do
     llvm-strip-18 -o "$root/commands/$command" "$root/target/x86_64-unknown-absd/release/$command"
 done
+mkdir -p "$root/runtime"
+llvm-strip-18 -o "$root/runtime/exec-memory" "$root/target/x86_64-unknown-absd/release/exec_memory"
 llvm-strip-18 -o "$root/exec-probe.elf" "$root/target/x86_64-unknown-absd/release/exec_probe"
 # The file server matrix's session probe, installed as /bin/fsd-probe.
 llvm-strip-18 -o "$root/fsd-probe.elf" "$root/target/x86_64-unknown-absd/release/fsd_probe"
@@ -88,11 +90,14 @@ cp "$root/commands/alibi" "$root/commands/why"
 llvm-strip-18 -o "$root/commands/sh-probe" "$root/target/x86_64-unknown-absd/release/sh_probe"
 cp "$root/target/x86_64-unknown-absd/release/sh_launch" "$root/sh-launch.elf"
 cp "$root/target/x86_64-unknown-absd/release/netd_probe" "$root/netd-probe.elf"
-# #225 first-slice client (`net fetch URL [FILE]`). Built and staged for the
-# wire runbook; not installed in /bin until the owner admits it to the image.
+# #225 first-slice client (`net fetch URL [FILE]`): /bin/fetch in the
+# operator image (commands/fetch above; owner 2026-11-27), and this copy for
+# the wire runbook, which uploads it.
 llvm-strip-18 -o "$root/net-fetch.elf" "$root/target/x86_64-unknown-absd/release/fetch"
 # The #225 wire test's framing probe (not a command; never installed).
 llvm-strip-18 -o "$root/appnet-probe.elf" "$root/target/x86_64-unknown-absd/release/appnet_probe"
+# The routed-mount matrix's probe (#124; not a command; never installed).
+llvm-strip-18 -o "$root/fsd-route-probe.elf" "$root/target/x86_64-unknown-absd/release/fsd_route_probe"
 # The compatibility probe's worker (scripts/run-compat-probe.sh).
 cp "$root/target/x86_64-unknown-absd/release/compat_launch" "$root/compat-launch.elf"
 # The extended integration programs (other projects' code on ABSD) are

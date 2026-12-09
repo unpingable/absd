@@ -64,7 +64,7 @@ struct WaitPin {
 /// The process remains CPU-owned throughout a released-lock continuation;
 /// stop may become Requested but reclamation must wait for its later hardware
 /// departure. No `&mut Process` or table reference escapes this function.
-fn current_wait_pin() -> Option<WaitPin> {
+fn current_wait_pin_on(cpu: u8) -> Option<WaitPin> {
     let slot = crate::cpu::current();
     if slot == crate::cpu::NO_TASK {
         return None;
@@ -72,12 +72,16 @@ fn current_wait_pin() -> Option<WaitPin> {
     let process = &unsafe { crate::sched::table() }.entries[slot];
     assert!(process.has_execution_claim());
     let claim = process.cpu_owner.expect("device wait without CPU owner");
-    assert_eq!(claim.cpu, BSP);
+    assert_eq!(claim.cpu, cpu);
     Some(WaitPin {
         slot,
         pid: process.pid,
         claim,
     })
+}
+
+fn current_wait_pin() -> Option<WaitPin> {
+    current_wait_pin_on(BSP)
 }
 
 /// Bootstrap initialization runs alone with IF=0. Publish lock ownership
@@ -243,6 +247,8 @@ pub extern "C" fn bsp_kernel_enter() {
 /// have been committed. An owned task remains pinned until departure.
 #[unsafe(no_mangle)]
 pub extern "C" fn bsp_kernel_leave() {
+    #[cfg(feature = "memory-object-experiment")]
+    crate::syscalls::memory_object::flush_before_return(crate::cpu::current());
     release(BSP);
 }
 
@@ -364,6 +370,53 @@ fn wait_window(site: WaitSite, wait: impl FnOnce() -> bool) -> bool {
         return progress;
     }
     wait()
+}
+
+/// A bounded runtime-memory wait retains the caller's exact CPU claim while
+/// allowing lock-free invalidation ACKs and ordinary interrupt progress.
+#[cfg(feature = "memory-object-experiment")]
+struct RuntimeWait;
+
+#[cfg(feature = "memory-object-experiment")]
+impl absd_kernel::runtime_memory::WaitWindow for RuntimeWait {
+    type Pin = Option<WaitPin>;
+
+    fn current_cpu(&self) -> u8 {
+        crate::cpu::id()
+    }
+
+    fn assert_held(&self, cpu: u8) {
+        assert_held(cpu);
+    }
+
+    fn wait_pin(&self, cpu: u8) -> Self::Pin {
+        current_wait_pin_on(cpu)
+    }
+
+    fn release(&mut self, cpu: u8) {
+        release(cpu);
+    }
+
+    fn bounded_pause(&mut self) {
+        unsafe { asm!("sti", "pause", "cli", options(nomem, nostack)) };
+    }
+
+    fn acquire(&mut self, cpu: u8) {
+        acquire(cpu);
+    }
+
+    fn assert_wait_pin(&self, cpu: u8, pin: Self::Pin) {
+        assert_eq!(
+            current_wait_pin_on(cpu),
+            pin,
+            "runtime memory wait owner changed"
+        );
+    }
+}
+
+#[cfg(feature = "memory-object-experiment")]
+pub fn runtime_memory_wait() {
+    absd_kernel::runtime_memory::runtime_memory_wait(&mut RuntimeWait);
 }
 
 /// Idle owns no task or device continuation. Returning from the interrupt

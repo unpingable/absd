@@ -433,7 +433,8 @@ mod clock_tests {
 
     #[test]
     fn configuration_limits_and_fragmentation_preserve_whole_frames() {
-        for length in [4108usize, 8207, 12306, 16405] {
+        // One through five maximal components; 16405 was the bound with four.
+        for length in [4108usize, 8207, 12306, 16405, 20504] {
             let bytes = vec![0xa5; length];
             let frame = encode(CONFIG, &bytes).unwrap();
             assert_eq!(frame.len(), length + 3);
@@ -451,15 +452,16 @@ mod clock_tests {
                 assert_eq!(d.next(), Ok(None));
             }
         }
-        assert_eq!(encode(CONFIG, &vec![1; 16406]), Err(Malformed));
+        assert_eq!(MAX_APPLY_REQUEST, 20504);
+        assert_eq!(encode(CONFIG, &vec![1; 20505]), Err(Malformed));
         assert_eq!(encode(MACHINE, &vec![b'x'; 8193]), Err(Malformed));
         assert_eq!(encode(MACHINE, &vec![b'x'; 8192]).unwrap().len(), 8195);
         let mut d = Decoder::new(REQUESTS);
-        d.push(&[CONFIG, 0x16, 0x40]);
+        d.push(&[CONFIG, 0x19, 0x50]);
         assert_eq!(
             d.next(),
             Err(Malformed),
-            "advertised16406 must fail before payload accumulation"
+            "advertised 20505 must fail before payload accumulation"
         );
     }
 }

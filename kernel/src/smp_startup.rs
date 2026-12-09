@@ -67,13 +67,13 @@ pub fn prepare_mapping(nic: bool) {
         }
     }
 }
-pub fn begin() -> u64 {
+pub fn begin(creator: &absd_kernel::process::KernelCreator) -> u64 {
     assert!(enabled());
     assert!(!ACTIVE.swap(true, Ordering::AcqRel));
     if crate::smp_app_pressure::startup_mode() {
-        return begin_multicore();
+        return begin_multicore(creator);
     }
-    let pid = unsafe { crate::sched::spawn_startup_actor() };
+    let pid = unsafe { crate::sched::spawn_startup_actor(creator) };
     assert_eq!(pid, 1);
     crate::ap::start_user_scheduler();
     let start = unsafe { core::arch::x86_64::_rdtsc() };
@@ -176,13 +176,13 @@ pub fn finish(pid: u64, mapping: (u64, usize, u64)) {
     );
 }
 
-fn begin_multicore() -> u64 {
+fn begin_multicore(creator: &absd_kernel::process::KernelCreator) -> u64 {
     crate::kernel_lock::assert_held(0);
     let actors = crate::smp_app_pressure::reservation() as usize;
     assert!(matches!(crate::cpu::count(), 4 | 6));
     unsafe { FRAME_BASELINE = kernel_frame_census() };
     for index in 0..actors {
-        let pid = unsafe { crate::sched::spawn_startup_actor_role(200 + index as u64) };
+        let pid = unsafe { crate::sched::spawn_startup_actor_role(creator, 200 + index as u64) };
         assert_eq!(pid, index as u64 + 1);
         unsafe { (*core::ptr::addr_of_mut!(PIDS))[index] = pid };
         crate::serial::write("SMP STARTUP RESTRICTED pid=");

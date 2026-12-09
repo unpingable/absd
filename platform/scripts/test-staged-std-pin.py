@@ -152,7 +152,7 @@ class StagedStdPin(unittest.TestCase):
 MUTANTS = {
     # name: (path, defect, the test that must fail)
     "pin-stale": (SHARED, lambda s: s.replace('"files": 2252', '"files": 2251', 1), "test_pin_matches_recomputed"),
-    "stage-library-moved": (STAGE_LIBRARY, lambda s: s.replace("-eq 45935602", "-eq 45935603", 1),
+    "stage-library-moved": (STAGE_LIBRARY, lambda s: s.replace("-eq 45936315", "-eq 45936316", 1),
                             "test_pin_matches_stage_library"),
     "helper-own-literal": (TOOLS[0], lambda s: s.replace(
         'std_sha = staged_std.require_pinned(library)["sha256"]',

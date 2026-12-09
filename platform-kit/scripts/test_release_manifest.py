@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/release_manifest.py over a tiny fake release:
+manifest determinism, verify (intact, corrupted, unrecorded), the ISO's
+extracted contents, the kernel comparison (bytes, compared stripped,
+differs), the toolchain comparison, and the fingerprint's agreement with
+scripts/verify-inputs.sh's shell pipeline.
+
+    python3 scripts/test_release_manifest.py
+"""
+
+import os
+import json
+from unittest.mock import patch
+import pathlib
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+
+here = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(here))
+import release_manifest as rm  # noqa: E402
+import served_kernel
+
+ELF = pathlib.Path("/bin/true")
+FAKE_TOOLCHAIN = {
+    "toolchain.rustc": {"commit_hash": "a" * 40, "release": "1.95.0"},
+    "toolchain.kernel_rustc": {"commit_hash": "b" * 40, "rustup_toolchain": "stable"},
+    "toolchain.host": {"xorriso": "xorriso 1.5.6"},
+}
+
+
+def git(path, *args):
+    subprocess.run(["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True,
+                   capture_output=True)
+
+
+def write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data if isinstance(data, bytes) else data.encode())
+
+
+def build_id_flipped(src, dest, text_too=False):
+    """A copy of the ELF `src` whose GNU build-id differs (and, with
+    text_too, one byte of .text)."""
+    data = bytearray(src.read_bytes())
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+    sections = [struct.unpack_from("<IIQQQQ", data, shoff + i * shentsize) for i in range(shnum)]
+    stroff = sections[shstrndx][4]
+    for name, kind, _, _, offset, size in sections:
+        label = bytes(data[stroff + name:data.index(b"\0", stroff + name)])
+        if label == b".note.gnu.build-id":
+            namesz, descsz, _ = struct.unpack_from("<III", data, offset)
+            desc = offset + 12 + ((namesz + 3) & ~3)
+            data[desc] ^= 0xFF
+        if text_too and label == b".text":
+            data[offset + size // 2] ^= 0xFF
+    dest.write_bytes(bytes(data))
+    dest.chmod(0o755)
+
+
+def make_iso(kernel, cfg, out, work):
+    tree = pathlib.Path(work) / ("iso-" + out.stem)
+    write(tree / "boot" / "absd-kernel", kernel.read_bytes())
+    write(tree / "boot" / "grub" / "grub.cfg", cfg)
+    subprocess.run(["xorriso", "-as", "mkisofs", "-r", "-o", str(out), str(tree)], check=True, capture_output=True)
+
+
+class DocumentConfigurationTest(unittest.TestCase):
+    def test_disabled_and_unbound_installed_app(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
+            root = pathlib.Path(directory)
+            self.assertEqual(rm.document_configuration(root, root), {"enabled": False})
+            write(root / "tree/bin/https-document", b"app")
+            with self.assertRaisesRegex(rm.Failed, "without ABSD_HTTPS_DOCUMENT=1"):
+                rm.document_configuration(root, root)
+
+    def test_receipt_binds_selection_bytes_source_and_stage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            platform, release, stage = root / "platform", root / "release", root / "stage"
+            write(platform / "commands/https-document", b"app")
+            write(release / "tree/bin/https-document", b"app")
+            write(platform / "tls/Cargo.lock", b"lock")
+            write(platform / "targets/x86_64-unknown-absd.json", b"target")
+            write(stage / "STAGE.json", '{"ring": "pinned"}')
+            receipt = {"application": {"schema": "absd-https-document-build/1", "fixture_selectors": False},
+                       "source_revision": "revision", "source_tree": "tree", "tracked_dirty": False,
+                       "untracked_source": False, "ring_stage": {"ring": "pinned"},
+                       "outputs": {"https_document": {"sha256": rm.sha256_bytes(b"app"), "bytes": 3}},
+                       "cargo_lock_sha256": rm.sha256_bytes(b"lock"),
+                       "target_sha256": rm.sha256_bytes(b"target"), "staged_std_source_sha256": "a" * 64}
+            path = root / "receipt.json"
+            path.write_text(json.dumps(receipt))
+            env = {"ABSD_HTTPS_DOCUMENT": "1", "ABSD_TLS_STAGE": str(stage),
+                   "ABSD_HTTPS_DOCUMENT_RECEIPT": str(path)}
+            def identity(_, *args):
+                return "tree" if args[-1] == "HEAD^{tree}" else "revision"
+            with patch.dict(os.environ, env, clear=True), patch.object(rm, "git", side_effect=identity):
+                selected = rm.document_configuration(platform, release)
+                self.assertTrue(selected["enabled"])
+                self.assertEqual(selected["build_receipt_sha256"], rm.sha256_file(path))
+                for field, value in (("source_revision", "other"), ("tracked_dirty", True),
+                                     ("ring_stage", {})):
+                    changed = dict(receipt, **{field: value})
+                    path.write_text(json.dumps(changed))
+                    with self.assertRaises(rm.Failed):
+                        rm.document_configuration(platform, release)
+                path.write_text(json.dumps(receipt))
+                write(release / "tree/bin/https-document", b"changed")
+                with self.assertRaises(rm.Failed):
+                    rm.document_configuration(platform, release)
+
+
+@unittest.skipUnless(shutil.which("xorriso") and shutil.which(rm.STRIP) and ELF.is_file(), "needs xorriso, "
+                     f"{rm.STRIP}, and an ELF at {ELF}")
+class ReleaseManifestTest(unittest.TestCase):
+    def setUp(self):
+        self.work = pathlib.Path(tempfile.mkdtemp(prefix="test-release-manifest-"))
+        self.platform = self.work / "platform"
+        self.kernel = self.work / "kernel"
+        self.release = self.work / "release"
+        p = self.platform
+        write(p / "scripts" / "verify-inputs.sh",
+              'test "$(git -C "$pulse" rev-parse HEAD)" = \\\n    ' + "1" * 40 + ' || fail\n')
+        write(p / ".cargo" / "config.toml",
+              '[unstable]\nbuild-std = ["core"]\n[target.x86_64-unknown-absd]\nrustflags = ["-C", "x"]\n')
+        for name in ("scripts/rustc-staged.sh", "scripts/prepare-and-build.sh", "user-linker.ld",
+                     "patches/rust-1.95.0-absd-std.patch", "pins/library.Cargo.lock", "targets/x.json"):
+            write(p / name, name)
+        write(p / "commands" / "ls", b"\x7fELF ls")
+        write(p / "sshd.elf", ELF.read_bytes())
+        write(p / "manpages" / "man1" / "ls.1", "LS(1)\n")
+        git(p, "init", "-q")
+        git(p, "add", ".")
+        git(p, "commit", "-q", "-m", "platform")
+        write(self.kernel / "Makefile", "durable-iso:\n")
+        git(self.kernel, "init", "-q")
+        git(self.kernel, "add", ".")
+        git(self.kernel, "commit", "-q", "-m", "kernel")
+        r = self.release
+        write(r / "tree" / "bin" / "ls", (p / "commands" / "ls").read_bytes())
+        write(r / "tree" / "share" / "man" / "man1" / "ls.1", "LS(1)\n")
+        write(r / "sshd.elf", ELF.read_bytes())
+        write(r / "release", "absd-release 1\nrelease=t1\nkernel_abi=1\nfsd_protocol=2\nfs_format=2\napp_abi=1\n"
+                             "check=0\n")
+        self.cfg = "set timeout=0\n"
+        make_iso(ELF, self.cfg, r / rm.ISO, self.work)
+
+    def tearDown(self):
+        shutil.rmtree(self.work)
+
+    def build(self):
+        return rm.build(self.release, self.platform, self.kernel, partial=True, built="2026-10-02T00:00:00Z",
+                        toolchain=FAKE_TOOLCHAIN, components=None)
+
+    def test_manifest_is_deterministic_and_parses(self):
+        first = self.build()
+        second = self.build()
+        self.assertEqual(first, second)
+        doc = tomllib.loads(first)
+        self.assertEqual(doc["release"]["id"], "t1")
+        self.assertEqual(doc["identity"]["fs_format"], 2)
+        self.assertEqual(doc["filesystem"]["formats_accepted"], [2])
+        files = doc["artifacts"]["files"]
+        self.assertEqual(list(files), sorted(files))
+        self.assertEqual(files["tree/bin/ls"]["origin"], "commands/ls")
+        self.assertEqual(files["tree/share/man/man1/ls.1"]["origin"], "manpages/man1/ls.1")
+        self.assertEqual(files["release"]["origin"], "release tool")
+        self.assertEqual(doc["source"]["kernel_tree_clean"], True)
+        self.assertEqual(doc["source"]["coordination_pins"]["pulse_commit"], "1" * 40)
+        self.assertEqual(doc["build"]["rustflags"], ["-C", "x"])
+        self.assertEqual(doc["build"]["kernel_image"]["EXTERNAL_KERNEL_FEATURES"], served_kernel.FEATURES)
+        self.assertEqual(doc["build"]["kernel_image"]["ABSD_LOCAL_CONSOLE"], "1")
+        self.assertEqual(doc["build"]["kernel_image"]["EXTERNAL_INPUT_sha256"], rm.sha256_bytes(b""))
+        self.assertEqual(doc["schema"], "absd-release-manifest/2")
+        self.assertEqual(doc["artifacts"]["iso"]["boot/absd-kernel"], rm.sha256_file(ELF))
+        self.assertEqual(doc["artifacts"]["iso"]["boot/grub/grub.cfg"], rm.sha256_bytes(self.cfg.encode()))
+        self.assertNotIn(rm.MANIFEST, files)
+
+    def test_recorded_features_equal_the_effective_served_build(self):
+        # Exercise the live builder prefix with a real make, never a compiler.
+        write(self.kernel / "Makefile", 'durable-iso:\n\t@printf \'%s\\n\' "$(EXTERNAL_KERNEL_FEATURES)"\n')
+        result = subprocess.run([*served_kernel.kernel_make(), "--no-print-directory", "-C", str(self.kernel),
+                                 "durable-iso"], env=dict(os.environ, EXTERNAL_KERNEL_FEATURES="ambient-feature"),
+                                check=True, capture_output=True, text=True)
+        doc = tomllib.loads(self.build())
+        self.assertEqual(doc["build"]["kernel_image"]["EXTERNAL_KERNEL_FEATURES"], result.stdout.strip())
+
+    def test_verify_intact_corrupt_and_unrecorded(self):
+        self.build()
+        self.assertEqual(rm.verify(self.release), [])
+        write(self.release / "tree" / "bin" / "ls", b"\x7fELF LS")
+        write(self.release / "stray", "x")
+        problems = rm.verify(self.release)
+        self.assertIn("digest mismatch tree/bin/ls", problems)
+        self.assertIn("unrecorded file stray", problems)
+        (self.release / "sshd.elf").unlink()
+        self.assertIn("missing sshd.elf", rm.verify(self.release))
+
+    def test_verify_detects_a_changed_iso_kernel(self):
+        self.build()
+        build_id_flipped(ELF, self.work / "k2", text_too=True)
+        make_iso(self.work / "k2", self.cfg, self.release / rm.ISO, self.work)
+        problems = rm.verify(self.release)
+        self.assertIn(f"digest mismatch {rm.ISO}:boot/absd-kernel", problems)
+        self.assertIn(f"digest mismatch {rm.ISO}:kernel_normalized", problems)
+
+    def test_compare_kernel_bytes_stripped_and_differs(self):
+        self.build()
+        manifest = self.release / rm.MANIFEST
+        results, ok = rm.compare(manifest, self.platform, self.release / rm.ISO)
+        self.assertTrue(ok)
+        self.assertEqual(results[rm.ISO]["kernel"], "identical")
+        self.assertEqual(results["tree/bin/ls"]["result"], "identical")
+        self.assertEqual(results["release"]["result"], "not rebuilt")
+
+        build_id_flipped(ELF, self.work / "k-path", text_too=False)
+        make_iso(self.work / "k-path", self.cfg, self.work / "rebuilt.iso", self.work)
+        results, ok = rm.compare(manifest, self.platform, self.work / "rebuilt.iso")
+        self.assertTrue(ok)
+        self.assertEqual(results[rm.ISO]["kernel"], "identical when compared stripped")
+        self.assertTrue(results[rm.ISO]["kernel_method"].startswith("compared stripped"))
+
+        build_id_flipped(ELF, self.work / "k-text", text_too=True)
+        make_iso(self.work / "k-text", self.cfg, self.work / "other.iso", self.work)
+        results, ok = rm.compare(manifest, self.platform, self.work / "other.iso")
+        self.assertFalse(ok)
+        self.assertEqual(results[rm.ISO]["kernel"], "differs")
+
+        write(self.platform / "commands" / "ls", b"\x7fELF other")
+        results, ok = rm.compare(manifest, self.platform, self.release / rm.ISO)
+        self.assertFalse(ok)
+        self.assertEqual(results["tree/bin/ls"]["result"], "differs")
+        rm.write_receipt(self.work / rm.RECEIPT, manifest, results, ok, [], {"note": "x"})
+        receipt = tomllib.loads((self.work / rm.RECEIPT).read_text())
+        self.assertEqual(receipt["reconstruction"]["result"], "not reconstructed")
+        self.assertEqual(receipt["files"]["tree/bin/ls"]["result"], "differs")
+
+    def test_toolchain_mismatches_are_named(self):
+        doc = tomllib.loads(rm.toml_dump({"toolchain.kernel_rustc": {"commit_hash": "b" * 40},
+                                          "toolchain.host": {"xorriso": "xorriso 1.5.6", "qemu": "8.2.2"}}))
+        here = {"toolchain.kernel_rustc": {"commit_hash": "c" * 40},
+                "toolchain.host": {"xorriso": "xorriso 1.5.6", "qemu": "9.0"}}
+        problems = rm.toolchain_mismatches(doc, here)
+        self.assertEqual(len(problems), 2)
+        self.assertTrue(problems[0].startswith("toolchain.kernel_rustc.commit_hash"))
+        self.assertTrue(problems[1].startswith("toolchain.host.qemu"))
+        self.assertEqual(rm.toolchain_mismatches(doc, {"toolchain.kernel_rustc": {"commit_hash": "b" * 40},
+                                                       "toolchain.host": {"xorriso": "xorriso 1.5.6",
+                                                                          "qemu": "8.2.2"}}), [])
+
+    def test_fingerprint_matches_the_shell_pipeline(self):
+        base = self.work / "src"
+        write(base / "library" / "b" / "x.rs", "x")
+        write(base / "library" / "a.rs", "a")
+        write(base / "library" / "B.rs", "B")
+        shell = subprocess.run("find library -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | "
+                               "sha256sum | awk '{print $1}'", shell=True, cwd=base, check=True,
+                               capture_output=True, text=True).stdout.strip()
+        self.assertEqual(rm.tree_fingerprint(base, "library"), (shell, 3, 3, 0))
+        dot = subprocess.run("find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | "
+                             "awk '{print $1}'", shell=True, cwd=base / "library", check=True,
+                             capture_output=True, text=True).stdout.strip()
+        self.assertEqual(rm.dot_tree_hash(base / "library"), dot)
+
+    def test_toml_strings_round_trip(self):
+        doc = {"t": {"plain": 'a "quoted" \\ value', "list": ["x", "y"], "inline": {"b": 1, "a": True},
+                     "dotted.key": "v"}}
+        self.assertEqual(tomllib.loads(rm.toml_dump(doc))["t"],
+                         {"plain": 'a "quoted" \\ value', "list": ["x", "y"], "inline": {"a": True, "b": 1},
+                          "dotted.key": "v"})
+
+
+class ReconstructionFeaturesTest(unittest.TestCase):
+    """Execute the real reconstruction script with a tiny source repository.
+
+    Only toolchain preflight/comparison and rustc identity are fixture tools.
+    Git cloning, the shell recipe and make run normally; no kernel is built.
+    """
+    def reconstruction(self, directory, features, document=False, local_console="1"):
+        root = pathlib.Path(directory)
+        tools = root / "fixture-tools" / "scripts"
+        tools.mkdir(parents=True)
+        shutil.copyfile(here / "reconstruct-release.sh", tools / "reconstruct-release.sh")
+        write(tools / "served_kernel.py", 'raise SystemExit("current policy must not be used for replay")\n')
+        write(tools / "release_manifest.py", '''import pathlib, sys, tomllib
+if sys.argv[1] == "compare":
+    iso = pathlib.Path(sys.argv[sys.argv.index("--iso") + 1])
+    manifest = pathlib.Path(sys.argv[sys.argv.index("--manifest") + 1])
+    expected = tomllib.loads(manifest.read_text())["build"]["kernel_image"]["EXTERNAL_KERNEL_FEATURES"]
+    assert iso.read_text() == expected + "\\n", (iso.read_text(), expected)
+    pathlib.Path(sys.argv[sys.argv.index("--receipt") + 1]).write_text("compared\\n")
+elif sys.argv[1] != "toolchain-check":
+    raise SystemExit("unexpected fixture command")
+''')
+        source = root / "kernel source"
+        write(source / "Makefile", 'durable-iso:\n\t@mkdir -p build/durable\n'
+              '\t@printf \'%s\\n\' "$(EXTERNAL_KERNEL_FEATURES)" > build/durable/absd-durable-0.iso\n'
+              '\t@printf \'%s\\n\' "$(LOGD_ELF)" "$(LOGD_FAULT)" > build/durable/logger.flags\n'
+              '\t@printf \'%s\\n\' "$(ABSD_LOCAL_CONSOLE)" > build/durable/local-console.flag\n')
+        git(source, "init", "-q")
+        git(source, "add", ".")
+        git(source, "commit", "-q", "-m", "fixture")
+        revision = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+        binaries = root / "bin"
+        write(binaries / "rustc", '#!/bin/sh\nprintf \'commit-hash: ' + "b" * 40 + '\\n\'\n')
+        (binaries / "rustc").chmod(0o755)
+        products = root / "products"
+        products.mkdir()
+        variables = dict(rm.KERNEL_MAKE)
+        if features is None:
+            variables.pop("EXTERNAL_KERNEL_FEATURES")
+        else:
+            variables["EXTERNAL_KERNEL_FEATURES"] = features
+        if local_console is None:
+            variables.pop("ABSD_LOCAL_CONSOLE", None)
+        else:
+            variables["ABSD_LOCAL_CONSOLE"] = local_console
+        variables["EXTERNAL_INPUT_sha256"] = rm.sha256_bytes(b"")
+        doc = {"schema": rm.SCHEMA, "release": {"id": "fixture"},
+               "source": {"kernel_commit": revision, "kernel_repository": str(source),
+                          "platform_commit": "c" * 40, "platform_repository": str(products)},
+               "build": {"platform_root": str(root / "unused-platform"), "kernel_root": str(root / "unused-kernel")},
+               "build.kernel_image": variables, "toolchain.kernel_rustc": {"commit_hash": "b" * 40}}
+        options = []
+        if document:
+            stage = root / 'TLS stage'
+            write(stage / 'STAGE.json', '{"ring": "pinned"}')
+            digest = rm.sha256_bytes(b'{"ring":"pinned"}')
+            doc['build.https_document'] = {'enabled': True, 'ring_stage_sha256': digest}
+            doc['artifacts.files'] = {'tree/bin/https-document': {'sha256': 'a' * 64}}
+            options = ['--tls-stage', str(stage)]
+        manifest = root / "manifest.toml"
+        manifest.write_text(rm.toml_dump(doc))
+        clone = root / "replayed kernel"
+        work = root / "work"
+        result = subprocess.run(["sh", str(tools / "reconstruct-release.sh"), "--workdir", str(work),
+                                 "--kernel-dir", str(clone), "--platform-products", str(products), *options, str(manifest)],
+                                env=dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ["PATH"],
+                                         EXTERNAL_KERNEL_FEATURES="ambient-feature", ABSD_LOCAL_CONSOLE="ambient-invalid", MAKEFLAGS="-e"),
+                                capture_output=True, text=True)
+        return result, clone, work
+
+    def test_reconstruction_replays_recorded_features_without_current_policy(self):
+        for features in (served_kernel.FEATURES, "fixture-feature,other-feature", ""):
+            with self.subTest(features=features), tempfile.TemporaryDirectory() as directory:
+                result, clone, work = self.reconstruction(directory, features)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((clone / "build/durable/absd-durable-0.iso").read_text(), features + "\n")
+                self.assertEqual((work / "reconstruction-receipt.toml").read_text(), "compared\n")
+
+    def test_logger_policy_is_recorded_and_replayed(self):
+        self.assertEqual(rm.KERNEL_MAKE["LOGD_ELF"], "absd-logd.elf")
+        self.assertEqual(rm.KERNEL_MAKE["LOGD_FAULT"], "0")
+        with tempfile.TemporaryDirectory() as directory:
+            result, clone, _ = self.reconstruction(directory, served_kernel.FEATURES)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((clone / "build/durable/logger.flags").read_text().splitlines(),
+                             [str(pathlib.Path(directory) / "products/absd-logd.elf"), "0"])
+
+    def test_local_console_policy_is_recorded_and_replayed_without_ambient_defaults(self):
+        self.assertEqual(rm.KERNEL_MAKE["ABSD_LOCAL_CONSOLE"], "1")
+        for flag in ("0", "1"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as directory:
+                result, clone, _ = self.reconstruction(directory, served_kernel.FEATURES, local_console=flag)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((clone / "build/durable/local-console.flag").read_text(), flag + "\n")
+
+    def test_unrecorded_or_invalid_console_policy_refuses_before_cloning(self):
+        for flag in (None, "yes", "2", ""):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as directory:
+                result, clone, work = self.reconstruction(directory, served_kernel.FEATURES, local_console=flag)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ABSD_LOCAL_CONSOLE", result.stderr)
+                self.assertFalse(clone.exists())
+                self.assertFalse(work.exists())
+
+    def test_enabled_app_preflight_accepts_exact_stage_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, _, _ = self.reconstruction(directory, served_kernel.FEATURES, document=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_unbound_app_and_missing_or_wrong_stage_refused_before_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            manifest = root / 'manifest.toml'
+            stage = root / 'stage'
+            write(stage / 'STAGE.json', '{"ring": "wrong"}')
+            cases = [({}, [], 'selection disagree'),
+                     ({'enabled': True, 'ring_stage_sha256': 'a' * 64}, [], '--tls-stage'),
+                     ({'enabled': True, 'ring_stage_sha256': 'a' * 64}, ['--tls-stage', str(stage)], 'differs')]
+            for config, options, reason in cases:
+                manifest.write_text(rm.toml_dump({'schema': rm.SCHEMA, 'build.https_document': config,
+                                                 'artifacts.files': {'tree/bin/https-document': {'sha256': 'b' * 64}}}))
+                result = subprocess.run(['sh', str(here / 'reconstruct-release.sh'), *options, str(manifest)],
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+                self.assertNotIn('RELEASE TOOLCHAIN', result.stdout + result.stderr)
+
+    def test_a_v1_manifest_is_sent_to_its_own_platform_commit(self):
+        # The accepted candidate 8 release's manifest (absd-release-manifest/1,
+        # no recorded feature selection), retained as a fixture.
+        candidate8 = here / "testdata" / "candidate8-release-manifest-v1.toml"
+        recorded = tomllib.loads(candidate8.read_text())
+        self.assertEqual(recorded["schema"], "absd-release-manifest/1")
+        with tempfile.TemporaryDirectory() as directory:
+            work, clone = pathlib.Path(directory) / "work", pathlib.Path(directory) / "kernel"
+            result = subprocess.run(["sh", str(here / "reconstruct-release.sh"), "--workdir", str(work),
+                                     "--kernel-dir", str(clone), "--platform-products", directory, str(candidate8)],
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("reconstruct a /1 manifest with reconstruct-release.sh at its own platform commit "
+                          f"({recorded['source']['platform_commit']})", result.stderr)
+            self.assertNotIn("RELEASE TOOLCHAIN", result.stdout + result.stderr)
+            self.assertFalse(work.exists())
+            self.assertFalse(clone.exists())
+
+    def test_unknown_or_missing_schema_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for schema in ("absd-release-manifest/3", None):
+                manifest = pathlib.Path(directory) / "manifest.toml"
+                doc = {"release": {"id": "x"}} if schema is None else {"schema": schema, "release": {"id": "x"}}
+                manifest.write_text(rm.toml_dump(doc))
+                result = subprocess.run(["sh", str(here / "reconstruct-release.sh"), str(manifest)],
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unsupported manifest schema" if schema else "manifest has no schema", result.stderr)
+
+    def test_missing_feature_selection_refuses_before_cloning_or_building(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result, clone, work = self.reconstruction(directory, None)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("manifest lacks build.kernel_image.EXTERNAL_KERNEL_FEATURES", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertFalse(clone.exists())
+            self.assertFalse(work.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

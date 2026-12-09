@@ -45,8 +45,8 @@ pub enum Reserve {
 }
 
 /// The reply frame (unstamped) for a reserve result.
-pub fn reserve_reply(result:Result<LeaseStatus,i64>)->Vec<u8>{
-    match result{Ok(observation)=>Frame::reply(0).bytes(&observation.to_bytes()).finish(),Err(code)=>Frame::reply(code).finish()}
+pub fn reserve_reply(result:Result<LeaseStatus,i64>)->crate::proto::UnstampedFrame{
+    match result{Ok(observation)=>Frame::reply(0).bytes(&observation.to_bytes()).finish_unstamped(),Err(code)=>Frame::reply(code).finish_unstamped()}
 }
 pub struct Registry<K:Kernel>{kernel:K,rows:[Option<Entry>;48],next:usize,closing:bool,violation:Option<Reservation>}
 impl<K:Kernel> Registry<K> {

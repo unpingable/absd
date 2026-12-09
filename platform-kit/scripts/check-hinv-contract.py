@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Run real kernel boot-record emission statements through hinv's parser."""
+import argparse
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+
+def function(text, name):
+    found = re.findall(r'^(?:pub )?fn ' + name + r'\([^\n]*\)[^\n]*\{\n.*?^}',
+                       text, re.M | re.S)
+    if len(found) != 1:
+        raise ValueError(f'expected one producer helper {name}, found {len(found)}')
+    return found[0]
+
+
+def record(text, start, finish):
+    if text.count(start) != 1:
+        raise ValueError(f'expected one producer anchor {start!r}')
+    tail = text.split(start, 1)[1]
+    if finish not in tail:
+        raise ValueError(f'missing producer end {finish!r}')
+    return start + tail.split(finish, 1)[0] + finish
+
+
+def emitter(root, kernel, drift=False):
+    block = (kernel / 'src/block.rs').read_text()
+    main = (kernel / 'src/main.rs').read_text()
+    serial = (kernel / 'src/serial.rs').read_text()
+    nvme = record(block, 'serial::write("NVME CONTROLLER pci=");', 'serial::write("\\n");')
+    ahci = record(block, 'serial::write("AHCI CONTROLLER pci=");', 'serial::write("\\n");')
+    disk = record(main, 'serial_write(match block::backend() {', '" access=read-only\\n"\n            });')
+    display = record(main, 'serial_write("FRAMEBUFFER CONSOLE OK width=");', 'serial_write("\\n");')
+    if drift:
+        # Change the real producer's field spelling; do not change the consumer.
+        if nvme.count('" vendor="') != 1:
+            raise ValueError('NVME drift control needs one vendor field')
+        nvme = nvme.replace('" vendor="', '" vendor_id="')
+    helpers = '\n'.join(function(serial, name) for name in ('hex', 'hex_digits', 'decimal'))
+    return r'''#![allow(dead_code)]
+#[path=ROOT] mod inventory;
+use inventory::{boot_fact, Class};
+thread_local! { static OUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) }; }
+mod serial {
+    pub fn byte_out(value: u8) { super::OUT.with(|out| out.borrow_mut().push(value)); }
+    pub fn write(text: &str) { for byte in text.bytes() { byte_out(byte); } }
+    HELPERS
+}
+use serial::{write as serial_write, decimal as serial_decimal, hex as serial_hex};
+FIELD
+struct Pci { bus: u8, device: u8, function: u8 }
+struct Identity { pci: Pci, vendor: u16, device: u16, version: u32, volatile_write_cache: bool, port: u8 }
+impl Identity {
+    fn serial(&self) -> &[u8] { b"D" }
+    fn model(&self) -> &[u8] { b"Real producer statement fixture" }
+}
+#[derive(Clone, Copy, PartialEq)] struct Channel { shift: u8, bits: u8 }
+struct Geometry { width: u32, height: u32, pitch: u32, bytes_per_pixel: u32, red: Channel, green: Channel, blue: Channel }
+struct Summary { columns: u32, rows: u32, scale: u32, address: u64 }
+mod block {
+    #[derive(Clone, Copy)] pub enum Backend { Nvme, Ahci, Ata }
+    thread_local! { pub static VALUE: std::cell::Cell<(Option<Backend>, bool)> = const { std::cell::Cell::new((None, false)) }; }
+    pub fn backend() -> Option<Backend> { VALUE.with(|v| v.get().0) }
+    pub fn writable() -> bool { VALUE.with(|v| v.get().1) }
+}
+fn check(source: &[u8], class: Class) {
+    let bytes = OUT.with(|out| std::mem::take(&mut *out.borrow_mut()));
+    let bytes = bytes.strip_suffix(b"\n").expect("producer newline");
+    let fact = boot_fact(source, bytes).unwrap_or_else(|| panic!("unrecognized emitted {}: {}", String::from_utf8_lossy(source), String::from_utf8_lossy(bytes)));
+    assert_eq!(fact.class, class);
+}
+fn main() {
+    let identity = Identity { pci: Pci {bus: 0, device: 4, function: 0}, vendor: 0x1b36, device: 0x10, version: 0x10400, volatile_write_cache: true, port: 3 };
+    let function = &identity.pci;
+    NVME
+    check(b"NVME", Class::Controller);
+    AHCI
+    check(b"AHCI", Class::Controller);
+    for backend in [Some(block::Backend::Nvme), Some(block::Backend::Ahci), Some(block::Backend::Ata), None] {
+        for writable in [false, true] {
+            block::VALUE.with(|v| v.set((backend, writable)));
+            DISK
+            check(b"BLOCK", Class::Disk);
+        }
+    }
+    let geometry = Geometry { width: 800, height: 600, pitch: 3200, bytes_per_pixel: 4, red: Channel {shift:16,bits:8}, green: Channel {shift:8,bits:8}, blue: Channel {shift:0,bits:8} };
+    let summary = Summary {columns:100, rows:37, scale:1, address:0xfd000000};
+    let start = (0,0); let cells = 20;
+    DISPLAY
+    check(b"FRAMEBUFFER", Class::Display);
+}
+'''.replace('ROOT', '"' + str(root / 'src/hinv.rs') + '"').replace('HELPERS', helpers).replace('FIELD', function(block, 'print_field')).replace('NVME\n', nvme + '\n').replace('AHCI\n', ahci + '\n').replace('DISK\n', disk + '\n').replace('DISPLAY\n', display + '\n')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--kernel', type=Path, required=True)
+    parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[1])
+    args = parser.parse_args()
+    root, kernel = args.root.resolve(), args.kernel.resolve()
+    with tempfile.TemporaryDirectory(prefix='hinv-producer-contract-') as directory:
+        work = Path(directory)
+        runtime = work / 'libabsd_runtime.rlib'
+        subprocess.run(['rustc', '--edition=2024', '--crate-name', 'absd_runtime', '--crate-type=rlib',
+                        str(root / 'tests/fixtures/hinv_runtime.rs'), '-o', str(runtime)], check=True)
+        for drift in (False, True):
+            source, binary = work / 'producer.rs', work / 'producer'
+            source.write_text(emitter(root, kernel, drift))
+            subprocess.run(['rustc', '--edition=2024', str(source), '--extern',
+                            f'absd_runtime={runtime}', '-o', str(binary)], check=True)
+            result = subprocess.run([str(binary)], capture_output=True, text=True)
+            if not drift and result.returncode:
+                raise SystemExit(result.stderr)
+            if drift and (result.returncode == 0 or 'unrecognized emitted NVME' not in result.stderr):
+                raise SystemExit('producer drift control failed to reject the changed NVME record')
+    print('HINV KERNEL CONTRACT OK emitted=11 producer_drift_refused=1')
+
+
+if __name__ == '__main__':
+    main()

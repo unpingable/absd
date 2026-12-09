@@ -80,6 +80,11 @@ owner_projects = ["ag-*", "pulse-*", "nq-*", "nightshift*", "absd-*"]
 # changes spdx-check reports as adapted material, and whose original bill is
 # cports/pdpmake/UPSTREAM.json. A new snapshot needs a new decision.
 "pdpmake-make snapshot.02f03e29" = "LicenseRef-pdpmake-public-domain-dedication"
+# Owner 2026-11-29 (OQ-20261128T180618Z): CDLA-Permissive-2.0 for exactly this dataset crate, the
+# root store compiled into https-fetch (the webpki-roots-ccadb-dataset
+# exception below). The term is on no allowed or preferred list; another
+# version of the crate, or any other CDLA input, needs its own decision.
+"webpki-roots 1.0.12" = "CDLA-Permissive-2.0"
 
 [scan]
 # Directories whose binary files the project generates itself (fixtures,
@@ -117,8 +122,9 @@ distributed = true
   bins = [
     "absd_sh", "echo", "pwd", "ls", "cat", "printenv", "uname", "mkdir",
     "rm", "mv", "cp", "head", "tail", "wc", "sha256sum", "stat", "df",
-    "sync", "man", "more", "date", "uptime", "release", "sysinfo", "health",
-    "net-status", "terminal-size", "ps", "interfaces", "ifconfig", "netstat", "dmesg", "effects", "logs", "owe", "hinv", "alibi",
+    "access", "sync", "man", "more", "date", "uptime", "release", "sysinfo", "health",
+    "net-status", "fetch", "terminal-size", "ps", "interfaces", "ifconfig", "netstat", "dmesg", "effects", "logs", "owe", "hinv", "alibi",
+    "du", "realpath", "top",
   ]
 
   # /bin ports: unmodified crates.io programs, one pinned lock each.
@@ -259,10 +265,10 @@ distributed = true
   origin = "host-package"
   license = "Apache-2.0 WITH LLVM-exception"
   use = "compiler-input"
-  source = "libclang_rt.builtins-x86_64.a from clang -print-resource-dir, last on the c/bin/absd-cc link line; the canonical current-port relinks select no member of it in any of the userland/PORTS.tsv ports"
+  source = "libclang_rt.builtins-x86_64.a from clang -print-resource-dir, last on the c/bin/absd-cc link line; the canonical current-port relinks select no member of it in any of the userland/PORTS.tsv ports. The held native C composition ships the archive and its tools link floattixf.c.o and floatuntixf.c.o (artifact native-c-toolchain)."
   notice_files = ["cxx/llvm-project.LICENSE"]
   actions = [
-    "Listed conservatively because its archive is on the C link line. If a later link map selects a member, the LLVM licence text here applies to that binary; the text is LLVM's llvmorg-18.1.8 LICENSE.TXT, the same project licence as the host package build.",
+    "Listed conservatively because its archive is on the C link line. If a later link map selects a member, the LLVM licence text here applies to that binary; the text is LLVM's llvmorg-18.1.8 LICENSE.TXT, the same project licence as the host package build. The package copyright file travels with the held native C composition.",
   ]
 
   # Intel's BSD-3-Clause notice for the kernel's I219 driver (src/i219.rs is
@@ -315,11 +321,8 @@ distributed = false
   # The extended integration programs (integration/): test programs that run
   # Pulse and AG code on ABSD. Never installed on an operator image; like
   # the rest of this artifact, not inventoried crate by crate.
-  # The C kit's runtime staticlib (c/absd-c: absd-runtime with the c-entry
-  # feature, built by scripts/build-c-kit.sh into libabs.a). Linked only into
-  # programs a developer builds with absd-cc; no distributed artifact contains
-  # it. Its registry crates are the root package's runtime dependencies,
-  # inventoried for the operator image.
+  # The C kit's runtime staticlib is held in the private native C payload.
+  # The native-c-toolchain artifact records its linked closure.
   [[artifact.unit]]
   name = "shell-host-workflows"
   lock = "sh/Cargo.lock"
@@ -348,7 +351,7 @@ distributed = false
   name = "c-kit-runtime"
   lock = "c/absd-c/Cargo.lock"
   listed = false
-  note = "the kit runtime ships in no artifact; developers link it into their own programs with absd-cc, and its crates are the root package's runtime dependencies already inventoried under operator-image"
+  note = "the kit runtime is absent from the default operator image. The held native-c-toolchain variant carries libabs.a and libabs_builtins.a in /share/absd-clang/lib and links them into cc1-fe-o0, llc and lld. Developers link the runtime into their own programs with absd-cc."
 
   [[artifact.unit]]
   name = "integration-programs"
@@ -464,6 +467,273 @@ distributed = false
   notice_files = ["vendor/getrandom-rdrand/LICENSE-MIT", "vendor/getrandom-rdrand/LICENSE-APACHE"]
   actions = ["Retain the rust-random and Rust Project Developers notices and licence texts for any binary linking this mechanism; identify the module integration adaptation. Source correspondence is checked by scripts/test-std-random.py."]
 
+# The private native C development composition (#197): what an operator image
+# built with ABSD_NATIVE_C_TOOLCHAIN adds (scripts/native_c.py, pinned
+# materials; operator/native-c.NOTICE). Held, not distributed, except in the
+# one release provenance/native-c-release-eligible.tsv names (owner
+# 2026-12-09): only there does the image carry RELEASE-ELIGIBLE instead of
+# NOT-FOR-PUBLICATION, and that release publishes only on the audit's
+# `#121 PUBLICATION: ELIGIBLE` (P1-P5: every native C file on the list byte
+# for byte, its notices shipped, every source attachment in the release's
+# source bundle; scripts/native_c_release.py). The licence gate reports the
+# variant as not covered, and as unresolved (O2) while selected
+# ([[licence_policy.variant]]), and lists the artifact as held
+# ([[licence_policy.held]]). Its components are judged here in the inventory
+# scope; anything not on `allowed` is reported, and stays open until decided.
+# Inclusion of LLVM and LLVMSupport code is from the relink link maps
+# (relink/bin/*.map of the pinned materials); the third-party objects, tools
+# and notices are listed in provenance/linked-notices/native-c-197/llvm-support/NOTICES.txt.
+[[artifact]]
+name = "native-c-toolchain"
+distributed = false
+
+  [[artifact.component]]
+  name = "LLVM, Clang and LLD (relinked cc1-fe-o0, llc, lld)"
+  version = "llvm-project 18.1.8 with cxx/patches/llvm 0001-0009"
+  origin = "upstream-tarball"
+  license = "Apache-2.0 WITH LLVM-exception"
+  use = "linked"
+  source = "cxx/PIN llvm-project-18.1.8.src.tar.xz sha256:0b58557a6d32ceee97c8d533a59b9212d87e0fc4d2833924eb6c611247db2f2a, ABSD patches and glue (provenance.toml); /share/absd-clang/bin/cc1-fe-o0 sha256:c1351d1f, llc sha256:b19a825b, lld sha256:7823deb4 (scripts/native_c.py PINS, relink/BUILT-FROM)"
+  notice_files = ["provenance/linked-notices/native-c-197/llvm/LICENSE.TXT", "provenance/linked-notices/native-c-197/clang/LICENSE.TXT", "provenance/linked-notices/native-c-197/lld/LICENSE.TXT"]
+  actions = ["Carry the LICENSE.TXT texts (with the legacy University of Illinois/NCSA text they contain; CSKYTargetParser.cpp still carries the legacy NCSA header) and identify these as modified, relinked LLVM tools (cxx/patches/llvm, BUILT-FROM)."]
+
+  [[artifact.component]]
+  name = "libc++ and libc++abi (linked into the tools)"
+  version = "llvm-project 18.1.8 with cxx/patches 0001-0002"
+  origin = "upstream-tarball"
+  license = "Apache-2.0 WITH LLVM-exception"
+  use = "linked"
+  source = "retained-cxx/lib/libc++.a sha256:907b4109, libc++abi.a sha256:81796368 (relink/BUILT-FROM); 28 members linked per the link maps; not shipped as libraries"
+  notice_files = ["provenance/linked-notices/native-c-197/libcxx/LICENSE.TXT", "provenance/linked-notices/native-c-197/libcxxabi/LICENSE.TXT"]
+
+  [[artifact.component]]
+  name = "Henry Spencer regex in LLVMSupport"
+  version = "llvm-project 18.1.8 llvm/lib/Support/reg*.c"
+  origin = "upstream-tarball"
+  license = "Spencer-94 AND BSD-3-Clause"
+  use = "linked"
+  source = "regcomp, regerror, regexec, regfree objects of libLLVMSupport.a, linked into cc1-fe-o0, llc and lld (link maps); notice llvm/lib/Support/COPYRIGHT.regex and the files' headers"
+  notice_files = ["provenance/linked-notices/native-c-197/llvm-support/NOTICES.txt"]
+  actions = ["Spencer-94 conditions 2 and 3: the credit and the altered-version mark appear in the documentation (NOTICES.txt CREDITS, docs/RELEASE-ACKNOWLEDGEMENTS.md). BSD-3-Clause: reproduce the University of California notice. Accepted: Owner 2026-12-03 (#121, OWNER-DECISIONS-20261203.md), Spencer-94 AND BSD-3-Clause, retaining the required notices and the documentation credit."]
+
+  [[artifact.component]]
+  name = "OpenBSD strlcpy in LLVMSupport"
+  version = "llvm-project 18.1.8 llvm/lib/Support/regstrlcpy.c"
+  origin = "upstream-tarball"
+  license = "ISC"
+  use = "linked"
+  source = "regstrlcpy.c.o of libLLVMSupport.a in all three tools (link maps); Todd C. Miller 1998"
+  notice_files = ["provenance/linked-notices/native-c-197/llvm-support/NOTICES.txt"]
+
+  [[artifact.component]]
+  name = "xxHash in LLVMSupport"
+  version = "llvm-project 18.1.8 llvm/lib/Support/xxhash.cpp"
+  origin = "upstream-tarball"
+  license = "BSD-2-Clause"
+  use = "linked"
+  source = "xxhash.cpp.o of libLLVMSupport.a in all three tools (link maps); Yann Collet 2012-2021"
+  notice_files = ["provenance/linked-notices/native-c-197/llvm-support/NOTICES.txt"]
+  actions = ["BSD-2-Clause clause 2: reproduce the notice with the binaries."]
+
+  # BLAKE3 licence election (#121 review task 5): upstream offers CC0-1.0 or
+  # Apache-2.0 (llvm/lib/Support/BLAKE3/LICENSE lines 1-2). Apache-2.0 is
+  # taken: the first of the two in [policy] prefer, as the gate also takes it.
+  [[artifact.component]]
+  name = "BLAKE3 in LLVMSupport"
+  version = "llvm-project 18.1.8 llvm/lib/Support/BLAKE3"
+  origin = "upstream-tarball"
+  license = "CC0-1.0 OR Apache-2.0"
+  use = "linked"
+  source = "blake3.c.o, blake3_dispatch.c.o, blake3_portable.c.o of libLLVMSupport.a in llc and lld (link maps); not in cc1-fe-o0"
+  notice_files = ["provenance/linked-notices/native-c-197/llvm-support/LICENSE-BLAKE3", "provenance/linked-notices/native-c-197/llvm-support/NOTICES.txt"]
+  actions = ["Licence election recorded: Apache-2.0 taken (of CC0-1.0 OR Apache-2.0), per [policy] prefer; carry BLAKE3/LICENSE."]
+
+  [[artifact.component]]
+  name = "Unicode ConvertUTF in LLVMSupport"
+  version = "llvm-project 18.1.8 llvm/lib/Support/ConvertUTF.cpp"
+  origin = "upstream-tarball"
+  license = "LicenseRef-Unicode-DFS-2015-bundled"
+  use = "linked"
+  source = "ConvertUTF.cpp.o of libLLVMSupport.a in all three tools (link maps); Unicode, Inc. 1991-2015 notice (ConvertUTF.cpp lines 8-44)"
+  notice_files = ["provenance/linked-notices/native-c-197/llvm-support/NOTICES.txt"]
+  actions = ["The notice appears with the software and in associated documentation, and modified files would be marked. The bundled text (ConvertUTF.cpp lines 8-44) lacks the agreement title, definitions and NOTICE TO USER paragraphs that SPDX's Unicode-DFS-2015 matching template does not mark optional, so it is not identified as Unicode-DFS-2015; the LicenseRef stands for exactly the bundled text (provenance/native-c-licence-texts.md). Accepted: Owner 2026-12-03 (#121, OWNER-DECISIONS-20261203.md); the owner's engineering and compliance reading, not a legal opinion."]
+
+  [[artifact.component]]
+  name = "Unicode character name data in LLVMSupport"
+  version = "llvm-project 18.1.8 llvm/lib/Support/UnicodeNameToCodepointGenerated.cpp"
+  origin = "upstream-tarball"
+  license = "Unicode-DFS-2016"
+  use = "linked"
+  source = "UnicodeNameToCodepointGenerated.cpp.o of libLLVMSupport.a in cc1-fe-o0 (link map); Unicode, Inc. 1991-2022 notice (lines 16-63). UnicodeCaseFold.cpp.o (llc, lld) is generated from Unicode 15.1.0 CaseFolding.txt and carries no Unicode notice of its own"
+  notice_files = ["provenance/linked-notices/native-c-197/llvm-support/NOTICES.txt"]
+
+  [[artifact.component]]
+  name = "MD5 (Solar Designer) in LLVMSupport"
+  version = "llvm-project 18.1.8 llvm/lib/Support/MD5.cpp"
+  origin = "upstream-tarball"
+  license = "LicenseRef-llvm-MD5-Solar-Designer"
+  use = "linked"
+  source = "MD5.cpp.o of libLLVMSupport.a in all three tools (link maps); public-domain dedication with a fallback permission by Alexander Peslyak, 2001 (MD5.cpp lines 1-38)"
+  notice_files = ["provenance/linked-notices/native-c-197/llvm-support/NOTICES.txt"]
+  actions = ["No SPDX identifier; not mapped to MIT or any other licence. Accepted: Owner 2026-12-03 (#121, OWNER-DECISIONS-20261203.md); the notices preserve the public-domain statement and the fallback redistribution grant verbatim (MD5.cpp lines 13-23, MD5.h lines 13-23)."]
+
+  # The licence is the label set of provenance/picolibc-labels-sdk-native.tsv:
+  # every label met by the share, mapped and decided by the owner (2026-10-29
+  # userland mappings and acceptances, scope extended 2026-11-12; the other 26
+  # labels approved or accepted 2026-11-12, BSD3-9 with a patent caveat).
+  # rand48 (Other-20) is removed. No member table binds this archive, so the
+  # gate judges the expression here, in the inventory scope, and the
+  # LicenseRef and SunPro acceptances stay bound to their tables.
+  [[artifact.component]]
+  name = "picolibc (native C share)"
+  version = "1.8.12"
+  origin = "upstream-tarball"
+  license = "Apache-2.0 AND (Apache-2.0 OR BSL-1.0) AND BSD-1-Clause AND BSD-2-Clause AND BSD-3-Clause AND BSD-3-Clause-Clear AND ISC AND MIT AND SunPro AND LicenseRef-picolibc-BSD3-34 AND LicenseRef-picolibc-FreeBSD-1 AND LicenseRef-picolibc-Other-1 AND LicenseRef-picolibc-Other-15 AND LicenseRef-picolibc-Other-16 AND LicenseRef-picolibc-Other-2 AND LicenseRef-picolibc-Other-22 AND LicenseRef-picolibc-Other-3 AND LicenseRef-picolibc-Other-4 AND LicenseRef-picolibc-Other-5 AND LicenseRef-picolibc-UCB-1 AND LicenseRef-picolibc-UCB-2"
+  use = "included"
+  source = "c/picolibc/PIN picolibc-1.8.12.tar.xz sha256:64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa; /share/absd-clang/lib/libc.a sha256:fddb9552 (1,033 members: the pinned debug-stripped 8c16a425 less the ten rand48-family objects, scripts/native_c_rand48.py), libm.a sha256:c2d28c34, 137 installed headers (stdlib.h without the rand48 declarations); 174 libc.a members are also linked into the tools"
+  notice_files = ["provenance/linked-notices/picolibc-1.8.12/COPYING.picolibc", "provenance/linked-notices/native-c-197/picolibc/LABELS.txt", "provenance/linked-notices/native-c-197/picolibc/SOURCE-NOTICES.txt"]
+  actions = [
+    "Labels: owner decisions 2026-11-12, one row each with its conditions in provenance/picolibc-labels-sdk-native.tsv; scripts/test_native_c_labels.py checks the carried texts against them. BSD3-9 (BSD-3-Clause-Clear) grants no patent licence; the notice says so.",
+    "rand48 (Other-20): decided 2026-11-12, not shipped; scripts/test_native_c_rand48.py refuses a share that carries a member or declares an undefined family function.",
+    "The Cygnus Support and University of California, Berkeley acknowledgements: docs/RELEASE-ACKNOWLEDGEMENTS.md.",
+    "Member table (owner 2026-12-03, #121): provenance/native-c-picolibc-members.tsv, one row per libc.a and libm.a member with its source file and labels, from the #121 licence-intake packet. scripts/native_c.py refuses a share whose archives' member set, names or bytes differ from it (scripts/native_c_members.py). The member-to-source-to-label correspondence is by member name, not verified byte-level source provenance.",
+  ]
+
+  # Owner 2026-11-12 (#121 review task 4): keep the Ubuntu-built archive on
+  # condition that its exact provenance is established. Established
+  # 2026-11-12 (lane licence-121-notices-20261111 notes): dpkg -S owner,
+  # dpkg -s version and source, the installed file's md5 equal to the
+  # package's md5sums, and, by the integration steward at 00:27Z, the
+  # downloaded .deb (sha256 equal to the apt index), the archive extracted
+  # from it (equal to the shipped one) and its copyright file. Condition met.
+  [[artifact.component]]
+  name = "LLVM compiler-rt builtins (Ubuntu libclang-rt-18-dev)"
+  version = "1:18.1.3-1ubuntu1"
+  origin = "host-package"
+  license = "Apache-2.0 WITH LLVM-exception"
+  use = "included"
+  source = "/share/absd-clang/lib/libclang_rt.builtins-x86_64.a sha256:52f850cf79b9cda0b00b78aa2fed86bae6947e596cc7cafb52dba4fd88acb07d (167 members; floattixf.c.o and floatuntixf.c.o linked into the tools) = /usr/lib/llvm-18/lib/clang/18/lib/linux/libclang_rt.builtins-x86_64.a, owned by libclang-rt-18-dev:amd64 1:18.1.3-1ubuntu1 (md5 9e0458bb4b56987d31c315e982cbcc56 as in its dpkg md5sums), source package llvm-toolchain-18 1:18.1.3-1ubuntu1, apt index noble-updates/universe pool/universe/l/llvm-toolchain-18/libclang-rt-18-dev_18.1.3-1ubuntu1_amd64.deb size 3772036 sha256:82d5d27d12c0abdf4cefbafa6044e7544a4cbbbec9c04784f5ce326979842b2b; copyright /usr/share/doc/libclang-rt-18-dev/copyright sha256:dc2a171c"
+  notice_files = ["provenance/linked-notices/native-c-197/compiler-rt/COPYING.compiler-rt", "provenance/linked-notices/native-c-197/llvm/LICENSE.TXT"]
+  actions = [
+    "Owner 2026-11-12: kept on condition of exact provenance; met. apt-get download libclang-rt-18-dev=1:18.1.3-1ubuntu1: .deb sha256 82d5d27d12c0abdf4cefbafa6044e7544a4cbbbec9c04784f5ce326979842b2b equals the apt index; its usr/lib/llvm-18/lib/clang/18/lib/linux/libclang_rt.builtins-x86_64.a sha256 52f850cf79b9cda0b00b78aa2fed86bae6947e596cc7cafb52dba4fd88acb07d equals the shipped archive; its copyright sha256 dc2a171c75ca72818f7f4312602f27cb0e4bf6d010a86e7073a3797cb228ddff equals COPYING.compiler-rt (integration steward, 2026-11-12T00:27Z).",
+    "The package copyright file also names MIT, BSD-3-clause and solar-public-domain stanzas for llvm-project files outside the builtins; carry it whole.",
+  ]
+
+  [[artifact.component]]
+  name = "Clang resource headers"
+  version = "clang 18 (llvm-project 18.1.8 clang/lib/Headers)"
+  origin = "upstream-tarball"
+  license = "Apache-2.0 WITH LLVM-exception"
+  use = "included"
+  source = "26 headers in /share/absd-clang/lib/clang/18/include, each byte-identical to the pinned 18.1.8 source; one row each in provenance/native-c-resource-headers.tsv (eight first recorded there)"
+  notice_files = ["provenance/linked-notices/native-c-197/clang/LICENSE.TXT"]
+
+  [[artifact.component]]
+  name = "Rust core and alloc in libabs.a"
+  version = "rust-src 1.95.0"
+  origin = "toolchain"
+  license = "MIT OR Apache-2.0"
+  use = "linked"
+  source = "rust-src-1.95.0.tar.xz sha256:67b09138c8db96afc4bbfc69ea771ac9a091fd777698acb43f6dfd9fb7dea363 (build-std core, alloc); libabs.a sha256:fed0b93f"
+  notice_files = ["~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/share/doc/rust/COPYRIGHT-library.html"]
+  actions = ["Installed at /share/absd-clang/notices/rust/COPYRIGHT-library.html by a build-time copy from the pinned 1.95.0 toolchain ($ABSD_RUST_TOOLCHAIN), refused unless its sha256 is 90567e2718bf7fd65a71a3a43c5596488e80e5f51ed02bfea6fec54458b5f3d1 (scripts/native_c.py RUST_LIBRARY_NOTICE); not a tracked file, so no gate-wording exemption."]
+
+  [[artifact.component]]
+  name = "compiler_builtins with bundled libm (libabs_builtins.a)"
+  version = "0.1.160 (libm 0.2.16)"
+  origin = "toolchain"
+  license = "MIT AND Apache-2.0 WITH LLVM-exception AND (MIT OR Apache-2.0)"
+  use = "linked"
+  source = "rust-src 1.95.0 library/compiler-builtins; libabs_builtins.a sha256:b68948d2, linked into the tools"
+  notice_files = ["provenance/linked-notices/native-c-197/rust/compiler_builtins-0.1.160/LICENSE.txt", "provenance/linked-notices/native-c-197/rust/libm-0.2.16/LICENSE.txt"]
+
+  [[artifact.component]]
+  name = "sha2, digest, block-buffer, crypto-common, cpufeatures, cfg-if, typenum (libabs.a)"
+  version = "c/absd-c/Cargo.lock"
+  origin = "registry"
+  license = "MIT OR Apache-2.0"
+  use = "linked"
+  source = "sha2 0.10.9, digest 0.10.7, block-buffer 0.10.4, crypto-common 0.1.7, cpufeatures 0.2.17, cfg-if 1.0.4, typenum 1.20.1: lock checksums verified by the #121 licence-intake packet; members of libabs.a"
+  notice_files = ["provenance/linked-notices/native-c-197/rust/sha2-0.10.9/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/digest-0.10.7/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/block-buffer-0.10.4/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/crypto-common-0.1.7/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/cpufeatures-0.2.17/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/cfg-if-1.0.4/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/typenum-1.20.1/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/LICENSE-APACHE", "provenance/linked-notices/native-c-197/rust/INDEX.txt"]
+
+  [[artifact.component]]
+  name = "getrandom RDRAND backend, adapted (libabs.a)"
+  version = "0.4.3"
+  origin = "registry"
+  license = "MIT OR Apache-2.0"
+  use = "linked"
+  source = "0258024f vendor/getrandom-rdrand: backends/rdrand.rs and utils/lazy_bool.rs of crates.io getrandom 0.4.3 (archive sha256 300e883d756b2e4e...), adapted as its README.md states; compiled into the runtime of libabs.a (__absd_std_random_fill)"
+  notice_files = ["provenance/linked-notices/native-c-197/rust/getrandom-0.4.3/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/getrandom-0.4.3/LICENSE-APACHE"]
+
+  [[artifact.component]]
+  name = "generic-array (libabs.a)"
+  version = "0.14.7"
+  origin = "registry"
+  license = "MIT"
+  use = "linked"
+  source = "c/absd-c/Cargo.lock checksum 85649ca51fd72272..., verified by the #121 licence-intake packet; member of libabs.a"
+  notice_files = ["provenance/linked-notices/native-c-197/rust/generic-array-0.14.7/LICENSE"]
+
+  [[artifact.component]]
+  name = "ABSD native C first-party parts"
+  version = "this repository"
+  origin = "first-party"
+  license = "Apache-2.0"
+  use = "included"
+  source = "/bin/cc (operator/cc), cc1.rsp, crt0.o, absd-c.ld, include/absd/*.h, the first-party crates and C objects of libabs.a, and libabsd-posix.a (c/posix, linked into the tools, not shipped as a library)"
+  notice_files = ["LICENSE"]
+
+# The host SDK candidate (scripts/package-sdk.py, docs/HOST-SDK.md): held,
+# not distributed; its packaging records licences as pending-qualification.
+# The same Picolibc archive and headers as the native share, without the
+# rand48 family (owner 2026-11-12). scripts/package-sdk.py installs these
+# components' notice files under licenses/ with provenance/host-sdk.NOTICE;
+# a component with optional = "cxx" only when packaged with --cxx.
+[[artifact]]
+name = "host-sdk"
+distributed = false
+
+  [[artifact.component]]
+  name = "picolibc (host SDK)"
+  version = "1.8.12"
+  origin = "upstream-tarball"
+  license = "Apache-2.0 AND (Apache-2.0 OR BSL-1.0) AND BSD-1-Clause AND BSD-2-Clause AND BSD-3-Clause AND BSD-3-Clause-Clear AND ISC AND MIT AND SunPro AND LicenseRef-picolibc-BSD3-34 AND LicenseRef-picolibc-FreeBSD-1 AND LicenseRef-picolibc-Other-1 AND LicenseRef-picolibc-Other-15 AND LicenseRef-picolibc-Other-16 AND LicenseRef-picolibc-Other-2 AND LicenseRef-picolibc-Other-22 AND LicenseRef-picolibc-Other-3 AND LicenseRef-picolibc-Other-4 AND LicenseRef-picolibc-Other-5 AND LicenseRef-picolibc-UCB-1 AND LicenseRef-picolibc-UCB-2"
+  use = "included"
+  source = "c/picolibc/PIN picolibc-1.8.12.tar.xz sha256:64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa; c/lib/libc.a (the C kit's 1,043 members less the ten rand48-family objects), libm.a and the 137 installed headers (stdlib.h without the rand48 declarations), hash-checked against c/picolibc/PIN and reduced by scripts/package-sdk.py"
+  notice_files = ["provenance/linked-notices/picolibc-1.8.12/COPYING.picolibc", "provenance/linked-notices/native-c-197/picolibc/LABELS.txt", "provenance/linked-notices/native-c-197/picolibc/SOURCE-NOTICES.txt"]
+  actions = [
+    "Labels: owner decisions 2026-11-12, provenance/picolibc-labels-sdk-native.tsv. BSD3-9 grants no patent licence; licenses/NOTICE says so.",
+    "rand48: removed by scripts/package-sdk.py; scripts/test_sdk.py fails if the SDK ships a family member or declaration.",
+  ]
+
+  [[artifact.component]]
+  name = "ABSD C kit runtime with its Rust crates (libabs.a, libabs_builtins.a)"
+  version = "c/absd-c/Cargo.lock"
+  origin = "registry"
+  license = "MIT OR Apache-2.0"
+  use = "included"
+  source = "libabs.a and libabs_builtins.a: Rust core/alloc 1.95.0, compiler_builtins 0.1.160 (MIT AND Apache-2.0 WITH LLVM-exception AND (MIT OR Apache-2.0)), libm 0.2.16 (MIT), generic-array 0.14.7 (MIT) and seven MIT OR Apache-2.0 crates"
+  notice_files = ["provenance/linked-notices/native-c-197/rust/block-buffer-0.10.4/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/cfg-if-1.0.4/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/cfg-if-1.0.4/LICENSE-APACHE", "provenance/linked-notices/native-c-197/rust/cpufeatures-0.2.17/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/crypto-common-0.1.7/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/digest-0.10.7/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/sha2-0.10.9/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/LICENSE-APACHE", "provenance/linked-notices/native-c-197/rust/INDEX.txt", "provenance/linked-notices/native-c-197/rust/typenum-1.20.1/LICENSE", "provenance/linked-notices/native-c-197/rust/typenum-1.20.1/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/typenum-1.20.1/LICENSE-APACHE", "provenance/linked-notices/native-c-197/rust/generic-array-0.14.7/LICENSE", "provenance/linked-notices/native-c-197/rust/getrandom-0.4.3/LICENSE-MIT", "provenance/linked-notices/native-c-197/rust/getrandom-0.4.3/LICENSE-APACHE", "provenance/linked-notices/native-c-197/rust/compiler_builtins-0.1.160/LICENSE.txt", "provenance/linked-notices/native-c-197/rust/libm-0.2.16/LICENSE.txt", "~/.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu/share/doc/rust/COPYRIGHT-library.html"]
+
+  [[artifact.component]]
+  name = "libc++ and libc++abi (optional C++0)"
+  version = "llvm-project 18.1.8 with cxx/patches 0001-0002"
+  origin = "upstream-tarball"
+  license = "Apache-2.0 WITH LLVM-exception"
+  use = "included"
+  optional = "cxx"
+  source = "cxx/lib/libc++.a, libc++abi.a and include/c++/v1 when packaged with --cxx"
+  notice_files = ["provenance/linked-notices/native-c-197/libcxx/LICENSE.TXT", "provenance/linked-notices/native-c-197/libcxxabi/LICENSE.TXT"]
+
+  [[artifact.component]]
+  name = "ABSD host SDK first-party parts"
+  version = "this repository"
+  origin = "first-party"
+  license = "Apache-2.0"
+  use = "included"
+  source = "absd-cc, absd-c.ld, crt0.o, include/absd, wrappers, metadata scripts, HOST-SDK.md"
+  notice_files = ["LICENSE"]
+
 # The published website is described by its own audit baseline. Its
 # deployment is not coupled to these checks.
 [website]
@@ -504,7 +774,8 @@ name = "https-fetch"
 lock = "tls/Cargo.lock"
 manifest_dir = "tls"
 package = "absd-native-tls-fixture"
-features = []
+# The built-in root store (webpki-roots) is linked into this program only.
+features = ["root-store"]
 
 # ---------------------------------------------------------------- licence policy
 # The standing licence-policy gate (docs/PROVENANCE.md, "Licence policy gate"),
@@ -522,6 +793,10 @@ features = []
 # LICENSES/blessing.txt (sha256 06545a6ec25fbbff6c62f205f94a35be49e38f33bea827a8cfb07d7b82e4b083).
 # This adds one identifier; other terms and the sqlite-src mixed tree stay unchanged.
 [licence_policy]
+# The release documentation the gate reads for the acknowledgements accepted
+# terms require (owner 2026-11-12, #121): each must be a line of this tracked
+# file, or the distribution fails.
+acknowledgements_document = "docs/RELEASE-ACKNOWLEDGEMENTS.md"
 # Each entry is permissive and used by one of the two repositories today
 # (as of 2026-10-29); the comment names a user. Add one only with a user.
 allowed = [
@@ -538,6 +813,11 @@ allowed = [
   "BSL-1.0",           # clipboard-win, error-code (Boost Software License)
   "Apache-2.0 WITH LLVM-exception",  # compiler_builtins, wasi crates, llvm-project (cxx/PIN), libc++ in the C++ kit
   "LicenseRef-font-misc-misc-public-domain",  # kernel console font (X.Org misc-fixed 8x13) and its component record
+  # LLVMSupport code in the native C tools; owner 2026-12-03 (#121), texts in
+  # provenance/native-c-licence-texts.md and notices/llvm-support/NOTICES.txt.
+  "Spencer-94",                          # Henry Spencer regex (with BSD-3-Clause); notices and documentation credit kept
+  "LicenseRef-Unicode-DFS-2015-bundled", # ConvertUTF: exactly the bundled Unicode notice, not the SPDX Unicode-DFS-2015 form
+  "LicenseRef-llvm-MD5-Solar-Designer",  # MD5.cpp: public-domain statement and fallback grant, preserved verbatim
 ]
 # Copyleft and source-available families, by SPDX id glob. A term here fails
 # even inside an OR, unless another alternative is allowed (that one is then
@@ -549,18 +829,28 @@ denied = [
   "MPL-*", "EPL-*", "CDDL-*", "GFDL-*", "CC-BY-SA-*", "CC-BY-NC-*",
 ]
 
-# Permissive terms awaiting the owner's acceptance would be listed here as
+# Permissive terms awaiting the owner's acceptance are listed as
 # [[licence_policy.pending]]: each fails the distribution audit as "pending
-# owner acceptance" until the owner decides. None is pending.
-# Terms the owner accepted for one member table only (decision 2026-10-29,
-# record PICOLIBC-LICENCE-TEXTS.md in the latest-integration lane): bound to
-# the table, Picolibc 1.8.12 and the pinned tarball's sha256; nowhere else.
+# owner acceptance" until the owner decides. None is pending now: the three
+# LLVMSupport terms of the native C tools (pending since 2026-11-12) were
+# accepted by the owner on 2026-12-03 (#121) and are on `allowed` above.
+
+# Terms the owner accepted (decision 2026-10-29, record
+# PICOLIBC-LICENCE-TEXTS.md in the latest-integration lane), bound to the
+# table, Picolibc 1.8.12 and the pinned tarball's sha256. Owner decision
+# 2026-11-12 (#121) extends each of these nine to two further scopes, the host
+# SDK and the native C development image (artifacts host-sdk and
+# native-c-toolchain), including FreeBSD-1 fenv.h as a distributed header:
+# recorded as scope_extension below. The gate binds an acceptance to its
+# member table only; neither held artifact has one, so this record does not
+# by itself clear either, and the 26 unapproved labels stay pending.
 # Their conditions are checked against the linked members on every run (the
 # table's notice and acknowledgements) and recorded in
 # provenance/obligations.toml (LIC-PICOLIBC-NOTICES).
 [[licence_policy.accepted]]
 licence = "LicenseRef-picolibc-Other-1"
 member_table = "c/picolibc/PROVENANCE.tsv"
+scope_extension = { artifacts = ["host-sdk", "native-c-toolchain"], decision = "Owner, 2026-11-12 (#121): the existing acceptance covers the host SDK and the native C development image; the 26 unapproved labels are not approved by this" }
 name = "picolibc"
 version = "1.8.12"
 source_sha256 = "64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa"
@@ -592,6 +882,7 @@ decision = "Owner, 2026-11-16: accepted narrowly for exactly libc/include/getopt
 [[licence_policy.accepted]]
 licence = "LicenseRef-picolibc-Other-4"
 member_table = "c/picolibc/PROVENANCE.tsv"
+scope_extension = { artifacts = ["host-sdk", "native-c-toolchain"], decision = "Owner, 2026-11-12 (#121): the existing acceptance covers the host SDK and the native C development image; the 26 unapproved labels are not approved by this" }
 name = "picolibc"
 version = "1.8.12"
 source_sha256 = "64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa"
@@ -601,6 +892,7 @@ decision = "Owner, 2026-10-29: accepted on conditions (PICOLIBC-LICENCE-TEXTS.md
 [[licence_policy.accepted]]
 licence = "LicenseRef-picolibc-Other-5"
 member_table = "c/picolibc/PROVENANCE.tsv"
+scope_extension = { artifacts = ["host-sdk", "native-c-toolchain"], decision = "Owner, 2026-11-12 (#121): the existing acceptance covers the host SDK and the native C development image; the 26 unapproved labels are not approved by this" }
 name = "picolibc"
 version = "1.8.12"
 source_sha256 = "64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa"
@@ -610,6 +902,7 @@ decision = "Owner, 2026-10-29: accepted on conditions (PICOLIBC-LICENCE-TEXTS.md
 [[licence_policy.accepted]]
 licence = "LicenseRef-picolibc-Other-15"
 member_table = "c/picolibc/PROVENANCE.tsv"
+scope_extension = { artifacts = ["host-sdk", "native-c-toolchain"], decision = "Owner, 2026-11-12 (#121): the existing acceptance covers the host SDK and the native C development image; the 26 unapproved labels are not approved by this" }
 name = "picolibc"
 version = "1.8.12"
 source_sha256 = "64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa"
@@ -619,6 +912,7 @@ decision = "Owner, 2026-10-29: accepted on conditions (PICOLIBC-LICENCE-TEXTS.md
 [[licence_policy.accepted]]
 licence = "LicenseRef-picolibc-Other-16"
 member_table = "c/picolibc/PROVENANCE.tsv"
+scope_extension = { artifacts = ["host-sdk", "native-c-toolchain"], decision = "Owner, 2026-11-12 (#121): the existing acceptance covers the host SDK and the native C development image; the 26 unapproved labels are not approved by this" }
 acknowledgement = "This product includes software developed at Cygnus Support, Inc."
 name = "picolibc"
 version = "1.8.12"
@@ -629,6 +923,7 @@ decision = "Owner, 2026-10-29: accepted on conditions (PICOLIBC-LICENCE-TEXTS.md
 [[licence_policy.accepted]]
 licence = "LicenseRef-picolibc-UCB-1"
 member_table = "c/picolibc/PROVENANCE.tsv"
+scope_extension = { artifacts = ["host-sdk", "native-c-toolchain"], decision = "Owner, 2026-11-12 (#121): the existing acceptance covers the host SDK and the native C development image; the 26 unapproved labels are not approved by this" }
 acknowledgement = "This product includes software developed by the University of California, Berkeley."
 name = "picolibc"
 version = "1.8.12"
@@ -639,6 +934,7 @@ decision = "Owner, 2026-10-29: accepted on conditions (PICOLIBC-LICENCE-TEXTS.md
 [[licence_policy.accepted]]
 licence = "LicenseRef-picolibc-UCB-2"
 member_table = "c/picolibc/PROVENANCE.tsv"
+scope_extension = { artifacts = ["host-sdk", "native-c-toolchain"], decision = "Owner, 2026-11-12 (#121): the existing acceptance covers the host SDK and the native C development image; the 26 unapproved labels are not approved by this" }
 acknowledgement = "This product includes software developed by the University of California, Berkeley and its contributors"
 name = "picolibc"
 version = "1.8.12"
@@ -649,6 +945,7 @@ decision = "Owner, 2026-10-29: accepted on conditions (PICOLIBC-LICENCE-TEXTS.md
 [[licence_policy.accepted]]
 licence = "SunPro"
 member_table = "c/picolibc/PROVENANCE.tsv"
+scope_extension = { artifacts = ["host-sdk", "native-c-toolchain"], decision = "Owner, 2026-11-12 (#121): the existing acceptance covers the host SDK and the native C development image; the 26 unapproved labels are not approved by this" }
 name = "picolibc"
 version = "1.8.12"
 source_sha256 = "64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa"
@@ -660,6 +957,7 @@ decision = "Owner, 2026-10-29 (second): SunPro accepted as permissive, notice pr
 [[licence_policy.accepted]]
 licence = "LicenseRef-picolibc-FreeBSD-1"
 member_table = "c/picolibc/PROVENANCE.tsv"
+scope_extension = { artifacts = ["host-sdk", "native-c-toolchain"], decision = "Owner, 2026-11-12 (#121): the existing acceptance covers the host SDK and the native C development image, fenv.h included as a distributed header; the 26 unapproved labels are not approved by this" }
 name = "picolibc"
 version = "1.8.12"
 source_sha256 = "64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa"
@@ -690,6 +988,33 @@ scope = "/bin/make built from the frozen standalone pdpmake snapshot 02f03e29 (c
 paths = ["cports/pdpmake/upstream/*.c", "cports/pdpmake/upstream/make.h", "cports/pdpmake/upstream/LICENSE", "cports/pdpmake/upstream/**", "LICENSES/LicenseRef-pdpmake-public-domain-dedication.txt"]
 decision = "Owner, 2026-11-16: the pdpmake dedication for exactly this component and source; not generalized to other public-domain texts, not CC0 or Unlicense"
 
+# https-fetch's built-in root store: one dataset, by exact identity. The owner
+# approved CDLA-Permissive-2.0 for this dataset only (2026-11-29, OQ-20261128T180618Z); the term is
+# deliberately not on `allowed`, so any other input under it still fails.
+# `source` is what the closure row carries for a registry crate: the archive
+# checksum that tls/Cargo.lock and tls/PIN.json pin. The upstream_* and store_*
+# fields record the rest of the identity; scripts/test_fetch_notices.py holds
+# them against the lock, the pin, the licence text and tls/src/roots.rs.
+[[licence_policy.exception]]
+id = "webpki-roots-ccadb-dataset"
+closure = true
+component = "webpki-roots"
+version = "1.0.12"
+artifacts = ["operator-image-fetch"]
+source = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+licence = "CDLA-Permissive-2.0"
+upstream_archive = "https://static.crates.io/crates/webpki-roots/webpki-roots-1.0.12.crate"
+upstream_repository = "https://github.com/rustls/webpki-roots"
+upstream_commit = "b5d2438fce188490ae60193c187a3b0b02f61d54"
+upstream_data = "Common CA Database (CCADB), Mozilla included CA certificates with the Websites trust bit; CCADB Data Usage Terms, https://www.ccadb.org/rootstores/usage"
+licence_text = "LICENSES/CDLA-Permissive-2.0.txt"
+licence_text_sha256 = "e271993808fec50ab29350b39539cdec611a9103f827e0aa26d61da70e2d33f8"
+store_anchors = 112
+store_sha256 = "1925fc997229d40eae5749d78d23e26a70d9477ed170fb60c60188681ef330a5"
+paths = ["LICENSES/CDLA-Permissive-2.0.txt", "tls/PIN.json"]
+scope = "the trust anchors of webpki-roots 1.0.12 compiled into /bin/https-fetch (tls feature root-store) and nothing else; conditions: the agreement's text accompanies the data (the crate's LICENSE in the image notices, LICENSES/CDLA-Permissive-2.0.txt in the source), the Common CA Database is attributed, and neither its name nor a contributor's is used as endorsement"
+decision = "Owner, 2026-11-29 (OQ-20261128T180618Z): CDLA-Permissive-2.0 approved solely for the pinned webpki-roots dataset; not added to the general allowlist. A new version or digest needs a new decision"
+
 [[licence_policy.exception]]
 id = "GRUB"
 component = "GRUB"
@@ -713,6 +1038,53 @@ paths = ["provenance/boot-font/unifont-15.1.01.NOTICE", "LICENSES/OFL-1.1.txt"]
 markers = ["gpl"]
 scope = "the compiled Unifont 15.1.01 boot font only (unicode.pf2, SHA256 662eb86f...), under the elected OFL-1.1 alternative; Unifont's GPL programs and documentation are not distributed; the NOTICE quotes the alternative not elected"
 decision = "Owner, 2026-10-19: elect OFL-1.1 for the exact RC1 font (provenance.toml boot-font rule)"
+
+# Owner 2026-11-12 (#121): Picolibc's BSD3-9 text (BSD-3-Clause-Clear) is
+# accepted, with its patent caveat, for the host SDK and the native C share.
+# Their per-file notice quotes the upstream tags of the five BSD3-9 files;
+# this binds the acceptance to that one notice file, nowhere else.
+[[licence_policy.exception]]
+id = "picolibc-BSD3-9-notice"
+licence = "BSD-3-Clause-Clear"
+paths = ["provenance/linked-notices/native-c-197/picolibc/SOURCE-NOTICES.txt"]
+markers = []
+scope = "the quoted SPDX tags of Picolibc 1.8.12 libc/include/sys/mman.h, sys/statvfs.h, libc/stdlib/at-quick-exit.c, cxa-at-quick-exit.c and quick-exit.c (label BSD3-9, Qualcomm) in the host SDK and native C share notice; the text grants no patent licence and ABSD's Apache-2.0 patent grant does not extend to it"
+decision = "Owner, 2026-11-12 (#121): BSD3-9 accepted with an explicit patent caveat for the SDK and native image scopes"
+
+# Deprecated identifiers in quoted upstream tags, read by the words of the
+# text they label rather than by the SPDX library's mapping (owner direction
+# 2026-11-12, #121). SPDX deprecates BSD-2-Clause-FreeBSD and the library reads
+# it as BSD-2-Clause-Views, whose text adds a "views and conclusions"
+# sentence; each file below has the two BSD-2-Clause conditions and the
+# disclaimer only (checked against the pinned tarball; per-file record in
+# provenance/native-c-licence-texts.md). line is the exact reviewed line (its
+# hyphen escaped, so that this file states no licence tag of its own).
+[[licence_policy.tag_reading]]
+path = "provenance/linked-notices/native-c-197/picolibc/SOURCE-NOTICES.txt"
+line_number = 1073
+line = " * SPDX\u002DLicense-Identifier: BSD-2-Clause-FreeBSD"
+tag = "BSD-2-Clause-FreeBSD"
+read_as = "BSD-2-Clause"
+reason = "libc/include/machine/fenv-softfloat.h (David Schultz, label BSD2-1): conditions 1 and 2 and the disclaimer; no views sentence"
+decision = "Owner direction 2026-11-12 (#121): classify each deprecated tag by its words"
+
+[[licence_policy.tag_reading]]
+path = "provenance/linked-notices/native-c-197/picolibc/SOURCE-NOTICES.txt"
+line_number = 1569
+line = " * SPDX\u002DLicense-Identifier: BSD-2-Clause-FreeBSD"
+tag = "BSD-2-Clause-FreeBSD"
+read_as = "BSD-2-Clause"
+reason = "libc/include/sys/_timeval.h (Mike Barcroft, label BSD2-1): conditions 1 and 2 and the disclaimer; no views sentence"
+decision = "Owner direction 2026-11-12 (#121): classify each deprecated tag by its words"
+
+[[licence_policy.tag_reading]]
+path = "provenance/linked-notices/native-c-197/picolibc/SOURCE-NOTICES.txt"
+line_number = 1901
+line = " * SPDX\u002DLicense-Identifier: BSD-2-Clause-FreeBSD"
+tag = "BSD-2-Clause-FreeBSD"
+read_as = "BSD-2-Clause"
+reason = "libc/include/sys/tree.h (Niels Provos, label BSD2-4): conditions 1 and 2 and the disclaimer; no views sentence"
+decision = "Owner direction 2026-11-12 (#121): classify each deprecated tag by its words"
 
 # The SPDX licence library the gate validates every expression with: a
 # versioned policy input, not a routine tool. Its wheels' sha256, its version
@@ -804,13 +1176,31 @@ labels = "c/picolibc/LICENCE-LABELS.tsv"
 # The pinned source the notice is verified against (its sha256 must be the
 # receipt's source_sha256); $ABSD_SOURCE_ARCHIVE_PICOLIBC overrides.
 source_archives = ["../picolibc/dl/picolibc-1.8.12.tar.xz"]
-receipt_sha256 = "6eeba25a18c84c635ec04e1f1dd08fd2c3491eb25d9ed349d6e91dd8d56ea430"
+receipt_sha256 = "7466b1e46c11041763a69de5a3d7b02e4ba03c3bd706249569d7c08d232b15d4"
 
 # Build variants the gate does not cover: refused while selected.
 [[licence_policy.variant]]
 name = "operator-image with the opt-in https-document command (operator-image-document)"
 env = ["ABSD_HTTPS_DOCUMENT"]
 reason = "installs tree/bin/https-document (scripts/operator_image.py), whose closure is bound only by `notices operator-image-document` with its build receipt; audit that closure before distributing the variant"
+
+[[licence_policy.variant]]
+name = "operator-image with the private native C toolchain (native-c-toolchain)"
+env = ["ABSD_NATIVE_C_TOOLCHAIN"]
+reason = "installs /bin/cc and /share/absd-clang (scripts/native_c.py), whose components are the held artifact native-c-toolchain: NOT-FOR-PUBLICATION, except for the release provenance/native-c-release-eligible.tsv names, which publishes only on scripts/native-c-image-audit.py's #121 PUBLICATION: ELIGIBLE (owner 2026-12-09)"
+
+# Artifacts held out of distribution (#121 hold; owner clearance required).
+[[licence_policy.held]]
+name = "native-c-toolchain"
+licence = "see the artifact's components"
+reason = "#197 native C composition: NOT-FOR-PUBLICATION in every build except the release provenance/native-c-release-eligible.tsv names (#121)"
+decision = "Owner hold #121, in force; 2026-11-12 decisions (rand48 dropped, acceptance scope extended, Ubuntu compiler-rt kept on provenance) do not clear it. Owner 2026-12-03: conditional clearance authorized; the hold clears when N1-N6 of scripts/native-c-image-audit.py all pass on the first native image built after the userland/PORTS.tsv repin (its verdict line reads #121 CLEARANCE: CONDITIONS MET); until then it stays in force. Owner 2026-12-09: publication is release-specific and positive: only the release the eligibility list names, and only on #121 PUBLICATION: ELIGIBLE (clearance met and P1-P5 pass on the release image with its source bundle); every other build stays held"
+
+[[licence_policy.held]]
+name = "host-sdk"
+licence = "see the artifact's components"
+reason = "host SDK candidate, licences pending-qualification (scripts/package-sdk.py); Picolibc distribution HOLD #121"
+decision = "Owner hold #121, in force; 2026-11-12 decisions do not clear it"
 
 # Lock roots and staged copies have no checksum in their lock: the checksum
 # each one's own pin records (compat/programs.tsv SHA256, the crates.io
@@ -844,8 +1234,8 @@ obligation = "none while only run; not vendored into ABSD source or any image. S
 [[licence_policy.host_tool]]
 name = "clang 18, ld.lld 17, llvm-ar/strip/nm 18, libclang-rt-18-dev"
 licence = "Apache-2.0 WITH LLVM-exception"
-use = "compile and link the C kit and ports; the userland link maps show no libclang_rt.builtins member linked"
-obligation = "none while only run; a builtins member linked into a shipped program is covered by the LLVM exception, record it as a component if one appears"
+use = "compile and link the C kit and ports; the userland link maps show no libclang_rt.builtins member linked. libclang-rt-18-dev's builtins archive also ships in the native C toolchain, recorded there as a component"
+obligation = "none while only run; a builtins member linked into a shipped program is covered by the LLVM exception, record it as a component if one appears (done for native-c-toolchain)"
 
 [[licence_policy.host_tool]]
 name = "GCC and glibc (libc6-dev)"
@@ -948,7 +1338,7 @@ decision = "Owner, 2026-11-01: scanner exception for verified verbatim upstream 
 peer_required = true
 
 [shared_tools.sha256]
-"scripts/provenance.py" = "57f03edafd49f10e605d7756c9e9c815699c87c247a55ede578b53547086caa2"
+"scripts/provenance.py" = "05cf88f15ec389188ff020de6c075cdfda3f7aa6ae660dbeb8f1de847626c8d1"
 "scripts/spdx-check.py" = "c2f2d8e1d7d6af4b1bc0fe6cad0ce2b361a0e53186c087b85cbb6cc746211c93"
 "scripts/provenance-counterexamples.toml" = "39a72947d8a004595bd8892345c9a23fccc327a87ffafcf846639b4c0a1c9f34"
-"scripts/test_provenance.py" = "1562e7459665949bf800e6a5d27cd00d4fb91f75656ff82540b4266a0bf42000"
+"scripts/test_provenance.py" = "8dbae21cf4d97c6ded01f9920ff82a17729ed60c96d79fb7444a495068179e23"

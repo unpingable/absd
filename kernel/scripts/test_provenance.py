@@ -1550,6 +1550,66 @@ class LicenceGateCase(unittest.TestCase):
         self.assertIn("OPEN: release-document acknowledgements", gate.verdict())
         self.assertIn(("condition", "OPEN"), [r[:2] for r in gate.rows()])
 
+    def acknowledgements_document(self, text=None):
+        config = (self.repo.root / "provenance/config.toml").read_text()
+        self.repo.write("provenance/config.toml", config.replace(
+            "[licence_policy]\n", '[licence_policy]\nacknowledgements_document = "docs/ACK.md"\n', 1))
+        if text is not None:
+            self.repo.write("docs/ACK.md", text)
+
+    def test_release_acknowledgements_are_read_from_the_named_document(self):
+        self.notice_table(self.NOTICE)
+        self.acknowledgements_document(f"# Acknowledgements\n\n{self.ACK}\n")
+        gate = self.gate()
+        self.assertTrue(gate.ok(), self.fails(gate))
+        self.assertNotIn("OPEN", gate.verdict())
+        self.assertEqual([i[3] for i in self.entries(gate, "distribution", "allowed")
+                          if "release-document" in i[3]], ["release-document acknowledgement (LicenseRef-test-ack)"])
+
+    def test_a_missing_release_acknowledgement_fails(self):
+        # Negative controls: the sentence absent, only part of a line, and
+        # the named document absent or untracked all fail the distribution.
+        for text in ("# Acknowledgements\n", f"Note: {self.ACK} (draft)\n", None):
+            with self.subTest(text=text):
+                self.tearDown()
+                self.setUp()
+                self.notice_table(self.NOTICE)
+                self.acknowledgements_document(text)
+                gate = self.gate()
+                self.assertIn("the release documentation (a tracked file, one line) must carry", self.fails(gate))
+                self.assertNotIn("OPEN", gate.verdict())
+
+    def tag_reading(self, line_number=1, line=None):
+        self.repo.append("provenance/config.toml",
+                         '\n[[licence_policy.tag_reading]]\npath = "src/notice.txt"\n'
+                         f'line_number = {line_number}\nline = "{line or f" * {TAG}: BSD-2-Clause-FreeBSD"}"\n'
+                         'tag = "BSD-2-Clause-FreeBSD"\nread_as = "BSD-3-Clause"\n'
+                         'reason = "test: the text\'s words"\ndecision = "test"\n')
+
+    def test_a_deprecated_tag_is_judged_as_its_recorded_reading(self):
+        self.repo.write("src/notice.txt", f" * {TAG}: BSD-2-Clause-FreeBSD\nwords\n")
+        self.assertIn("src/notice.txt:1", [f[2] for f in self.gate().fails()])
+        self.tag_reading()
+        gate = self.gate()
+        self.assertTrue(gate.ok(), self.fails(gate))
+        self.assertEqual([i[2] for i in self.entries(gate, "inventory", "tag-reading")], ["src/notice.txt:1"])
+
+    def test_a_tag_reading_that_no_longer_matches_judges_the_tag(self):
+        # The line moved or changed: the reading is not applied, the tag as
+        # written is judged (and fails), and the stale record is detected.
+        self.repo.write("src/notice.txt", f"new first line\n * {TAG}: BSD-2-Clause-FreeBSD\n")
+        self.tag_reading(line_number=2, line=f" * {TAG}: BSD-2-Clause-NetBSD")
+        gate = self.gate()
+        self.assertIn("src/notice.txt:2", [f[2] for f in gate.fails()])
+        self.assertIn("the reviewed tag line changed", self.fails(gate))
+        self.tearDown()
+        self.setUp()
+        self.repo.write("src/notice.txt", f"new first line\n * {TAG}: BSD-2-Clause-FreeBSD\n")
+        self.tag_reading(line_number=1)
+        gate = self.gate()
+        self.assertIn("src/notice.txt:2", [f[2] for f in gate.fails()])
+        self.assertIn("names no licence tag on that line", self.fails(gate))
+
     def test_the_counterexample_corpus_is_covered(self):
         corpus = tomllib.loads((Path(__file__).resolve().parent / "provenance-counterexamples.toml").read_text())
         here = Path(__file__).resolve().parent

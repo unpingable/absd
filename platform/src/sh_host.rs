@@ -542,6 +542,7 @@ fn strict_end_children(
         for index in 0..children.len() {
             if let Some(child) = children[index].as_ref() {
                 capture_child(captures, index, child);
+                if awaiting_end(captures, index) { pending = true; continue; }
             }
             match children[index].as_mut().map(|child| child.try_reap()) {
                 Some(Ok(Some(status))) => {
@@ -579,6 +580,26 @@ fn capture_child(captures: &mut Option<Vec<absd_runtime::authority_trace::Captur
             absd_runtime::authority_trace::summary,
             absd_runtime::authority_trace::events,
         );
+    }
+}
+
+/// authpath-child-settlement: a traced child is reaped only after a capture
+/// in which the kernel's answer says it has ended, so that capture holds its
+/// whole answer and settles it. While the last capture read the answer and
+/// the kernel said the child is still running, its reap waits; a failed
+/// capture or the query cap ends the wait (the observation then stays
+/// incomplete, never COMPLETE).
+fn awaiting_end(captures: &Option<Vec<absd_runtime::authority_trace::Capture>>, index: usize) -> bool {
+    captures.as_ref().is_some_and(|captures| captures[index].awaiting_end())
+}
+
+/// [`awaiting_end`] for a reap that blocks: capture once a tick until the
+/// kernel reports the end, the capture fails, or its query cap is reached.
+fn capture_until_end(captures: &mut Option<Vec<absd_runtime::authority_trace::Capture>>, index: usize, child: &Child) {
+    capture_child(captures, index, child);
+    while awaiting_end(captures, index) {
+        absd_runtime::sleep_ticks(1);
+        capture_child(captures, index, child);
     }
 }
 
@@ -652,6 +673,10 @@ fn supervise(
         for (index, (result, slot)) in ran.iter_mut().zip(children.iter_mut()).enumerate() {
             let Some(child) = slot.as_mut() else { continue };
             capture_child(captures, index, child);
+            if awaiting_end(captures, index) {
+                running = true;
+                continue;
+            }
             match child.try_wait() {
                 Ok(None) => running = true,
                 Ok(Some(status)) => {
@@ -768,6 +793,16 @@ impl Absd {
 }
 
 impl Host for Absd {
+    fn access_run(&mut self, args: &[String], cwd: &str) -> io::Result<(String, Vec<String>, Authority)> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let run = absd_fsd::access::parse_run(&args).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let mounts = absd_runtime::fsd::mounts().map_err(|code| io::Error::other(format!("cannot read this process's mounts: {code}")))?;
+        let narrowed = absd_fsd::access::narrow(&mounts, &run.selections, cwd)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let narrowed = narrowed.into_iter().map(|mount| (String::from_utf8_lossy(&mount.path).into_owned(), mount.writable)).collect();
+        Ok((run.program, run.args, Authority::Mounts(narrowed)))
+    }
+
     fn prompt_cancelled(&mut self) -> bool {
         if self.plain_refused {
             // The producer can confirm cancellation that already arrived in
@@ -953,7 +988,7 @@ impl Host for Absd {
             }
         };
         let mut capture = absd_runtime::authority_trace::Capture::with_baseline(pid, &start);
-        let baseline_dropped = start.dropped;
+        let mut fixture_first = 0;
         let mut overwrite_observed = false;
         let operations = if loss { absd_runtime::authority_trace::CAPACITY + 1 } else { 4 };
         for index in 0..operations {
@@ -979,7 +1014,7 @@ impl Host for Absd {
             match absd_runtime::authority_trace::capture_after_operation(
                 loss,
                 pid,
-                baseline_dropped,
+                &mut fixture_first,
                 &mut capture,
                 absd_runtime::authority_trace::summary,
                 absd_runtime::authority_trace::events,
@@ -998,8 +1033,18 @@ impl Host for Absd {
                 }
             }
         }
+        if loss {
+            // authpath-loss-observation: the loss fixture reads summaries
+            // only, so its result is the verdict alone, not a capture that
+            // never read events (whose initial not-settled reason would hide it).
+            return Ok(authpath::check_with(true, overwrite_observed, || Observation {
+                events: Vec::new(),
+                complete: false,
+                reason: None,
+            }));
+        }
         capture.settle();
-        Ok(authpath::check_with(loss, overwrite_observed, || native_observation(capture.finish())))
+        Ok(authpath::check_with(false, false, || native_observation(capture.finish())))
     }
 
     fn run_pipeline(&mut self, stages: Vec<Stage<File, Sink>>, trace: bool) -> (Vec<Ran>, Vec<Observation>) {
@@ -1067,14 +1112,31 @@ impl Host for Absd {
                 stdout_terminal: terminal_output, stderr_terminal };
             key_routes.push(sh_keyboard::Route { terminal_input, terminal_output });
             key_provenance.push(provenance);
+            let narrowed_mounts = match &stage.authority {
+                Authority::Mounts(mounts) => Some(mounts.iter().map(|(path, writable)| absd_fsd::proto::Mount::new(path.as_bytes(), *writable)).collect::<Vec<_>>()),
+                _ => None,
+            };
+            let cwd_visible = narrowed_mounts.as_ref().is_none_or(|mounts| absd_fsd::proto::visible_under(mounts, stage.cwd.as_bytes()));
             absd_runtime::fsd::set_next_child(match stage.authority {
                 Authority::Shell if copying => ChildFs::SpareOnly,
                 Authority::Shell => ChildFs::Inherit,
                 Authority::ReadOnly => ChildFs::ReadOnly,
                 Authority::None => ChildFs::None,
+                Authority::Mounts(_) => ChildFs::Mounts(narrowed_mounts.expect("mount authority has a mount list")),
             });
             let mut command = Command::new(&stage.program);
-            command.args(&stage.args).current_dir(&stage.cwd).env_clear().envs(stage.env);
+            command.args(&stage.args);
+            if cwd_visible { command.current_dir(&stage.cwd); }
+            command.env_clear().envs(stage.env);
+            if stage.program == "/bin/rg" {
+                // A stage with no terminal stream has no foreground Hello.
+                // Tell the port about input supplied explicitly by this shell.
+                if inherited_input {
+                    command.env_remove("__ABSD_RG_STDIN");
+                } else {
+                    command.env("__ABSD_RG_STDIN", "stream");
+                }
+            }
             if let Some(size) = absd_runtime::terminal::size() {
                 if size.columns > 0 { command.env("COLUMNS", size.columns.to_string()); } else { command.env_remove("COLUMNS"); }
                 if size.rows > 0 { command.env("LINES", size.rows.to_string()); } else { command.env_remove("LINES"); }
@@ -1236,7 +1298,7 @@ impl Host for Absd {
         copy_all(feeds, drains, &mut ran);
         for (index, (result, child)) in ran.iter_mut().zip(children).enumerate() {
             if let Some(mut child) = child {
-                capture_child(&mut captures, index, &child);
+                capture_until_end(&mut captures, index, &child);
                 result.exit = exit_of(child.wait());
             }
         }

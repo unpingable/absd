@@ -150,9 +150,9 @@ fn main() {
                 (console_lines::FSD_STDERR, b"err-tail".as_slice())] {
                 console_lines::forward(Console, stream, text).unwrap();
             }
-            assert_eq!(actual_terminal_init_failure(Console, "fixture"), 99);
+            assert_eq!(actual_terminal_init_failure(Console, "fixture", Some(2), 6), 99);
             let shown = String::from_utf8(serial()).unwrap();
-            let failed = shown.find("init: FAILED at fixture\n").unwrap();
+            let failed = shown.find("init: FAILED at fixture generation=2 phase=mode-6\n").unwrap();
             for text in ["log-tail [console partial]\n", "out-tail [console partial]\n", "err-tail [console partial]\n"] {
                 assert!(shown.find(text).expect("failure exit lost its pending source tail") < failed);
             }
@@ -162,8 +162,8 @@ fn main() {
             FAIL_SERIAL.with(|v| v.set(true));
             assert!(console_lines::forward(Console, console_lines::LOGD, &[b'x'; 225]).is_err());
             FAIL_SERIAL.with(|v| v.set(false));
-            assert_eq!(actual_terminal_init_failure(Console, "fixture"), 99);
-            assert!(String::from_utf8(serial()).unwrap().contains("init: FAILED at fixture\n"));
+            assert_eq!(actual_terminal_init_failure(Console, "fixture", None, 3), 99);
+            assert!(String::from_utf8(serial()).unwrap().contains("init: FAILED at fixture generation=none phase=mode-3\n"));
             let before = serial();
             assert!(console_lines::forward(Console, console_lines::LOGD, b"still retired\n").is_err());
             assert_eq!(serial(), before, "failure diagnostics revived captured publication");

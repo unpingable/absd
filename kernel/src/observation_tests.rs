@@ -126,6 +126,7 @@ fn nic_encoder_matches_platform_shared_vectors() {
         tx_frames: 14,
         tx_refused: 15,
         tx_errors: 16,
+        backend: crate::nic::NIC_BACKEND_RTL8125,
     };
     let identity = Some((0x219, info.mac));
     assert_eq!(
@@ -354,6 +355,28 @@ fn a_process_row_carries_its_incarnation_and_bound_root() {
     // The words after the label; the label's own words are untouched.
     assert_eq!(INCARNATION_WORD, DISPLAY_LABEL_WORD + 5);
     assert!(record[(INCARNATION_WORD + 3) * 8..].iter().all(|b| *b == 0));
+}
+
+#[test]
+fn process_row_reports_execute_memory_in_allocated_attribute_bits() {
+    let mut process = Process::EMPTY;
+    assert_eq!(PROCESS_ATTRIBUTES_WORD, 31);
+    assert_eq!(PROCESS_ATTRIBUTE_EXECUTE_MEMORY, 1 << 0);
+    assert_eq!(
+        word(&process_record(&process, 0, 0), PROCESS_ATTRIBUTES_WORD),
+        0
+    );
+    process.execute_memory = true;
+    let record = process_record(&process, 0, 0);
+    assert_eq!(word(&record, PROCESS_ATTRIBUTES_WORD), 1);
+    for at in 23..PROCESS_ATTRIBUTES_WORD {
+        assert_eq!(word(&record, at), 0, "word {at}");
+    }
+    assert!(
+        record[(PROCESS_ATTRIBUTES_WORD + 1) * 8..]
+            .iter()
+            .all(|b| *b == 0)
+    );
 }
 
 #[test]

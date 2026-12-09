@@ -27,10 +27,15 @@
 //! commands and exited within a bound.
 
 use std::io;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::tty::{self, LineDiscipline, Terminal};
 use sunset::{ChanData, ChanFail, ChanHandle, Event, PubKey, Runner, ServEvent, SignKey};
+
+mod session_context;
+use session_context::ConnectionIncarnation;
+pub use session_context::RemoteSession;
 
 pub type ServerRunner = Runner<'static, sunset::Server>;
 
@@ -175,6 +180,9 @@ pub trait SessionChild {
     fn foreground_outstanding(&self) -> io::Result<(usize, usize)> { Err(io::ErrorKind::Unsupported.into()) }
     /// Accept one complete restricted frame without waiting. Keys must retain control headroom.
     fn foreground_event(&mut self, _bytes: &[u8], _key: bool) -> io::Result<bool> { Err(io::ErrorKind::Unsupported.into()) }
+    /// Pipe handles whose readability can advance this child's owner.
+    #[cfg_attr(not(target_os = "absd"), allow(dead_code))]
+    fn readiness_handles(&self) -> Vec<u64> { Vec::new() }
 
 }
 
@@ -303,12 +311,16 @@ pub trait Spawner {
     /// Starts `command`. On a `terminal` (PTY) session the child's stdout
     /// and stderr are one pipe, as they are one screen: `read_stderr` then
     /// only ever reports end of stream.
-    fn spawn(&mut self, command: &Command, terminal: Option<&Terminal>) -> io::Result<Self::Child>;
+    fn spawn(&mut self, _command: &Command, _terminal: Option<&Terminal>) -> io::Result<Self::Child> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "missing authenticated session context"))
+    }
     /// Starts `command` without holding the caller's loop: a backend whose
     /// construction waits returns `Start::Pending` once it is admitted. An
     /// immediate refusal is `Err`, as from `spawn`.
-    fn start(&mut self, command: &Command, terminal: Option<&Terminal>) -> io::Result<Start<Self::Child>> {
-        self.spawn(command, terminal).map(Start::Ready)
+    fn start(&mut self, command: &Command, terminal: Option<&Terminal>, session: RemoteSession) -> io::Result<Start<Self::Child>> {
+        crate::launch::Source::Remote(session).prepare(command, crate::launch::Profile::default(), |_| {
+            self.spawn(command, terminal).map(Start::Ready)
+        })
     }
     /// A managed physical login uses the local partition, never a remote slot.
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
@@ -316,6 +328,11 @@ pub trait Spawner {
     fn spawn_local(&mut self, command: &Command, terminal: Option<&Terminal>) -> io::Result<Self::Child> {
         self.spawn(command, terminal)
     }
+    /// The local console gave up a start that was refused as busy
+    /// (`local_console::StartBusy`): it no longer holds the next turn.
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
+    fn cancel_local_start(&mut self) {}
     fn configuration_request(&mut self,_origin:crate::config_owner::Origin,_bytes:&[u8])->Result<String,String>{Err("configuration administration is unavailable in this backend".into())}
     /// An authenticated session's service-control request: the exit status
     /// and text the shell prints (0 answered or dispatched, 1 refused, 3
@@ -571,6 +588,7 @@ pub struct Connection<C: SessionChild> {
     /// A random word naming this connection incarnation for management;
     /// `None` when entropy failed, and the connection is then refused.
     incarnation: Option<u32>,
+    launch_incarnation: Option<Rc<ConnectionIncarnation>>,
     /// Authenticated over its class's capacity: every start is refused with
     /// this text and the connection ends at the deadline.
     capacity_refusal: Option<(String, Instant)>,
@@ -638,6 +656,7 @@ impl<C: SessionChild> Connection<C> {
             verified: None,
             class: None,
             incarnation: entropy_incarnation(id, getrandom::fill),
+            launch_incarnation: None,
             capacity_refusal: None,
             management_request: None,
             ledger: None,
@@ -882,6 +901,7 @@ impl<C: SessionChild> Connection<C> {
             let text = format!("{} end: {reason}", self.log_prefix);
             if normal { crate::oplog::info(text) } else { crate::oplog::line(text) }
             self.end = Some(reason);
+            self.launch_incarnation = None;
             if let Some(child) = self.session.child.as_mut()
                 && self.session.exit.is_none() {
                     child.terminate();
@@ -923,16 +943,12 @@ impl<C: SessionChild> Connection<C> {
                 s.child = Some(child);
             }
             Err(error) => {
-                let (word, code) = match &command {
-                    Command::Exec(text) => (
-                        text.split_ascii_whitespace().next().unwrap_or("").to_string(),
-                        if error.kind() == std::io::ErrorKind::NotFound { 127 } else { 126 },
-                    ),
-                    Command::Shell => ("shell".into(), 126),
-                    Command::Sftp => ("sftp".into(), 126),
+                let (message, code) = match &command {
+                    Command::Exec(text) => exec_refusal(text, &error),
+                    Command::Shell => (format!("sshd: shell: {error}\n").into_bytes(), 126),
+                    Command::Sftp => (format!("sshd: sftp: {error}\n").into_bytes(), 126),
                 };
                 say!("{prefix} admitted start refused: {error}");
-                let message = format!("sshd: {word}: {error}\n").into_bytes();
                 s.refusal = Some(if s.tty.is_some() {
                     let mut out = Vec::new();
                     tty::output(&message, &mut out);
@@ -1112,6 +1128,9 @@ impl<C: SessionChild> Connection<C> {
                                     self.capacity_refusal = Some((text, self.last_activity + CAPACITY_LINGER));
                                 }
                             }
+                            if self.capacity_refusal.is_none() {
+                                self.launch_incarnation = Some(Rc::new(ConnectionIncarnation::new()));
+                            }
                             info!("{prefix} authenticated class={class:?}");
                             Ok(())
                         }
@@ -1159,7 +1178,11 @@ impl<C: SessionChild> Connection<C> {
                                 subsystem_admitted(name, s.tty.is_some(), s.child.is_some() || s.exit.is_some() || s.pending.is_some())
                             });
                             if admitted {
-                                match spawner.start(&Command::Sftp, None) {
+                                match spawner.start(
+                                    &Command::Sftp,
+                                    None,
+                                    RemoteSession::new(self.launch_incarnation.as_ref(), self.class, &Command::Sftp),
+                                ) {
                                     Ok(Start::Ready(child)) => {
                                         say!("{prefix} sftp subsystem started");
                                         s.program = spawner.program(&Command::Sftp);
@@ -1193,7 +1216,11 @@ impl<C: SessionChild> Connection<C> {
                             if s.child.is_some() || s.exit.is_some() || s.pending.is_some() {
                                 r.fail()
                             } else {
-                                match spawner.start(&Command::Shell, s.terminal.as_ref()) {
+                                match spawner.start(
+                                    &Command::Shell,
+                                    s.terminal.as_ref(),
+                                    RemoteSession::new(self.launch_incarnation.as_ref(), self.class, &Command::Shell),
+                                ) {
                                     Ok(Start::Pending(job)) => {
                                         info!("{prefix} shell admitted; starting");
                                         s.program = spawner.program(&Command::Shell);
@@ -1284,9 +1311,9 @@ impl<C: SessionChild> Connection<C> {
                                         r.succeed()
                                     }
                                     Ok(command) => {
-                                        match spawner
-                                            .start(&Command::Exec(command.clone()), s.terminal.as_ref())
-                                        {
+                                        let requested = Command::Exec(command.clone());
+                                        let session = RemoteSession::new(self.launch_incarnation.as_ref(), self.class, &requested);
+                                        match spawner.start(&requested, s.terminal.as_ref(), session) {
                                             Ok(Start::Pending(job)) => {
                                                 info!("{prefix} exec {command:?} admitted; starting");
                                                 s.program = spawner.program(&Command::Exec(command.clone()));
@@ -1304,19 +1331,7 @@ impl<C: SessionChild> Connection<C> {
                                             }
                                             Err(error) => {
                                                 say!("{prefix} exec {command:?} refused: {error}");
-                                                let code = if error.kind()
-                                                    == std::io::ErrorKind::NotFound
-                                                {
-                                                    127
-                                                } else {
-                                                    126
-                                                };
-                                                let word = command
-                                                    .split_ascii_whitespace()
-                                                    .next()
-                                                    .unwrap_or("");
-                                                let message =
-                                                    format!("sshd: {word}: {error}\n").into_bytes();
+                                                let (message, code) = exec_refusal(&command, &error);
                                                 s.refusal = Some(if s.tty.is_some() {
                                                     let mut out = Vec::new();
                                                     tty::output(&message, &mut out);
@@ -1967,6 +1982,17 @@ fn key_class(admin: &[[u8; 32]], authorized: &[[u8; 32]], key: &[u8; 32]) -> Opt
 fn verified_class(class: crate::capacity::Class, signature_verified: bool, earlier: Option<crate::capacity::Class>) -> Option<crate::capacity::Class> {
     if signature_verified { Some(class) } else { earlier }
 }
+/// A refused `exec`, reported as a shell would: a missing program is
+/// `NAME: not found` with status 127; any other refusal names its error,
+/// status 126. NAME is the command's first word.
+fn exec_refusal(command: &str, error: &std::io::Error) -> (Vec<u8>, u32) {
+    let word = command.split_ascii_whitespace().next().unwrap_or("");
+    if error.kind() == std::io::ErrorKind::NotFound {
+        (format!("sshd: {word}: not found\n").into_bytes(), 127)
+    } else {
+        (format!("sshd: {word}: {error}\n").into_bytes(), 126)
+    }
+}
 /// Refuse a session start readably: text on stderr, then `code`, then close.
 fn refuse_start<C>(s: &mut Session<C>, text: &str, code: u32) {
     s.refusal = Some(if s.tty.is_some() { let mut out = Vec::new(); tty::output(text.as_bytes(), &mut out); out } else { text.as_bytes().to_vec() });
@@ -2030,6 +2056,7 @@ fn end_by_force(child: &mut impl SessionChild) -> (Exit, bool) {
 
 impl<C: SessionChild> Drop for Connection<C> {
     fn drop(&mut self) {
+        self.launch_incarnation = None;
         self.session.retire_pending(&self.log_prefix, "connection dropped");
         if let Some(ledger) = &self.ledger { ledger.borrow_mut().release(self.id); }
         if let Some(child) = self.session.child.as_mut()
@@ -2049,6 +2076,17 @@ impl<C: SessionChild> Drop for Connection<C> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exec_refusal_says_not_found_for_a_missing_program() {
+        use std::io::{Error, ErrorKind};
+        let missing = Error::new(ErrorKind::NotFound, "ABSD I/O syscall failed");
+        assert_eq!(super::exec_refusal("why --verbose", &missing), (b"sshd: why: not found\n".to_vec(), 127));
+        let refused = Error::new(ErrorKind::PermissionDenied, "ABSD I/O syscall failed");
+        assert_eq!(super::exec_refusal("ls /", &refused), (b"sshd: ls: ABSD I/O syscall failed\n".to_vec(), 126));
+        let directory = Error::new(ErrorKind::IsADirectory, "the program path is not a regular file");
+        assert_eq!(super::exec_refusal("/bin", &directory).1, 126);
+    }
+
     #[test]
     fn only_exact_sftp_without_a_terminal_or_started_session_is_admitted() {
         assert!(super::subsystem_admitted("sftp", false, false));

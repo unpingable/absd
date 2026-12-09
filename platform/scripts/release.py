@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """ABSD releases on the host: build, install, stage, select, accept,
-rollback, migrate, backup, restore, remove, reconfigure (docs/RELEASE.md).
+rollback, reconcile-selection, migrate, backup, restore, remove, reconfigure
+(docs/RELEASE.md).
 
 A release directory (`release.py build`) holds one release: its boot image
 (absd-operator.iso), its tree (tree/bin, tree/share), its release record
@@ -48,6 +49,8 @@ import os
 import pathlib
 import re
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -59,11 +62,16 @@ import tomllib
 here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
 import config_generation
+import import_batches
 import absd_fs  # noqa: E402
+import absd_image  # noqa: E402
 import absd_inputs  # noqa: E402
+import kernel_artifacts
+import operator_boot_binding as ob  # noqa: E402
 import operator_geometry as geometry  # noqa: E402
 import release_record as rr  # noqa: E402
 import recovery_point
+import restricted_input
 import ssh_absd  # noqa: E402
 import storage_fence_host
 import storage_fence_resume
@@ -103,6 +111,10 @@ class Failed(Exception):
     pass
 
 
+class ReadinessFileMismatch(Failed):
+    """A required file was missing or different after an orderly boot."""
+
+
 class StageFailed(Failed):
     """A caught staging failure, with its conservative effect disposition."""
 
@@ -135,7 +147,8 @@ def now():
 
 
 def sha256_file(path):
-    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+    with open(path, "rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def toml_string(value):
@@ -253,11 +266,11 @@ class Release:
             raise Failed(f"{self.path}: manifest_mismatch {', '.join(problems)}")
         return files
 
-    def verified_copy(self, name, dest):
+    def verified_copy(self, name, dest, *, digests=None):
         """Copies one release-directory file to `dest` and checks the copy,
         the bytes that will actually be used, against the manifest; a
         mismatching copy is removed and refused `manifest_mismatch`."""
-        want = self.artifact_digests().get(name)
+        want = (self.artifact_digests() if digests is None else digests).get(name)
         if want is None:
             raise Failed(f"{self.path}: manifest_mismatch unrecorded {name}")
         dest = pathlib.Path(dest)
@@ -268,8 +281,11 @@ class Release:
         return dest
 
     def verify_artifact(self, name):
-        """One file of the release directory (the boot image, an importer
-        ELF) against its manifest digest; refuses `manifest_mismatch`."""
+        """One publishable release file against its manifest digest."""
+        try:
+            restricted_input.require_publishable_path(self.path / name)
+        except restricted_input.Refused as error:
+            raise Failed(str(error)) from None
         want = self.artifact_digests().get(name)
         if want is None:
             raise Failed(f"{self.path}: manifest_mismatch unrecorded {name}")
@@ -311,9 +327,11 @@ class Release:
             raise Failed(f"{self.path}: malformed release manifest: {error}") from None
 
     def artifact_digests(self):
-        """{release-directory path: sha256} from the manifest's
-        artifacts.files (scripts/release_manifest.py build). A manifest
-        without that table cannot verify anything and is refused."""
+        """{release-directory path: sha256} after refusing restricted bytes."""
+        try:
+            restricted_input.require_publishable_tree(self.path)
+        except restricted_input.Refused as error:
+            raise Failed(str(error)) from None
         artifacts = self._manifest_doc().get("artifacts")
         files = artifacts.get("files") if isinstance(artifacts, dict) else None
         if not isinstance(files, dict) or not files:
@@ -328,9 +346,9 @@ class Release:
 
     def kernel_commit(self):
         doc = self._manifest_doc()
-        # Installed releases keep the manifest they were built with; the
-        # fields read here are the same in /1 and /2.
-        if doc.get("schema") not in ("absd-release-manifest/1", "absd-release-manifest/2"):
+        # Installed releases keep the manifest they were built with. The
+        # identity and kernel revision fields are the same in /1, /2 and /3.
+        if doc.get("schema") not in ("absd-release-manifest/1", "absd-release-manifest/2", "absd-release-manifest/3"):
             raise Failed(f"{self.path}: unsupported release manifest schema")
         if any(not isinstance(doc.get(name), dict) for name in ("release", "identity", "source")):
             raise Failed(f"{self.path}: malformed release manifest tables")
@@ -484,12 +502,17 @@ class Target:
 
 # -- writing the disk: importer boots -----------------------------------------
 
-def run_boot(script, iso, image, serial):
+def kernel_boot_script(kernel):
+    return kernel / "scripts" / SELECT_BOOT
+
+
+def run_boot(script, iso, image, serial, *, timeout=900, memory=None):
     """One durable boot of `iso` against `image` (the kernel's
     durable-boot.sh, or the copy of it a selection cache keeps); QEMU's
     status as text."""
-    return subprocess.run([str(script), str(iso), str(image), str(serial), "900", *served_qemu(QEMU)], check=True,
-                          capture_output=True, text=True).stdout.strip()
+    command = [str(script), str(iso), str(image), str(serial), str(timeout),
+               *served_qemu(QEMU, memory=memory)]
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
 
 
 def importer_failure_context(index, count, step, entries, text, plan_record=None):
@@ -561,7 +584,7 @@ def _importer_boot(script, iso, image, work, index, count, step, entries, log, p
     log(f"release: importer boot {index}/{count} step {step}: {len(entries)} files")
 
 
-def import_files(kernel, release, image, files, log, step_override=None, *, fresh=False):
+def import_files(kernel, release, image, files, log, step_override=None, *, fresh=False, prepared=None):
     """Writes `files` with the release's importer, one boot per plan step."""
     plan = em.import_plan(files)
     if step_override is not None:
@@ -572,28 +595,240 @@ def import_files(kernel, release, image, files, log, step_override=None, *, fres
         log("RELEASE IMPORT CAPACITY " + json.dumps(capacity, sort_keys=True))
         log("RELEASE IMPORT PLAN " + json.dumps(records, sort_keys=True))
     with tempfile.TemporaryDirectory(prefix="release-", dir=image.parent) as work:
-        # The kernel build embeds a private copy checked against the manifest,
-        # not the release directory's file, which could change after a check.
-        importer = release.verified_copy("fixture-import.elf", pathlib.Path(work) / "fixture-import.elf")
+        work = pathlib.Path(work)
+        if prepared is None:
+            importer = release.verified_copy("fixture-import.elf", work / "fixture-import.elf")
+            script = kernel_boot_script(kernel)
+        else:
+            script, images = prepared
         for index, (step, entries) in enumerate(plan, 1):
-            iso = oi.kernel_iso(kernel, step, importer, input_bytes=em.stream(entries), work=work)
-            importer_boot(kernel / "scripts" / "durable-boot.sh", iso, image, work, index, len(plan), step, entries,
+            data = em.stream(entries)
+            if prepared is None:
+                iso = oi.kernel_iso(kernel, step, importer, input_bytes=data, work=work)
+            else:
+                iso = attach_import_input(images[step], data, work)
+            importer_boot(script, iso, image, work, index, len(plan), step, entries,
                           log, plan_record=records[index - 1], fresh=fresh)
     return len(plan)
+
+
+def can_batch_import(kernel, release, files):
+    # A current tool can stage older pinned releases with their own worker.
+    # The worker's stream magic and the kernel's make setting must both exist.
+    if kernel is not None and "DURABLE_BATCH_INPUT" not in (kernel / "Makefile").read_text():
+        return False
+    if import_batches.MAGIC not in (release.path / "fixture-import.elf").read_bytes():
+        return False
+    return (all(not path.endswith("/") for path, _ in files)
+            and import_batches.payload_size(import_batches.plan(files)) <= import_batches.MAX_PAYLOAD)
+
+
+BATCH_INPUT_SELECTOR = b"absd-batch-module-v1"
+IMPORT_ISOS = {1: "import-create.iso", 2: "import-add.iso", 3: "import-append.iso", 6: "importer.iso"}
+LAPTOP_BOOT_FILES = ("laptop-boot.py", "framebuffer-check.py", "font-8x13.py")
+
+
+def build_release_importers(kernel, importer, work, out):
+    placeholder = pathlib.Path(work) / "empty-import-input"
+    placeholder.write_bytes(b"ABSD import input supplied by release stage\n")
+    for step, name in IMPORT_ISOS.items():
+        iso = oi.kernel_iso(kernel, step, importer, options="batch-import", input_bytes=BATCH_INPUT_SELECTOR,
+                            batch_input=placeholder, work=work, fsd_accounted="0")
+        shutil.copyfile(iso, out / name)
+        kernel_artifacts.copy_sidecars(iso, out / name)
+    for name in LAPTOP_BOOT_FILES:
+        shutil.copyfile(kernel / "scripts" / name, out / name)
+
+
+def attach_import_input(template, data, work):
+    """Replace only the payload file in a private, verified boot template."""
+    payload, iso = work / "import-input.bin", work / "import.iso"
+    payload.write_bytes(data)
+    iso.unlink(missing_ok=True)
+    try:
+        # GRUB's Apple partition map can overlap the relocated EFI partition.
+        # Replay BIOS and EFI boot records with the standard GPT layout.
+        subprocess.run(["xorriso", "-indev", str(template), "-outdev", str(iso),
+                        "-boot_image", "any", "replay", "-hfsplus", "off",
+                        "-map", str(payload), "/boot/batches.bin",
+                        "-commit", "-end"], check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as error:
+        raise Failed(f"could not attach importer input: {error.stderr.strip()[-1000:]}") from None
+    finally:
+        payload.unlink()
+    return iso
+
+
+def prepare_release_importers(release, work, script, steps):
+    digests = release.artifact_digests()
+    images = {}
+    for step in sorted(set(steps)):
+        iso = work / IMPORT_ISOS[step]
+        for path in (iso, *kernel_artifacts.sidecars(iso)):
+            if not (release.path / path.name).is_file():
+                raise Failed(f"{release.path}: manifest_mismatch missing {path.name}")
+            release.verified_copy(path.name, path, digests=digests)
+        images[step] = iso
+    if os.environ.get("ABSD_BLOCK_ATTACH") == "laptop":
+        for name in LAPTOP_BOOT_FILES:
+            release.verified_copy(name, work / name, digests=digests)
+    script.chmod(0o755)
+    return script, images
+
+
+def batch_boot(kernel, release, image, pending, work, log, *, fresh=False, prepared=None):
+    plan = import_batches.plan(pending)
+    data, receipts = import_batches.encode(plan, fresh=fresh)
+    ram = f"{import_batches.RUNTIME_RAM_MIB + -(-len(data) // (1 << 20))}M"
+    if prepared is None:
+        input_path = work / "batches.bin"
+        input_path.write_bytes(data)
+        importer = release.verified_copy("fixture-import.elf", work / "fixture-import.elf")
+        iso = oi.kernel_iso(kernel, 6, importer, options="batch-import", input_bytes=BATCH_INPUT_SELECTOR,
+                            batch_input=input_path, work=work)
+        script = kernel_boot_script(kernel)
+    else:
+        script, images = prepared
+        iso = attach_import_input(images[6], data, work)
+    del data
+    serial = work / "import-batches.serial.log"
+    status = run_boot(script, iso, image, serial, timeout=1860, memory=ram)
+    raw = serial.read_bytes()
+    text = ssh_absd.captured(raw)
+    try:
+        if (any(marker.encode() in raw for marker in import_batches.REFUSAL)
+                or raw.splitlines().count(b"ABSD BOOT OK") != 1):
+            raise ValueError("batch importer serial log lacks a clean boot terminal")
+        import_batches.verify_transcript(status, text, receipts, len(pending))
+    except ValueError as error:
+        raise Failed(f"{error}; serial={serial}\n{text[-1500:]}") from error
+    log(f"release: importer boot 1/1 step 6: {len(plan)} batches, {len(pending)} files")
+    return receipts
+
+
+def check_stage_layout(image, candidate):
+    """The ordinary importer can change only the filesystem's region."""
+    message = "stage changed the layout or non-filesystem regions"
+    with image.open("rb") as source, candidate.open("rb") as result:
+        length = os.fstat(source.fileno()).st_size
+        if os.fstat(result.fileno()).st_size != length:
+            raise Failed(message)
+        regions = absd_image.parse_layout(image, length // absd_image.SECTOR)
+        filesystem = absd_image.region_of_kind(regions, absd_image.KIND_FS)
+        end = filesystem.offset + filesystem.bytes
+        for start, stop in ((0, filesystem.offset), (end, length)):
+            source.seek(start)
+            result.seek(start)
+            left = stop - start
+            while left:
+                size = min(left, 1 << 20)
+                data = source.read(size)
+                if len(data) != size or data != result.read(size):
+                    raise Failed(message)
+                left -= size
+
+
+@contextlib.contextmanager
+def batch_stage_image(target, release, files, original, log):
+    """Keep the served disk pinned and the restartable construction private."""
+    image = target.image
+    with contextlib.ExitStack() as guards:
+        try:
+            fd, _ = storage_fence_resume.open_image(image)
+            guards.callback(os.close, fd)
+            storage_fence_resume.ofd_lock(fd, image=image)
+            identity = os.fstat(fd)
+            marker = storage_fence_host.marker(image)
+            if storage_fence_state.parse(marker[1]) not in ("fresh", "clean"):
+                raise Failed("writable guard: unclean image; offline reconstruction required")
+        except (ValueError, absd_fs.Refused, storage_fence_resume.Refused) as error:
+            raise Failed(str(error)) from None
+
+        source_hash = sha256_file(image)
+        binding = json.dumps({
+            "schema": 1, "source": [identity.st_dev, identity.st_ino, source_hash],
+            "kernel": release.kernel_commit(), "manifest": sha256_file(release.manifest),
+            "plan": import_batches.plan_identity(files),
+        }, sort_keys=True).encode()
+        directory = target.out / f".stage-import-{release.id}"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        directory_stat = directory.lstat()
+        if (not stat.S_ISDIR(directory_stat.st_mode) or directory_stat.st_uid != os.getuid()
+                or directory_stat.st_mode & 0o077):
+            raise Failed(f"unsafe stage work directory: {directory}")
+        record = directory / "source.json"
+        candidate = directory / IMAGE
+        if record.exists() or record.is_symlink():
+            if not stat.S_ISREG(record.lstat().st_mode) or record.read_bytes() != binding:
+                raise Failed(f"stage work belongs to different inputs: {directory}")
+        else:
+            if any(directory.iterdir()):
+                raise Failed(f"stage work has no source record: {directory}")
+            publish_selection_file(record, data=binding, mode=0o600)
+            fsync_directory(target.out)
+
+        scratch = Target(target.out)
+        scratch.image = candidate
+        pending = files
+        if candidate.exists() or candidate.is_symlink():
+            # Never change or remove a working image still held by QEMU.
+            storage_fence_resume.probe_exclusion(candidate)
+            try:
+                check_stage_layout(image, candidate)
+                oi.verify_import_paths(candidate, files)
+                if storage_fence_host.marker(candidate) != marker:
+                    raise Failed("stage changed the fixed writable guard")
+                pending = import_batches.remaining(original, scratch.tree(), files)
+            except (ValueError, Failed, oi.Failed, absd_fs.Refused) as error:
+                # A lost metadata commit or an unresolved file temporary is
+                # no replay authority. This candidate belongs to this plan.
+                log(f"release: reconstructing private stage image: {error}")
+                candidate.unlink()
+        if not candidate.exists():
+            partial = directory / "copy.partial"
+            partial.unlink(missing_ok=True)
+            subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--", str(image), str(partial)], check=True)
+            partial.chmod(0o600)
+            if sha256_file(partial) != source_hash:
+                raise Failed("stage source changed while copying the image")
+            fsync_file(partial)
+            partial.replace(candidate)
+            fsync_directory(directory)
+
+        yield scratch, pending, directory
+
+        # The normal mutator probe is insufficient at rename time. The OFD
+        # lock on the verified old inode is still held and the pathname must
+        # still name it. The candidate is separately halted and flushed.
+        if not os.path.samestat(identity, image.stat()) or sha256_file(image) != source_hash:
+            raise Failed("stage source changed before publication")
+        storage_fence_resume.probe_exclusion(candidate)
+        check_stage_layout(image, candidate)
+        if storage_fence_host.marker(candidate) != marker:
+            raise Failed("stage changed the fixed writable guard")
+        fsync_file(candidate)
+        candidate.replace(image)
+        fsync_directory(target.out)
+        record.unlink()
+        fsync_directory(directory)
+        if not any(directory.iterdir()):
+            directory.rmdir()
+        fsync_directory(target.out)
 
 
 # -- the selection cache: rollback without a build host -----------------------
 #
 # A selection is one importer step 4 boot whose input is the selection
 # itself, so the image that selects a release is fixed once the release and
-# its kernel are: install, stage and migrate build it while they have the
-# kernel, and keep it in OUT/releases/<id>/ beside the release's boot image,
+# its kernel are: release build ships it for stage, and install and migrate
+# build it locally. They keep it in OUT/releases/<id>/ beside the release's boot image,
 # with the kernel's durable-boot.sh that runs it. select.toml, written last,
 # names both files and their digests; rollback without --kernel boots that
 # image and nothing else, and refuses by name when the cache is missing or
 # differs from its record. It never builds one instead.
 
 SELECT_ISO = "select.iso"
+SELECT_CONFIG_ISO = "select-config.iso"
 SELECT_BOOT = "durable-boot.sh"
 SELECT_RECORD = "select.toml"
 
@@ -615,53 +850,89 @@ def selection_entries(release_id,requires_config=False):
     return plan[0][1]
 
 
-def build_select_cache(kernel, release, work, *, requires_config=False):
+def copy_selection_boot_script(kernel, dest):
+    source = kernel_boot_script(kernel)
+    if not source.is_file():
+        raise Failed(f"{kernel}: no scripts/durable-boot.sh to keep with the selection image")
+    shutil.copyfile(source, dest)
+    dest.chmod(0o755)
+
+
+def build_selection_iso(kernel, release, importer, work, dest, *, requires_config):
+    entries = selection_entries(release.id, requires_config)
+    iso = oi.kernel_iso(kernel, 4, importer, input_bytes=em.stream(entries), work=work, fsd_accounted="0")
+    shutil.copyfile(iso, dest)
+    kernel_artifacts.copy_sidecars(iso, dest)
+
+
+def build_select_cache(kernel, release, work, *, requires_config=False, files=None):
     """The step-4 image that selects `release`, built by `kernel` (checked),
     and the kernel's boot script, copied into `work`: nothing in OUT yet."""
     if requires_config and release.fields["fsd_protocol"]!=3:
         raise Failed("configuration reader required: cannot cache an incompatible release")
-    entries = selection_entries(release.id,requires_config)
-    if not (kernel / "scripts" / "durable-boot.sh").is_file():
-        raise Failed(f"{kernel}: no scripts/durable-boot.sh to keep with the selection image")
-    importer = release.verified_copy("fixture-import.elf", pathlib.Path(work) / "select-importer.elf")
-    iso = oi.kernel_iso(kernel, 4, importer, input_bytes=em.stream(entries), work=work)
-    staged = pathlib.Path(work) / SELECT_ISO
-    shutil.copyfile(iso, staged)
-    import kernel_artifacts
-    kernel_artifacts.copy_sidecars(iso, staged)
-    script = pathlib.Path(work) / SELECT_BOOT
-    shutil.copyfile(kernel / "scripts" / "durable-boot.sh", script)
-    script.chmod(0o755)
-    return {"release": release, "iso": staged, "script": script,"requires_config":requires_config}
+    files = release.verified_tree_files() if files is None else files
+    boot_digest = release.artifact_digests().get(ISO)
+    if boot_digest is None:
+        raise Failed(f"{release.path}: manifest_mismatch unrecorded {ISO}")
+    work = pathlib.Path(work)
+    staged, script = work / SELECT_ISO, work / SELECT_BOOT
+    copy_selection_boot_script(kernel, script)
+    importer = release.verified_copy("fixture-import.elf", work / "select-importer.elf")
+    build_selection_iso(kernel, release, importer, work, staged, requires_config=requires_config)
+    return {"release": release, "iso": staged, "script": script, "requires_config": requires_config,
+            "tree_sha256": file_set_digest(dict(files)), "boot_iso_sha256": boot_digest,
+            "importer_sha256": sha256_file(importer)}
+
+
+def prepare_release_select_cache(release, work, *, requires_config, files):
+    """Copy only the variant for this target, verifying it before any import."""
+    if requires_config and release.fields["fsd_protocol"] != 3:
+        raise Failed("configuration reader required: cannot cache an incompatible release")
+    work = pathlib.Path(work)
+    iso = pathlib.Path(SELECT_CONFIG_ISO if requires_config else SELECT_ISO)
+    staged, script = work / SELECT_ISO, work / SELECT_BOOT
+    digests = release.artifact_digests()
+    expected = {}
+    for source, dest in zip((iso, *kernel_artifacts.sidecars(iso), pathlib.Path(SELECT_BOOT)),
+                            (staged, *kernel_artifacts.sidecars(staged), script)):
+        if not (release.path / source).is_file():
+            raise Failed(f"{release.path}: manifest_mismatch missing {source}")
+        release.verified_copy(source.name, dest, digests=digests)
+        expected[dest.name] = digests[source.name]
+    return {"release": release, "iso": staged, "script": script, "requires_config": requires_config,
+            "tree_sha256": file_set_digest(dict(files)), "boot_iso_sha256": digests[ISO],
+            "importer_sha256": digests["fixture-import.elf"], "expected_digests": expected}
 
 
 def install_select_cache(target, built):
-    """Moves a built cache into OUT/releases/<id>/; its record last."""
+    """Publish a prepared cache into OUT/releases/<id>/, its record last."""
     release = built["release"]
     if target.image.exists() and configuration_reader_required(target.tree())!=built.get("requires_config",False):
         raise Failed("configuration reader required: selection cache cannot change the target reader requirement")
     directory = target.out / "releases" / release.id
     directory.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(built["iso"], directory / SELECT_ISO)
-    import kernel_artifacts
-    kernel_artifacts.copy_sidecars(built["iso"], directory / SELECT_ISO)
+    source_debug, source_correspondence = kernel_artifacts.sidecars(built["iso"])
     debug, correspondence = kernel_artifacts.sidecars(directory / SELECT_ISO)
-    shutil.copyfile(built["script"], directory / SELECT_BOOT)
-    (directory / SELECT_BOOT).chmod(0o755)
+    expected = built.get("expected_digests", {})
+    for dest, source, mode in ((directory / SELECT_ISO, built["iso"], 0o644),
+                               (debug, source_debug, 0o644), (correspondence, source_correspondence, 0o644),
+                               (directory / SELECT_BOOT, built["script"], 0o755)):
+        publish_selection_file(dest, source=source, expected=expected.get(dest.name), mode=mode)
     fields = {"release": release.id, "step": 4, "kernel_artifact_schema": kernel_artifacts.SCHEMA,
               "kernel_debug_sha256": sha256_file(debug),
               "kernel_correspondence_sha256": sha256_file(correspondence), "iso": SELECT_ISO, "iso_sha256": sha256_file(directory / SELECT_ISO),
               "boot_script": SELECT_BOOT, "boot_script_sha256": sha256_file(directory / SELECT_BOOT),
               "selection_sha256": hashlib.sha256(rr.selected_bytes(release.id,built.get("requires_config",False))).hexdigest(),
-              "importer_sha256": sha256_file(release.path / "fixture-import.elf"),
+              "importer_sha256": built["importer_sha256"], "tree_sha256": built["tree_sha256"],
+              "boot_iso_sha256": built["boot_iso_sha256"],
               "kernel_commit": release.kernel_commit(), "time_host": now()}
-    temp = directory / (SELECT_RECORD + ".new")
-    temp.write_text(toml_dump({"select_cache": fields}))
-    temp.replace(directory / SELECT_RECORD)
+    publish_selection_file(directory / SELECT_RECORD, data=toml_dump({"select_cache": fields}).encode())
+    fsync_directory(directory.parent)
+    fsync_directory(target.out)
     return dict(fields, location=str(directory))
 
 
-def select_cache(target, release_id):
+def select_cache(target, release_id, tree=None):
     """The cached selection of `release_id`, checked against its record and
     the release's boot image present; refusals before any write."""
     directory = target.out / "releases" / release_id
@@ -680,8 +951,10 @@ def select_cache(target, release_id):
             raise TypeError
     except (OSError, ValueError, KeyError, TypeError):
         raise Failed(f"select_cache_mismatch: {record}: not a selection cache record; {rebuild}") from None
+    tree = target.tree() if tree is None else tree
+    selection = configuration_selection(target, release_id, tree)
     if (fields.get("release") != release_id or fields.get("step") != 4
-            or fields.get("selection_sha256") != hashlib.sha256(configuration_selection(target,release_id)).hexdigest()):
+            or fields.get("selection_sha256") != hashlib.sha256(selection).hexdigest()):
         raise Failed(f"select_cache_mismatch: {record} does not record the selection of {release_id}; {rebuild}")
     artifacts = [(SELECT_ISO, "iso_sha256"), (SELECT_BOOT, "boot_script_sha256")]
     if "kernel_artifact_schema" in fields:
@@ -698,6 +971,9 @@ def select_cache(target, release_id):
             raise Failed(f"select_cache_mismatch: {path}: its digest is not the {key} {record.name} records; {rebuild}")
     if not target.release_iso(release_id).is_file():
         raise Failed(f"select_cache_missing: {target.release_iso(release_id)}: no boot image for {release_id}")
+    if "tree_sha256" not in fields or "boot_iso_sha256" not in fields:
+        raise Failed(f"select_cache_mismatch: {record} has no staged digest bindings; {rebuild}")
+    check_staged_slot(target, release_id, tree, fields["tree_sha256"], fields["boot_iso_sha256"])
     return dict(fields, location=str(directory))
 
 
@@ -752,6 +1028,12 @@ class Boot:
             return self.console.read_bytes().decode(errors="replace")
         except FileNotFoundError:
             return ""
+
+    def raw_serial(self):
+        try:
+            return self.console.read_bytes()
+        except FileNotFoundError:
+            return b""
 
     def worker(self):
         try:
@@ -831,7 +1113,7 @@ def refuse_target_directory(out):
 
 
 def cmd_build(args, log=print):
-    """A release directory from the platform's built artifacts."""
+    """A publishable release directory from the platform's built artifacts."""
     release_id = args.id
     # Before anything else: an operator directory is never a build output.
     refuse_target_directory(pathlib.Path(args.out).resolve())
@@ -845,33 +1127,60 @@ def cmd_build(args, log=print):
     out = pathlib.Path(args.out).resolve()
     if out.exists() and any(out.iterdir()) and not args.replace:
         raise Failed(f"{out} exists; --replace to rebuild it")
-    local = oi.local_login_files(out, getattr(args, "local_token_file", None), getattr(args, "local_login_verifier", None))
-    shutil.rmtree(out, ignore_errors=True)
-    (out / "tree").mkdir(parents=True)
-    for path, data in oi.system_files(root):
-        _oracle_require((path.startswith("/bin/") or path.startswith("/share/")))
-        dest = out / "tree" / path[1:]
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-    (out / "site-defaults" / "etc").mkdir(parents=True)
-    for path, data in oi.etc_files(args.etc, root):
-        (out / "site-defaults" / "etc" / path[len("/etc/"):]).write_bytes(data)
-    (out / "site-defaults" / "local-login").write_bytes(dict(local)["/ssh/local-login"])
-    if args.authorized_keys:
-        (out / "site-defaults" / "authorized_keys").write_bytes(oi.authorized(args.authorized_keys))
-    for name in ("fixture-import.elf", "absd-fsd.elf", "absd-fsd-regenerate.elf", "sshd.elf", "absd-logd.elf"):
-        shutil.copyfile(root / name, out / name)
-    (out / "release").write_text(record_text(release_id))
-    with tempfile.TemporaryDirectory(prefix="release-", dir=out) as work:
+    try:
+        restricted_input.require_publishable_tree(root, git_dir=root / ".git")
+        if args.etc:
+            restricted_input.require_publishable_tree(args.etc)
+        if args.authorized_keys:
+            restricted_input.require_publishable_path(args.authorized_keys)
+        if getattr(args, "local_login_verifier", None):
+            restricted_input.require_publishable_path(args.local_login_verifier)
+    except restricted_input.Refused as error:
+        raise Failed(str(error)) from None
+    with tempfile.TemporaryDirectory(prefix="release-build-") as work:
         iso = oi.kernel_iso(kernel, 0, root / "sshd.elf", options="net fsd served", server=root / "absd-fsd.elf",
-                            work=work, logger=out / "absd-logd.elf")
+                            work=work, logger=root / "absd-logd.elf")
+        try:
+            restricted_input.require_publishable_path(iso)
+            debug, correspondence = kernel_artifacts.sidecars(iso)
+            restricted_input.require_publishable_path(debug)
+            restricted_input.require_publishable_path(correspondence)
+        except restricted_input.Refused as error:
+            raise Failed(str(error)) from None
+        local = oi.local_login_files(out, getattr(args, "local_token_file", None),
+                                     getattr(args, "local_login_verifier", None))
+        shutil.rmtree(out, ignore_errors=True)
+        (out / "tree").mkdir(parents=True)
+        for path, data in oi.system_files(root, release_id=release_id):
+            _oracle_require((path.startswith("/bin/") or path.startswith("/share/")))
+            dest = out / "tree" / path[1:]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        (out / "site-defaults" / "etc").mkdir(parents=True)
+        for path, data in oi.etc_files(args.etc, root):
+            (out / "site-defaults" / "etc" / path[len("/etc/"):]).write_bytes(data)
+        (out / "site-defaults" / "local-login").write_bytes(dict(local)["/ssh/local-login"])
+        if args.authorized_keys:
+            (out / "site-defaults" / "authorized_keys").write_bytes(oi.authorized(args.authorized_keys))
+        for name in ("fixture-import.elf", "absd-fsd.elf", "absd-fsd-regenerate.elf", "sshd.elf", "absd-logd.elf"):
+            shutil.copyfile(root / name, out / name)
+        (out / "release").write_text(record_text(release_id))
         shutil.copyfile(iso, out / ISO)
-        import kernel_artifacts
         kernel_artifacts.copy_sidecars(iso, out / ISO)
+        release = Release(out)
+        importer = out / "fixture-import.elf"
+        copy_selection_boot_script(kernel, out / SELECT_BOOT)
+        build_selection_iso(kernel, release, importer, work, out / SELECT_ISO, requires_config=False)
+        if release.fields["fsd_protocol"] == 3:
+            build_selection_iso(kernel, release, importer, work, out / SELECT_CONFIG_ISO, requires_config=True)
+        build_release_importers(kernel, importer, work, out)
     manifest_tool = here / "release_manifest.py"
     if manifest_tool.is_file():
+        accounted = oi.built_fsd_accounted(kernel, out / ISO)
+        if accounted is None:
+            raise Failed("the boot image's FSD profile was not recorded by its build")
         subprocess.run([sys.executable, str(manifest_tool), "build", "--kernel", str(kernel), "--platform", str(root),
-                        str(out)], check=True)
+                        "--kernel-make-var", f"ABSD_FSD_ACCOUNTED={accounted}", str(out)], check=True)
     else:
         log("release: no release_manifest.py yet; the manifest is not written")
     log(f"RELEASE BUILT id={release_id} dir={out} iso={sha256_file(out / ISO)[:16]}")
@@ -909,7 +1218,12 @@ def cmd_install(args, log=print):
 
 def install(args, release, kernel, target, log):
     image_bytes = install_image_bytes(args)
-    files = (release.verified_tree_files() + release.verified_site_defaults()
+    release_files = release.verified_tree_files()
+    try:
+        geometry.require_native_c_profile([path for path, _ in release_files], getattr(args, "disk_profile", None))
+    except ValueError as error:
+        raise Failed(str(error)) from None
+    files = (release_files + release.verified_site_defaults()
              + [(rr.SELECTED, rr.selected_bytes(release.id))] + storage_fence_state.fresh_files())
     release.verify_artifact("fixture-import.elf")
     release.verify_artifact(ISO)
@@ -918,15 +1232,25 @@ def install(args, release, kernel, target, log):
     with tempfile.TemporaryDirectory(prefix="release-cache-", dir=target.out) as work:
         # Built before the disk is touched: a kernel that cannot build it
         # refuses here, not after the install.
-        built = build_select_cache(kernel, release, work)
+        built = build_select_cache(kernel, release, work, files=release_files)
         new_image = pathlib.Path(work) / "install.img"
         with open(new_image, "xb") as handle:
             handle.truncate(image_bytes)
         new_image.chmod(0o600)
         scratch = Target(target.out)
         scratch.image = new_image
-        boots = import_files(kernel, release, new_image, files, log, fresh=True)
+        batched = can_batch_import(kernel, release, files)
+        if batched:
+            em.check_import_capacity(new_image, [(1, files)])
+            with tempfile.TemporaryDirectory(prefix="batch-", dir=work) as boot_work:
+                receipts = batch_boot(kernel, release, new_image, files, pathlib.Path(boot_work), log, fresh=True)
+            boots = 1
+        else:
+            boots = import_files(kernel, release, new_image, files, log, fresh=True)
+            receipts = []
         verify_files(scratch, files)
+        for receipt in receipts:
+            log(f"RELEASE IMPORT VERIFIED {receipt.removeprefix('FIXTURE BATCH OK ')}")
         fmt = scratch.fs_format()
         if fmt != release.fields["fs_format"]:
             raise Failed(f"the installed disk reads as format {fmt}, the release expects {release.fields['fs_format']}")
@@ -936,12 +1260,23 @@ def install(args, release, kernel, target, log):
             oi.check_successor_headroom(new_image, release._tree_bytes()[0], release.id)
         except oi.Failed as error:
             raise Failed(str(error)) from None
+        if batched:
+            fsync_file(new_image)
         new_image.replace(target.image)
         target.release_iso(release.id).parent.mkdir(parents=True, exist_ok=True)
-        release.verified_copy(ISO, target.release_iso(release.id))
+        if batched:
+            publish_selection_file(target.release_iso(release.id), source=release.path / ISO,
+                                   expected=built["boot_iso_sha256"])
+        else:
+            release.verified_copy(ISO, target.release_iso(release.id))
         cache = install_select_cache(target, built)
-    release.verified_copy(ISO, target.iso)
-    (target.out / TARGET).write_text(args.target_identity + "\n")
+    if batched:
+        publish_selection_file(target.iso, source=target.release_iso(release.id),
+                               expected=built["boot_iso_sha256"])
+        publish_selection_file(target.out / TARGET, data=(args.target_identity + "\n").encode())
+    else:
+        release.verified_copy(ISO, target.iso)
+        (target.out / TARGET).write_text(args.target_identity + "\n")
     storage_fence_resume.ensure_lock(target.out)
     receipt = target.receipt(f"install-{release.id}", {
         "install": {"release": release.id, "target": args.target_identity, "image": str(target.image),
@@ -957,8 +1292,15 @@ def install(args, release, kernel, target, log):
                       "files": hashlib.sha256(b"".join(hashlib.sha256(d).digest() for _, d in sorted(files))).hexdigest()},
         "select_cache": cache,
     })
+    if batched:
+        fsync_file(receipt)
+        fsync_directory(target.receipts)
     target.ledger_append("installed", release.id, f"receipt={receipt.name}")
     target.ledger_append("selected", release.id)
+    if batched:
+        fsync_file(target.ledger)
+        fsync_directory(target.out)
+        fsync_directory(target.out.parent)
     log(f"RELEASE INSTALLED id={release.id} target={args.target_identity} files={len(files)} receipt={receipt.name}")
 
 
@@ -1000,23 +1342,29 @@ def cmd_stage(args, log=print):
         phases_effects[0] = phases_effects[0] or effects
     try:
         release = Release(args.release)
-        kernel = check_kernel(args.kernel, release)
+        if args.kernel is not None:
+            check_kernel(args.kernel, release)
         refuse_unreconciled(target)
         refuse_other_geometry(target, release)
         # The recovery lock is held through the read-back, the boot image,
         # the selection cache, the receipt and the ledger line.
         with target.mutation():
-            boots, cache, selected, after, slot_added = stage(args, target, release, kernel, log, set_phase)
+            boots, cache, selected, after, slot_added = stage(target, release, log, set_phase)
             set_phase("record-staged")
             receipt = target.receipt(f"stage-{release.id}", {
                 "stage": {"release": release.id, "time_host": now(), "importer_boots": boots, "selected_before": selected,
                           "selected_after": target.selected(after), "state": "STAGED",
                           "resume_slot": "added" if slot_added else "present",
-                          "manifest": sha256_file(release.manifest), "manifest_verified": "tree,record,fixture-import.elf(copy),iso(copy)"},
+                          "manifest": sha256_file(release.manifest),
+                          "manifest_verified": "tree,record,fixture-import.elf,iso(copy),importer-media(copies),selection-cache(copies)"},
                 "identity": {k: release.fields[k] for k in IDENTITY},
                 "select_cache": cache,
             })
+            fsync_file(receipt)
+            fsync_directory(target.receipts)
             target.ledger_append("staged", release.id, f"receipt={receipt.name}")
+            fsync_file(target.ledger)
+            fsync_directory(target.out)
         log(f"RELEASE STAGED id={release.id} selected={selected} trees={','.join(target.trees(after))}")
     except (Exception, KeyboardInterrupt) as error:
         # This is an operation outcome, not a claim that the disk rolled back.
@@ -1047,7 +1395,7 @@ def cmd_stage(args, log=print):
         raise StageFailed(message, state) from error
 
 
-def stage(args, target, release, kernel, log, set_phase):
+def stage(target, release, log, set_phase):
     """The staging work under the recovery lock: the disk read, inputs
     verified, the importer boots, the read-back, the boot image and the
     selection cache. A clean image without a resume slot gets one
@@ -1072,68 +1420,295 @@ def stage(args, target, release, kernel, log, set_phase):
     # bytes the importer writes are the bytes checked here, before any
     # write, and the host reader compares the disk with them afterwards.
     phase("verify-inputs")
-    files = release.verified_tree_files()
+    release_files = release.verified_tree_files()
+    try:
+        geometry.require_native_c_profile([path for path, _ in release_files],
+                                          geometry.profile_of_size(target.image.stat().st_size))
+    except ValueError as error:
+        raise Failed(f"stage: {error}; nothing was written") from None
+    files = release_files
     slot_added = storage_fence_state.RESUME_PATH not in tree
     if slot_added:
         files = files + [(storage_fence_state.RESUME_PATH, storage_fence_state.RESUME_NONE)]
     release.verify_artifact("fixture-import.elf")
     release.verify_artifact(ISO)
     oi.verify_import_paths(target.image, files)
-    em.check_import_capacity(target.image, em.import_plan(files))
+    recovery_kind, _ = storage_fence_resume.current_transaction(storage_fence_resume.read_records(target.out))
+    batched = recovery_kind == "none" and can_batch_import(None, release, files)
+    capacity_plan = [(2, files)] if batched else em.import_plan(files)
+    em.check_import_capacity(target.image, capacity_plan)
     with tempfile.TemporaryDirectory(prefix="release-cache-", dir=target.out) as work:
-        phase("build-selection-cache")
-        built = build_select_cache(kernel, release, work, requires_config=configuration_reader_required(tree))
-        phase("import")
-        # From this call onward a failed boot may have committed disk changes.
-        set_phase("import", effects=True)
-        boots = import_files(kernel, release, target.image, files, log)
-        phase("verify-target")
-        verify_files(target, files)
-        after = target.tree()
-        if target.selected(after) != selected:
-            raise Failed("staging changed the selection; this must not happen")
-        if slot_added and after.get(storage_fence_state.RESUME_PATH) != storage_fence_state.RESUME_NONE:
-            raise Failed("the resume slot was not added as none; this must not happen")
-        phase("copy-boot-image")
-        target.release_iso(release.id).parent.mkdir(parents=True, exist_ok=True)
-        release.verified_copy(ISO, target.release_iso(release.id))
-        phase("install-selection-cache")
-        cache = install_select_cache(target, built)
+        work = pathlib.Path(work)
+        phase("verify-selection-cache")
+        built = prepare_release_select_cache(release, work, requires_config=configuration_reader_required(tree),
+                                             files=release_files)
+        phase("verify-importer-media")
+        steps = [6] if batched else [step for step, _ in capacity_plan]
+        prepared = prepare_release_importers(release, work, built["script"], steps)
+        if batched:
+            phase("import")
+            with batch_stage_image(target, release, files, tree, log) as (scratch, pending, directory):
+                set_phase("import", effects=True)
+                log(f"release: stage work={directory} verified_prefix_files={len(files) - len(pending)}")
+                with tempfile.TemporaryDirectory(prefix="boot-", dir=directory) as boot_work:
+                    receipts = batch_boot(None, release, scratch.image, pending, pathlib.Path(boot_work), log,
+                                          prepared=prepared)
+                phase("verify-target")
+                after = verify_files(scratch, files)
+                if import_batches.remaining(tree, after, files):
+                    raise Failed("stage read-back is an incomplete import prefix")
+                for receipt in receipts:
+                    log(f"RELEASE IMPORT VERIFIED {receipt.removeprefix('FIXTURE BATCH OK ')}")
+                set_phase("copy-boot-image", effects=True)
+                cache = publish_stage_cache(target, release, built, after, selected, slot_added, phase, durable=True)
+                phase("publish-image")
+            boots = 1
+        else:
+            set_phase("import", effects=True)
+            boots = import_files(None, release, target.image, files, log, prepared=prepared)
+            phase("verify-target")
+            verify_files(target, files)
+            after = target.tree()
+            cache = publish_stage_cache(target, release, built, after, selected, slot_added, phase)
     return boots, cache, selected, after, slot_added
 
 
+def publish_stage_cache(target, release, built, after, selected, slot_added, phase, *, durable=False):
+    if target.selected(after) != selected:
+        raise Failed("staging changed the selection; this must not happen")
+    if slot_added and after.get(storage_fence_state.RESUME_PATH) != storage_fence_state.RESUME_NONE:
+        raise Failed("the resume slot was not added as none; this must not happen")
+    phase("copy-boot-image")
+    directory = target.release_iso(release.id).parent
+    directory.mkdir(parents=True, exist_ok=True)
+    if durable:
+        publish_selection_file(target.release_iso(release.id), source=release.path / ISO,
+                               expected=built["boot_iso_sha256"])
+    else:
+        release.verified_copy(ISO, target.release_iso(release.id))
+    phase("install-selection-cache")
+    return install_select_cache(target, built)
+
+
+def file_set_digest(files):
+    rows = [(path, hashlib.sha256(data).hexdigest()) for path, data in sorted(files.items())]
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+
+def check_staged_slot(target, release_id, tree, tree_digest, boot_digest, *, allow_missing_iso=False):
+    prefix = rr.tree_root(release_id) + "/"
+    files = {path: data for path, data in tree.items() if path.startswith(prefix)}
+    if file_set_digest(files) != tree_digest:
+        raise Failed(f"staged_digest_mismatch: disk tree of {release_id}")
+    oi.verify_import_paths(target.image, list(files.items()), log=lambda _: None)
+    slot_iso = target.release_iso(release_id)
+    if allow_missing_iso and not os.path.lexists(slot_iso):
+        return
+    if not slot_iso.is_file() or sha256_file(slot_iso) != boot_digest:
+        raise Failed(f"staged_digest_mismatch: boot ISO of {release_id}")
+
+
+def require_selection_guard(tree):
+    if storage_fence_state.parse(tree.get(storage_fence_state.PATH)) not in ("fresh", "clean"):
+        raise Failed("writable guard: unclean image; offline reconstruction required")
+
+
 def select_release(target, kernel, release, log, action):
-    """Select a compatible reader, preserving any durable reader fence."""
-    selected=configuration_selection(target,release.id)
-    def write():
-        import_files(kernel,release,target.image,[(rr.SELECTED,selected)],log,step_override=4)
-    if rr.parse_selection(selected)[1]:
-        with tempfile.TemporaryDirectory(prefix="release-cache-",dir=target.out) as work:
-            built=build_select_cache(kernel,release,work,requires_config=True)
-            install_select_cache(target,built)
-            write_selection(target,release.id,write,release.path / ISO,log,action,{"source":"kernel"})
-    else:write_selection(target,release.id,write,release.path / ISO,log,action,{"source":"kernel"})
-
-
-def write_selection(target, release_id, write, boot_image, log, action, detail):
+    """Validate the staged slot and use one fresh, verified step-4 build."""
     tree = target.tree()
-    if release_id not in target.trees(tree):
-        raise Failed(f"release {release_id} has no tree on the disk")
-    target.record_of(release_id, tree)
-    expected_selection=configuration_selection(target,release_id,tree)
+    if release.id not in target.trees(tree):
+        raise Failed(f"release {release.id} has no tree on the disk")
+    record = target.record_of(release.id, tree)
+    if record["fs_format"] != target.fs_format():
+        raise Failed(f"staged_digest_mismatch: {release.id} reads a different filesystem format")
+    selection = configuration_selection(target, release.id, tree)
+    require_selection_guard(tree)
+    if target.receipts.is_dir():
+        _, manifest_digest = installation_evidence(target, release)
+        if manifest_digest is not None and sha256_file(release.manifest) != manifest_digest:
+            raise Failed(f"staged_digest_mismatch: manifest of {release.id} differs from installation evidence")
+    files = release.verified_tree_files()
+    release.verify_artifact(ISO)
+    boot_digest = release.artifact_digests()[ISO]
+    check_staged_slot(target, release.id, tree, file_set_digest(dict(files)), boot_digest, allow_missing_iso=True)
+    with tempfile.TemporaryDirectory(prefix="release-cache-", dir=target.out) as work:
+        built = build_select_cache(kernel, release, work, requires_config=rr.parse_selection(selection)[1], files=files)
+        slot_iso = target.release_iso(release.id)
+        if not slot_iso.is_file():
+            slot_iso.parent.mkdir(parents=True, exist_ok=True)
+            publish_selection_file(slot_iso, source=release.path / ISO, expected=boot_digest)
+        install_select_cache(target, built)
+
+        def write():
+            entries = [(rr.SELECTED, selection)]
+            importer_boot(kernel_boot_script(kernel), built["iso"], target.image, work, 1, 1, 4, entries, log)
+
+        write_selection(target, release.id, tree, selection, write, boot_digest, log, action, {"source": "kernel"})
+
+
+def publish_selection_file(path, *, data=None, source=None, expected=None, mode=0o644):
+    """Publish one complete file and make its directory entry durable."""
+    temp = path.with_name(f".{path.name}.selection-new")
+    temp.unlink(missing_ok=True)
+    try:
+        with temp.open("xb") as handle:
+            os.fchmod(handle.fileno(), mode)
+            if source is None:
+                handle.write(data)
+            else:
+                with source.open("rb") as reader:
+                    shutil.copyfileobj(reader, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if expected is not None and sha256_file(temp) != expected:
+            raise Failed(f"staged_digest_mismatch: copied boot ISO from {source}")
+        temp.replace(path)
+        fsync_directory(path.parent)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def selection_state_digest(tree):
+    # The guard owns its fixed sector. The importer can leave temporary
+    # objects under /absd at a cut, which require separate reconciliation.
+    return file_set_digest({path: data for path, data in tree.items()
+                            if path not in (rr.SELECTED, storage_fence_state.PATH)
+                            and not re.fullmatch(r"/absd/\.absd-import-[0-9a-fA-F]{4}/file", path)})
+
+
+def read_selection_intent(path):
+    try:
+        intent = json.loads(path.read_text())
+        old, new = (bytes.fromhex(intent[name]) for name in ("old", "new"))
+        before, required = rr.parse_selection(old)
+        release_id, new_required = rr.parse_selection(new)
+        if (intent["schema"] != 1 or before == release_id or required != new_required
+                or intent["action"] not in ("selected", "rolled_back")
+                or not re.fullmatch(r"[0-9a-f]{32}", intent["attempt"])
+                or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", intent["time_host"])
+                or any(not re.fullmatch(r"[0-9a-f]{64}", intent[key])
+                       for key in ("old_iso", "new_iso", "state", "ledger"))
+                or type(intent["fs_id"]) is not int
+                or not isinstance(intent["detail"], dict)
+                or set(intent["detail"]) - {"source", "select_iso_sha256", "boot_script_sha256", "cache_kernel_commit"}
+                or any(not isinstance(value, str) for value in intent["detail"].values())):
+            raise ValueError("invalid intent fields")
+        return intent, old, new, before, release_id
+    except (OSError, ValueError, KeyError, TypeError, rr.Malformed) as error:
+        raise Failed(f"selection_unreconciled: cannot read {path}: {error}") from None
+
+
+def selection_ledger(target):
+    return target.ledger.read_bytes() if target.ledger.is_file() else b""
+
+
+def sync_file(path):
+    with path.open("rb") as handle:
+        os.fsync(handle.fileno())
+
+
+def finish_selection(target, image_fd, log, *, require_new=False):
+    """Publish the disk's committed choice, under the existing recovery lock."""
+    path = target.out / storage_fence_resume.SELECTION_INTENT
+    intent, old, new, before, release_id = read_selection_intent(path)
+    tree = target.tree()
+    selected = tree.get(rr.SELECTED)
+    if (selected not in (old, new) or target.identity() != intent.get("target")
+            or oi.namespace(target.image).get(rr.SELECTED, {}).get("fs_id") != intent["fs_id"]
+            or selection_state_digest(tree) != intent["state"]):
+        raise Failed("selection_unreconciled: image selection, identity or persistent files differ from intent")
+    if require_new and selected != new:
+        raise Failed("selection_unreconciled: the importer did not commit the intended selection")
+    target.selected(tree)
+    ledger = selection_ledger(target)
+    prior_ledger = hashlib.sha256(ledger).hexdigest() == intent["ledger"]
+    action = intent["action"]
+    receipt = target.receipts / f"{action}-{release_id}-{intent['attempt']}.toml"
+    current_iso = sha256_file(target.iso) if target.iso.is_file() else None
+    os.fsync(image_fd)
+    if selected == old:
+        if current_iso != intent["old_iso"] or not prior_ledger or os.path.lexists(receipt):
+            raise Failed("selection_unreconciled: old disk selection disagrees with host publication")
+        chosen = before
+    else:
+        source = target.release_iso(release_id)
+        line = f"{intent['time_host']} {action} {release_id} from={before} receipt={receipt.name}\n".encode()
+        body = toml_dump({action: {"release": release_id, "selected_before": before, "time_host": intent["time_host"],
+                                   "state": "BOOT_SELECTED", "boot_image": str(target.iso),
+                                   "boot_iso_sha256": intent["new_iso"], **intent["detail"]}}).encode()
+        if current_iso not in (intent["old_iso"], intent["new_iso"]):
+            raise Failed("selection_unreconciled: current boot ISO differs from both intent digests")
+        if not source.is_file() or sha256_file(source) != intent["new_iso"]:
+            raise Failed(f"selection_unreconciled: staged boot ISO of {release_id} differs from intent")
+        if not prior_ledger and (not ledger.endswith(line)
+                                or hashlib.sha256(ledger[:-len(line)]).hexdigest() != intent["ledger"]):
+            raise Failed("selection_unreconciled: release ledger differs from intent")
+        if os.path.lexists(receipt) and receipt.read_bytes() != body:
+            raise Failed("selection_unreconciled: switch receipt differs from intent")
+        if current_iso != intent["new_iso"]:
+            publish_selection_file(target.iso, source=source, expected=intent["new_iso"])
+        else:
+            sync_file(target.iso)
+            fsync_directory(target.out)
+        target.receipts.mkdir(exist_ok=True)
+        fsync_directory(target.out)
+        publish_selection_file(receipt, data=body)
+        publish_selection_file(target.ledger, data=ledger + line if prior_ledger else ledger)
+        chosen = release_id
+    path.unlink()
+    fsync_directory(target.out)
+    if require_new:
+        log(f"RELEASE {action.upper()} id={chosen} from={before}: boot {target.iso}")
+    else:
+        guard = storage_fence_state.parse(tree.get(storage_fence_state.PATH)) or "unknown"
+        log(f"RELEASE SELECTION RECONCILED id={chosen} guard={guard}")
+
+
+def write_selection(target, release_id, tree, selection, write, boot_digest, log, action, detail):
     before = target.selected(tree)
-    write()
-    after = target.tree()
-    if target.selected(after) != release_id or after.get(rr.SELECTED)!=expected_selection:
-        raise Failed("the selection did not take or dropped the configuration reader fence")
-    if not target.release_iso(release_id).is_file():
-        shutil.copyfile(boot_image, target.release_iso(release_id))
-    shutil.copyfile(target.release_iso(release_id), target.iso)
-    receipt = target.receipt(f"{action}-{release_id}", {
-        action: {"release": release_id, "selected_before": before, "time_host": now(), "state": "BOOT_SELECTED",
-                 "boot_image": str(target.iso), **detail}})
-    target.ledger_append(action, release_id, f"from={before} receipt={receipt.name}")
-    log(f"RELEASE {action.upper()} id={release_id} from={before}: boot {target.iso}")
+    if before is None:
+        raise Failed("no_selected_release")
+    require_selection_guard(tree)
+    old = tree[rr.SELECTED]
+    old_iso = target.release_iso(before)
+    if not old_iso.is_file() or not target.iso.is_file() or sha256_file(old_iso) != sha256_file(target.iso):
+        raise Failed("selection_unreconciled: current boot ISO differs from the selected slot")
+    if old == selection:
+        log(f"RELEASE ALREADY SELECTED id={release_id}: boot {target.iso}")
+        return
+    ledger = selection_ledger(target)
+    if ledger and not ledger.endswith(b"\n"):
+        raise Failed("selection_unreconciled: release ledger ends in a partial line")
+    plan = [(4, [(rr.SELECTED, selection)])]
+    try:
+        records, capacity = em.inspect_import_plan(target.image, plan)
+    except ValueError as error:
+        raise Failed(str(error)) from None
+    log("RELEASE IMPORT CAPACITY " + json.dumps(capacity, sort_keys=True))
+    log("RELEASE IMPORT PLAN " + json.dumps(records, sort_keys=True))
+    new_iso = target.release_iso(release_id)
+    sync_file(new_iso)
+    fsync_directory(new_iso.parent)
+    fsync_directory(new_iso.parent.parent)
+    sync_file(target.iso)
+    if target.ledger.is_file():
+        sync_file(target.ledger)
+    intent = {"schema": 1, "attempt": uuid.uuid4().hex, "time_host": now(), "target": target.identity(),
+              "fs_id": oi.namespace(target.image)[rr.SELECTED]["fs_id"], "action": action, "detail": detail,
+              "old": old.hex(), "new": selection.hex(), "old_iso": sha256_file(old_iso), "new_iso": boot_digest,
+              "state": selection_state_digest(tree), "ledger": hashlib.sha256(ledger).hexdigest()}
+    path = target.out / storage_fence_resume.SELECTION_INTENT
+    try:
+        # The intent reaches disk before the importer is allowed to change its
+        # selection. The supported launcher shares the enclosing recovery lock.
+        publish_selection_file(path, data=(json.dumps(intent, sort_keys=True) + "\n").encode(), mode=0o600)
+        write()
+        with storage_fence_resume.exclusion(target.image) as (fd, _):
+            finish_selection(target, fd, log, require_new=True)
+    except OSError as error:
+        if os.path.lexists(path):
+            raise Failed(f"selection_unreconciled: {error}; run release.py reconcile-selection") from error
+        raise Failed(f"selection publication failed: {error}; inspect release.py status") from error
 
 
 # What a failed `reconfigure` leaves, by the phase it failed in
@@ -1171,6 +1746,11 @@ def installation_evidence(target, release):
             or not isinstance(section.get("manifest"), str) or not re.fullmatch(r"[0-9a-f]{64}", section["manifest"])):
         raise Failed(f"installation_evidence_malformed: {path} does not name release {release.id} and its manifest")
     return path, section["manifest"]
+
+
+def fsync_file(path):
+    with path.open("rb") as stream:
+        os.fsync(stream.fileno())
 
 
 def fsync_directory(path):
@@ -1358,8 +1938,8 @@ def cmd_select(args, log=print):
     release = Release(args.release)
     kernel = check_kernel(args.kernel, release)
     target = Target(args.target)
-    refuse_unreconciled(target)
     with target.mutation():
+        refuse_unreconciled(target)
         select_release(target, kernel, release, log, "selected")
 
 
@@ -1368,12 +1948,12 @@ def cmd_rollback(args, log=print):
     Without --kernel, by the selection image cached for it (no build);
     with --kernel, by its importer built from that kernel."""
     target = Target(args.target)
-    refuse_unreconciled(target)
     with target.mutation():
-        rollback(args, target, log)
+        refuse_unreconciled(target)
+        rollback(target, log, release_path=args.release, kernel_path=args.kernel)
 
 
-def rollback(args, target, log):
+def rollback(target, log, *, release_path=None, kernel_path=None):
     tree = target.tree()
     selected = target.selected(tree)
     accepted = [line.split()[2] for line in target.ledger_lines() if line.split()[1:2] == ["accepted"]]
@@ -1390,42 +1970,129 @@ def rollback(args, target, log):
     if record["fs_format"] != fmt:
         raise Failed(f"rollback target {previous} reads format {record['fs_format']}, the disk is format {fmt}: "
                      f"a rollback across a migration is a restore of the pre-migration image")
-    release = Release(args.release) if args.release else None
+    release = Release(release_path) if release_path else None
     refuse_in_use(target.image, "a rollback")
-    if args.kernel is None:
+    if kernel_path is None:
         if release is not None and release.id != previous:
             raise Failed(f"give --release <the directory of {previous}> or no --release (the cached selection "
                          f"image of {previous} writes the selection)")
-        cache = select_cache(target, previous)
-        write_selection(target, previous, lambda: import_cached_selection(target, previous, log), None, log,
+        cache = select_cache(target, previous, tree)
+        write_selection(target, previous, tree, configuration_selection(target, previous, tree),
+                        lambda: import_cached_selection(target, previous, log), cache["boot_iso_sha256"], log,
                         "rolled_back", {"source": "cache", "select_iso_sha256": cache["iso_sha256"],
                                         "boot_script_sha256": cache["boot_script_sha256"],
                                         "cache_kernel_commit": cache.get("kernel_commit", "unknown")})
         return
     if release is None or release.id != previous:
         raise Failed(f"give --release <the directory of {previous}> (its importer writes the selection)")
-    kernel = check_kernel(args.kernel, release)
+    kernel = check_kernel(kernel_path, release)
     select_release(target, kernel, release, log, "rolled_back")
+
+
+def cmd_reconcile_selection(args, log=print):
+    """Reconcile only host publication using the committed disk selection."""
+    target = Target(args.target)
+    with storage_fence_resume.recovery_lock(target.out):
+        if not os.path.lexists(target.out / storage_fence_resume.SELECTION_INTENT):
+            log("RELEASE SELECTION NO PENDING SWITCH")
+            return
+        try:
+            with storage_fence_resume.exclusion(target.image) as (fd, _):
+                storage_fence_resume.refuse_pending(target.out, target.image, replacing=False)
+                finish_selection(target, fd, log)
+        except OSError as error:
+            raise Failed(f"selection_unreconciled: {error}") from error
 
 
 def cmd_accept(args, log=print):
     """Boots the selected release and runs the acceptance checks."""
+    required_file = args.require_file_sha256
+    rollback_on_failure = args.rollback_on_readiness_failure
+    if rollback_on_failure and required_file is None:
+        raise Failed("--rollback-on-readiness-failure requires --require-file-sha256")
+    if required_file is not None:
+        path, digest = required_file
+        canonical = pathlib.PurePosixPath(path)
+        if canonical.anchor != "/" or str(canonical) != path or ".." in canonical.parts or path == "/" or "\0" in path:
+            raise Failed(f"readiness path must be an absolute canonical file path: {path!r}")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise Failed("readiness file SHA-256 must be 64 lowercase hexadecimal digits")
     target = Target(args.target)
-    tree = target.tree()
-    release_id = target.selected(tree)
-    if release_id is None:
-        raise Failed("no_selected_release")
-    record = target.record_of(release_id, tree)
-    if not target.iso.is_file():
-        raise Failed(f"{target.iso}: no boot image")
     key = pathlib.Path(args.key).resolve()
     # The acceptance boot is a mutation of the disk: the recovery lock is
     # held for the run and the OFD probe released before QEMU starts.
     with target.mutation():
-        accept(args, target, release_id, record, key, log)
+        tree = target.tree()
+        release_id = target.selected(tree)
+        if release_id is None:
+            raise Failed("no_selected_release")
+        record = target.record_of(release_id, tree)
+        if not target.iso.is_file():
+            raise Failed(f"{target.iso}: no boot image")
+        if rollback_on_failure:
+            refuse_unreconciled(target)
+            fallback = target.last("accepted")
+            if fallback is None or fallback == release_id:
+                raise Failed("readiness rollback requires a distinct last accepted release")
+            if target.record_of(fallback, tree)["fs_format"] != target.fs_format():
+                raise Failed(f"readiness rollback target {fallback} has an incompatible filesystem format")
+            select_cache(target, fallback, tree)
+        try:
+            accept(args, target, release_id, record, key, log)
+        except ReadinessFileMismatch as error:
+            if rollback_on_failure:
+                if storage_fence_state.parse(target.tree().get(storage_fence_state.PATH)) != "clean":
+                    raise Failed(f"{error}; writable guard: rollback requires a clean image") from None
+                log(f"RELEASE READINESS FAILED id={release_id}: {error}")
+                rollback(target, log)
+            raise
+
+
+def declared_end(iso):
+    """The orderly end the boot image declares on its GRUB line
+    (operator_boot_binding.validate_operator_grub): 'poweroff' for an
+    `acpi-poweroff` ISO (build-operator-image.sh's default), 'halt' for a
+    halt-only one (release.py build or build-operator-image.sh
+    --no-acpi-poweroff). An ISO whose line
+    is not a canonical operator line declares nothing: Failed."""
+    try:
+        _, grub = ob.iso_payload(pathlib.Path(iso).read_bytes())
+    except (ob.BindingError, IndexError, struct.error) as error:
+        raise Failed(f"boot_image_undeclared: {iso}: its GRUB config cannot be read ({error}); "
+                     f"the orderly end it promises is unknown") from None
+    for cpus in (1, 2, 4, 6):
+        try:
+            return "poweroff" if ob.validate_operator_grub(grub, cpus)["acpi_poweroff"] else "halt"
+        except ob.BindingError:
+            continue
+    raise Failed(f"boot_image_undeclared: {iso}: its GRUB line is not a canonical operator line; "
+                 f"the orderly end it promises is unknown")
+
+
+def require_declared_end(declared, status, console, before_shutdown):
+    """Require the declared end of the boot that received the shutdown."""
+    reached = ob.orderly_end(status, console)
+    if reached != declared:
+        found = reached or "no orderly end"
+        raise Failed(f"the halt was not orderly: the boot image declares {declared}, the boot ended with "
+                     f"{found} (QEMU status {status})")
+    if reached == "poweroff":
+        # The kernel writes S5 immediately before the sleep register writes.
+        # It must be a complete final line from this shutdown, in the same boot.
+        s5 = ob.S5_LINE.search(console, len(before_shutdown))
+        if (not console.startswith(before_shutdown)
+                or console.rfind(ob.BOOT_LINE) != before_shutdown.rfind(ob.BOOT_LINE)
+                or s5 is None or console[s5.end():] != b"\n"):
+            raise Failed("the halt was not orderly: missing terminal ACPI S5 evidence from this shutdown "
+                         f"(QEMU status {status})")
+    elif ob.S5_LINE.search(console) or b"ACPI S5 POWEROFF FAILED" in console:
+        raise Failed("the halt was not orderly: ACPI S5 evidence contradicts the halt-only image "
+                     f"(QEMU status {status})")
+    return reached
 
 
 def accept(args, target, release_id, record, key, log):
+    declared = declared_end(target.iso)
     boot = Boot(target, target.iso, f"accept-{release_id}", args.port)
     checks = {}
     try:
@@ -1443,34 +2110,58 @@ def accept(args, target, release_id, record, key, log):
         if rc != 0 or out != marker:
             raise Failed(f"read back: rc={rc} {out!r}")
         checks["write_read"] = True
+        before_shutdown = boot.raw_serial()
         rc, out, err = boot.ssh(key, "shutdown")
         if rc != 0 or b"going down for halt" not in out:
             raise Failed(f"shutdown: rc={rc} {out!r} {err!r}")
         status = boot.wait_end()
         checks["halt_status"] = status
-        serial = boot.serial()
-        if status != 3 or "SERVED SHUTDOWN ESCALATED" in serial or "SERVED RECOVERY" in serial:
+        console = boot.raw_serial()
+        try:
+            checks["orderly_end"] = require_declared_end(declared, status, console, before_shutdown)
+        except Failed as error:
+            raise Failed(f"{error}:\n{boot.refusal_lines()}") from None
+        if any(marker in console for marker in (b"SERVED SHUTDOWN ESCALATED", b"SERVED RECOVERY", b"RELEASE REFUSED",
+                                                b"ABSD PANIC", b"KERNEL FAULT vector=")):
             raise Failed(f"the halt was not orderly (status {status}):\n{boot.refusal_lines()}")
     finally:
         boot.stop()
     after = target.tree()
     if after.get("/home/operator/.accept") != marker:
         raise Failed("the acceptance marker is not in the committed image")
+    file_check = {}
+    if args.require_file_sha256 is not None:
+        path, expected = args.require_file_sha256
+        data = after.get(path)
+        observed = "missing" if data is None else hashlib.sha256(data).hexdigest()
+        if observed != expected:
+            raise ReadinessFileMismatch(f"readiness_file_mismatch path={path!r} expected={expected} observed={observed}")
+        file_check = {"required_file": path, "required_file_sha256": observed}
     receipt = target.receipt(f"accept-{release_id}", {
         "accept": {"release": release_id, "time_host": now(), "state": "ACCEPTED", "console": boot.console.name,
-                   "host_key_fingerprint": ready["fingerprint"], "halt_status": checks["halt_status"]},
+                   "host_key_fingerprint": ready["fingerprint"], "halt_status": checks["halt_status"],
+                   "declared_end": declared, "orderly_end": checks["orderly_end"]},
         "identity": {k: record[k] for k in IDENTITY},
         "checks": {"served_ready": True, "release_command": checks["release_command"], "write_read": True,
-                   "no_escalation": True, "image_validated": True},
+                   "no_escalation": True, "image_validated": True, **file_check},
     })
     target.ledger_append("accepted", release_id, f"receipt={receipt.name}")
     log(f"RELEASE ACCEPTED id={release_id} receipt={receipt.name}")
 
 
+def host_key_support():
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+    except ImportError:
+        raise Failed("host Python requires the 'cryptography' package for Ed25519 host keys; "
+                     "install it in the environment used to run release.py") from None
+    return serialization, ed25519
+
+
 def host_key_blob(seed):
     """The OpenSSH public key blob of the ed25519 key the seed makes."""
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import ed25519
+    serialization, ed25519 = host_key_support()
     public = ed25519.Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(
         serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     return b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + public
@@ -1545,6 +2236,7 @@ def cmd_backup(args, log=print):
     # or another tool: the recovery lock serializes it (`tool_busy`).
     try:
         with storage_fence_resume.recovery_lock(target.out):
+            storage_fence_resume.refuse_selection_pending(target.out)
             backup(args, target, dest, log)
     except storage_fence_resume.Refused as error:
         raise Failed(str(error)) from None
@@ -1569,6 +2261,8 @@ def backup(args, target, dest, log):
     region = target.region()
     image = absd_fs.select(region)
     pending = storage_fence_resume.pending_id(target.out, target.image)
+    seed = tree.get("/ssh/host_ed25519_seed")
+    fingerprint = host_key_fingerprint(seed) if seed else "none (no host key yet)"
     created = not dest.exists()
     dest.mkdir(mode=0o700, parents=True, exist_ok=not point)
     copy = dest / IMAGE
@@ -1587,7 +2281,6 @@ def backup(args, target, dest, log):
         if created:
             dest.rmdir()
         raise
-    seed = tree.get("/ssh/host_ed25519_seed")
     files_digest = hashlib.sha256(b"".join(p.encode() + b"\0" + hashlib.sha256(d).digest()
                                            for p, d in sorted(tree.items()))).hexdigest()
     record = {
@@ -1596,7 +2289,7 @@ def backup(args, target, dest, log):
         "disk": {"image_sha256": sha256_file(copy), "fs_format": fmt, "fs_id": image["fs_id"],
                  "commit_sequence": image["seq"], "files": len(tree), "files_digest": files_digest},
         "release": {"selected": selected or "none", "trees": target.trees(tree)},
-        "identity": {"host_key_fingerprint": host_key_fingerprint(seed) if seed else "none (no host key yet)"},
+        "identity": {"host_key_fingerprint": fingerprint},
         # A copy taken after an act carries the record; the label is how
         # the host tells it from the machine (DESIGN-v5 2.3, limit i).
         "recovery": {"pending_id": pending},
@@ -1790,6 +2483,7 @@ def cmd_restore(args, log=print):
         if not isinstance(recorded, dict) or not isinstance(recorded.get("host_key_fingerprint"), str):
             raise Failed("backup_identity_missing: backup.toml has no [identity] host_key_fingerprint to compare "
                          "the clone's new host key with")
+        host_key_support()
         clone = (release, kernel)
     backup = pathlib.Path(args.backup).resolve()
     iso = backup / "releases" / selected / ISO
@@ -1944,7 +2638,14 @@ def migrate(args, release, kernel, target, log):
     site = [(path, data) for path, data in sorted(old_tree.items())
             if any(path == root or path.startswith(root + "/") for root in SITE_ROOTS)
             and path not in (storage_fence_state.PATH, storage_fence_state.RESUME_PATH)]
-    files = (release.verified_tree_files() + site + [(rr.SELECTED, rr.selected_bytes(release.id))]
+    release_files = release.verified_tree_files()
+    # Migration always makes the default geometry (oi.IMAGE_BYTES).
+    try:
+        geometry.require_native_c_profile([path for path, _ in release_files],
+                                          geometry.profile_of_size(oi.IMAGE_BYTES))
+    except ValueError as error:
+        raise Failed(f"migrate: {error}; migration makes a {oi.IMAGE_BYTES} byte disk; nothing was written") from None
+    files = (release_files + site + [(rr.SELECTED, rr.selected_bytes(release.id))]
              + storage_fence_state.fresh_files())
     release.verify_artifact("fixture-import.elf")
     release.verify_artifact(ISO)
@@ -2208,6 +2909,8 @@ def cmd_recover(args, log=print):
 
 def cmd_status(args, log=print):
     target = Target(args.target)
+    if os.path.lexists(target.out / storage_fence_resume.SELECTION_INTENT):
+        log("selection_pending: run release.py reconcile-selection before booting")
     tree = target.tree()
     log(f"target={target.identity()} image={target.image} format={target.fs_format()} selected={target.selected(tree)} "
         f"trees={','.join(target.trees(tree))} last_accepted={target.last('accepted')} files={len(tree)}")
@@ -2262,7 +2965,12 @@ def main():
     p = sub.add_parser("stage"); common(p)
     p = sub.add_parser("select"); common(p)
     p = sub.add_parser("rollback"); common(p)
+    p = sub.add_parser("reconcile-selection"); common(p, release=False, kernel=False)
     p = sub.add_parser("accept"); common(p, release=False, kernel=False); p.add_argument("--key", required=True); p.add_argument("--port", type=int, default=2222)
+    p.add_argument("--require-file-sha256", nargs=2, metavar=("PATH", "SHA256"),
+                   help="require the committed file digest after orderly shutdown")
+    p.add_argument("--rollback-on-readiness-failure", action="store_true",
+                   help="select the cached last accepted release on a clean file-check failure")
     p = sub.add_parser("backup"); common(p, release=False, kernel=False); p.add_argument("backup")
     p.add_argument("--recovery-point", action="store_true")
     p = sub.add_parser("verify-backup"); p.add_argument("backup")
@@ -2289,7 +2997,7 @@ def main():
     p.add_argument("--id")
     p.add_argument("--timeout", type=float, default=storage_fence_resume.WAIT_TIMEOUT)
     args = ap.parse_args()
-    for name, needs in (("install", ("release", "kernel")), ("stage", ("release", "kernel")), ("select", ("release", "kernel")),
+    for name, needs in (("install", ("release", "kernel")), ("stage", ("release",)), ("select", ("release", "kernel")),
                         ("migrate", ("release", "kernel")), ("remove", ("release", "kernel")),
                         ("reconfigure", ("release", "kernel")),
                         ("discard-import-temp", ("release", "kernel"))):

@@ -202,6 +202,11 @@ program run.
   grep-cli's `is_readable_stdin` is `false` off Unix and Windows, so rg
   searches `./` recursively instead of stdin. The standard library could
   not answer this either: it offers no "stdin is a pipe or file" query.
+  This probe builds the crate unmodified and keeps the divergence; the
+  operator image's `/bin/rg` is built by `scripts/build-ports.sh` with
+  `patches/grep-cli-0.1.12-absd-stdin.patch`, which uses the shell's
+  explicit stdin selection or the runtime's `__absd_stdin_is_stream`
+  foreground detection (PATCH_AUDIT.md and rg(1)).
 - **`cut -f1 missing.txt`** (IRRELEVANT POSIX ASSUMPTION): same kind
   (`NotFound`) and status 1, but the text is `std`'s ABSD message (`ABSD
   path not found`) where Linux prints `strerror(ENOENT)` (`No such file or

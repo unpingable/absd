@@ -194,6 +194,20 @@ pub fn user_exit(pid: u64, status: i32) -> Line {
         .end()
 }
 
+/// Written before the kill records of a foreign child the kernel ended
+/// because it could not be served: `supervisor-lost` or
+/// `request-ids-exhausted`.
+pub fn foreign_end(who: Identity, cause: &str) -> Line {
+    Line::new()
+        .text("FOREIGN END pid=")
+        .decimal(who.pid)
+        .text(" incarnation=")
+        .decimal(who.incarnation)
+        .text(" cause=")
+        .text(cause)
+        .end()
+}
+
 pub fn user_killed(pid: u64, by: u64) -> Line {
     Line::new()
         .text("USER KILLED pid=")

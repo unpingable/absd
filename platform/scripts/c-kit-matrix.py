@@ -24,7 +24,9 @@ A case whose ABSD output differs from Linux is one of:
   DIVERGES  listed in divergences.txt (by case key, else by program) with
             the contract's reason; its ABSD output is pinned in
             shell-expected/<key>.txt and must match exactly and differ
-            from Linux (`short writer` is matched by pattern, see below);
+            from Linux (`short writer` is matched by pattern, see below).
+            A row keyed `embedded:<program>` belongs to run-c-kit.sh's
+            embedded route alone and is not a divergence here;
   PINNED    an ABSD-only observation pinned in shell-expected/<key>.txt,
             matched exactly. A pin that is not a fault (FAULTS) differs
             from Linux only by the shell's own stderr line: its stdout and
@@ -84,7 +86,7 @@ its echo of argc and argv must be exact, and its environment echo must be
 the session's (printenv), which is sshd's policy, not the vector's.
 
 Markers: C KIT SHELL OK cases= agree= diverge= pinned= defects=;
-C KIT RESOURCES OK cases=; C KIT FRAMES LIVE c= native= rest=; C KIT VECTOR OK <name>; C KIT MATRIX OK."""
+C KIT RESOURCES OK cases=; C KIT FRAMES LIVE c= native= rest=; C KIT VECTOR OK <name>; C KIT MATRIX OK seconds= warm_transients=."""
 
 import argparse
 import contextlib
@@ -619,6 +621,33 @@ class KitMatrix(sm.Matrix):
             time.sleep(0.2)
         raise wb.BaselineError("C KIT WARM CAPACITY UNSETTLED: " + reason)
 
+    def warm_settled(self):
+        """A group's capacity as two consecutive agreeing quiescent readings.
+
+        sshd reads the kernel's frame count once, at the instant of its
+        quiescent line, while work for the session that just ended can still
+        be in flight elsewhere (seen next to file-server commits and logd
+        projections; not attributed further): such a reading carries those
+        pages (916, 921, 916 for the same warm state) and by itself cannot be
+        told from growth. As stable() does for the measured cases, the reading is
+        confirmed by the next one: a second later one `echo alive` session is
+        opened and its quiescent line read (warm_baseline.Confirmed). Two
+        consecutive equal fingerprints settle it and the later reading is
+        returned; a difference is printed (C KIT WARM TRANSIENT) and the later
+        reading is confirmed in turn. The confirmation does not depend on what
+        the plateau would say of the reading. Growth that stays is in both
+        readings and is judged as before; no agreement within
+        warm_baseline.CONFIRM_READINGS further readings fails, never a
+        last-reading fallback, and so does a run whose transients exceed
+        warm_baseline.TRANSIENT_BOUND (a noisier product must not pass more
+        often than under single readings)."""
+        if getattr(self, "warm_confirm", None) is None:
+            self.warm_confirm = wb.Confirmed(
+                lambda: self.warm_capacity(), lambda: self.alive("C kit warm confirmation"),
+                lambda record: print("C KIT WARM TRANSIENT " + json.dumps(record, sort_keys=True), flush=True),
+                "C KIT WARM")
+        return self.warm_confirm()
+
     def warm_shapes(self):
         return (["shell-probe"] +
                 ["case:" + case_key(p, stdin, args) for _, p, stdin, *args in self.cases] +
@@ -681,7 +710,7 @@ class KitMatrix(sm.Matrix):
             cold = self.warm_capacity()
             self.warm = wb.WarmBaseline(cold, self.warm_shapes(),
                 lambda record: print("C KIT WARM " + json.dumps(record, sort_keys=True), flush=True))
-            self.warm.establish(lambda n: self.rehearse(n, cwd), self.warm_capacity)
+            self.warm.establish(lambda n: self.rehearse(n, cwd), self.warm_settled)
             env = self.rehearsed_env
             print("C KIT WARM SCOPE c-kit=established R23=PARTIAL stopping-cases=NOT_ESTABLISHED", flush=True)
         counts = {"agree": 0, "diverge": 0, "pinned": 0, "defect": 0}
@@ -711,12 +740,13 @@ class KitMatrix(sm.Matrix):
         self.run_vectors(env)
         self.alive("the C kit cases")
         if not self.pin:
-            self.warm.measured_group(self.warm_capacity())
+            self.warm.measured_group(self.warm_settled())
         t.stop()
         print(f"C KIT SHELL OK cases={len(self.cases)} agree={counts['agree']} diverge={counts['diverge']} "
               f"pinned={counts['pinned']} defects={counts['defect']}", flush=True)
         print(f"C KIT RESOURCES OK cases={resources}", flush=True)
-        print(f"C KIT MATRIX OK seconds={time.monotonic() - started:.0f}", flush=True)
+        transients = "pin" if self.pin else self.warm_confirm.transients
+        print(f"C KIT MATRIX OK seconds={time.monotonic() - started:.0f} warm_transients={transients}", flush=True)
 
 
 def main():

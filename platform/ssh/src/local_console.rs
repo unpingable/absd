@@ -5,6 +5,23 @@ use crate::tty::LineDiscipline;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+/// A local start refused only because a session start (or a refused one's
+/// retirement) is already in flight (#288 R2-2). It is not a failure: the
+/// backend takes this console's start ahead of every queued remote start at
+/// its next idle point, and the console asks again on its next pass.
+#[derive(Debug)]
+pub struct StartBusy;
+impl std::fmt::Display for StartBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another session is starting; the local console's session starts next")
+    }
+}
+impl std::error::Error for StartBusy {}
+/// Whether `error` is a [`StartBusy`] refusal.
+pub fn start_busy(error: &std::io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<StartBusy>())
+}
+
 // Unused in the Linux host build; used on ABSD or by other includers of this file.
 #[allow(dead_code)]
 pub const HISTORY: usize = 16 * 1024;
@@ -71,6 +88,9 @@ struct Session<C> {
     ending: Option<Ending>,
     next_login: Instant,
     failures: u32,
+    /// Authenticated, and the start was refused only as busy (`StartBusy`):
+    /// it is asked again on every pass until it runs or is refused.
+    start_due: bool,
 }
 impl<C> Session<C> {
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
@@ -89,6 +109,7 @@ impl<C> Session<C> {
             ending: None,
             next_login: now,
             failures: 0,
+            start_due: false,
         }
     }
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
@@ -122,13 +143,18 @@ pub struct Manager<C> {
     maintenance: bool,
 }
 impl<C: SessionChild> Manager<C> {
-    /// A local shell or undisplayed output: sshd then looks again after one
-    /// tick, as it does for SSH session children, instead of sleeping up to
-    /// MAX_WAIT_MS in the NIC (#199: console prompt 86 -> 56 ms measured).
+    /// A local shell or undisplayed output keeps the one-tick lifecycle
+    /// cadence. Child output also participates in the common readiness wait.
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
     #[allow(dead_code)]
     pub fn active(&self) -> bool {
-        !self.output.is_empty() || self.sessions.iter().any(|s| s.child.is_some())
+        !self.output.is_empty() || self.sessions.iter().any(|s| s.child.is_some() || s.start_due)
+    }
+    #[allow(dead_code)]
+    pub fn readiness_handles(&self) -> Vec<u64> {
+        self.sessions.iter().flat_map(|session| {
+            session.child.as_ref().map_or_else(Vec::new, |child| child.readiness_handles())
+        }).collect()
     }
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
     #[allow(dead_code)]
@@ -394,15 +420,68 @@ impl<C: SessionChild> Manager<C> {
             ));
         }
     }
+    /// Start an authenticated console's shell. A start refused only as busy
+    /// (`StartBusy`) is not a failure: it stays due and is asked again on the
+    /// next pass (`retry_due`), without backoff. Any other refusal backs off
+    /// as before and names its reason.
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
     #[allow(dead_code)]
-    pub fn end_all(&mut self, now: Instant) {
+    fn start_session<S: Spawner<Child = C>>(&mut self, id: usize, now: Instant, spawner: &mut S) {
+        let terminal = crate::tty::Terminal {
+            size: crate::tty::terminal_wire::Size { columns: 0, rows: 0, source: crate::tty::terminal_wire::LOCAL },
+            term: Some("dumb".into()),
+        };
+        match spawner.spawn_local(&Command::Shell, Some(&terminal)) {
+            Ok(child) => {
+                self.sessions[id].start_due = false;
+                self.sessions[id].clear_input();
+                self.sessions[id].child = Some(child);
+                self.sessions[id].failures = 0;
+                self.auth_failures = 0;
+                self.emit(b"Authenticated operator. Session-bound foreground jobs only.\r\n");
+            }
+            Err(error) if start_busy(&error) => {
+                if !self.sessions[id].start_due {
+                    self.sessions[id].start_due = true;
+                    self.emit(b"Another session is starting; this console's session starts next.\r\n");
+                }
+            }
+            Err(error) => {
+                let s = &mut self.sessions[id];
+                s.start_due = false;
+                s.failures = s.failures.saturating_add(1);
+                let delay = (1u64 << s.failures.min(5)).min(30);
+                s.next_login = now + Duration::from_secs(delay);
+                self.emit(format!("Session unavailable: {error}; retry in {delay}s.\r\n").as_bytes());
+                self.prompt();
+            }
+        }
+    }
+    /// Ask again for every console start that is due (once per pass).
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
+    pub fn retry_due<S: Spawner<Child = C>>(&mut self, now: Instant, spawner: &mut S) {
+        for id in 0..2 {
+            if self.sessions[id].start_due && self.sessions[id].child.is_none() && self.enabled {
+                self.start_session(id, now, spawner);
+            }
+        }
+    }
+    // Unused in the Linux host build; used on ABSD or by other includers of this file.
+    #[allow(dead_code)]
+    /// Ends every session. Returns whether a start was due (refused as busy
+    /// and waiting for its turn): the caller then tells the backend
+    /// (`Spawner::cancel_local_start`), so remote starts are not held back.
+    pub fn end_all(&mut self, now: Instant) -> bool {
         self.enabled = false;
         self.escape = None;
         self.logout_pending = false;
+        let due = self.sessions.iter().any(|s| s.start_due);
         for id in 0..2 {
+            self.sessions[id].start_due = false;
             self.logout(id, now);
         }
+        due
     }
     // Unused in the Linux host build; used on ABSD or by other includers of this file.
     #[allow(dead_code)]
@@ -521,6 +600,17 @@ impl<C: SessionChild> Manager<C> {
                 continue;
             }
             if self.sessions[id].child.is_none() {
+                if self.sessions[id].start_due {
+                    // Authenticated and waiting for its turn: Ctrl-C or
+                    // Ctrl-U gives the start up; nothing else is read.
+                    if matches!(byte, 3 | 21) {
+                        self.sessions[id].start_due = false;
+                        if !self.sessions.iter().any(|s| s.start_due) { spawner.cancel_local_start(); }
+                        self.emit(b"Session start cancelled.\r\n");
+                        self.prompt();
+                    }
+                    continue;
+                }
                 if !self.enabled || now < self.auth_after || now < self.sessions[id].next_login {
                     continue;
                 }
@@ -535,31 +625,7 @@ impl<C: SessionChild> Manager<C> {
                         self.sessions[id].token.clear();
                         self.emit(b"\r\n");
                         if accepted {
-                            let terminal = crate::tty::Terminal {
-                                size: crate::tty::terminal_wire::Size {
-                                    columns: 0,
-                                    rows: 0,
-                                    source: crate::tty::terminal_wire::LOCAL,
-                                },
-                                term: Some("dumb".into()),
-                            };
-                            match spawner.spawn_local(&Command::Shell, Some(&terminal)) {
-                                Ok(child) => {
-                                    self.sessions[id].clear_input();
-                                    self.sessions[id].child = Some(child);
-                                    self.sessions[id].failures = 0;
-                                    self.auth_failures = 0;
-                                    self.emit(b"Authenticated operator. Session-bound foreground jobs only.\r\n");
-                                }
-                                Err(_) => {
-                                    let s = &mut self.sessions[id];
-                                    s.failures = s.failures.saturating_add(1);
-                                    let delay = (1u64 << s.failures.min(5)).min(30);
-                                    s.next_login = now + Duration::from_secs(delay);
-                                    self.emit(format!("Session unavailable (resources or storage); retry in {delay}s.\r\n").as_bytes());
-                                    self.prompt();
-                                }
-                            }
+                            self.start_session(id, now, spawner);
                         } else {
                             self.auth_failures = self.auth_failures.saturating_add(1);
                             let delay = (1u64 << self.auth_failures.min(5)).min(30);
@@ -847,6 +913,7 @@ impl<C: SessionChild> Manager<C> {
         {
             self.input(&bytes[..n], now, verify, spawner);
         }
+        self.retry_due(now, spawner);
         // Acquire the actual raw-input queue after the bounded read. Failure to
         // inspect it cannot authorize reopening a recovered input producer.
         let upstream_empty = console.info().is_ok_and(|info| info[0] == 0);

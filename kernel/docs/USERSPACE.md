@@ -54,6 +54,35 @@ With `mwm-experiment`, `scripts/build-user.sh` builds a separate `mwm.elf` and a
 
 The fixture grants a generation-tagged display handle to one MWM child, uses bounded copied rectangles rather than framebuffer mappings, masks on last writable close, and opens one successor with a new generation. Init and MWM share the existing Console byte stream only for host `GO\n` observation barriers; no raw-input or client-surface protocol is introduced. The calls, records, refusal semantics, and evidence limits are in [`MWM-G1-PRESENTATION.md`](MWM-G1-PRESENTATION.md). This is not supported ABI or a production compositor.
 
+
+## Private memory-object experiment
+
+With the kernel feature `memory-object-experiment`, private syscalls
+`0x7f90`-`0x7f97` create, map, protect, inspect and revoke memory objects:
+pages that more than one process can map, reached only through handles.
+The handle kind carries read, write, manage and a distinct grant right (bit
+8; WAIT remains separate), and reaches a child only as an explicit
+`SpawnHandleCopy` record. Stage 1 is single-CPU-boot only, a temporary implementation bound: every
+call returns `-38` for the whole boot once any application processor has
+been admitted, and also off the bootstrap CPU; a child spawned with a
+memory handle is placed on the bootstrap CPU.
+A kernel call given a buffer inside a shared mapping returns `-14`.
+Without the feature every number in the block returns `-38` and no kernel
+code or data for it is built. docs/MEMORY-OBJECTS.md is the contract and
+says what is and is not established; the Stage 1 fixtures have accepted
+QEMU/KVM results at `a57e7217`, while Stage 2 guests remain unrun. With
+`executable-memory-experiment`, private calls
+`0x7f98` and `0x7f9a` add write sealing and shared W^X transitions.
+The execute-memory process grant is delegated at spawn, and syscall 83
+controls private anonymous RW/RX transitions. With `runtime-memory-smp`, memory calls are admitted on APs through the same
+acknowledged transition path as BSP calls; Stage 1's CPU refusal is unchanged.
+`mem_object_test` also builds five AP scenarios:
+two-reader RW-to-RX conversion, remote RX revocation, custodian exit, inactive
+return fencing, and one-shot missing-ACK recovery. Those guests are requested,
+not results here. See docs/EXECUTABLE-MEMORY.md and
+docs/RUNTIME-MEMORY-MULTICORE.md for the default single-CPU bound and opt-in
+SMP behavior.
+
 ## External workload boot
 
 `make external-test` boots init in a dedicated mode, copies embedded input
@@ -160,6 +189,19 @@ platform's enroll-only key writer. The serial line is trusted only inside the
 user's own local QEMU or bootstrap environment. It is not a remote or
 unattended enrollment service.
 
+The release importer can also use a dedicated `batch-import` image.
+Combining `batch-import` and `dma-contain=` refuses before device setup.
+Use `durable=6` for whole-file batches or `durable=1`, `durable=2` and
+`durable=3` for the legacy create, add and append plan.
+`DURABLE_BATCH_INPUT` supplies the read-only Multiboot2 module
+`absd-import-batches`. The kernel admits the module using the existing
+boot memory range checks and supplies bounded reads to root init only.
+Init forwards the module through the existing worker pipe and drains
+worker output concurrently. At module EOF it closes the writer. This
+mode uses the first-stage 256 MiB input limit and 30-minute worker
+deadline. The Platform fixture importer interprets the stream according
+to the durable step, including per-file verification and batch settlement.
+
 Captured bytes never mix raw with kernel diagnostics. Init emits one complete
 line per serial write: an `EXTERNAL OUTPUT BEGIN encoding=hex` boundary,
 contiguous `EXTERNAL OUTPUT CHUNK offset=<16 hex digits> data=<hex bytes>`
@@ -201,7 +243,7 @@ Syscalls use `int 0x80`:
 
 | Number | Call | Arguments | Result |
 |---:|---|---|---|
-| 1 | `write` | console or pipe handle, user pointer, byte length (pipe 1–1,024; console 1–256) | bytes written or negative error; a pipe write may be partial, blocks while the pipe is full and a reader remains, and fails with `-32` once no reader is left |
+| 1 | `write` | console or pipe handle, user pointer, byte length (pipe 1–1,024; console 1–256) | bytes written or negative error; a pipe write may be partial, blocks while the pipe is full and a reader remains, and fails with `-32` once no reader is left; a console write is always taken whole, and may first wait for room in the serial queue (see below) |
 | 2 | `yield` | none | zero |
 | 3 | `exit` | signed 32-bit status | does not return |
 | 4 | `getpid` | none | stable PID |
@@ -209,6 +251,7 @@ Syscalls use `int 0x80`:
 | 6 | `wait` | child handle (0 = any child), pointer to a 32-byte outcome record, timeout in ticks (0 = none) | reaped child PID after the record is written, `-110` if the timeout passed first, or negative error |
 | 7 | `map` | page count (1–64) | address of that many zeroed, writable, non-executable pages at the lowest free run of the heap window, or negative error |
 | 8 | `unmap` | address, page count | zero after every page is returned; the whole range is checked first, so a bad range changes nothing |
+| 83 | `protect` | address, page count (1–64), executable (0 = read-write, 1 = read-execute) | zero after an all-or-nothing transition of the caller's own runtime anonymous pages; `-1` without the spawn-time grant, `-11` with a retained blocked operation, `-22` for an invalid range/page/state, `-38` on ARM64 |
 | 9 | `close` | handle | zero; the value is never valid again |
 | 10 | `cell_create` | initial value | handle (read and write rights) to a new cell at version 0 |
 | 11 | `cell_read` | cell handle, pointer to a 16-byte record | zero after `{version, value}` is written |
@@ -222,7 +265,7 @@ Syscalls use `int 0x80`:
 | 19 | `info` | process handle with wait right (0 = self), pointer to a 32-byte record | zero after `{pid, parent, program index, state}` is written; state is 1 (runnable or running), 2 (ended, not yet reaped), or 3 (blocked waiting on a child, cell, pipe, console input, or sleep) |
 | 20 | `kill` | child handle with kill right | zero; the child ends at once wherever it was blocked, everything it held is released, and `wait` later reports kind 3 (killed). A child that already ended is left alone |
 | 21 | `transfer` | pipe or console handle, pointer to a 24-byte `{address, length, timeout}` record, direction (0 read, 1 write) | as `read` or `write`, but `-110` once the timeout in ticks passes with nothing moved (zero: no timeout) |
-| 22 | `spawn_many_copy` | program index (optionally OR-ed with `SPAWN_NO_SPAWN`), pointer to `count` 24-byte `{source, rights, flags}` records, count (0–64) | wait-and-kill-capable child process handle or negative error; copies each non-process source with narrowed rights, optionally replacing the console with one flagged record, and gives the child the ordered result vector |
+| 22 | `spawn_many_copy` | program index (optionally OR-ed with `SPAWN_NO_SPAWN` and `SPAWN_ACCOUNTED_ONLY` (bit 41: the child may never use legacy spawn or unaccounted construction, only accounted root construction as the registered constructor; set before it runs, never cleared)), pointer to `count` 24-byte `{source, rights, flags}` records, count (0–64) | wait-and-kill-capable child process handle or negative error; copies each non-process source with narrowed rights, optionally replacing the console with one flagged record, and gives the child the ordered result vector |
 | 23 | — | — | unassigned: `-38` |
 | 24 | `block_info` | block handle with read right, pointer to a 16-byte record | zero after `{sector_count, sector_bytes}` is written; `-9` for a non-block handle, `-5` if no device was probed |
 | 25 | `block_read` | block handle with read right, sector number (LBA), pointer to 512 bytes | zero after the sector is copied out; `-22` past the end of the device, `-5` device error or timeout |
@@ -233,7 +276,7 @@ Syscalls use `int 0x80`:
 | 30 | `wall_clock` | none | seconds since the Unix epoch from the CMOS RTC (whole seconds, read as UTC); `-5` when no stable valid reading can be taken |
 | 31 | `spawn_image` | pointer to a 32-byte `{image, image_bytes, handles, handle_count}` record, flags (`SPAWN_NO_SPAWN` only), 0 | as `spawn_many_copy`, but the program is a static ELF64 image of at most 32 MiB in the caller's memory, loaded by the same loader; `-8` for an image it refuses. `absd_user::spawn_image` wraps it; docs/PROCESS-STARTUP.md has the whole contract |
 | 42 | `abi_version` | none (ignored) | `absd_abi::KERNEL_ABI`, the generation of this syscall interface (currently 2): a constant of the kernel build, not an observation of state, the same on every call. A kernel older than the syscall answers `-38`. It is the one number the platform's hand-copied syscall table must equal; the platform runtime refuses to start (status 103, `ABI REFUSED kernel=<n> required=<m>`) on any other answer. `absd_user::abi_version` wraps it; init checks it (`ABI VERSION OK n=2`) |
-| 43 | `block_read_many` | block handle with read right, pointer to a 16-byte `{lba, sectors}` record, pointer to `sectors * 512` bytes | zero after `sectors` (1–8) consecutive sectors, moved by one device command, are copied out; `-22` for zero sectors, more than eight, or a span past the end of the device; `-14` for a bad record or buffer address (checked before the device is touched); `-5` device error or timeout, in which case nothing is copied out. Additive to the single-sector calls: an older kernel answers `-38` |
+| 43 | `block_read_many` | block handle with read right, pointer to a 16-byte `{lba, sectors}` record, pointer to `sectors * 512` bytes | zero after `sectors` (1–8) consecutive sectors, moved by one device command, are copied out; `-22` for zero sectors, more than the bound (eight; see the longer read below), or a span past the end of the device; `-14` for a bad record or buffer address (checked before the device is touched); `-5` device error or timeout, in which case nothing is copied out. A read of 9–128 sectors is taken, as one device command with the same all-or-nothing answer, where the device's backend moves that much in one command (ATA bus-master DMA and the RAM module today); elsewhere it is refused with `-22` and no transfer command is issued, and the caller reads the span in requests of at most eight. Additive to the single-sector calls: an older kernel answers `-38` |
 | 44 | `block_write_many` | block handle with write right, the same record, pointer to `sectors * 512` bytes | zero once the device reports the whole command complete; same errors as `block_read_many`. After an error zero or more of the leading sectors may be on the device (an indeterminate effect a read or a fresh scan resolves). Completion is the device's acceptance, not durability: `block_flush` is still the only barrier |
 | 0x7faa | `wait_outcome_pc` | as `wait` | as `wait`, but the record is 40 bytes: the four `wait` words, then the faulting instruction's address (RIP / ELR_EL1; for x86 traps 1, 3 and 4 the instruction after the trap), zero unless the child faulted. For a fault other than a memory fault the PC equals the fault address; for a page fault or abort it is where the access was made. `-14` unless all 40 bytes are writable. Additive: an older kernel answers `-38`, and `wait` is unchanged. The kernel portability fixture (`user/src/bin/portability.rs`) exercises it directly |
 | 0x7fab | `wait_crash_record` | as `wait` | as `wait`, but the record is 320 bytes: the 40-byte `wait_outcome_pc` record, a header word (architecture, version, register count), then 34 register words. The registers are the faulted child's general-purpose registers at the fault (x86-64: the 20-word saved user context, 15 GPRs then RIP, CS, RFLAGS, RSP, SS; AArch64: x0..x30, SP_EL0, ELR_EL1, SPSR_EL1), never floating-point or vector state. They are present only when the child faulted and its original parent spawned it with `SPAWN_CRASH_RECORD`; otherwise the header and every register word are zero, and adoption by init drops them. `-14` unless all 320 bytes are writable. Additive: an older kernel answers `-38` (see PROCESS-STARTUP.md "Crash records") |
@@ -318,7 +361,25 @@ destination-capacity, or publication failure rolls back handles, references,
 frames, process slot, and PID, so no child-visible partial state escapes.
 `duplicate` mints a second handle with a subset of the rights (write `1`,
 wait `2`, read `4`, kill `8`); rights only ever narrow along a chain of duplicates,
-so a parent can hand a child a read-only view of a cell. The spawn right is
+so a parent can hand a child a read-only view of a cell. A handle
+rights word with any undefined bit, in any of its 64 bits, is refused with
+`-1` by `duplicate` and by every spawn copy record (`spawn_many_copy`, its
+reserved form, `spawn_image`, and staged begin and attach); a declared
+image's supervision word may hold only the supervision capability marker
+(bit 0) and the supervision rights (bits 4 to 7), and any other bit is
+refused with `-22`; on commit the parent's process handle gets wait and
+kill plus exactly the bits 4 to 7 that word names (the marker is not a
+right). No bit is dropped. Bit 8 (`RIGHT_GRANT`, `0x100`) has no
+holder yet. Bit 9 (`RIGHT_EXECUTE_MEMORY`, `0x200`) is process authority,
+not a handle right: no object admits it and ordinary copies refuse it.
+A copy record with `source=0`, `rights=0x200`, and
+`flags=SPAWN_HANDLE_COPY_PROCESS_RIGHTS` (2) instead requests that authority
+for the child. It produces no handle and occupies no position in the child's
+startup vector. The parent must hold the same grant; a request without it is
+refused before construction is charged. An unrequested child has no grant even
+when its parent holds it. `spawn_construct(0, 0, 0x45584543)` returns
+`0x455845430001` when this option exists; launchers probe before using it.
+The spawn right is
 not one of these handle rights: it is a per-process attribute, held by init,
 inherited by a child unless its spawn carries `SPAWN_NO_SPAWN`, and never
 regained (`docs/BROKER.md`). A process without it gets `-1` from every spawn
@@ -456,6 +517,39 @@ serial byte arrives for a blocked console reader.
 
 ## Console input and the shell
 
+Console output is queued for COM1 (16 KiB) and drawn on the framebuffer.
+Every byte to COM1 is a port write, and every byte drawn writes a glyph,
+both of which a virtual machine can make slow. So while the local console UI
+owns the presentation (a served boot with the local console, once running),
+a console `write` only queues its bytes, and the kernel renders them in
+bursts of at most 16 bytes, using at most three quarters of the CPU time,
+metered on the TSC; every burst counts against that share. A console
+`write` that would take more than 2 KiB into either queue sleeps a tick (a
+`ConsoleWrite` wait, observation wait kind 11) and is issued again, whole:
+the writer is held back instead of losing bytes or holding the CPU. This
+applies to a console `transfer` too, whose timeout it does not honour.
+
+COM1 is a best-effort diagnostic mirror of the console. Once every pump
+for more than 100 ticks has found COM1 busy, with bytes pending and none
+taken (a stalled reader or cable), writes stop waiting for the COM1 queue:
+they still wait for the screen queue, the screen copy of every write is
+kept, and the write reports its full length. Bytes the 16 KiB COM1 queue
+cannot hold are then dropped from the mirror only, and counted. The kernel
+publishes the running total to its log ring as a record with source
+`serial-tx` and text `serial transmit loss bytes=N`, at most once per 1000
+ticks while it changes; `dmesg` shows it, and the journal keeps it (`logs`). The
+no-UART evidence boot also prints it as `tx-dropped` on its `EVIDENCE
+DIGEST` line. This is the rule unpaced console output always had. The
+100-tick interval starts at the first pump that finds COM1 busy and starts
+over on entering pacing, on any managed-presentation change (release,
+reclaim, emergency), on a byte taken, or on a pump that did not try COM1,
+so only a genuine 100-tick stall reaches it.
+
+When output stops being paced (presentation released, an emergency such as the
+power-button fallback, or a terminal path), any screen backlog is dropped
+before the next byte, so COM1 and the terminal record go first. Other boots
+write their console output as before.
+
 The console handle carries both rights: `write` sends bytes to COM1 and
 `read` returns bytes received on COM1, blocking until at least one has
 arrived. Input is raw: no echo, no line editing, no end of file. The kernel
@@ -507,13 +601,49 @@ guard (`USER STACK GROW OK`, `STACK GROW pages=1031`).
 Address-space teardown reclaims every
 mapped stack page. `stack-jump` additionally proves that skipping the
 adjacent candidate remains an ordinary exact-address `0x6` fault (`STACK GROW
-ISOLATION OK`). Anonymous pages come from the 32 MiB heap window at
-`USER_HEAP_BASE` (`abi/src/layout.rs`): `absd_user::map(pages)` returns the
+ISOLATION OK`). In this #255 development branch, ordinary unreserved anonymous
+mappings may use the 768 MiB demand window from `USER_HEAP_BASE` to the end
+of the existing 1 GiB user envelope (`abi/src/layout.rs`). This is address
+coverage, not a physical-memory promise. A reserved ordinary service keeps
+its explicitly charged 32 MiB heap prefix; builder profiles keep their
+separate bounds. Every successful page and new paging table consumes actual
+owned frames. A shortage refuses the complete request before mutation.
+`absd_user::map(pages)` returns the
 lowest free run, pages are zeroed on every mapping, and `unmap` returns them
 to the kernel's frame pool. Touching an unmapped heap page is a
 not-present user page fault at that address (`unmapped`). The window and
-the per-call limit of 64 pages are the rest of the memory API for now; there
-is no `brk`, file mapping, or shared memory.
+the per-call limit of 64 pages are the rest of the supported memory API for
+now; there is no `brk` or file mapping. Shared memory exists only in the
+private experiment above, not in the supported ABI.
+
+## Run-time executable memory (first stage)
+
+Boot init holds the execute-memory grant. Each later process receives it only
+when its parent explicitly requests it and holds it too; adoption preserves it
+and slot reuse clears it. Ordinary executable image loading needs no grant and
+is unchanged. A dynamic loader that maps a library into its own already-running
+process currently needs the grant, or its spawner must declare that library at
+spawn. This is a first-stage limit, not policy: a later kernel-filled load into
+a running process from source the process cannot write is outside this slice.
+
+On x86-64, syscall 83 changes only pages originally returned by `SYS_MAP`
+between read-write and read-execute, preserving contents and frame charges.
+Every page in the 1–64-page range is checked before any changes. Image, stack,
+guard, foreign, shared, memory-object, unmarked, non-owned, and wrong-state
+pages are refused. Each page enters a non-writable, non-executable transition,
+undergoes local invalidation, publishes the new state, and only then receives
+its new permission; return to user is the x86 serializing event. No user W+X
+entry is installed, and kernel copy-out still requires a writable destination.
+ARM64 returns `ERROR_NOT_IMPLEMENTED` until its cache sequence is implemented
+and reviewed. M1 step 4 (identity map non-executable outside kernel text) is a
+landing precondition because low physical frames must not retain a
+supervisor-executable alias.
+
+The platform names a `runtime` launch profile for canonical `/runtime/...`
+images. Its launcher probes the spawn option and supplies bit 9 through the
+copy-vector process-rights record or accounted CONSTRUCT's rights word. An old
+kernel fails that profile launch before construction rather than silently
+dropping the grant. Programs outside the profile request nothing.
 
 `MapAllocator` provides a reusable `GlobalAlloc` implementation over these
 anonymous mappings. It grows in bounded chunks, reuses and coalesces freed

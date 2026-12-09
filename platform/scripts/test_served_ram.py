@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT))
 import served_ram
 
 LAUNCHERS = {
+    'native_installer_igner.py': 1,
     'app-a-vm-runner.py': 1,
     'maintenance-native.py': 2,
     'app-replacement-qualification.py': 1,

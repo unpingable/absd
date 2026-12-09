@@ -252,6 +252,10 @@ impl absd_net::Link for Wire {
     fn mac(&self) -> [u8; 6] {
         [2, 0, 0, 0, 0, 15]
     }
+    // The production setting on the default NIC: the full receive burst.
+    fn backend(&self) -> absd_net::NicBackend {
+        absd_net::NicBackend::E1000
+    }
     fn send(&mut self, _: &[u8]) -> Result<(), i64> {
         Ok(())
     }
@@ -281,7 +285,7 @@ impl Store {
     fn new() -> Self {
         use base64::Engine;
         let key = base64::engine::general_purpose::STANDARD.encode(keys::public_blob(&[7; 32]));
-        let good = absd_fsd::config::Snapshot([
+        let good = absd_fsd::config::Snapshot::required([
             b"address 10.0.2.15\nnetmask 255.255.255.0\n".to_vec(),
             b"port 22\n".to_vec(),
             format!("ssh-ed25519 {key}\n").into_bytes(),

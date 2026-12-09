@@ -72,6 +72,17 @@ here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
 import operator_image as oi  # noqa: E402
 import release_record  # noqa: E402
+import served_kernel  # noqa: E402
+
+
+def accounted():
+    """Whether the operator image this run builds carries the accounted FSD
+    profile, as served_kernel's policy selects it for OPERATOR_OPTIONS (the
+    default since the owner's 2026-11-29 GO; ABSD_FSD_ACCOUNTED=0 keeps legacy).
+    Accounted sessions have no FSD slot or spares: sshd logs fs_mode=accounted,
+    ends a session with the kernel end intent (sent=0, read=-1) and the file
+    server logs no slot bindings."""
+    return served_kernel.fsd_accounted(oi.OPERATOR_OPTIONS, os.environ.get(served_kernel.FSD_PROFILE_VARIABLE, "")) == "1"
 import absd_inputs  # noqa: E402
 import config_generation as cg  # noqa: E402
 import ssh_absd  # noqa: E402
@@ -94,7 +105,7 @@ UPLOAD_START_TIMEOUT = 15
 LOG_LINE = re.compile(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ (sshd|fsd): [ -~\t]*\n")
 # ls /var/log: the logs, the network sample, the recovery projection and the
 # journal's read-only carve-outs (filesystem(7), logs(1)).
-VAR_LOG = [b"fsd", b"journal-health", b"journal/", b"network-recovery", b"network-status", b"sshd"]
+VAR_LOG = [b"fsd", b"fsd-recovery", b"journal-health", b"journal/", b"network-recovery", b"network-status", b"sshd"]
 
 # -- sshd's records from its journal (logs(1)) ---------------------------
 # With the local console on, init frames sshd's output on the serial only
@@ -107,8 +118,11 @@ from sshd_journal import J1_RECORD, sshd_lines
 JOURNAL_NOTICE = re.compile(r"logs: (volatile independent kernel/service ring; bounded retention; persistent sink "
                             r"not consulted|volatile gap lost=\d+ producer_dropped=\d+|retained sequence gap "
                             r"\d+\.\.\d+ \(.*\))")
-CHILD = re.compile(r"SSH SESSION CHILD pid=(\d+) spawn_right=(true|false) argv0=(\S+) fs_slot=(\d+) "
-                   r"spares=\[([0-9, ]*)\] control=(true|false)")
+# Group 4 is the legacy fs_slot; an accounted child (fs_mode=accounted) has none.
+# spawn_right must be the kernel's own may_spawn (#288): every operator boot is
+# served, so sshd reads it through its diagnostics grant (spawn_source=kernel).
+CHILD = re.compile(r"SSH SESSION CHILD pid=(\d+) spawn_right=(true|false) argv0=(\S+) (?:fs_slot=(\d+)|fs_mode=accounted) "
+                   r"spares=\[([0-9, ]*)\] spawn_source=kernel control=(true|false)")
 GLOBAL_REFUSED = re.compile(r"SSH GLOBAL REFUSED source=Some\(\(10\.0\.2\.2, \d+\)\) limit=3 slots=\d+ pool=\d+")
 # #234: an ordinary login over capacity is refused after authentication (sshd can tell an admin key only
 # then; ssh/src/conn.rs "capacity refusal class=..."), so the global cap shows either form.
@@ -138,20 +152,30 @@ def window(lines, after, stream=None):
     return [text for seq, kind, text in lines if seq > after and (stream is None or kind == stream)]
 
 
-def session_child(lines, after, command):
+def session_child(lines, after, command, accounted=False):
     """The SESSION CHILD record of the one session after `after` that ran
-    `command`, allowing one PID-matched application-network audit, or None."""
+    `command`, allowing one PID-matched application-network audit, or None.
+    An accounted (resumable, #234) start settles between its child record and
+    its exec record (`SSH SESSION START SETTLED id=N outcome=ready`): that one
+    record is stepped over, and only in an accounted run."""
     out = window(lines, after, "stdout")
     execs = [i for i, text in enumerate(out) if re.fullmatch(rf'sshd: conn \d+: exec "{re.escape(command)}"', text)]
     if len(execs) != 1 or execs[0] == 0:
         return None
     at = execs[0] - 1
+    if accounted and re.fullmatch(r"SSH SESSION START SETTLED id=\d+ outcome=ready", out[at]):
+        at -= 1
+        if at < 0:
+            return None
     lease = re.fullmatch(r"APPNET LEASE v=1 lease=\d+ pid=(\d+) request_sha256=[0-9a-f]{64}", out[at])
     if lease is not None:
         at -= 1
         if at < 0:
             return None
     child = CHILD.fullmatch(out[at])
+    # The child line must have the shape of the profile this run selected.
+    if child is not None and (child.group(4) is None) != accounted:
+        return None
     if child is None or (lease is not None and lease.group(1) != child.group(1)):
         return None
     return child
@@ -163,16 +187,26 @@ def run_at(lines, run):
     return starts[-1] if starts else None
 
 
-def rotated_tail_ok(rotated_lines, run):
+def rotated_tail_ok(rotated_lines, run, successor=(), accounted=False):
     """tail read a file that then rotated to sshd.0: its run is in sshd.0 and, up to
     the tail connection's own `conn N: end:` line, is followed only by records that
     carry that connection's identity, so it was the end of the log when read.
+    `successor` is the file that replaced it (the snapshot of the new sshd, read
+    before sshd.0): the bound can fall inside the tail connection's own records, so
+    the log after the run continues from the last line of sshd.0 into the first of
+    the new file. Every record up to the end line is judged the same in either file.
     Tied records: the tail's own `conn N:` exec, child-exited and end lines (teardown only), `SSH SESSION END pid=P` (P is the pid of the
     SESSION CHILD in the run) and `SSH FS RELEASE slot=S` (S is that child's
     fs_slot, held exclusively until released). SESSION RECLAIMED and SERVED CAPACITY
     carry no connection id (ssh/src/absd.rs), so before the end line they decline;
-    after it they follow the tail's own teardown and are not examined. A run with no SESSION CHILD, a missing end
-    line, or any other record before it, declines (an older sshd.0 end)."""
+    after it they follow the tail's own teardown and are not examined. The log is
+    projected behind sshd, so the run can end before its own SESSION CHILD is in
+    the file: the child is then the one `argv0=/bin/tail` record after the run,
+    reached through that connection's from, user and authenticated records only
+    and directly followed by its tail exec. A SESSION CHILD inside the run must
+    likewise be `argv0=/bin/tail` and directly followed by that connection's tail
+    exec (another session's child and exec are not the tail's). No SESSION CHILD,
+    a missing end line, or any other record before it, declines (an older sshd.0 end)."""
     at = run_at(rotated_lines, run)
     if at is None:
         return False
@@ -180,15 +214,35 @@ def rotated_tail_ok(rotated_lines, run):
     conns = re.findall(rb" sshd: conn (\d+): ", text)
     if not conns:
         return False
-    child = re.findall(rb" sshd: SSH SESSION CHILD pid=(\d+) .* fs_slot=(\d+) ", text)
-    if not child:
-        return False
+    # The child line has the shape of the run's profile: no slot when accounted.
+    shape = rb"fs_mode=accounted()" if accounted else rb"fs_slot=(\d+)"
+    child = re.findall(rb" sshd: SSH SESSION CHILD pid=(\d+) .* " + shape + rb" ", text)
+    rest = rotated_lines[at + len(run):] + list(successor)
+    later = re.compile(rb"\S+ sshd: SSH SESSION CHILD pid=(\d+) .* argv0=/bin/tail " + shape + rb" ")
+    tail_exec = re.compile(rb"\S+ sshd: conn " + conns[-1] + rb': exec "tail -n 2 /var/log/sshd"')
+    if child:
+        # The child in the run must be the tail's, directly followed (in the run
+        # or after it) by that connection's tail exec, as in the childless branch.
+        at_child = max(i for i, line in enumerate(run) if b" sshd: SSH SESSION CHILD " in line)
+        follow = list(run[at_child + 1:]) + rest
+        if not later.match(run[at_child]) or not follow or not tail_exec.match(follow[0]):
+            return False
+    else:
+        before = re.compile(rb"\S+ sshd: conn " + conns[-1] + rb": (from |user |authenticated )")
+        skip = 0
+        while skip < len(rest) and before.match(rest[skip]):
+            skip += 1
+        found = later.match(rest[skip]) if skip < len(rest) else None
+        if found is None or skip + 1 >= len(rest) or not tail_exec.match(rest[skip + 1]):
+            return False
+        child, rest = [found.groups()], rest[skip + 1:]
     pid, slot = child[-1]
     own = re.compile(rb"\S+ sshd: conn " + conns[-1] + rb': (exec "tail -n 2 /var/log/sshd"|session child exited: |end: )')
     end = re.compile(rb"\S+ sshd: conn " + conns[-1] + rb": end: ")
-    tied = [own, re.compile(rb"\S+ sshd: SSH SESSION END pid=" + pid + rb" "),
-            re.compile(rb"\S+ sshd: SSH FS RELEASE slot=" + slot + rb" ")]
-    for line in rotated_lines[at + len(run):]:
+    tied = [own, re.compile(rb"\S+ sshd: SSH SESSION END pid=" + pid + rb" ")]
+    if slot:  # legacy: the child's slot is released; an accounted child holds none
+        tied.append(re.compile(rb"\S+ sshd: SSH FS RELEASE slot=" + slot + rb" "))
+    for line in rest:
         if not any(t.match(line) for t in tied):
             return False
         if end.match(line):
@@ -196,13 +250,13 @@ def rotated_tail_ok(rotated_lines, run):
     return False
 
 
-def cap_judge(lines, after):
-    """Three `/bin/cat` sessions, then exactly one global-cap refusal at
-    limit 3, after the third started and before any of the three ended.
-    The refusal is either sshd's pre-auth `SSH GLOBAL REFUSED` or #234's
-    post-auth `capacity refusal class=Ordinary` of a fourth connection that
-    then runs no command. sshd must not restart in the window (no lifecycle
-    record, no second `SSH LISTENING`)."""
+def cap_judge(lines, after, *, before_refusal, after_refusal):
+    """Require the same three clients alive on both sides of the refusal.
+
+    Journal sequence orders capture from separate stdout/stderr pipes.
+    Use the client echoes for chronology and the journal for identities,
+    the refusal form, held-session teardown and absence of a restart.
+    """
     window_lines = [(kind, text) for seq, kind, text in lines if seq > after]
     texts = [text for _, text in window_lines]
     cats = [(i, m.group(1)) for i, text in enumerate(texts)
@@ -219,22 +273,45 @@ def cap_judge(lines, after):
     ends = [i for i, text in enumerate(texts) for _, conn in cats
             if re.match(rf"sshd: conn {conn}: (session child exited|end): ", text)]
     shape = all(GLOBAL_REFUSED.fullmatch(texts[i]) is not None for i in pre)
-    ok = (len(cats) == 3 and len(refused) == 1 and shape and not ran and not restarted and not held_refused
-          and bool(ends) and cats[-1][0] < refused[0] < min(ends))
+    client_order = len(before_refusal) == len(after_refusal) == 3 and all(before_refusal) and all(after_refusal)
+    # Within one pipe the capture preserves byte order, even where a
+    # chunk supplies multiple complete lines with the same sequence.
+    last_cat = {window_lines[i][0]: i for i, _ in cats}
+    ordered = all(last_cat.get(window_lines[i][0], -1) < i for i in ends)
+    ordered_refusal = (
+        len(refused) == 1
+        and last_cat.get(window_lines[refused[0]][0], -1) < refused[0]
+        and all(window_lines[i][0] != window_lines[refused[0]][0] or refused[0] < i for i in ends)
+    )
+    ok = (client_order and len(cats) == len(held) == 3 and shape and not ran and not restarted
+          and not held_refused and bool(ends) and ordered and ordered_refusal)
     form = "pre" if pre and not post else "post" if post and not pre else "none"
     return ok, (f"form={form} cats={cats} refused={[texts[i] for i in refused]} held_refused={held_refused} "
-                f"ran={ran} restarted={restarted} ends={ends}")
+                f"ran={ran} restarted={restarted} ends={ends} "
+                f"before={before_refusal} after={after_refusal}")
 
 
-def upload_judge(lines, after):
+def upload_judge(lines, after, accounted=False):
     """The cut upload ran in a shell with two spares; sshd sent it End, it
     exited by itself, and the slots it held were released."""
-    child = session_child(lines, after, "cat > /home/operator/cut")
+    child = session_child(lines, after, "cat > /home/operator/cut", accounted)
     if child is None or child.group(2, 3, 6) != ("true", "/bin/absd-sh", "true") \
-            or not re.fullmatch(r"\d+, \d+", child.group(5)):
+            or not re.fullmatch(r"" if accounted else r"\d+, \d+", child.group(5)):
         return False, f"child={child and child.group(0)}"
     pid, slot, spares = child.group(1), child.group(4), re.escape(child.group(5))
     texts = window(lines, after)
+    if accounted:
+        # Accounted: no slot or spares to release; sshd submits the kernel
+        # end intent for the session tree instead of sending End.
+        end = [i for i, text in enumerate(texts) if text.startswith(f"SSH SESSION END pid={pid} ")]
+        conn = next((re.fullmatch(r'sshd: conn (\d+): exec "cat > /home/operator/cut"', text).group(1)
+                     for text in texts if re.fullmatch(r'sshd: conn (\d+): exec "cat > /home/operator/cut"', text)), None)
+        if conn is None:
+            return False, f"child={child.group(0)} exec record missing"
+        idle = f"sshd: conn {conn}: end: idle timeout" in texts
+        ok = (not idle and len(end) == 1 and re.fullmatch(rf"SSH SESSION END pid={pid} sent=0 exited=true forced=false "
+                                              r"ms=\d+ read=-1", texts[end[0]]) is not None)
+        return ok, f"child={child.group(0)} end={[texts[i] for i in end]}"
     end = [i for i, text in enumerate(texts) if text.startswith(f"SSH SESSION END pid={pid} ")]
     released = [i for i, text in enumerate(texts)
                 if re.fullmatch(rf"SSH FS RELEASE slot={slot} spares=\[{spares}\] closed=\d+", text)]
@@ -247,11 +324,11 @@ def upload_judge(lines, after):
     return ok, f"child={child.group(0)} end={[texts[i] for i in end]} released={released}"
 
 
-def pipeline_judge(lines, after):
+def pipeline_judge(lines, after, accounted=False):
     """The pipeline after it started its shell with both spares."""
-    child = session_child(lines, after, "ls / | wc -l")
+    child = session_child(lines, after, "ls / | wc -l", accounted)
     ok = (child is not None and child.group(2, 3, 6) == ("true", "/bin/absd-sh", "true")
-          and re.fullmatch(r"\d+, \d+", child.group(5)) is not None)
+          and re.fullmatch(r"" if accounted else r"\d+, \d+", child.group(5)) is not None)
     return ok, f"child={child and child.group(0)}"
 
 
@@ -290,21 +367,46 @@ def sha(data):
 def reconfigure_expectation(prior, manifest, name, content):
     """What `--reconfigure` of /etc/NAME must leave (operator_image.py, the
     managed configuration of config_generation.py): the selector naming a
-    new generation `next` as good with the old one as previous, the four
-    files of that generation (NAME's new content, the rest as the old good
-    generation's), and MANIFEST's delta: those five lines added, and the
-    old selector line removed if MANIFEST had one (a built image's MANIFEST
-    has none: its first boot creates the first generation and selector)."""
+    new generation `next` as good with the old one as previous, the files
+    of that generation (NAME's new content, the rest as the old good
+    generation's), and MANIFEST's delta: those lines and the selector's
+    added, and the old selector line removed if MANIFEST had one (a built
+    image's MANIFEST has none: its first boot creates the first generation
+    and selector).
+
+    The generation has the four required files, and an optional component
+    (net-access.conf) exactly when the old good generation has its own file
+    for it or NAME is that component: a stored policy rides along with any
+    change, and the image's own /etc/net-access.conf of an installation
+    older than the component is never taken into a generation by an
+    unrelated change (config(8); config_generation.offline_plan)."""
     state = cg.current(prior)
     if state is None or not state.good or state.pending:
         raise ValueError(f"no settled configuration generation: {state}")
     view = cg.boot_view(prior)
-    view[f"/etc/{name}"] = content
-    files = {cg.generation_path(state.next, i): view[path] for i, path in enumerate(cg.PATHS)}
+    files = {}
+    for i, path in enumerate(cg.PATHS):
+        if path == f"/etc/{name}":
+            files[cg.generation_path(state.next, i)] = content
+        elif i < cg.REQUIRED:
+            files[cg.generation_path(state.next, i)] = view[path]
+        elif cg.generation_path(state.good, i) in prior:
+            files[cg.generation_path(state.next, i)] = prior[cg.generation_path(state.good, i)]
     selector = cg.State(state.revision + 2, state.next, state.good, 0, state.next + 1).encode()
     added = {f"file {sha(data)} {path}" for path, data in files.items()} | {f"file {sha(selector)} {cg.SELECTOR}"}
     removed = {line for line in manifest.splitlines() if line.startswith("file ") and line.endswith(" " + cg.SELECTOR)}
     return selector, files, added, removed
+
+
+def reconfigure_lines(prior, name):
+    """How many MANIFEST lines `--reconfigure` of /etc/NAME adds, counted
+    from the image alone and not from reconfigure_expectation's own answer:
+    the selector, the four required files, and each optional component the
+    old good generation holds or NAME replaces."""
+    state = cg.current(prior)
+    optional = sum(1 for i in range(cg.REQUIRED, len(cg.PATHS))
+                   if cg.generation_path(state.good, i) in prior or cg.PATHS[i] == f"/etc/{name}")
+    return 1 + cg.REQUIRED + optional
 
 
 def reconfigured(prior, found, name, content, selector, staged):
@@ -448,6 +550,9 @@ class Boot:
 
 class OperatorMatrix(sm.Matrix):
     def __init__(self, args, work):
+        # The profile this run's operator image carries (host fixtures that
+        # bypass __init__ model the legacy logs).
+        self.fsd_accounted = accounted()
         self.work = work
         self.kernel = pathlib.Path(args.kernel).resolve()
         self.qemu = args.qemu
@@ -507,12 +612,24 @@ class OperatorMatrix(sm.Matrix):
         """Polls sshd's journal (the collector persists with a delay) until
         `judge(lines, after)` holds or the time is up; (verdict, detail)."""
         deadline = time.monotonic() + timeout
-        while True:
-            journal, why = self.sshd_journal(timeout=max(0.1, min(120, deadline - time.monotonic())))
-            ok, detail = judge(journal[0], after) if journal is not None else (False, "")
-            if ok or time.monotonic() >= deadline:
-                return ok, detail + why
-            time.sleep(1)
+        detail = "journal deadline expired before a complete observation"
+        while (remaining := deadline - time.monotonic()) > 0:
+            query_timeout = min(120, remaining)
+            try:
+                journal, why = self.sshd_journal(timeout=query_timeout)
+            except subprocess.TimeoutExpired:
+                detail = f"journal query timed out after {query_timeout:g} seconds"
+            else:
+                if time.monotonic() >= deadline:
+                    return False, "journal reply arrived at or after the deadline"
+                ok, detail = judge(journal[0], after) if journal is not None else (False, "")
+                detail += why
+                if ok:
+                    return True, detail
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(1, remaining))
+        return False, detail
 
     def env(self):
         return dict(os.environ, ABSD_KERNEL_RUN=str(self.kernel), ABSD_SKIP_BUILD="1",
@@ -586,11 +703,11 @@ class OperatorMatrix(sm.Matrix):
 
     # -- host key --------------------------------------------------------
 
-    def projection_barrier(self, predicates, timeout=120):
+    def projection_barrier(self, predicates, timeout=120, *, refresh=False):
         from sshd_projection import running_boot, await_sshd_targets
         deadline = time.monotonic() + timeout
         boot = running_boot(self)
-        outcome = await_sshd_targets(self, boot, predicates, deadline)
+        outcome = await_sshd_targets(self, boot, predicates, deadline, refresh=refresh)
         self.check("current sshd targets covered by projection-attempt sync", outcome == "covered", outcome)
         return deadline
 
@@ -709,7 +826,10 @@ class OperatorMatrix(sm.Matrix):
             still = [echo(p, b"still held\n") for p in held]
             held[0].stdin.close()
             held[0].wait(timeout=120)
-            refused, detail = self.await_sshd(cap_judge, after)
+            refused, detail = self.await_sshd(
+                lambda lines, cursor: cap_judge(lines, cursor, before_refusal=live[3], after_refusal=still),
+                after,
+            )
             form = re.match(r"form=(pre|post|none) ", detail)
             self.check("a fourth connection is refused while three are held (global cap)",
                        refused and form is not None and cap_client_ok(rc, out, err, form.group(1)) and all(still),
@@ -813,7 +933,7 @@ class OperatorMatrix(sm.Matrix):
                        f"selector {found.get(cg.SELECTOR)!r} want {selector!r}\n" + p.stdout[-800:] + p.stderr[-800:])
             listed = (bad / "MANIFEST").read_text()
             self.check("and MANIFEST then names the new file's digest, the rest kept",
-                       len(added) == 5 and manifest_delta(before, listed, added, removed),
+                       len(added) == reconfigure_lines(prior, name) and manifest_delta(before, listed, added, removed),
                        f"added {sorted(set(listed.splitlines()) - set(before.splitlines()))} "
                        f"removed {sorted(set(before.splitlines()) - set(listed.splitlines()))}")
             # Preserve the clean malformed fixture before its failed boot.
@@ -867,7 +987,7 @@ class OperatorMatrix(sm.Matrix):
                    and set(VAR_LOG) <= set(out.split()) <= set(VAR_LOG) | {b"sshd.0"}, f"{out!r} {err!r}")
         rc, sample, err = self.ssh("cat /var/log/network-status")
         self.check("the owner network sample is exactly 512 bytes", rc == 0 and len(sample) == 512, f"rc={rc} bytes={len(sample)} {err!r}")
-        deadline = self.projection_barrier([lambda line: re.fullmatch(r"sshd: conn \d+: .+", line) is not None])
+        deadline = self.projection_barrier([lambda line: re.fullmatch(r"sshd: conn \d+: .+", line) is not None], refresh=True)
         for name in ("sshd", "fsd"):
             rc, out, err = (self.projection_read("cat /var/log/sshd", deadline) if name == "sshd"
                             else self.ssh(f"cat /var/log/{name}"))
@@ -877,8 +997,11 @@ class OperatorMatrix(sm.Matrix):
         fsd_log = self.ssh("cat /var/log/fsd")[1].decode()
         starts = re.findall(r"fsd: started: boot ([0-9a-f]{32}), uptime \d+ ms", fsd_log)
         self.check("fsd's log has each boot's start and identity, in order", starts == boot_ids, f"{starts} {boot_ids}")
-        self.check("and its bindings", "fsd: FSD BIND slot=" in fsd_log and "fsd: FSD READY" in fsd_log)
-        deadline = self.projection_barrier([lambda line: re.fullmatch(r"sshd: conn \d+: .+", line) is not None])
+        # Accounted: sessions take leases, not slots, so the file server logs no binding.
+        bound = "fsd: FSD BIND slot=" in fsd_log
+        self.check("and its bindings", (not bound if getattr(self, "fsd_accounted", False) else bound)
+                   and "fsd: FSD READY" in fsd_log)
+        deadline = self.projection_barrier([lambda line: re.fullmatch(r"sshd: conn \d+: .+", line) is not None], refresh=True)
         rc, out, err = self.projection_read("tail -n 2 /var/log/sshd", deadline)
         # tail seeks back two lines, then reads to EOF. A concurrent append
         # (including its own child record) can legitimately add more lines.
@@ -892,9 +1015,17 @@ class OperatorMatrix(sm.Matrix):
             # The log can pass its 64 KiB bound between tail and the snapshot:
             # the file tail read is then sshd.0 and the snapshot is the new one.
             rotated_rc, rotated, _ = self.ssh("cat /var/log/sshd.0")
-            contiguous = rotated_rc == 0 and rotated_tail_ok(rotated.splitlines(keepends=True), tail_lines)
+            contiguous = rotated_rc == 0 and rotated_tail_ok(rotated.splitlines(keepends=True), tail_lines,
+                                                             snapshot_lines, accounted=getattr(self, "fsd_accounted", False))
+        fresh = False
+        if contiguous and snapshot_rc == 0 and len(tail_lines) == 1 and snapshot_lines[:1] == tail_lines:
+            # The log rotated just before tail read it: the new file held one line.
+            # That is all of it only if the line is the file's first and nothing but
+            # the tail connection's own records follows up to its end line.
+            rotated_rc = self.ssh("cat /var/log/sshd.0")[0]
+            fresh = rotated_rc == 0 and rotated_tail_ok(tail_lines, tail_lines, snapshot_lines[1:], accounted=getattr(self, "fsd_accounted", False))
         self.check("tail reads the end of sshd's log", rc == 0 and snapshot_rc == 0
-                   and bool(out) and out.endswith(b"\n") and len(tail_lines) >= 2
+                   and bool(out) and out.endswith(b"\n") and (len(tail_lines) >= 2 or fresh)
                    and LOG_LINE.fullmatch(tail_lines[-1]) is not None and contiguous,
                    f"tail={out!r} snapshot_rc={snapshot_rc} snapshot_err={snapshot_err!r} rotated_rc={rotated_rc}")
         for command, what in [("echo forged > /var/log/sshd", "redirect"), ("rm /var/log/fsd", "rm"),
@@ -928,7 +1059,7 @@ class OperatorMatrix(sm.Matrix):
         an idle timeout into evidence for a client disconnect.
         """
         running, detail = self.await_sshd(
-            lambda lines, after: (session_child(lines, after, "cat > /home/operator/cut") is not None, ""),
+            lambda lines, after: (session_child(lines, after, "cat > /home/operator/cut", getattr(self, "fsd_accounted", False)) is not None, ""),
             after, timeout=UPLOAD_START_TIMEOUT)
         if not running or upload.poll() is not None:
             raise sm.Failed(f"held upload start unobserved or client exited: {detail}")
@@ -983,11 +1114,11 @@ class OperatorMatrix(sm.Matrix):
                 for stream in (upload.stdin, upload.stdout, upload.stderr):
                     if stream is not None:
                         stream.close()
-        ended, upload_detail = self.await_sshd(upload_judge, after, timeout=60)
+        ended, upload_detail = self.await_sshd(lambda lines, after: upload_judge(lines, after, getattr(self, "fsd_accounted", False)), after, timeout=60)
         # `ls / | wc -l` prints the six entries of /; the spares are in
         # sshd's record of the shell it starts.
         rc, out, err = self.ssh("ls / | wc -l")
-        spares, pipeline_detail = self.await_sshd(pipeline_judge, after, timeout=60)
+        spares, pipeline_detail = self.await_sshd(lambda lines, after: pipeline_judge(lines, after, getattr(self, "fsd_accounted", False)), after, timeout=60)
         self.check("a disconnect mid-upload ends the shell and frees its slots: the next pipeline has its spares",
                    ended and rc == 0 and out == b"6\n" and spares,
                    f"rc={rc} {out!r} {upload_detail} {pipeline_detail}")

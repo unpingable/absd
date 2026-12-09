@@ -30,7 +30,16 @@ and reports NOT_ESTABLISHED.
 
 Capacity is sampled at the group's END, when retained output files exist. Two
 or three complete reset-first groups establish the same literal SSH/FSD capacity
-fingerprint. The actual measured group then performs the SAME declared reset
+fingerprint. Each group's sample, and the measured group's, is two consecutive
+equal full fingerprints, as in the C-kit consumer (docs/R23-CKIT-WARM.md): sshd
+reads the frame count once at its quiescent line and a reading taken while work
+for the session that just ended is in flight is high for that line only. One
+second after the reading one `echo alive` session (counted like every other)
+gives the next quiescent line; a difference is logged as a `CPORTS WARM`
+`transient` record and the later reading is confirmed in turn; no agreement
+within five further readings fails, and so do more than four transients in one
+run (`warm_baseline.Confirmed`). The cold reading opens no session; the post-warm
+record carries the run's transient count. The actual measured group then performs the SAME declared reset
 before the existing case loop. It is logged separately and excluded from existing
 case counts/timings. This restores setup prerequisites without hiding a different
 operation. No final reset is performed before stopping cases: x.db/row3 must

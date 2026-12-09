@@ -1,4 +1,4 @@
-.Dd November 3, 2026
+.Dd December 2, 2026
 .Dt CAT 1
 .Os ABSD
 .Sh NAME
@@ -6,9 +6,11 @@
 .Nd copy file or stream bytes to standard output
 .Sh SYNOPSIS
 .Nm
+.Op Fl n | Fl b
+.Op Fl -
 .Op Ar file ...
 .Sh DESCRIPTION
-Copy each named file in order, without text conversion, headers or numbering.
+Copy each named file in order. Without options, copy bytes unchanged.
 Relative paths use the working directory.
 With no operands, read standard input; an operand
 .Ql -
@@ -22,10 +24,14 @@ A broken pipe, as when
 has read enough, ends quietly with status 1: ABSD has no SIGPIPE.
 Other output failures are diagnosed once.
 .Pp
-There are no options, including no
 .Fl n
-or
-.Fl Fl help .
+numbers all lines starting at one.
+.Fl b
+numbers nonempty lines and takes precedence over
+.Fl n .
+Line numbering continues across file boundaries, including when the first
+file ends without a newline. Only a newline ends a line.
+.Pp
 Options precede operands; a later option word is a path.
 .Ql --
 ends option processing; use it or a
@@ -45,7 +51,7 @@ For a durability barrier after a redirected write, see
 failure; 2 for an unknown leading option.
 .Sh EXAMPLES
 .Bd -literal -offset indent
-cat /etc/network.conf
+cat -n /etc/network.conf
 echo middle | cat /etc/motd -
 cat /etc/motd > /home/operator/motd
 .Ed

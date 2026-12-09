@@ -30,6 +30,11 @@ class Rehearsal:
         cold = self.sample()
         self.expected_reclaimed = cold[0]["accepted_reclaimed"]
         self.warm = wb.WarmBaseline(cold, self.shapes, self.emit)
+        # Each group's (and the measured group's) sample is two consecutive
+        # agreeing quiescent readings, the second after one `uname` session;
+        # transients are counted and bounded over the run.
+        self.settled = wb.Confirmed(lambda: self.sample(), lambda: self.confirm(), lambda record: self.emit(dict(record, phase='transient')),
+                                    'AGENT WARM')
 
     def emit(self, data):
         with self.evidence.open('a') as f:
@@ -60,6 +65,17 @@ class Rehearsal:
                 reason = str(error)
             time.sleep(0.2)
         raise wb.BaselineError('agent warm sample: ' + reason)
+
+    def confirm(self):
+        """One read-only session so that the next sample is a new quiescent line;
+        it is checked like the reset session and counted in the accepted sessions."""
+        c = self.ae.Call('R23', 'session', 60, '-', [('rc', '0')], 'uname', None, 0)
+        r = self.runner.call(c)
+        r.setdefault('checks_failed', [])
+        r['checks_failed'] += self.runner.check(c, r)
+        self.expected_reclaimed += r.get('sessions', 0)
+        self.emit({'phase': 'confirmation', 'receipt': r})
+        wb.require(not r['checks_failed'], 'warm confirmation session failed its checks')
 
     def verify_end(self, state):
         expected = {self.prefix: True, self.prefix + '/in.txt': False}
@@ -113,7 +129,7 @@ class Rehearsal:
 
     def run(self):
         try:
-            self.warm.establish(self.group, self.sample)
+            self.warm.establish(self.group, self.settled)
             # Same declared prerequisite as every rehearsal, separate from case timing.
             self.reset()
             result = self.runner.run()
@@ -121,9 +137,9 @@ class Rehearsal:
             wb.require(result[1], 'measured fixed cases failed original checks')
             current = self.verify_end(self.state())
             wb.require(current == self.final, 'measured end state differs from final rehearsal')
-            self.warm.measured_group(self.sample())
+            self.warm.measured_group(self.settled())
             self.emit({'phase': 'coverage', 'status': 'ESTABLISHED', 'scope': 'canonical-fixed-cases',
-                       'jobs': 'NOT_ESTABLISHED',
+                       'jobs': 'NOT_ESTABLISHED', 'transients': self.settled.transients,
                        'skipped': [c.id for c in self.runner.calls if c not in self.calls]})
             return result
         except (wb.BaselineError, self.ae.Failed) as e:

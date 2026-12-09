@@ -791,8 +791,8 @@ while True:
 
     def test_staging_ssh_only_closes_stdin_for_nonstreaming_commands(self):
         runner = load_runner()
-        streamed = runner.staging_host_ssh_argv('tar -C /data/vm -xf -', streamed=True)
-        plain = runner.staging_host_ssh_argv('true', streamed=False)
+        streamed = runner.servo_ssh_argv('tar -C /data/vm -xf -', streamed=True)
+        plain = runner.servo_ssh_argv('true', streamed=False)
         self.assertNotIn('-n', streamed)
         self.assertIn('-n', plain)
         self.assertNotIn('ForwardAgent=yes', streamed)
@@ -808,7 +808,7 @@ while True:
             write(candidate_path, candidate)
             output = base / 'output'
             done = subprocess.run([
-                os.fsencode(os.sys.executable), '-I', '-B', '-X', 'pycache_prefix=' + (os.sys.pycache_prefix or ''), os.fsencode(SCRIPT), '--materialize',
+                os.fsencode(os.sys.executable), '-I', '-B', os.fsencode(SCRIPT), '--materialize',
                 '--candidate', os.fsencode(candidate_path), '--input-root', os.fsencode(source),
                 '--output-root', os.fsencode(output), '--run', NEW_RUN,
             ], capture_output=True, timeout=30)
@@ -1274,7 +1274,7 @@ while True:
                 'harness_inputs_sha256': 'harness-sha',
                 'not_before_unix_s': 900, 'latest_planned_launch_unix_s': 1100,
                 'full_outer_window_s': 14400, 'sample_unix_s': 999,
-                'staging_host': {
+                'servo': {
                     'qemu_absent': True, 'host_listen_ports': [],
                     'capacity': {'/': {'free_bytes': 100000000000, 'free_inodes': 1000000},
                                  '/data': {'free_bytes': 100000000000, 'free_inodes': 1000000}},

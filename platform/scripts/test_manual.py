@@ -21,6 +21,24 @@ class SourceCoverageTests(unittest.TestCase):
                 self.assertIn(name, names, f'/bin/{name} missing from operator image')
                 coverage.check(ROOT, [name])
 
+    def test_access_is_shipped_with_tasks_and_unix_reverse_lookup_explanations(self):
+        self.assertIn('access', oi.command_names())
+        coverage.check(ROOT, ['access'])
+        intro = (ROOT / 'man/intro.1').read_text()
+        access = (ROOT / 'man/access.1').read_text()
+        for word in ('chmod', 'chown'):
+            self.assertIn(word, intro)
+            self.assertIn(word, access)
+        self.assertIn('access run', intro)
+        self.assertIn('not aliases', intro)
+        self.assertIn('--ro', access)
+        self.assertIn('--hide', access)
+        self.assertIn('read-only flag', access)
+        self.assertIn('visible-ancestor', access)
+        self.assertIn('Direct', access)
+        self.assertIn('absd-sh', access)
+        self.assertIn('/bin/access', (ROOT / 'man/absd-sh.1').read_text())
+
     def test_shipped_sbase_tools_have_implemented_demand_status(self):
         summary = {row[0]: row[10] for line in (ROOT / 'userland/DEMAND-SUMMARY.tsv').read_text().splitlines()
                    if line.strip() and not line.startswith('#') for row in [line.split('\t')]}

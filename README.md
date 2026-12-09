@@ -1,7 +1,7 @@
-# ABSD Developer Preview 3 source
+# ABSD Developer Preview 4 source
 
-This source export holds the kernel, Platform and Utils revisions of
-ABSD Developer Preview 3, an x86-64 QEMU operator/core preview. See
+This source export holds the kernel, Platform and Utils sources of
+ABSD Developer Preview 4, an x86-64 QEMU operator/core preview. See
 [the quickstart](QUICKSTART.md) for the operator journey with the binary
 kit and [the release procedure](RELEASING.md) for how the source and
 media are checked.
@@ -12,8 +12,8 @@ not run on this release. The ABSD Utils input is the exact runtime
 subset the build uses. The binary kit and the notice and
 corresponding-source archives for its bytes are separate downloads,
 listed with their digests in the release's checksum files. The
-guest-native C compiler and the host cross-development SDK are not part
-of this release.
+source archive carries Platform at the release commit in `platform/`
+and at `0258024f` in `platform-kit/`. The kit runs `cc` in the guest.
 
 ## Check and build the kernel from a source download
 
@@ -39,7 +39,7 @@ source check above first. Then, from the extracted source directory:
 
 ```sh
 ABSD_PROFILE=core ./platform/scripts/fetch-crates.sh
-ABSD_PROFILE=core ABSD_RELEASE_ID=absd-preview-3 \
+ABSD_PROFILE=core ABSD_RELEASE_ID=absd-preview-4 \
   CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1 ./platform/scripts/prepare-and-build.sh
 ```
 
@@ -59,5 +59,41 @@ from, so commit this directory before building anything in it
 release tag; `platform/docs/NATIVE-HTTPS-FETCH.md` has the commands.
 Use a fresh extraction to repeat the source check or start a clean
 build. The [media rebuild procedure](RELEASING.md#rebuild-the-boot-isos)
-uses five outputs from the core build to reproduce the boot ISOs. Full
+uses five outputs from the core build as inputs to the boot ISOs. Full
 operator disk construction also needs the C userland and QEMU inputs.
+
+## Build the guest C toolchain from extracted sources
+
+Read “Reproducing the pinned tools” in [the LLVM build guide](platform/cxx/README.md).
+From the archive root, initialise a Git repository in each Platform tree
+before running the native toolchain build in that tree. The build records
+the local commit that identifies its inputs.
+
+```sh
+for tree in platform platform-kit; do
+    (cd "$tree" && git init -q && git add -A &&
+        git -c user.name=local -c user.email=local@localhost commit -qm source) || exit 1
+done
+```
+
+Build the C kit and POSIX adapter from `platform-kit/`, and the current
+C kit from `platform/`. Set a different `ABSD_CKIT_BUILD` for each tree
+so the second build preserves the first tree's `kit/`. Give the LLVM
+build the current kit as `ABSD_CKIT`, and point `ABSD_NATIVE_LINK_KIT`
+and `ABSD_NATIVE_LINK_POSIX` to the archived tree's kit and adapter.
+The LLVM build guide gives the link command.
+
+## Known limitations
+
+The operator disk image is not bit-for-bit reproducible: the guest picks a random filesystem id (RDRAND) when it
+formats the disk, so two builds from the same pins differ in that id and in the superblock and metadata digests
+that cover it (159 bytes). Every file, the directory tree, the allocation and all other on-disk state are
+identical; verify the published disk against its published digests.
+
+The release distributes corresponding LLVM and Picolibc sources and
+documents the build route. The shipped compiler tools used `libabs.a`
+and the POSIX adapter `libabsd-posix.a` copied as built at Platform
+`0258024f`. These archives were not rebuilt for the shipped tools. The
+Picolibc member table maps archive members to sources by member name.
+Byte-level provenance for those members and independent reconstruction
+of every shipped compiler binary remain unverified.

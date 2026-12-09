@@ -132,10 +132,13 @@ completing a descriptor without carrier (§10 (c) on the Z2 is open), and
 the transmit-hold fixture is refused under `net-i219`.
 
 The opt-in RTL8125B backend (`net-rtl8125`, docs/RTL8125.md "Ring state")
-arms only inside the declared VM envelope (a KVM guest on q35, reference_host's
-VFIO launcher) and refuses a physical boot (`NIC UNAVAILABLE
-Rtl8125(Uncontained(..))`). It sends through `TxSlots` too, with the same
-§10 outcomes: `0` only once the posted descriptor came back without TXERR
+arms in the declared VM envelope (a KVM guest on q35, larry's VFIO
+launcher) or through the admitted AMD-Vi domain on Igner. Raw Ethernet
+exchange was **demonstrated in development** on Igner on 2026-11-07.
+See [Igner containment](hardware/IGNER-CONTAINMENT.md). An uncontained
+physical boot returns `NIC UNAVAILABLE Rtl8125(Uncontained(..))`.
+It sends through `TxSlots` too, with the same §10 outcomes: `0` only
+once the posted descriptor came back without TXERR
 or excessive collisions (one bound: a short spin, then up to 10 polls 1 ms
 apart); a collision count alone is a sent frame. Carrier is the PHY's BMSR
 link and negotiation-complete bits, never PHYSTAT; a BMSR, PHYSTAT, ISR or
@@ -151,9 +154,9 @@ not rebuilt, so a receive overrun costs the NIC until reboot. Pause is not
 advertised, so a link partner's PAUSE frames do not stall transmission. The
 rings are 16 TX and 32 RX slots of 2048 bytes, pinned for the boot; a stop
 and fence are attempted at `exit_qemu`. Received lengths drop the 4-byte
-FCS. This is reference_host-vfio development evidence only, and the transmit-hold
-fixture is refused under `net-rtl8125`. The probe marker prints the PCI
-vendor (`vendor=10ec device=8125`) and this ring geometry.
+FCS. The larry-vfio development observations used a KVM guest, and the
+transmit-hold fixture is refused under `net-rtl8125`. The probe marker
+prints the PCI vendor (`vendor=10ec device=8125`) and this ring geometry.
 
 Boot markers: `NIC CONTROLLER pci=BB:DD.F vendor=8086 device=100e
 mac=...`, then `NETWORK LINK OK rx_descriptors=32 tx_descriptors=16
@@ -182,12 +185,31 @@ counted and cannot be created by a process.
 
 | Number | Name | Arguments | Result |
 |---:|---|---|---|
-| 32 | `nic_info` | `RDI=nic handle`, `RSI=64-byte record` | Read right. `{mac[6], flags u16, rx_frames, rx_refused, rx_missed, tx_frames, tx_refused, tx_errors}` (little-endian u64 counters from boot). Flags: 1 link up, 2 disabled. |
+| 32 | `nic_info` | `RDI=nic handle`, `RSI=64-byte record` | Read right. `{mac[6], flags u16, rx_frames, rx_refused, rx_missed, tx_frames, tx_refused, tx_errors, backend u8, 7 reserved bytes}` (little-endian u64 counters from boot). Flags: 1 link up, 2 disabled. Backend: see below. |
 | 33 | `nic_send` | `RDI=nic handle`, `RSI=frame`, `RDX=length` | Write right. One frame of 14..=1514 bytes (destination MAC first, no FCS), zero-padded to 60 on the wire. Returns 0 once the device reports it done. `-22` for a length out of range (counted in `tx_refused`; nothing reaches the device), `-14` for a bad address, `-5` once disabled; `-100` when the link has no carrier and the frame was not reported done (the NIC stays enabled; while a descriptor is held, later sends are refused with `-100` at once until it completes or carrier returns). Order: `-5`, `-22`, `-100`, `-14`. |
-| 34 | `nic_receive` | `RDI=nic handle`, `RSI=1514-byte buffer`, `RDX=timeout ticks` | Read right. The next accepted frame; returns its length. The whole 1514-byte buffer must be writable user memory, checked before a frame is taken, so a frame is never consumed and lost. Timeout 0 polls (`-11` when none is waiting); a positive timeout blocks (`WaitKind::Nic`) at most that many ticks (`-110`). There is no unbounded receive. `-5` once disabled. |
+| 34 | `nic_receive` | `RDI=nic handle`, `RSI=1514-byte buffer`, `RDX=timeout ticks` | Read right. The next accepted frame; returns its length. The whole 1514-byte buffer must be writable user memory, checked before a frame is taken, so a frame is never consumed and lost. Timeout 0 polls (`-11` when none is waiting); a positive timeout blocks (`WaitKind::Nic`) at most that many ticks (`-110`). There is no unbounded receive. `-5` once disabled; a frame `wait_readable` retained for this call is then discarded with the ring's frames (docs/WAIT-READABLE.md). |
 
 Frames larger than `read`/`write`'s 1,024-byte transfer are why these are
 frame calls rather than a pipe.
+
+Byte 56 of the `nic_info` record is the backend tag: which driver serves
+the NIC, fixed for the boot. 0 is not reported, 1 the 82540-family e1000,
+2 the I219-LM, 3 the RTL8125B, 4 virtio-net (the aarch64 target). Bytes
+57..64 are reserved and zero. Kernels before the tag wrote zero in all
+eight bytes, so their records read as not reported; a reader takes a value
+it does not recognise the same way. The tag names the driver and carries no
+advice. What each backend does when its receive ring runs out is stated
+above for the e1000 (counted loss) and the RTL8125B (the NIC is lost for
+the boot). The I219 driver has no disable path for an exhausted ring and
+reads its missed-packet register as the e1000 does, but no overrun has
+been produced on an I219 (docs/hardware/I219-NATIVE.md), so that is a
+reading of the source, not an observed outcome. The aarch64 virtio-net
+driver posts one receive buffer and counts nothing in `rx_missed`: what
+the device could not deliver is lost uncounted and the NIC stays up. A
+protocol stack that wants to depend on any of this reads the tag and
+decides for itself. The NIC observation record's driver word uses the same
+numbers. `nic-probe` prints the tag's name (`NIC PROBE BACKEND e1000`) and
+fails on a tag it does not know; `make net-test` requires the e1000's.
 
 ## How a process gets the NIC
 
@@ -405,10 +427,10 @@ not part of `make check`).
 
 ## Future architecture direction — 2026-10-07
 
-Operator decision; planning/documentation only. Existing implementation and its
-qualification remain the e1000/QEMU path above. **VirtIO-net is the preferred
+The operator decision at the time scoped implementation and qualification
+to the e1000/QEMU path. **VirtIO-net is the preferred
 first implementation of the future device abstraction**, not an already present
-driver and not disposable scaffolding. Bare-metal networking is deferred. The
+driver and not disposable scaffolding. The plan deferred bare-metal networking. The
 Z2 is a future exact-hardware acceptance/proving target, not a present driver of
 network architecture or a dependency of native-persistence work. No stack,
 NIC driver, PCI/DMA expansion or qualification campaign starts with this note.

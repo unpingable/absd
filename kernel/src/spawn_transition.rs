@@ -37,10 +37,14 @@ pub fn publish(effects: &mut impl PublishEffects, pid: u64) -> usize {
 /// What abandoning a Created child needs beyond the table.
 pub trait AbortEffects {
     fn table(&mut self) -> &mut ProcessTable;
+    fn reason(&self) -> crate::process::SpawnAbort;
     /// Closes the Created root's logical authority while its stamp is present.
     fn fence(&mut self, index: usize);
     fn release_handle(&mut self, index: usize, value: u64, handle: Handle);
-    fn release_resources(&mut self, index: usize);
+    /// Returns true when an acknowledged teardown remains pending.
+    fn release_resources(&mut self, index: usize) -> bool;
+    /// Ends a construction refusal whose resource release completed immediately.
+    fn refuse_construction(&mut self, index: usize);
     /// Writes `SPAWN ABORTED`, after every handle and frame is returned.
     fn spawn_aborted(&mut self, index: usize);
     /// Account retirement once the claim is given back.
@@ -55,10 +59,69 @@ pub fn abort(effects: &mut impl AbortEffects, pid: u64) {
     while let Some((value, handle)) = effects.table().entries[index].handles.take_any_issued() {
         effects.release_handle(index, value, handle);
     }
-    effects.release_resources(index);
+    if effects.release_resources(index) {
+        #[cfg(feature = "memory-object-experiment")]
+        {
+            let reason = effects.reason();
+            effects.table().entries[index].runtime_abort = Some(reason);
+        }
+        return;
+    }
     effects.spawn_aborted(index);
     effects.table().unclaim(index);
     effects.after_unclaim();
+}
+
+pub fn refuse(effects: &mut impl AbortEffects, pid: u64) {
+    let index = effects.table().slot_of(pid).expect("refuse unknown spawn");
+    if effects.release_resources(index) {
+        #[cfg(feature = "memory-object-experiment")]
+        {
+            let child = &mut effects.table().entries[index];
+            // Construction never retained these handles. Discard them before
+            // either the abort retry or bound retirement takes over the slot.
+            while child.handles.take_any().is_some() {}
+            child.runtime_abort = Some(crate::process::SpawnAbort::Abandoned);
+        }
+        return;
+    }
+    effects.refuse_construction(index);
+}
+
+pub fn retry_deferred_abort(effects: &mut impl AbortEffects, pid: u64) {
+    let _ = retry_abort(effects, pid);
+}
+
+pub fn retry_abort(effects: &mut impl AbortEffects, pid: u64) -> bool {
+    #[cfg(feature = "memory-object-experiment")]
+    {
+        let index = effects
+            .table()
+            .slot_of(pid)
+            .expect("retry unknown spawn abort");
+        if !effects.table().entries[index].is_retiring()
+            || !effects.table().entries[index].runtime_exit_pending
+        {
+            return false;
+        }
+        if effects.release_resources(index) {
+            return false;
+        }
+        effects.table().entries[index].complete_runtime_exit();
+        effects.table().entries[index]
+            .runtime_abort
+            .take()
+            .expect("deferred spawn abort lost its reason");
+        effects.spawn_aborted(index);
+        effects.table().unclaim(index);
+        effects.after_unclaim();
+        true
+    }
+    #[cfg(not(feature = "memory-object-experiment"))]
+    {
+        let _ = (effects, pid);
+        false
+    }
 }
 
 #[cfg(test)]

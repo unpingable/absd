@@ -1,4 +1,4 @@
-.Dd November 5, 2026
+.Dd November 27, 2026
 .Dt DATE 1
 .Os ABSD
 .Sh NAME
@@ -57,6 +57,9 @@ the new paired runtime uses software civil time. On an older kernel without the
 new call, ordinary time can fall back to unverified raw RTC without quality or
 cross-process correction claims; malformed new records never cause fallback.
 TLS consumers with an explicit hardware-RTC/anchor policy retain that policy.
+.Xr https-fetch 1
+checks certificates against civil time, except that it reads the hardware
+clock while the source is a network estimate.
 .Pp
 When civil time is unavailable, only Rust
 .Ql SystemTime::now

@@ -23,4 +23,6 @@ build dhcp_dns_client
 llvm-strip-18 -o "$root/dhcp-dns-client.elf" "$root/target/x86_64-unknown-absd/release/dhcp_dns_client"
 build dhcp_service_probe
 llvm-strip-18 -o "$root/dhcp-service-probe.elf" "$root/target/x86_64-unknown-absd/release/dhcp_service_probe"
-sha256sum "$root/dhcp-dns-client.elf" "$root/dhcp-service-probe.elf"
+build dhcp_lifecycle_probe
+llvm-strip-18 -o "$root/dhcp-lifecycle-probe.elf" "$root/target/x86_64-unknown-absd/release/dhcp_lifecycle_probe"
+sha256sum "$root/dhcp-dns-client.elf" "$root/dhcp-service-probe.elf" "$root/dhcp-lifecycle-probe.elf"

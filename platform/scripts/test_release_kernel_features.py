@@ -29,7 +29,7 @@ import unittest
 ROOT = Path(__file__).resolve().parent
 FEATURE = 'e24-headroom'
 # Release-forbidden: the headroom switch and the test-only census.
-FORBIDDEN = ('e24-headroom', 'e24-init-census', 'arm64-serial-stall-fixture')
+FORBIDDEN = ('e24-headroom', 'e24-init-census', 'arm64-serial-stall-fixture', 'udev-experiment')
 
 PROBE = r'''
 import json, pathlib, subprocess, sys, tempfile
@@ -111,6 +111,8 @@ RELEASE_SELECTS_CENSUS = ('served_kernel.py', 'RELEASE_FEATURES = "frame-admissi
                           'RELEASE_FEATURES = "frame-admission-v0,e24-init-census"\n')
 RELEASE_SELECTS_STALL = ('served_kernel.py', 'RELEASE_FEATURES = "frame-admission-v0"\n',
                          'RELEASE_FEATURES = "frame-admission-v0,arm64-serial-stall-fixture"\n')
+RELEASE_SELECTS_UDEV = ('served_kernel.py', 'RELEASE_FEATURES = "frame-admission-v0"\n',
+                        'RELEASE_FEATURES = "frame-admission-v0,udev-experiment"\n')
 
 
 class ReleaseKernelFeatures(unittest.TestCase):
@@ -148,22 +150,29 @@ class ReleaseKernelFeatures(unittest.TestCase):
             'release set selects e24': [RELEASE_SELECTS_E24],
             'release set selects e24 and the refusal is removed': [
                 RELEASE_SELECTS_E24,
-                ('served_kernel.py', 'RELEASE_FORBIDDEN = ("e24-headroom", "e24-init-census", "arm64-serial-stall-fixture")',
-                 'RELEASE_FORBIDDEN = ("e24-init-census", "arm64-serial-stall-fixture")')],
+                ('served_kernel.py', 'RELEASE_FORBIDDEN = ("e24-headroom", "e24-init-census", "arm64-serial-stall-fixture", "udev-experiment")',
+                 'RELEASE_FORBIDDEN = ("e24-init-census", "arm64-serial-stall-fixture", "udev-experiment")')],
             'release set selects the census': [RELEASE_SELECTS_CENSUS],
             'release set selects the census and both refusals are removed': [
                 RELEASE_SELECTS_CENSUS,
-                ('served_kernel.py', 'RELEASE_FORBIDDEN = ("e24-headroom", "e24-init-census", "arm64-serial-stall-fixture")',
-                 'RELEASE_FORBIDDEN = ("e24-headroom", "arm64-serial-stall-fixture")'),
-                ('served_kernel.py', 'POLICY_FORBIDDEN = ("e24-init-census", "arm64-serial-stall-fixture")',
-                 'POLICY_FORBIDDEN = ("arm64-serial-stall-fixture",)')],
+                ('served_kernel.py', 'RELEASE_FORBIDDEN = ("e24-headroom", "e24-init-census", "arm64-serial-stall-fixture", "udev-experiment")',
+                 'RELEASE_FORBIDDEN = ("e24-headroom", "arm64-serial-stall-fixture", "udev-experiment")'),
+                ('served_kernel.py', 'POLICY_FORBIDDEN = ("e24-init-census", "arm64-serial-stall-fixture", "udev-experiment")',
+                 'POLICY_FORBIDDEN = ("arm64-serial-stall-fixture", "udev-experiment")')],
             'release set selects the ARM stall fixture': [RELEASE_SELECTS_STALL],
             'release set selects the ARM stall fixture and both refusals are removed': [
                 RELEASE_SELECTS_STALL,
-                ('served_kernel.py', 'RELEASE_FORBIDDEN = ("e24-headroom", "e24-init-census", "arm64-serial-stall-fixture")',
-                 'RELEASE_FORBIDDEN = ("e24-headroom", "e24-init-census")'),
-                ('served_kernel.py', 'POLICY_FORBIDDEN = ("e24-init-census", "arm64-serial-stall-fixture")',
-                 'POLICY_FORBIDDEN = ("e24-init-census",)')],
+                ('served_kernel.py', 'RELEASE_FORBIDDEN = ("e24-headroom", "e24-init-census", "arm64-serial-stall-fixture", "udev-experiment")',
+                 'RELEASE_FORBIDDEN = ("e24-headroom", "e24-init-census", "udev-experiment")'),
+                ('served_kernel.py', 'POLICY_FORBIDDEN = ("e24-init-census", "arm64-serial-stall-fixture", "udev-experiment")',
+                 'POLICY_FORBIDDEN = ("e24-init-census", "udev-experiment")')],
+            'release set selects the udev experiment': [RELEASE_SELECTS_UDEV],
+            'release set selects the udev experiment and both refusals are removed': [
+                RELEASE_SELECTS_UDEV,
+                ('served_kernel.py', 'RELEASE_FORBIDDEN = ("e24-headroom", "e24-init-census", "arm64-serial-stall-fixture", "udev-experiment")',
+                 'RELEASE_FORBIDDEN = ("e24-headroom", "e24-init-census", "arm64-serial-stall-fixture")'),
+                ('served_kernel.py', 'POLICY_FORBIDDEN = ("e24-init-census", "arm64-serial-stall-fixture", "udev-experiment")',
+                 'POLICY_FORBIDDEN = ("e24-init-census", "arm64-serial-stall-fixture")')],
             'release.py builds the kernel itself': [
                 ('release.py', 'iso = oi.kernel_iso(kernel, 4,',
                  'kernel_make(release=True); iso = oi.kernel_iso(kernel, 4,')],
@@ -193,6 +202,18 @@ class ReleaseKernelFeatures(unittest.TestCase):
         self.assertTrue(seen['development kernel_make'].startswith('REFUSED'), seen)
         with tempfile.TemporaryDirectory() as directory:
             _, seen = violations(overlay(directory, [RELEASE_SELECTS_STALL]))
+        for smp in (False, True):
+            self.assertTrue(seen[f'operator_image.kernel_iso smp={smp}'].startswith('REFUSED'), seen)
+
+    def test_policy_refuses_the_udev_experiment_in_either_set(self):
+        dev_udev = ('served_kernel.py', 'DEVELOPMENT_FEATURES = RELEASE_FEATURES + ",e24-headroom"\n',
+                    'DEVELOPMENT_FEATURES = RELEASE_FEATURES + ",e24-headroom,udev-experiment"\n')
+        with tempfile.TemporaryDirectory() as directory:
+            _, seen = violations(overlay(directory, [dev_udev]))
+        self.assertTrue(seen['development kernel_make'].startswith('REFUSED'), seen)
+        self.assertIn('udev-experiment', seen['development kernel_make'])
+        with tempfile.TemporaryDirectory() as directory:
+            _, seen = violations(overlay(directory, [RELEASE_SELECTS_UDEV]))
         for smp in (False, True):
             self.assertTrue(seen[f'operator_image.kernel_iso smp={smp}'].startswith('REFUSED'), seen)
 

@@ -1,7 +1,7 @@
 #!/bin/sh
-# Builds the unmodified crates.io utilities installed under /bin beside the
-# platform's own commands (README "Commands"): the uutils programs and
-# ripgrep, the ones the source-portability probe
+# Builds the crates.io utilities installed under /bin beside the platform's
+# own commands (README "Commands"), unmodified but for one carried patch to
+# ripgrep's grep-cli (below): the uutils programs and ripgrep, the ones the source-portability probe
 # (docs/COMPATIBILITY-LEDGER.md) found to build and to agree with Linux.
 # Same staged trees and pinned locks as scripts/build-compat.sh; the
 # profile is sized for a filesystem image
@@ -51,6 +51,18 @@ done
 # The ports are assembled here and published as ports/ only when every one
 # has built and installed.
 partial=$root/.ports.partial
+# ripgrep's grep-cli 0.1.12 is the one dependency built from a carried
+# patch (patches/grep-cli-0.1.12-absd-stdin.patch, PATCH_AUDIT.md): its
+# stdin test exists only for Unix and Windows, so without it `cmd | rg pat`
+# searches ./ instead of the pipe. The patch reads the shell's explicit
+# input hint or asks the runtime (__absd_stdin_is_stream). The archive
+# is checked against the pinned lock's
+# checksum, the patch against its pin; only the operator's ports use it (the
+# compatibility probe, scripts/stage-compat.sh, stays unmodified).
+grep_cli_archive=$host_cargo/registry/cache/$index/grep-cli-0.1.12.crate
+grep_cli_sum=cf32d263c5d5cc2a23ce587097f5ddafdb188492ba2e6fb638eaccdc22453631
+grep_cli_patch=$root/patches/grep-cli-0.1.12-absd-stdin.patch
+grep_cli_patch_sum=9efa1ae3adeec5b5423660251479c649f99116b90f44c1c68c0e04ab26f7ba31
 # crate-version:bin, each a "run" row of compat/programs.tsv.
 ports="uu_basename-0.12.0:basename uu_seq-0.12.0:seq uu_cut-0.12.0:cut uu_fold-0.12.0:fold
 uu_nl-0.12.0:nl uu_uniq-0.12.0:uniq uu_base64-0.12.0:base64 ripgrep-15.2.0:rg"
@@ -87,6 +99,38 @@ if not text.endswith(old):
     sys.exit('build-ports: unexpected staged runtime dependency')
 manifest.write_text(text[:-len(old)] + stanza + 'path = "absd-tree/runtime"\n')
 PY
+    if [ "$tree" = ripgrep-15.2.0 ]; then
+        test "$(sha256sum "$grep_cli_archive" | cut -d' ' -f1)" = "$grep_cli_sum" ||
+            { echo "build-ports: grep-cli 0.1.12 archive differs from its crates.io checksum" >&2; exit 1; }
+        test "$(sha256sum "$grep_cli_patch" | cut -d' ' -f1)" = "$grep_cli_patch_sum" ||
+            { echo "build-ports: $grep_cli_patch is missing or differs from its pin" >&2; exit 1; }
+        tar -xzf "$grep_cli_archive" -C "$local_tree"
+        mv "$local_tree/grep-cli-0.1.12" "$local_tree/grep-cli"
+        (cd "$local_tree/grep-cli" &&
+            GIT_CEILING_DIRECTORIES=$stage git apply --check "$grep_cli_patch" &&
+            GIT_CEILING_DIRECTORIES=$stage git apply "$grep_cli_patch" &&
+            GIT_CEILING_DIRECTORIES=$stage git apply --reverse --check "$grep_cli_patch")
+        grep -q '__absd_stdin_is_stream' "$local_tree/grep-cli/src/lib.rs"
+        # The patched crate by path: its lock entry is the pinned one less
+        # its registry source and checksum, and nothing else changes.
+        python3 -I - "$stage/absd/$tree" "$grep_cli_sum" <<'PY'
+from pathlib import Path
+import sys, tomllib
+tree, checksum = Path(sys.argv[1]), sys.argv[2]
+registry = '"registry+https://github.com/rust-lang/crates.io-index"'
+entry = f'name = "grep-cli"\nversion = "0.1.12"\nsource = {registry}\nchecksum = "{checksum}"\n'
+lock = (tree / "Cargo.lock").read_text()
+if lock.count(entry) != 1 or lock.count('name = "grep-cli"') != 1:
+    sys.exit("build-ports: the pinned ripgrep lock does not name grep-cli 0.1.12 from crates.io exactly once")
+patched = lock.replace(entry, 'name = "grep-cli"\nversion = "0.1.12"\n')
+pins = [p for p in tomllib.loads(patched)["package"] if p["name"] == "grep-cli"]
+if len(pins) != 1 or "source" in pins[0] or "checksum" in pins[0]:
+    sys.exit("build-ports: grep-cli lock entry not rewritten")
+(tree / "Cargo.lock").write_text(patched)
+manifest = tree / "Cargo.toml"
+manifest.write_text(manifest.read_text() + '\n[patch.crates-io]\ngrep-cli = { path = "absd-tree/grep-cli" }\n')
+PY
+    fi
     # uucore's build script embeds the locales of every uu_* crate unpacked
     # next to it in the Cargo registry, so a port built against the host's
     # ~/.cargo depended on what other builds had unpacked there. Each port

@@ -10,14 +10,14 @@ fn sim_enter(){}fn sim_exit(){}
 // `room`: a reply pipe modelled byte for byte (free space; `delivered` is what its client can read).
 // `drains`: per timed write on that pipe, the space its client frees during the wait (none: it times out).
 #[derive(Default)]struct Wire{ticks:u64,requests:BTreeMap<u64,VecDeque<u8>>,replies:BTreeMap<u64,VecDeque<u8>>,blocked:BTreeSet<u64>,broken:BTreeSet<u64>,events:Vec<String>,out:BTreeMap<u64,Vec<u8>>,pipes:BTreeMap<u64,[u64;4]>,
- room:BTreeMap<u64,usize>,delivered:BTreeMap<u64,Vec<u8>>,drains:BTreeMap<u64,VecDeque<usize>>}
+ room:BTreeMap<u64,usize>,delivered:BTreeMap<u64,Vec<u8>>,drains:BTreeMap<u64,VecDeque<usize>>,yields:usize}
 impl Wire{fn accept(&mut self,handle:u64,bytes:&[u8])->Option<usize>{
  let room=self.room.get_mut(&handle)?;let count=bytes.len().min(*room);*room-=count;
  self.delivered.entry(handle).or_default().extend_from_slice(&bytes[..count]);Some(count)}}
 thread_local!{static WIRE:RefCell<Wire>=RefCell::new(Wire::default());}
 pub fn ticks()->u64{WIRE.with(|w|{let mut w=w.borrow_mut();w.ticks+=1;w.ticks+common::device_writes()})}
 pub fn liveness_beat(){}
-pub fn sleep_ticks(ticks:u64){WIRE.with(|w|{let mut w=w.borrow_mut();w.ticks+=ticks+1;w.events.push("sleep".into());})}
+pub fn sleep_ticks(ticks:u64){WIRE.with(|w|{let mut w=w.borrow_mut();if ticks==0{w.yields+=1;}else{w.ticks+=ticks+1;w.events.push("sleep".into());}})}
 const ERROR_TIMEOUT:i64=-110;
 pub const WAIT_READABLE_POLL:u64=0;
 // A wait with a timeout (the idle wait) is also recorded as `idle<handle>`; a poll is only `wait<handle>`.
@@ -31,7 +31,7 @@ pub mod fsd{
   match w.accept(handle,bytes){Some(0)|None=>{w.ticks+=2;Err(-110)},Some(count)=>Ok(count)}})}
 }
 pub mod pipe_ready{
- pub fn write(handle:u64,bytes:&[u8])->Result<usize,i64>{assert!(bytes.len()<=256);super::WIRE.with(|w|{let mut w=w.borrow_mut();w.events.push(format!("write{handle}"));if w.broken.contains(&handle){Err(-32)}else if w.blocked.contains(&handle){Err(-11)}else{let count=match w.accept(handle,bytes){Some(0)=>return Err(-11),Some(count)=>count,None=>bytes.len()};let bytes=&bytes[..count];if let Some(pipe)=w.replies.get_mut(&handle){pipe.extend(bytes);}w.out.entry(handle).or_default().extend_from_slice(bytes);Ok(count)}})}
+ pub fn write(handle:u64,bytes:&[u8])->Result<usize,i64>{assert!(bytes.len()<=1024);super::WIRE.with(|w|{let mut w=w.borrow_mut();w.events.push(format!("write{handle}"));if w.broken.contains(&handle){Err(-32)}else if w.blocked.contains(&handle){Err(-11)}else{let count=match w.accept(handle,bytes){Some(0)=>return Err(-11),Some(count)=>count,None=>bytes.len()};let bytes=&bytes[..count];if let Some(pipe)=w.replies.get_mut(&handle){pipe.extend(bytes);}w.out.entry(handle).or_default().extend_from_slice(bytes);Ok(count)}})}
  pub fn read(handle:u64,bytes:&mut[u8])->Result<usize,i64>{super::WIRE.with(|w|{let mut w=w.borrow_mut();w.events.push(format!("read{handle}"));let Some(queue)=w.requests.get_mut(&handle)else{return Err(-11);};let count=bytes.len().min(queue.len());for byte in &mut bytes[..count]{*byte=queue.pop_front().unwrap();}Ok(count)})}
 }
 @IO@
@@ -69,7 +69,7 @@ fn actual_turn(owned:State)->State{
 }
 /// One whole pass of the loop: the serving turn, then the wait it ends on.
 fn actual_pass(owned:State)->State{
- let(mut server,mut io,mut leases,mut next,mut transport)=owned;let mut hot=None;let mut served=0;let mut stopping=None;let mut lease_error=None;let lease_mode=true;let boot="host";let mut log=();let qualification=();
+ let(mut server,mut io,mut leases,mut next,mut transport)=owned;let mut hot=None;let mut served=0;let mut stopping=None;let mut lease_error=None;let lease_mode=leases.is_some();let boot="host";let mut log=();let qualification=();
  let mut slow=slow::Slow::with_threshold(1);let mut cycle_ticks=0u64;let mut idle_commits=IdleCommits{count:0,ticks:0,max:0};let mut passes=0;
  loop{
   passes+=1;if passes>1{break;}
@@ -229,6 +229,55 @@ fn slow_lines()->Vec<String>{WIRE.with(|w|w.borrow().events.iter().filter(|e|e.s
  let lines=slow_lines();assert_eq!(lines.len(),2,"{lines:?}");
  assert!(lines[0].contains("client=fsd op=flush ")&&lines[1].contains("op=commit-done ")&&lines[1].contains(" commit=no "),"{lines:?}");
 }
+#[test]
+fn a_productive_round_yields_once_with_pending_replies() {
+    WIRE.with(|w| *w.borrow_mut() = Wire::default());
+    let disk = common::image();
+    let mut server = common::server(&disk, 48);
+    server.enable_lease_mode().unwrap();
+    let facts = Rc::new(RefCell::new(Facts::default()));
+    let mut registry = Registry::new(HostKernel(facts.clone()));
+    registry.reserve(&mut server, CONTROL, body(&root_request(112, b"/tmp/a"))).unwrap();
+    commit(&facts, 0);
+    registry.reserve(&mut server, CONTROL, body(&root_request(113, b"/tmp/b"))).unwrap();
+    commit(&facts, 47);
+    let a = registry.endpoints(0).unwrap();
+    let b = registry.endpoints(47).unwrap();
+    let mut io: Vec<Io> = (0..49).map(|_| Io::new(0, 0)).collect();
+    io[0] = Io::new(10, 11);
+    io[1] = Io::new(a[0], a[1]);
+    io[48] = Io::new(b[0], b[1]);
+    let mut state = turns((server, io, Some(registry), 1, None));
+    assert!(state.0.active(1) && state.0.active(48));
+    let large_reply: Vec<u8> = (0..24_000).map(|i| (i % 251) as u8).collect();
+    state.1[1].output = large_reply.clone();
+    state.3 = 1;
+    WIRE.with(|w| {
+        let mut w = w.borrow_mut();
+        w.room.insert(a[1], 32 * 1024);
+        w.replies.insert(b[1], VecDeque::new());
+        w.events.clear();
+    });
+    send(b[0], proto::Frame::request(proto::op::STAT).bytes(b"/tmp/b").finish_seq(7));
+
+    state = actual_turn(state);
+    assert!(state.1[48].pending(), "the independent STAT dispatched in the first pass");
+    WIRE.with(|w| {
+        let w = w.borrow();
+        let read = w.events.iter().position(|e| *e == format!("read{}", b[0])).unwrap();
+        let writes = w.events[..read].iter().filter(|e| **e == format!("write{}", a[1])).count();
+        assert_eq!(writes, 10, "the existing transfer budget limits work, not scheduling");
+        assert_eq!(w.delivered[&a[1]], large_reply[..10 * 1024]);
+        assert_eq!(w.yields, 1, "both busy channels share one productive-round handoff");
+        assert!(state.1[1].pending(), "the large reply retains its unsent suffix");
+    });
+
+    state = actual_turn(state);
+    assert_eq!(replies(b[1], false), [(7, 0)]);
+    state = turns(state);
+    assert!(!state.1[1].pending());
+    WIRE.with(|w| assert_eq!(w.borrow().delivered[&a[1]], large_reply));
+}
 /// Invariant 2 (docs/fsd-split-commit-20261120/CONTRACT.md): one client's commit does not hold
 /// another. A writes a namespace change on the guest-sized image; B's STAT
 /// is served while A's commit is still in flight, and between any two served
@@ -386,7 +435,9 @@ fn control_frame_u64(op:u8,value:u64,seq:u64)->Vec<u8>{let mut frame=proto::Fram
  send(10,&control_frame(proto::op::SPACE,SSHD|5));state=actual_turn(state);clear_output(&mut state,0);
  for seq in [(12<<32)|6,SSHD|5,SSHD|4]{
   send(10,&control_frame(proto::op::SPACE,seq));state.3=0;state=actual_turn(state);
-  assert_eq!(sent(&state.1[0]).1,-116,"seq {seq:#x} refused");assert_eq!(state.4.as_ref().unwrap().executed_through(),SSHD|5,"never recorded");clear_output(&mut state,0);
+  let (reply_seq,status,_)=sent(&state.1[0]);
+  assert_eq!((reply_seq,status),(seq,-116),"seq {seq:#x} refused");
+  assert_eq!(state.4.as_ref().unwrap().executed_through(),SSHD|5,"never recorded");clear_output(&mut state,0);
  }
  send(10,&control_frame(proto::op::SPACE,SSHD|6));state.3=0;state=actual_turn(state);assert_eq!(sent(&state.1[0]).1,0);
 }
@@ -748,6 +799,134 @@ fn pass_events(state:State)->(State,Vec<String>){
  WIRE.with(|w|w.borrow_mut().events.clear());let mut state=state;state.3=1;let state=actual_pass(state);
  (state,WIRE.with(|w|w.borrow().events.clone()))
 }
+fn routed_session() -> State {
+    use absd_fsd::route;
+    const HELPER_SPARE: u8 = 1;
+    WIRE.with(|w| {
+        let mut w = w.borrow_mut();
+        *w = Wire::default();
+        for reply in [11, 21, 31] {
+            w.replies.insert(reply, VecDeque::new());
+        }
+    });
+    let server = common::server(&common::image(), 2);
+    let io = vec![Io::new(10, 11), Io::new(20, 21), Io::new(30, 31)];
+    let mut state = (server, io, None, CONTROL, None);
+
+    // The session's first spare is on channel 2. It has only sshd's ends
+    // at BIND, then the two keepers at DERIVE,
+    // then a third holder (the helper process) on both ends.
+    let setup = [
+        (1, 10, 11, 1, proto::Frame::request(proto::op::BIND).u8(1).u8(1).u8(2)
+            .mounts(&[proto::Mount::new(b"/home/operator", false)]), 0),
+        (2, 20, 21, 2, proto::Frame::request(proto::op::DERIVE).u8(HELPER_SPARE).u8(proto::derive::SAME), 0),
+        (3, 30, 31, 3, proto::Frame::request(proto::op::HELPER).u32(route::PROTOCOL), i64::from(HELPER_SPARE)),
+        (3, 20, 21, 4, proto::Frame::request(proto::op::ATTACH).u8(HELPER_SPARE).u64(77)
+            .bytes(b"/home/operator/cports"), 1),
+    ];
+    for (holders, request, reply, seq, frame, status) in setup {
+        set_pipe(30, [0, 4096, holders, holders]);
+        set_pipe(31, [0, 4096, holders, holders]);
+        send(request, frame.finish_seq(seq));
+        state = actual_pass(actual_pass(state));
+        assert_eq!(replies(reply, false), [(seq, status)]);
+    }
+
+    state
+}
+
+fn forward_stat(mut state: State, seq: u64) -> (State, u64) {
+    use absd_fsd::route;
+    send(20, proto::Frame::request(proto::op::STAT)
+        .bytes(b"/home/operator/cports/file").finish_seq(seq));
+    state = actual_pass(actual_pass(state));
+    assert!(state.0.parked(1));
+    let mut forwarded = Inbox::new();
+    let bytes: Vec<u8> = WIRE.with(|w| w.borrow_mut().replies.get_mut(&31).unwrap().drain(..).collect());
+    forwarded.push(&bytes);
+    let Taken::Frame { seq: helper_seq, body: request } = forwarded.take_exact().unwrap() else {
+        panic!("the helper did not receive its forwarded request");
+    };
+    let expected = proto::Frame::request(route::op::LOOKUP).u64(77).bytes(b"/file").finish();
+    assert_eq!(request, body(&expected));
+    assert!(forwarded.is_empty());
+    (state, helper_seq)
+}
+
+fn helper_exits(queued_bytes: usize) {
+    set_pipe(30, [queued_bytes as u64, 4096, 2, 2]);
+    set_pipe(31, [0, 4096, 2, 2]);
+}
+
+#[test]
+fn a_helper_exit_with_empty_pipes_answers_pending_and_later_requests() {
+    let (mut state, _) = forward_stat(routed_session(), 5);
+    helper_exits(0);
+
+    // No clock jump: the unanswered request ends on the first death
+    // observation, well before the route deadline.
+    (state, _) = pass_events(state);
+    assert_eq!(state.0.routed_pending(), 0, "helper exit must release the asker this pass");
+    assert!(!state.0.parked(1));
+    state = actual_pass(state);
+    assert_eq!(replies(21, false), [(5, proto::status::IO)]);
+
+    send(20, proto::Frame::request(proto::op::STAT)
+        .bytes(b"/home/operator/cports/file").finish_seq(6));
+    state = actual_pass(actual_pass(state));
+    assert_eq!(replies(21, false), [(6, proto::status::IO)]);
+    assert!(replies(31, false).is_empty(), "ended helper received another request");
+    assert_eq!(state.0.routed_pending(), 0);
+    assert!(!state.0.parked(1));
+}
+
+#[test]
+fn a_queued_helper_answer_is_delivered_after_the_helper_exits() {
+    let (mut state, helper_seq) = forward_stat(routed_session(), 5);
+    // A normal lookup miss is distinct from FSD's IO status on helper death.
+    let answer = proto::Frame::reply(proto::status::NOT_FOUND).finish_seq(helper_seq);
+    send(30, &answer);
+    helper_exits(answer.len());
+
+    (state, _) = pass_events(state);
+    helper_exits(0);
+    state = actual_pass(actual_pass(state));
+    assert_eq!(replies(21, false), [(5, proto::status::NOT_FOUND)]);
+    assert_eq!(state.0.routed_pending(), 0);
+    assert!(!state.0.parked(1));
+}
+
+#[test]
+fn a_route_expiry_counts_as_progress_and_releases_the_asker() {
+    use absd_fsd::route;
+    const STAT_SEQ: u64 = 5;
+    let (state, _) = forward_stat(routed_session(), STAT_SEQ);
+
+    // Only expiry can make progress now. Give any accidental timed write
+    // a real pipe so the assertion detects the wait itself.
+    let (mut state, before) = pass_events(state);
+    assert!(before.iter().any(|e| e == "idle10"), "{before:?}");
+    assert!(state.0.parked(1));
+    assert!(replies(21, false).is_empty());
+    WIRE.with(|w| {
+        let mut w = w.borrow_mut();
+        w.ticks += route::DEADLINE_TICKS;
+        w.room.insert(21, 4096);
+    });
+    let (expired, events) = pass_events(state);
+    assert!(
+        !events.iter().any(|e| e.starts_with("idle") || e.starts_with("timed") || e == "sleep"),
+        "route expiry alone must skip the idle wait: {events:?}"
+    );
+    assert!(!expired.0.parked(1));
+    assert!(replies(21, false).is_empty());
+
+    state = actual_pass(expired);
+    assert_eq!(replies(21, false), [(STAT_SEQ, proto::status::TIMED_OUT)]);
+    let (_, idle) = pass_events(state);
+    assert!(idle.iter().any(|e| e == "idle10"), "{idle:?}");
+    assert!(replies(21, false).is_empty());
+}
 #[test]fn a_draining_reply_takes_the_idle_wait_byte_exact_through_a_stall_and_recovery(){
  WIRE.with(|w|*w.borrow_mut()=Wire::default());let disk=common::image();let mut server=common::server(&disk,48);server.enable_lease_mode().unwrap();
  let facts=Rc::new(RefCell::new(Facts::default()));let mut registry=Registry::new(HostKernel(facts.clone()));
@@ -763,10 +942,12 @@ fn pass_events(state:State)->(State,Vec<String>){
  // The ready-only turn fills the pipe. That is progress: no wait of either kind.
  (state,events)=pass_events(state);
  assert_eq!(state.1[1].sent,1024);assert!(!events.contains(&timed)&&!waited(&events),"{events:?}");
+ assert_eq!(WIRE.with(|w|w.borrow().yields),1,"a productive round hands off once before the full-pipe wait");
  // Full pipe, nothing else to do: the idle wait is the timed write, and
  // the client reading 700 bytes during it moves exactly those.
  drain(700);(state,events)=pass_events(state);
  assert_eq!(events.iter().filter(|e|**e==timed).count(),1,"one timed write per idle pass: {events:?}");assert!(!waited(&events),"{events:?}");
+ assert_eq!(WIRE.with(|w|w.borrow().yields),1,"a nonproductive full-pipe pass adds no round handoff");
  assert_eq!(state.1[1].sent,1724);assert_eq!(delivered(),reply[..1724]);
  // A timed write may advance a single byte.
  drain(1);(state,events)=pass_events(state);

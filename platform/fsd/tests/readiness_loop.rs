@@ -77,13 +77,13 @@ fn a_full_reply_returns_immediately_and_another_channel_can_advance() {
         let mut transfers=0;
         let output=if channel==0{&a}else{&b};
         let progress=reply_turn(output,&mut sent[channel],&mut transfers,||true,|chunk|{
-            assert!(chunk.len()<=256);visits.push(channel);
+            assert!(chunk.len()<=absd_fsd::readiness::TRANSFER_BYTES);visits.push(channel);
             if channel==0{Err(-11)}else{Ok(chunk.len())}
         }).unwrap();
         assert_eq!(progress,channel==1);
         if channel==0{assert_eq!(transfers,1);}
     }
-    assert_eq!(sent,[0,1024]);assert_eq!(visits,[0,1,1,1,1]);
+    assert_eq!(sent,[0,1024]);assert_eq!(visits,[0,1]);
     let mut transfers=0;
     assert!(reply_turn(&a,&mut sent[0],&mut transfers,||true,|chunk|Ok(chunk.len())).unwrap());
     assert_eq!(sent[0],a.len());
@@ -93,7 +93,7 @@ fn reply_turn_caps_work_even_when_a_reader_drains_continuously() {
     use absd_fsd::readiness::reply_turn;
     let output=vec![0x33;100_000];let mut sent=0;let mut transfers=0;
     assert!(reply_turn(&output,&mut sent,&mut transfers,||true,|chunk|Ok(chunk.len())).unwrap());
-    assert_eq!((transfers,sent),(64,64*256));
+    assert_eq!((transfers,sent),(16,16*1024));
     let before=sent;
     assert!(!reply_turn(&output,&mut sent,&mut transfers,||true,|_|panic!("work limit")).unwrap());
     assert_eq!(sent,before);

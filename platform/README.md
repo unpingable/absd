@@ -380,6 +380,18 @@ AG, Pulse, NQ, and Nightshift keep their own vocabulary (admission,
 standing, custody, authority, evidence) in their patches, fixtures, and
 markers. Those words describe the application, not the platform.
 
+Claims in this repository's documentation follow the claims vocabulary in
+`PUBLISHING.md` of the absd.dev site repository ("Claims vocabulary"), which
+is the one canonical wording; this paragraph only summarises it. `supported`
+and `release-qualified` are for a named published release in a named
+environment, with that release's evidence. A development result is
+`observed` or `demonstrated in development` and names its build, test and
+host, what was not tried, and whether the record is public; it never
+implies that a release ships or supports it. Direction is written `aims to`
+or `intended`, never as a capability. Native ABSD semantics are the
+specification; the Unix-style startup and file API are a userspace
+personality above them, not the substrate.
+
 ## Next real Constellation workload
 
 The smallest current-source workload with exactly one new platform dependency
@@ -1939,6 +1951,10 @@ device fence, writable recovery, physical power-loss durability or every
 sector transition. Separate clean images give the later cases construction
 authority; no interrupted image is reseeded, repaired or made writable.
 
+See [native filesystem hierarchy v0](docs/NATIVE-HIERARCHY.md) and
+[hier(7)](man/hier.7) for the presented paths and their replacement
+boundaries.
+
 **Release identity and binding** (the design is `docs/RELEASE.md`
 sections 2 to 4; the record and the compiled identity are the
 `absd-release` crate, `release/`). After it has mounted, prepared its
@@ -2001,7 +2017,7 @@ really provide. Two kinds are installed:
   `mkdir`, `rm`, `mv`, `cp`, `head`, `tail`, `wc`, `sha256sum`, `stat`,
   `df`, `sync`, `date`, `uptime`, `release`, `sysinfo`, `health`, and `man` (below,
   "Manual pages").
-- Unmodified crates.io programs from their registry archives, the ones
+- Programs from their crates.io registry archives, the ones
   the source-portability probe found to build and agree with Linux: uutils
   0.12.0 `basename`, `seq`, `cut`, `fold`, `nl`, `uniq`, and `base64`, and
   ripgrep 15.2.0 as `rg` (rg(1); the search tool for directory trees).
@@ -2017,10 +2033,10 @@ really provide. Two kinds are installed:
   before the kernel's opt-level and transfer work). They are
   installed because they are the real utilities; the bound is the file
   server's transfer path (1 KiB pipes, 1,024-byte transfers), not the
-  programs. `rg` keeps ripgrep's two target-specific differences from the
-  ledger: a piped standard input must be named as `-` (ripgrep's test for
-  a readable stdin exists only for Unix and Windows, so a bare `rg
-  PATTERN` searches `./`), and `-j2` on a directory is refused (`rg:
+  programs. The installed `rg` adapts stdin detection for ABSD. With no
+  path, it searches input supplied by an `absd-sh` pipeline or redirection.
+  At an interactive prompt a lone `rg PATTERN` searches `./`. Use `-`
+  to explicitly search standard input. The `-j2` option on a directory is refused (`rg:
   unsupported platform`, status 2) because there are no threads; without
   `-j` it uses one. Files are read through the file server, never
   memory-mapped (memmap2's stub for this target fails, and ripgrep falls
@@ -2390,8 +2406,9 @@ ordinary modern scp uses the SFTP subsystem.
 The filesystem invalidates its civil-time cache when a correction changes
 the generation; deliberate backward corrections can make mtimes decrease.
 `stat` shows whole-second UTC or `unknown`; `ls -l` shows UTC to the minute
-or `-`. `cp` does not preserve mtime. All corrections last only this boot,
-do not write the RTC and do not change the existing TLS time policy.
+or `-`. `cp` does not preserve mtime. All corrections last only this boot
+and do not write the RTC. An operator's `clock set` also sets the time
+`https-fetch` checks certificates against; a network estimate never does.
 
 `scripts/run-operator-matrix.sh` (`scripts/operator-matrix.py`) builds the
 image with the documented script and non-default `/etc` files (address

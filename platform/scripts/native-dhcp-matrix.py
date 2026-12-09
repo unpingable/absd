@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""One isolated native DHCP/DNS consumer proof against Linux and dnsmasq.
+"""Isolated native acquisition or lease-lifecycle proof against Linux and dnsmasq.
 
 This foreground runner builds only an ISO from exact prebuilt input ELFs.
 It owns one namespace, TAP, dnsmasq process and QEMU; no host DHCP service.
-The positive profile is deliberately narrow. Negative native cases stay UNRUN.
+Each mode is a separate occurrence with its own exact embedded worker and artifacts.
 """
 
 import os as _oracle_os
@@ -21,6 +21,7 @@ def _oracle_require(condition, message=None):
         raise AssertionError(message())
 
 import argparse
+from functools import cache
 import hashlib
 import importlib.util
 import json
@@ -40,6 +41,7 @@ from served_ram import served_qemu
 
 
 ROOT = Path(__file__).resolve().parent.parent
+DIRECTED_ARP_ORACLE = ROOT / "scripts/native-dhcp-directed-arp-matrix.py"
 spec = importlib.util.spec_from_file_location("dhcp_boot_checks", ROOT / "scripts/net-matrix.py")
 boot = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(boot)
@@ -49,6 +51,16 @@ HOST_MAC = bytes.fromhex("525500000301")
 GUEST_MAC = bytes.fromhex("525400123456")
 MAX_CAPTURE = 2 * 1024 * 1024
 MAX_SERIAL = 8 * 1024 * 1024
+LIFECYCLE_MARKER = b"DHCP LIFECYCLE EMBEDDED v1"
+LEASE_FIELDS = ("xid", "request_ms", "renew_ms", "rebind_ms", "expires_ms")
+LIFECYCLE_ACTIVE = (
+    r"^DHCP LIFECYCLE ACTIVE address=192\.0\.2\.100/24 router=192\.0\.2\.1 resolver=192\.0\.2\.1"
+    + "".join(r" " + field + r"=(\d+)" for field in LEASE_FIELDS) + r"$"
+)
+LIFECYCLE_DONE = (
+    r"^DHCP LIFECYCLE DONE outcome=(renewed|expired) observed_ms=(\d+)"
+    r" retired=true config=refused grant=refused refused=(\d+)$"
+)
 UNRUN = ["native malformed/substituted DHCP", "empty pool/no Offer", "native conflict/Decline",
          "native child interruption/stall", "native NAK/link/clock loss in each phase",
          "native queued-data expiry", "renewal/rebind/RELEASE", "live SSH coexistence",
@@ -72,6 +84,18 @@ def write(path, value):
 
 def checked(argv, timeout=5):
     return subprocess.run(argv, check=True, text=True, capture_output=True, timeout=timeout)
+
+
+def pause_peer(server):
+    server.send_signal(signal.SIGSTOP)
+    deadline = time.monotonic() + 2
+    while True:
+        _oracle_require(server.poll() is None, lambda: "peer exited before pause")
+        status = Path(f"/proc/{server.pid}/status").read_text()
+        if re.search(r"^State:\s+T\b", status, re.M):
+            return {"pid": server.pid, "monotonic_ns": time.monotonic_ns(), "state": "stopped"}
+        _oracle_require(time.monotonic() < deadline, lambda: "peer pause was not observed")
+        time.sleep(0.01)
 
 
 def packet_records(path):
@@ -137,9 +161,103 @@ def dns_name(data, at):
     raise AssertionError("DNS name traversal bound")
 
 
-def inspect(path, active):
+def bind_worker(kernel, parent, mode):
+    _oracle_require(kernel.startswith(b"\x7fELF") and parent.startswith(b"\x7fELF") and kernel.count(parent) == 1,
+                    lambda: "exact worker ELF is not uniquely embedded")
+    _oracle_require((LIFECYCLE_MARKER in parent) == (mode != "acquire"),
+                    lambda: "embedded worker does not match selected DHCP mode")
+
+
+def lifecycle_output(output, mode):
+    _oracle_require(mode in ("renew", "expire"))
+    marker = list(re.finditer("^" + re.escape(LIFECYCLE_MARKER.decode()) + "$", output, re.M))
+    _oracle_require(len(marker) == 1 and "DHCP ERROR" not in output,
+                    lambda: "embedded lifecycle identity or worker error")
+    active = list(re.finditer(LIFECYCLE_ACTIVE, output, re.M))
+    refreshed = list(re.finditer(LIFECYCLE_ACTIVE.replace("ACTIVE", "RENEWED"), output, re.M))
+    done = list(re.finditer(LIFECYCLE_DONE, output, re.M))
+    _oracle_require(len(active) == len(done) == 1 and len(refreshed) == (mode == "renew"),
+                    lambda: "exact lifecycle transcript required")
+    initial = dict(zip(LEASE_FIELDS, map(int, active[0].groups())))
+    outcome, observed, refused = done[0].groups()
+    observed = int(observed)
+    _oracle_require(marker[0].end() <= active[0].start() < active[0].end() <= done[0].start())
+    _oracle_require(initial["request_ms"] < initial["renew_ms"] < initial["rebind_ms"] < initial["expires_ms"])
+    renewal = None
+    if mode == "renew":
+        renewal = dict(zip(LEASE_FIELDS, map(int, refreshed[0].groups())))
+        _oracle_require(outcome == "renewed" and active[0].end() <= refreshed[0].start() < done[0].start())
+        _oracle_require(renewal["xid"] != initial["xid"] and initial["renew_ms"] <= renewal["request_ms"]
+                        <= observed < initial["rebind_ms"] < renewal["expires_ms"],
+                        lambda: "renewal is outside the admitted unicast lifetime")
+    else:
+        _oracle_require(outcome == "expired" and observed >= initial["expires_ms"],
+                        lambda: "expiry or observed retirement deadline disagrees")
+    return {"active": initial, "refreshed": renewal, "observed_ms": observed, "refused": int(refused)}
+
+
+def lease_clock(ack, observation):
+    _oracle_require(ack.get("1") == "ffffff00" and ack.get("3") == HOST.hex() and ack.get("6") == HOST.hex())
+    lease = int(ack["51"], 16)
+    t1, t2 = int(ack.get("58", hex(lease // 2)[2:]), 16), int(ack.get("59", hex(lease * 7 // 8)[2:]), 16)
+    _oracle_require(60 <= lease <= 3600 and 0 < t1 < t2 < lease)
+    for field, seconds in (("renew_ms", t1), ("rebind_ms", t2), ("expires_ms", lease)):
+        _oracle_require(observation[field] - observation["request_ms"] == seconds * 1000,
+                        lambda: "lease timer differs from its ACK: " + field)
+
+
+def maintenance_row(index, frame, payload, options, source, target, outgoing):
+    kind = options[53][0]
+    client, offered = payload[12:16], payload[16:20]
+    xid = int.from_bytes(payload[4:8], "big")
+    if outgoing:
+        _oracle_require(kind == 3 and source == client == GUEST and offered == bytes(4)
+                        and 50 not in options and 54 not in options,
+                        lambda: "maintenance request has selection fields")
+        broadcast = target == bytes([255]) * 4 and frame[:6] == bytes([255]) * 6
+        _oracle_require(broadcast or (target == HOST and frame[:6] == HOST_MAC),
+                        lambda: "maintenance destination does not match phase")
+        phase = "rebind" if broadcast else "renew"
+    else:
+        _oracle_require(kind == 5 and source == HOST and offered == GUEST and client in (GUEST, bytes(4))
+                        and options.get(54) == HOST and target in (GUEST, bytes([255]) * 4)
+                        and frame[:6] in (GUEST_MAC, bytes([255]) * 6),
+                        lambda: "maintenance ACK differs from admitted peer/binding")
+        phase = "ack"
+    return {"index": index, "phase": phase, "xid": xid, "options": {str(k): v.hex() for k, v in options.items()}}
+
+
+def judge_maintenance(rows, observation, mode, last_announcement):
+    phases = [row["phase"] for row in rows]
+    original = observation["active"]["xid"]
+    _oracle_require(rows and all(row["index"] > last_announcement and row["xid"] != original for row in rows),
+                    lambda: "missing or premature/stale maintenance traffic")
+    if mode == "renew":
+        _oracle_require(len(rows) >= 2 and phases == ["renew"] * (len(rows) - 1) + ["ack"],
+                        lambda: "expected unicast renewal then one ACK")
+        ack = rows[-1]
+        refreshed = observation["refreshed"]
+        _oracle_require(rows[-2]["xid"] == ack["xid"] == refreshed["xid"], lambda: "renewal xid correspondence")
+        lease_clock(ack["options"], refreshed)
+    else:
+        _oracle_require("rebind" in phases and phases[0] == "renew")
+        split = phases.index("rebind")
+        _oracle_require(phases == ["renew"] * split + ["rebind"] * (len(rows) - split),
+                        lambda: "expected unicast renewal then unanswered broadcast rebind")
+
+
+@cache
+def lifecycle_arp_predicate():
+    spec = importlib.util.spec_from_file_location("dhcp_directed_arp", DIRECTED_ARP_ORACLE)
+    oracle = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(oracle)
+    return oracle.linux_arp_request
+
+
+def inspect(path, active, mode="acquire", lifecycle=None):
     dhcp, probes, announcements, queries, answers, arp_rows, pool_checks = [], [], [], [], [], [], []
-    census = []
+    census, maintenance = [], []
+    lifecycle_arp = lifecycle_arp_predicate() if mode != "acquire" else None
     for index, timestamp, frame in packet_records(path):
         _oracle_require((frame[6:12] in (HOST_MAC, GUEST_MAC)), lambda: ("unexplained Ethernet source"))
         outgoing = frame[6:12] == GUEST_MAC
@@ -160,10 +278,15 @@ def inspect(path, active):
                 announcements.append(index)
                 row["kind"] = "guest-address-announcement"
             else:
-                if outgoing:
+                if outgoing and mode != "acquire" and operation == 2:
+                    _oracle_require(sender == GUEST and target == HOST and frame[:6] == HOST_MAC
+                                    and frame[32:38] == HOST_MAC, lambda: "unrelated guest ARP reply")
+                elif outgoing:
                     _oracle_require((operation == 1 and sender == GUEST and target == HOST and frame[:6] == b"\xff" * 6), lambda: ("unrelated guest ARP"))
                 elif operation == 2:
                     _oracle_require((sender == HOST and target == GUEST and frame[:6] == GUEST_MAC and frame[32:38] == GUEST_MAC), lambda: ("unrelated resolver ARP reply"))
+                elif lifecycle_arp is not None:
+                    _oracle_require(lifecycle_arp(frame), lambda: "unrelated Linux broadcast/directed ARP request")
                 else:
                     _oracle_require((target == GUEST and sender in (HOST, b"\0" * 4) and frame[:6] == b"\xff" * 6), lambda: ("unrelated Linux ARP request"))
                 row["kind"] = "peer-arp"
@@ -199,6 +322,12 @@ def inspect(path, active):
                     _oracle_require((outgoing == (kind in (b"\x01", b"\x03"))))
                     _oracle_require(((sport, dport) == ((68, 67) if outgoing else (67, 68))))
                     _oracle_require((payload[0] == (1 if outgoing else 2)))
+                    if mode != "acquire" and (len(dhcp) >= 4 or payload[12:16] != bytes(4)):
+                        item = maintenance_row(index, frame, payload, opts, source, target, outgoing)
+                        maintenance.append(item)
+                        row["kind"] = "dhcp-" + item["phase"]
+                        census.append(row)
+                        continue
                     _oracle_require((frame[:6] in ((b"\xff" * 6,) if outgoing else (b"\xff" * 6, GUEST_MAC))))
                     _oracle_require((source == (b"\0" * 4 if outgoing else HOST)))
                     _oracle_require((target in ((b"\xff" * 4,) if outgoing else (b"\xff" * 4, GUEST))))
@@ -229,17 +358,18 @@ def inspect(path, active):
     for d in dhcp[1::2]:
         _oracle_require((d["address"] == GUEST.hex() and d["options"]["54"] == HOST.hex()))
     _oracle_require((dhcp[2]["options"]["50"] == GUEST.hex() and dhcp[2]["options"]["54"] == HOST.hex()))
-    ack = dhcp[-1]["options"]
-    _oracle_require((ack["1"] == "ffffff00" and ack["3"] == HOST.hex() and ack["6"] == HOST.hex()))
-    lease = int(ack["51"], 16)
-    t1, t2 = int(ack.get("58", hex(lease // 2)[2:]), 16), int(ack.get("59", hex(lease * 7 // 8)[2:]), 16)
-    _oracle_require((60 <= lease <= 3600 and 0 < t1 < t2 < lease))
-    _oracle_require((active["renew_ms"] - active["request_ms"] == t1 * 1000))
-    _oracle_require((active["rebind_ms"] - active["request_ms"] == t2 * 1000))
-    _oracle_require((active["expires_ms"] - active["request_ms"] == lease * 1000))
-    _oracle_require((active["request_ms"] < active["stop_ms"] <= active["renew_ms"]))
+    lease_clock(dhcp[-1]["options"], active)
+    if mode == "acquire":
+        _oracle_require(active["request_ms"] < active["stop_ms"] <= active["renew_ms"])
     _oracle_require((len(probes) == 3 and len(announcements) == 2))
     _oracle_require((dhcp[-1]["index"] < probes[0] < probes[1] < probes[2] < announcements[0] < announcements[1]))
+    if mode != "acquire":
+        _oracle_require(not queries and not answers, lambda: "unexpected lifecycle DNS traffic")
+        judge_maintenance(maintenance, lifecycle, mode, announcements[-1])
+        return {"disposition": "PASS", "capture": identity(path), "dora": dhcp, "probes": probes,
+                "announcements": announcements, "maintenance": maintenance, "arp": arp_rows,
+                "pool_checks": pool_checks, "census": census,
+                "time_limit": "Wire order and guest-domain timer correspondence. Clocks are not compared."}
     _oracle_require((len(queries) == len(answers) == 1 and queries[0]["id"] == answers[0]["id"]))
     _oracle_require((announcements[-1] < queries[0]["index"] < answers[0]["index"]))
     resolver_requests = [a["index"] for a in arp_rows if a["outgoing"] and a["sender"] == GUEST.hex() and a["target"] == HOST.hex() and a["operation"] == 1]
@@ -259,7 +389,11 @@ def run(args, work):
         parent = source.read(64 * 1024 * 1024 + 1)
     _oracle_require((len(kernel) <= 64 * 1024 * 1024 and len(parent) <= 64 * 1024 * 1024))
     kernel_identity, parent_identity = buffer_identity(args.kernel_elf, kernel), buffer_identity(args.elf, parent)
-    _oracle_require((kernel.startswith(b"\x7fELF") and parent.startswith(b"\x7fELF") and kernel.count(parent) == 1))
+    bind_worker(kernel, parent, args.mode)
+    lifecycle_evidence = {}
+    if args.mode != "acquire":
+        lifecycle_arp_predicate()
+        lifecycle_evidence["linux_arp_oracle"] = identity(DIRECTED_ARP_ORACLE)
     tree = work / "iso-tree/boot/grub"
     tree.mkdir(parents=True)
     (tree.parent / "absd-kernel").write_bytes(kernel)
@@ -271,6 +405,7 @@ def run(args, work):
         output.truncate(2 * 1024 * 1024)
     namespace, tap = "absddhcp-" + uuid.uuid4().hex[:12], "dhcp-tap0"
     created, qemu, server, logs, errors = False, None, None, [], []
+    paused = None
     try:
         checked(["ip", "netns", "add", namespace])
         created = True
@@ -310,7 +445,8 @@ def run(args, work):
             "command": command, "server_command": server.args, "kernel": kernel_identity, "parent": parent_identity,
             "iso": identity(iso), "runner": identity(__file__), "boot_helper": identity(boot.__file__), "peer_config": identity(config),
             "peer_executable": identity(Path(shutil.which("dnsmasq"))), "peer_version": version,
-            "Linux_DNS_control": {"stdout": control.stdout, "returncode": control.returncode}, "timeout_seconds": args.timeout})
+            "Linux_DNS_control": {"stdout": control.stdout, "returncode": control.returncode}, "timeout_seconds": args.timeout,
+            "mode": args.mode, **lifecycle_evidence})
         deadline = time.monotonic() + args.timeout
         while qemu.poll() is None:
             _oracle_require((time.monotonic() < deadline), lambda: ("native guest wall deadline"))
@@ -318,13 +454,34 @@ def run(args, work):
             _oracle_require((not serial.exists() or serial.stat().st_size <= MAX_SERIAL))
             _oracle_require((not capture.exists() or capture.stat().st_size <= MAX_CAPTURE))
             _oracle_require((not (work / "dnsmasq.log").exists() or (work / "dnsmasq.log").stat().st_size <= MAX_SERIAL))
+            if args.mode == "expire" and paused is None and re.search(
+                LIFECYCLE_ACTIVE.encode() + b"\n", boot.stdout_of(serial), re.M
+            ):
+                paused = pause_peer(server)
+                write(work / "PEER-PAUSE.json", paused)
             time.sleep(0.05)
         _oracle_require((serial.stat().st_size <= MAX_SERIAL))
-        _, counters = boot.finish_boot(qemu, str(serial), rb"DHCP DONE .*owner=retired")
+        pattern = (rb"DHCP DONE .*owner=retired" if args.mode == "acquire"
+                   else b"(?m)" + LIFECYCLE_DONE.encode())
+        _, counters = boot.finish_boot(qemu, str(serial), pattern)
         fields = dict(s.split("=", 1) for s in counters.split())
         _oracle_require((int(fields["rx_frames"]) > 0 and int(fields["tx_frames"]) > 0))
         _oracle_require((all(int(fields[k]) == 0 for k in ("rx_refused", "rx_missed", "tx_refused", "tx_errors"))), lambda: (counters))
         output = boot.stdout_of(str(serial)).decode("utf-8")
+        if args.mode != "acquire":
+            _oracle_require(args.mode != "expire" or paused is not None, lambda: "expiry omitted the peer pause")
+            observations = lifecycle_output(output, args.mode)
+            capture_result = inspect(capture, observations["active"], args.mode, observations)
+            leases = (work / "dnsmasq.leases").read_text()
+            _oracle_require(len(leases.splitlines()) == 1 and "52:54:00:12:34:56 192.0.2.100 " in leases,
+                            lambda: "independent server lease")
+            return {"disposition": "PASS", "scope": "one private direct DHCP lifecycle", "mode": args.mode,
+                    "observations": observations, "capture_result": capture_result, "native_output": output,
+                    "NIC_counters": counters, "peer_lease": leases, "peer_pause": paused,
+                    "unrun": [case for case in UNRUN if case != "renewal/rebind/RELEASE"] +
+                             ["same-server rebind ACK", "release", "lifecycle DNS contact",
+                              "unanswered expiry" if args.mode == "renew" else "unicast renewal ACK"],
+                    "limits": "One fixed binding, kernel tick authority and packet order only."}
         _oracle_require(("DHCP ERROR" not in output and "DHCP DNS ANSWER 198.51.100.9 denied=1 nic=0\n" in output))
         match = re.search(r"DHCP ACTIVE address=192.0.2.100/24 router=192.0.2.1 resolver=192.0.2.1 xid=(\d+) request_ms=(\d+) renew_ms=(\d+) rebind_ms=(\d+) expires_ms=(\d+) stop_ms=(\d+)\n", output)
         _oracle_require((match), lambda: ("exact active lease record missing"))
@@ -340,6 +497,8 @@ def run(args, work):
             try:
                 if process is not None and process.poll() is None:
                     process.terminate()
+                    if name == "dnsmasq" and args.mode == "expire":
+                        process.send_signal(signal.SIGCONT)
                     try:
                         process.wait(timeout=3)
                     except subprocess.TimeoutExpired:
@@ -370,8 +529,11 @@ def main():
     parser.add_argument("work", type=Path)
     parser.add_argument("--kernel-elf", type=Path, required=True)
     parser.add_argument("--elf", type=Path, required=True)
-    parser.add_argument("--timeout", type=int, default=120)
+    parser.add_argument("--mode", choices=("acquire", "renew", "expire"), default="acquire")
+    parser.add_argument("--timeout", type=int)
     args = parser.parse_args()
+    if args.timeout is None:
+        args.timeout = 180 if args.mode == "expire" else 120
     if not 10 <= args.timeout <= 180:
         parser.error("timeout must be 10..180 seconds")
     for path in (args.kernel_elf, args.elf):
@@ -386,7 +548,7 @@ def main():
     try:
         result = run(args, work)
     except BaseException as error:
-        write(work / "RESULT.json", {"schema": "absd-native-dhcp-proof/1", "disposition": "FAIL", "error": repr(error), "unrun": UNRUN})
+        write(work / "RESULT.json", {"schema": "absd-native-dhcp-proof/1", "disposition": "FAIL", "mode": args.mode, "error": repr(error), "unrun": UNRUN})
         raise
     write(work / "RESULT.json", {"schema": "absd-native-dhcp-proof/1", **result})
     print("NATIVE DHCP PROOF PASS")

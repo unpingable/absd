@@ -1,5 +1,9 @@
 # Base userland: sbase and bounded Toybox ports on the C kit
 
+The [C ports collection](../docs/PORTS-COLLECTION.md) provides private build,
+stage and verify commands for sponge, zlib minigzip, Lua and ten further
+standalone sbase utilities.
+
 The native developer tranche (2026-11-16, lane dev-userland-20261116) builds
 pinned sbase 0.1 `comm`, `cksum`, `expr`, `split` and `strings` for the
 tools a developer reaches for around native make and cc. Only `expr` and

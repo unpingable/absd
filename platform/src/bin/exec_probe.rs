@@ -261,6 +261,11 @@ fn others() -> Checked {
 }
 
 fn worker() -> i32 {
+    let mut selection = String::new();
+    if std::io::stdin().read_to_string(&mut selection).is_err() {
+        println!("EXEC PROBE FAILED input");
+        return 1;
+    }
     // This process is the exclusive writer; every child gets a read-only view.
     match storage::mount(false, true) {
         Ok(mounted) => println!("EXEC PROBE mounted formatted={}", mounted.formatted),
@@ -268,6 +273,14 @@ fn worker() -> i32 {
             println!("EXEC PROBE FAILED mount {error:?}");
             return 1;
         }
+    }
+    if !selection.is_empty() {
+        return if selection == "exec-memory\n" {
+            exec_memory()
+        } else {
+            println!("EXEC PROBE unknown input {selection:?}");
+            1
+        };
     }
     // A file this process creates: its name is committed at once, its
     // bytes and length only by a sync (docs/FILESYSTEM.md). A child's view
@@ -317,6 +330,52 @@ fn worker() -> i32 {
     }
     println!("EXEC PROBE done");
     0
+}
+
+fn exec_memory() -> i32 {
+    for (path, expected) in [
+        ("/runtime/exec-memory", "EXECMEM OK cycles=2\n"),
+        ("/bin/exec-memory", "EXECMEM REFUSED authority=-1\n"),
+    ] {
+        let (text, status) = match stdout_of(&mut Command::new(path)) {
+            Ok(result) => result,
+            Err(error) => {
+                println!("EXECMEM PROFILE FAILED path={path} error={error}");
+                return 1;
+            }
+        };
+        print!("EXECMEM PROFILE path={path} status={} text={text}", status.unwrap_or(-1));
+        if text != expected || status != Some(0) {
+            println!("EXECMEM PROFILE FAILED path={path}");
+            return 1;
+        }
+    }
+    let (text, status) = match stdout_of(&mut Command::new("/bin/exec-probe").arg("exec-memory-denied")) {
+        Ok(result) => result,
+        Err(error) => {
+            println!("EXECMEM SPAWN REFUSAL FAILED error={error}");
+            return 1;
+        }
+    };
+    print!("EXECMEM SPAWN REFUSAL status={} text={text}", status.unwrap_or(-1));
+    if text != "EXECMEM SPAWN REFUSED kind=PermissionDenied\n" || status != Some(0) {
+        println!("EXECMEM SPAWN REFUSAL FAILED");
+        return 1;
+    }
+    0
+}
+
+fn exec_memory_denied() -> i32 {
+    match Command::new("/runtime/exec-memory").output() {
+        Ok(_) => {
+            println!("EXECMEM SPAWN REFUSED started");
+            1
+        }
+        Err(error) => {
+            println!("EXECMEM SPAWN REFUSED kind={:?}", error.kind());
+            if error.kind() == std::io::ErrorKind::PermissionDenied { 0 } else { 1 }
+        }
+    }
 }
 
 /// `child-report`: what this process was started with.
@@ -398,6 +457,7 @@ fn main() {
         Some("child-spawn") => nested(),
         Some("child-denied") => denied(),
         Some("child-write") => write(),
+        Some("exec-memory-denied") => exec_memory_denied(),
         Some(other) => {
             println!("EXEC PROBE unknown mode {other}");
             2

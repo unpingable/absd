@@ -215,10 +215,22 @@ class Cases(unittest.TestCase):
             m.hold('x');self.assertEqual(m.connections,1)
             m.pin={'fixture'};m.hold('x');self.assertEqual(m.connections,2)
     def test_correctness_repeat_and_stop_methods_stay_unchanged(self):
-        import ast,subprocess
+        import ast
         path=pathlib.Path(cp.__file__)
-        old=ast.parse(subprocess.check_output(['git','-C',str(path.parent.parent),'show',
-            '288d543229d830b416a37ece4acd56e4917de30a:scripts/cports-matrix.py'],text=True))
+        # The frozen reference is scripts/cports-matrix.py as committed in
+        # 288d543229d830b416a37ece4acd56e4917de30a ("Add bounded C-kit warm
+        # rehearsal and full capacity plateau", git blob 0764959a13a8...),
+        # carried in-tree: that commit is not in this branch's history, so a
+        # clone of it cannot `git show` it. Identity is pinned; a missing or
+        # altered copy fails here rather than comparing against something else.
+        ref=path.parent/'fixtures/cports-matrix-288d5432.txt'
+        self.assertTrue(ref.is_file(),f'frozen reference missing: {ref}')
+        data=ref.read_bytes()
+        self.assertEqual(hashlib.sha256(data).hexdigest(),
+            '4c100b61ff56182e2945929c850e1ed975726abc9f2fee7273332475e058ea68',f'frozen reference altered: {ref}')
+        self.assertEqual(hashlib.sha1(b'blob %d\0'%len(data)+data).hexdigest(),
+            '0764959a13a81a02b1b54075c6ee87bac4266813',f'frozen reference is not the 288d5432 blob: {ref}')
+        old=ast.parse(data.decode())
         new=ast.parse(path.read_text())
         def body(tree,name):return ast.dump(next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name==name),include_attributes=False)
         # stable/compare_census now bind judgments to their recorded rest
@@ -279,5 +291,58 @@ class Cases(unittest.TestCase):
         with self.quiet(),self.assertRaises(wb.BaselineError):r.establish()
         self.assertEqual(r.events[-1]['state'],'NOT_ESTABLISHED')
         self.assertIn('No measured result inferred',r.events[-1]['correctness'])
+
+    def noisy(self,highs):
+        """Readings numbered from 0 (cold); those in `highs` are 5 frames high."""
+        m=self.fixture();sample=m.warm_capacity;count=[0]
+        def capacity():
+            a,b=sample();a['frames']+=5 if count[0] in highs else 0;count[0]+=1
+            return a,b
+        m.warm_capacity=capacity
+        return m
+    def test_warm_reading_is_confirmed_by_the_next_quiescent_line(self):
+        from unittest.mock import patch
+        # Second post-Preview 3 deck shape: the second group's reading alone is
+        # high and the next quiescent line contradicts it. Readings: 0 cold,
+        # 1,2 group 1 (agree), 3 high, 4,5 group 2.
+        m=self.noisy({3});r=cw.Rehearsal(m,cp)
+        with self.quiet(),patch('time.sleep',lambda s:None):r.establish()
+        self.assertIsNotNone(r.baseline.baseline)
+        self.assertEqual([e['phase'] for e in r.events].count('transient'),1)
+        self.assertEqual(r.settled.transients,1)
+        # A high measured reading contradicted by the next is not drift; one
+        # that the next reading confirms still is.
+        for highs,ok in (({6},True),({6,7},False)):
+            with self.subTest(highs=highs):
+                m=self.noisy(highs);r=cw.Rehearsal(m,cp)
+                with self.quiet(),patch('time.sleep',lambda s:None):
+                    r.establish()
+                    for c in m.cases:
+                        if c.route=='scenario':m.scenario_excl_contention(c)
+                        else:m.run_shell_case(c)
+                    if ok:r.finish();self.assertEqual(r.events[-1]['state'],'ESTABLISHED')
+                    else:
+                        with self.assertRaisesRegex(wb.BaselineError,'post-warm residual drift'):r.finish()
+    def test_warm_transients_are_bounded_per_run(self):
+        from unittest.mock import patch
+        # Readings: 0 cold; 1-4 group 1 (2 high: two transients); 5-7 group 2
+        # (5 high: one); 8-11 measured (9 high: two). Each confirmation settles
+        # on its own, but five contradicted readings in one run are above the bound.
+        m=self.noisy({2,5,9});r=cw.Rehearsal(m,cp)
+        with self.quiet(),patch('time.sleep',lambda s:None):
+            r.establish()
+            self.assertEqual(r.settled.transients,3)
+            for c in m.cases:
+                if c.route=='scenario':m.scenario_excl_contention(c)
+                else:m.run_shell_case(c)
+            with self.assertRaisesRegex(wb.BaselineError,'CPORTS WARM TRANSIENT BOUND: 5 readings'):r.finish()
+    def test_confirmation_session_is_counted(self):
+        from unittest.mock import patch
+        m=self.fixture();r=cw.Rehearsal(m,cp);seen=[]
+        alive=m.alive
+        def counted(why):seen.append(why);alive(why)
+        m.alive=counted
+        with self.quiet(),patch('time.sleep',lambda s:None):r.establish()
+        self.assertEqual(seen.count('Cports warm confirmation'),2)
 
 if __name__=='__main__':unittest.main()

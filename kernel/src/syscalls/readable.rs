@@ -32,7 +32,13 @@ pub(super) unsafe fn call(current: usize, address: u64, count: u64, timeout: u64
     let console_ready = keyboard::flush() && serial::input_readable();
     let keyboard_ready = keyboard::ready();
     let process = &mut unsafe { table() }.entries[current];
-    match wait.register(process, unsafe { pipes() }, console_ready, &keyboard_ready) {
+    match wait.register_with_nic(
+        process,
+        unsafe { pipes() },
+        console_ready,
+        &keyboard_ready,
+        nic::readiness,
+    ) {
         Ok(Some(mask)) => WaitOutcome::Done(mask as i64),
         Ok(None) => WaitOutcome::Blocked,
         Err(error) => WaitOutcome::Done(error),
@@ -45,9 +51,13 @@ pub(crate) unsafe fn wake_readable_waiters() {
     let keyboard_ready = keyboard::ready();
     let table = unsafe { table() };
     for process in &mut table.entries {
-        let Some(result) =
-            readable_wait::completion(process, unsafe { pipes() }, console_ready, &keyboard_ready)
-        else {
+        let Some(result) = readable_wait::completion_with_nic(
+            process,
+            unsafe { pipes() },
+            console_ready,
+            &keyboard_ready,
+            nic::readiness,
+        ) else {
             continue;
         };
         process.clear_wait();

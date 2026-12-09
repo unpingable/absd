@@ -120,4 +120,65 @@ class ProtocolAndRecovery(unittest.TestCase):
         tree=files();del tree[cfg.generation_path(2,3)]
         with self.assertRaises(cfg.Refused):cfg.boot_view(tree)
 
+class OptionalNetAccess(unittest.TestCase):
+    DEFAULT=b'absd-net-access/1\nresolver 10.0.2.3\nallow any 80 443 for remote\nallow any 80 443 for local\nbytes 67108864\n'
+    DENY=b'absd-net-access/1\n'
+    def test_declaration_appends_one_optional_component_after_the_required_four(self):
+        self.assertEqual(cfg.PATHS[:4],('/etc/network.conf','/etc/sshd.conf','/ssh/authorized_keys','/etc/hostname'))
+        self.assertEqual((cfg.PATHS[4],cfg.NAMES[4],cfg.REQUIRED),('/etc/net-access.conf','net-access.conf',4))
+    def test_generation_without_the_component_is_complete_and_leaves_the_image_file(self):
+        self.assertNotIn('/etc/net-access.conf',cfg.boot_view(files()))
+        tree=files();tree['/etc/net-access.conf']=self.DENY
+        view=cfg.boot_view(tree)
+        self.assertEqual(view['/etc/net-access.conf'],self.DENY,'an installation older than the component keeps its policy')
+        self.assertEqual(view['/etc/sshd.conf'],b'port 2202\n')
+    def test_generation_with_the_component_is_what_boots(self):
+        tree=files();tree['/etc/net-access.conf']=self.DEFAULT;tree[cfg.generation_path(2,4)]=self.DENY
+        self.assertEqual(cfg.boot_view(tree)['/etc/net-access.conf'],self.DENY)
+        tree[cfg.generation_path(2,4)]=b'x'*(cfg.MAX_FILE+1)
+        with self.assertRaises(cfg.Refused):cfg.boot_view(tree)
+    def test_offline_plan_stages_a_replacement_and_carries_or_omits_the_component(self):
+        staged=lambda plan:{path:data for path,data in plan if path.endswith('/net-access.conf')}
+        # Absent stays absent across an unrelated change: no file is invented.
+        tree=files();plan=cfg.offline_plan(tree,[('/etc/hostname',b'new-name\n')])
+        self.assertEqual(staged(plan),{})
+        self.assertEqual(len([path for path,_ in plan if path.startswith('/absd/config/g')]),4)
+        # A replacement goes into the new generation, not to the physical path sshd no longer reads.
+        tree=files();plan=cfg.offline_plan(tree,[('/etc/net-access.conf',self.DENY)])
+        self.assertEqual(staged(plan),{cfg.generation_path(3,4):self.DENY})
+        self.assertNotIn('/etc/net-access.conf',dict(plan))
+        self.assertEqual((plan[0][0],plan[-1][0]),(cfg.SELECTOR,cfg.SELECTOR))
+        # A legacy physical file is never taken as the component: an unrelated
+        # change goes through whatever that file is, and stages none of it.
+        legacy=b'absd-net-access/1\nresolver 10.0.2.3\nallow example.org 443 for remote\n'
+        for name,physical in (('usable',legacy),('empty',b''),('oversized',b'#'*(cfg.MAX_FILE+1)),('absent',None)):
+            with self.subTest(legacy=name):
+                tree=files()
+                if physical is not None:tree['/etc/net-access.conf']=physical
+                plan=cfg.offline_plan(tree,[('/etc/hostname',b'new-name\n')])
+                self.assertEqual(staged(plan),{})
+                self.assertNotIn('/etc/net-access.conf',dict(plan))
+                for path,data in plan:tree[path]=data
+                view=cfg.boot_view(tree)
+                self.assertEqual(view['/etc/hostname'],b'new-name\n')
+                self.assertEqual(view.get('/etc/net-access.conf'),physical,'the machine keeps its own file as it was')
+        # An explicit replacement over a legacy file is staged and then decides.
+        tree=files();tree['/etc/net-access.conf']=legacy
+        plan=cfg.offline_plan(tree,[('/etc/net-access.conf',self.DENY)])
+        self.assertEqual(staged(plan),{cfg.generation_path(3,4):self.DENY})
+        for path,data in plan:tree[path]=data
+        self.assertEqual(cfg.boot_view(tree)['/etc/net-access.conf'],self.DENY)
+        # An empty replacement is refused, with or without a stored policy.
+        for stored in (None,self.DEFAULT):
+            tree=files()
+            if stored:tree[cfg.generation_path(2,4)]=stored
+            with self.assertRaisesRegex(cfg.Refused,'empty optional component'):cfg.offline_plan(tree,[('/etc/net-access.conf',b'')])
+        # Present is carried into the next generation with the other four.
+        tree=files();tree[cfg.generation_path(2,4)]=self.DEFAULT
+        plan=cfg.offline_plan(tree,[('/etc/hostname',b'new-name\n')])
+        self.assertEqual(staged(plan),{cfg.generation_path(3,4):self.DEFAULT})
+        for path,data in plan:tree[path]=data
+        view=cfg.boot_view(tree)
+        self.assertEqual((view['/etc/net-access.conf'],view['/etc/hostname']),(self.DEFAULT,b'new-name\n'))
+
 if __name__=='__main__':unittest.main()

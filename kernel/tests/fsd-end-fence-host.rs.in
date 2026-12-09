@@ -20,8 +20,8 @@ static GATE:AtomicBool=AtomicBool::new(false);
 static TERMINATED:AtomicUsize=AtomicUsize::new(0);
 static SIGNALLED:AtomicUsize=AtomicUsize::new(0);
 unsafe fn table()->&'static mut ProcessTable{unsafe{TABLE.as_mut().unwrap()}}
-unsafe fn release_object(object:Object,rights:u8){unsafe{syscalls::release_object(object,rights)}}
-unsafe fn retain_object(object:Object,rights:u8){
+unsafe fn release_object(object:Object,rights: u32){unsafe{syscalls::release_object(object,rights)}}
+unsafe fn retain_object(object:Object,rights: u32){
  let Object::Pipe(id)=object else{panic!("unexpected authority retained")};
  unsafe{pipes()}.retain(id,rights & RIGHT_READ != 0,rights & RIGHT_WRITE != 0).unwrap();
 }
@@ -40,6 +40,12 @@ mod smp_leaf_measure{
 unsafe fn check_user_range(_: &absd_kernel::process::AddressSpace,address:u64,_:usize,_:bool)->Result<(),()>{if address==0 || ((USER_STACK_TOP-4096..USER_STACK_TOP).contains(&address) && !STACK_WRITABLE.load(Ordering::Relaxed)){Err(())}else{Ok(())}}
 
 mod modern_smp{pub fn before_stop(_: &mut absd_kernel::process::Process){}}
+mod smp_user {
+ static mut GAP:Option<Box<dyn FnOnce()>>=None;
+ pub fn arm(action:impl FnOnce()+'static){unsafe{assert!(GAP.is_none());GAP=Some(Box::new(action));}}
+ pub fn created_gap(){let action=unsafe{(&mut *core::ptr::addr_of_mut!(GAP)).take()};if let Some(action)=action{action();}}
+ pub fn consumed(){assert!(unsafe{GAP.is_none()},"publication did not reach the armed gap");}
+}
 mod smp_nway{pub fn requires_running_stop(_:usize,_:usize)->bool{super::GATE.load(super::Ordering::Relaxed)}}
 mod kernel_lock{
  pub fn assert_current_owner(){}
@@ -63,12 +69,25 @@ unsafe fn copy_to_user(_: &absd_kernel::process::AddressSpace, address:u64, byte
  }
  unsafe{std::ptr::copy_nonoverlapping(bytes.as_ptr(),address as *mut u8,bytes.len());}Ok(())
 }
-mod vm { pub unsafe fn frames()->&'static mut () { static mut FRAMES:()=(); unsafe{&mut *std::ptr::addr_of_mut!(FRAMES)} } }
-unsafe fn release_resources(_: &mut (), process: &mut absd_kernel::process::Process, _: &mut Option<absd_kernel::keyboard_control::Authority>) {
+mod vm {
+ pub struct Frames;
+ impl Frames {
+  pub fn frames_owned_by(&self, _: u32) -> usize {
+   panic!("construction refusal is outside the Created-abort fixture");
+  }
+ }
+ pub unsafe fn frames() -> &'static mut Frames {
+  static mut FRAMES: Frames = Frames;
+  unsafe { &mut *std::ptr::addr_of_mut!(FRAMES) }
+ }
+}
+unsafe fn release_resources(_: &mut vm::Frames, table: &mut ProcessTable, index: usize) -> bool {
+ let process = &table.entries[index];
  if let Some(account)=process.escrow_account {
   if process.pid==account.root {assert!(syscalls::account_state(account).is_err(),"Created root resources released before account fence");}
   else {assert!(syscalls::account_state(account).is_ok(),"inherited abort closed parent account");}
  }
+ false // The host effect finishes immediately. There is no remote VM to drain.
 }
 mod sched{
  use super::*;
@@ -85,6 +104,10 @@ mod sched{
   // The real kernel writer asserts this and zero owned frames: resources returned first.
   assert_eq!(entry.handles.live_count(),0,"SPAWN ABORTED with live handles");ABORTED_RECORDS.fetch_add(1,Ordering::Relaxed);
  }
+ fn write_spawn_aborted(_: &absd_kernel::process::Process, _: usize, _: absd_kernel::process::SpawnAbort) {
+  panic!("construction refusal is outside the Created-abort fixture");
+ }
+ @ABORT_EFFECTS@
  @ABORT_SPAWN@
  @END_TRACE_EDGE@
  @DISCARD_UNPUBLISHED@
@@ -98,12 +121,13 @@ mod sched{
   use super::*;
   use absd_kernel::staged_spawn::{Slot,Stage};
   struct Construction { pair:Option<absd_kernel::handle::ReservedPipePair>,saved_pair:Option<absd_kernel::handle::ReservedPipePair>,ordinary_count:usize,attached:bool,redeemed:bool,reservation:Option<absd_kernel::fsd_escrow::ConstructionReservation> }
-  struct Unpublished { pid:u64,flags:u64,construction:Option<Construction>,crash:absd_kernel::syscall::CrashRequest }
+  struct Unpublished { identity:absd_kernel::staged_spawn::ConstructionIdentity,pid:u64,flags:u64,construction:Option<Construction>,crash:absd_kernel::syscall::CrashRequest }
   @UNPUBLISHED_DROP@
   @PUBLISH_UNPUBLISHED@
   unsafe fn synchronize_image(_: &Unpublished){}
   static mut STAGING:[Slot<Unpublished>;MAX_PROCESSES]=[const{Slot::new()};MAX_PROCESSES];
   @STAGED_SLOT@
+  @VALIDATE_STAGE@
   @TAKE_STAGE@
   pub fn clear_all(){for current in 0..MAX_PROCESSES {unsafe{slot(current)}.clear();}}
   pub fn abort_owned(current:usize,arg0:u64)->Result<i64,i64>{
@@ -120,6 +144,10 @@ mod sched{
   @COMMIT_RESERVATION@
   @INSTALL_RESERVED@
   @COMPLETE_STAGE@
+  fn participants(current:usize,pid:u64)->absd_kernel::staged_spawn::ConstructionIdentity {
+   let table=unsafe{table()};let child=table.slot_of(pid).unwrap();
+   absd_kernel::staged_spawn::ConstructionIdentity{constructor:table.entries[current].identity(),child:table.entries[child].identity()}
+  }
   pub fn store(current:usize,pid:u64,token:u64,reservation:absd_kernel::fsd_escrow::ConstructionReservation){
    store_unattached(current,pid,token,reservation,1);
    set_attached(current,token,true);
@@ -127,15 +155,33 @@ mod sched{
   pub fn store_unattached(current:usize,pid:u64,token:u64,reservation:absd_kernel::fsd_escrow::ConstructionReservation,count:usize){
    let child=unsafe{table()}.slot_of(pid).unwrap();
    let pair=Some(unsafe{table()}.entries[child].handles.reserve_fsd_pair().unwrap());
-   unsafe{slot(current)}.put(Stage::new(token,1,Unpublished{pid,flags:0,crash:absd_kernel::syscall::CrashRequest::Off,construction:Some(Construction{pair,saved_pair:pair,ordinary_count:count,attached:false,redeemed:false,reservation:Some(reservation)})}).unwrap());
+   unsafe{slot(current)}.put(Stage::new(token,1,Unpublished{identity:participants(current,pid),pid,flags:0,crash:absd_kernel::syscall::CrashRequest::Off,construction:Some(Construction{pair,saved_pair:pair,ordinary_count:count,attached:false,redeemed:false,reservation:Some(reservation)})}).unwrap());
   }
   pub fn store_nofs(current:usize,pid:u64,token:u64,reservation:absd_kernel::fsd_escrow::ConstructionReservation){
-   unsafe{slot(current)}.put(Stage::new(token,1,Unpublished{pid,flags:absd_kernel::syscall::SPAWN_NO_FSD,crash:absd_kernel::syscall::CrashRequest::Off,construction:Some(Construction{pair:None,saved_pair:None,ordinary_count:1,attached:true,redeemed:false,reservation:Some(reservation)})}).unwrap());
+   unsafe{slot(current)}.put(Stage::new(token,1,Unpublished{identity:participants(current,pid),pid,flags:absd_kernel::syscall::SPAWN_NO_FSD,crash:absd_kernel::syscall::CrashRequest::Off,construction:Some(Construction{pair:None,saved_pair:None,ordinary_count:1,attached:true,redeemed:false,reservation:Some(reservation)})}).unwrap());
    finish_load(current,token);
+  }
+  pub fn store_unaccounted_nofs(current:usize,pid:u64,token:u64){
+   assert!(unsafe{crate::syscalls::unaccounted_created(current,pid,token)});
+   unsafe{slot(current)}.put(Stage::new(token,1,Unpublished{identity:participants(current,pid),pid,flags:absd_kernel::syscall::SPAWN_NO_FSD,crash:absd_kernel::syscall::CrashRequest::Off,construction:Some(Construction{pair:None,saved_pair:None,ordinary_count:0,attached:true,redeemed:false,reservation:None})}).unwrap());
+   finish_load(current,token);
+  }
+  pub fn publisher_admits(current:usize,token:u64)->bool {
+   let child=unsafe{slot(current)}.take(token).unwrap().complete().unwrap();
+   let(pid,accounting)=child.publish(current);
+   let admitted=unsafe{accounting.admit(current)}.is_ok();
+   unsafe{discard_unpublished(pid)};
+   admitted
   }
   pub fn completes(current:usize,token:u64)->bool {
    let stage=unsafe{slot(current)}.take(token).unwrap();
    unsafe{complete(current,stage)}.is_ok()
+  }
+  pub fn commit(current:usize,token:u64)->i64 {
+   let stage=unsafe{slot(current)}.take(token).unwrap();
+   let child=unsafe{complete(current,stage)}.expect("accounting must admit before the gap");
+   let(pid,accounting)=child.publish(current);
+   crate::syscalls::publish_accounted(current,pid,accounting)
   }
   pub fn set_flags(current:usize,token:u64,flags:u64){unsafe{slot(current)}.get_mut(token).unwrap().resource.flags=flags;}
   pub fn set_fsd(current:usize,token:u64,value:bool){let state=unsafe{slot(current)}.get_mut(token).unwrap().resource.construction.as_mut().unwrap();state.pair=if value{state.saved_pair}else{None};}
@@ -151,15 +197,22 @@ mod sched{
 }
 mod syscalls{
  use super::*;
+ use crate::sched::{activate_spawn,discard_unpublished,staged::SpawnAccounting};
  pub const STOP_OBSERVE_TICKS:u64=1000;
  pub(crate) fn boot_identity()->Option<[u8;16]>{Some([0;16])}
  #[path="@ISSUER_ADAPTER@"]mod fsd_escrow;
- pub(crate) unsafe fn release_object(object:Object,rights:u8){
+ pub(crate) unsafe fn release_object(object:Object,rights: u32){
+  if matches!(object,Object::Process(_)){return;}
   let Object::Pipe(id)=object else{panic!("unexpected released object")};
   unsafe{pipes()}.release(id,rights & RIGHT_READ != 0,rights & RIGHT_WRITE != 0).unwrap();
  }
  @FENCE_WRAPPER@
  @SYSCALL_KILL@
+ @PUBLISH_CHILD@
+ @PUBLISH_CHILD_INNER@
+ @DISCARD_CHILD_HANDLE@
+ pub fn publish_legacy(current:usize,pid:u64)->i64{unsafe{publish_child(current,pid,false,SpawnAccounting::Legacy)}}
+ pub fn publish_accounted(current:usize,pid:u64,accounting:SpawnAccounting)->i64{unsafe{publish_child(current,pid,false,accounting)}}
 
  use absd_kernel::object::{PipeId,PipeStatus};
  @TRY_PIPE_TRANSFER@
@@ -198,6 +251,11 @@ mod syscalls{
  pub(crate) unsafe fn fsd_construction_live(target:absd_kernel::fsd_escrow::TargetIdentity)->Result<(),i64>{unsafe{fsd_escrow::construction_live(target)}}
  pub(crate) unsafe fn fsd_construction_discard(target:absd_kernel::fsd_escrow::TargetIdentity){unsafe{fsd_escrow::construction_discard(target)}}
  pub(crate) unsafe fn retire_fsd_accounts()->usize{unsafe{fsd_escrow::retire_accounts()}}
+ pub unsafe fn unaccounted_created(current:usize,pid:u64,token:u64)->bool{
+  unsafe{fsd_escrow::construction_preflight(current,absd_kernel::syscall::SPAWN_NO_FSD)}.unwrap();
+  unsafe{fsd_escrow::construction_created(current,pid,absd_kernel::syscall::SPAWN_NO_FSD,token)}.unwrap().is_none()
+ }
+ pub(crate) unsafe fn fsd_construction_preflight(current:usize,flags:u64)->Result<absd_kernel::process::CreationRight,i64>{unsafe{fsd_escrow::construction_preflight(current,flags)}}
  pub fn constructed(current:usize,pid:u64,token:u64)->absd_kernel::fsd_escrow::ConstructionReservation{
   constructed_flags(current,pid,token,SPAWN_PARENT_BOUND_V1|SPAWN_FSD_ROOT_LOCAL)
  }
@@ -250,7 +308,8 @@ mod syscalls{
  pub fn kill(current:usize,handle:u64,mode:u64)->WaitOutcome{unsafe{syscall_kill(current,handle,mode,0)}}
 }
 fn setup()->(usize,usize,u64,u64,u64){setup_profile(false)}
-fn setup_profile(profile:bool)->(usize,usize,u64,u64,u64){
+fn setup_profile(profile:bool)->(usize,usize,u64,u64,u64){setup_profile_before(profile,|_,_|{})}
+fn setup_profile_before(profile:bool,before:impl FnOnce(usize,u64))->(usize,usize,u64,u64,u64){
  if unsafe{TABLE.is_some()}{sched::staged::clear_all();}
  unsafe{TABLE=Some(Box::new(ProcessTable::new()));}
  syscalls::reset();unsafe{std::ptr::copy_nonoverlapping(&EMPTY_PIPES,pipes(),1);}
@@ -266,9 +325,12 @@ fn setup_profile(profile:bool)->(usize,usize,u64,u64,u64){
   assert_eq!(syscalls::mint_version(init,0,0,version),absd_kernel::syscall::FSD_BOOTSTRAP_V1);
   assert!(syscalls::bootstrap_pipe(init,console,0,version+1)<0);assert!(syscalls::bootstrap_pipe(fsd,console,0,version)<0);assert_eq!(unsafe{pipes()}.live(),0);
   for class in [1,1,0]{assert!(syscalls::bootstrap_pipe(init,console,class,version)>0);}
+  assert!(syscalls::mint_version(init,console,child,version)<0,"CONTROL without its standby pair must not install issuer");assert!(syscalls::issuer_closed());
+  for class in [1,1]{assert!(syscalls::bootstrap_pipe(init,console,class,version)>0);}assert!(syscalls::bootstrap_pipe(init,console,1,version)<0);
   let unknown=unsafe{pipes()}.create(RIGHT_WRITE).unwrap();assert!(syscalls::mint_version(init,console,child,version)<0);
   assert!(syscalls::issuer_closed(),"failed classification must not install issuer");unsafe{pipes()}.release(unknown,false,true).unwrap();
  }
+ before(init,console);
  let issuer=if profile{syscalls::mint_version(init,console,child,version)}else{syscalls::mint(init,console,child)};assert!(issuer>0);
  if profile{
   assert!(unsafe{pipes()}.profile_active());assert!(unsafe{pipes()}.create(RIGHT_WRITE).is_err());
@@ -277,7 +339,99 @@ fn setup_profile(profile:bool)->(usize,usize,u64,u64,u64){
  assert_eq!(syscalls::hello(fsd,issuer as u64),FSD_ISSUER_V1);
  (init,fsd,console,child,issuer as u64)
 }
+fn assert_publication(current:usize,pid:u64,handles:usize,result:i64,expected:Result<(),i64>){
+ smp_user::consumed();
+ let t=unsafe{table()};
+ match expected {
+  Ok(())=>{
+   assert!(result>0,"unchanged accounting must publish");
+   assert_eq!(t.entries[current].handles.lookup(result as u64).unwrap().object,Object::Process(pid));
+   assert_eq!(t.entries[t.slot_of(pid).unwrap()].state,ProcessState::Runnable);
+   assert_eq!(t.entries[current].handles.live_count(),handles+1);
+   assert_eq!(PUBLISHED.load(Ordering::Relaxed),1);
+  },
+  Err(code)=>{
+   assert_eq!(result,code,"accounting changed during Created gap must refuse publication");
+   assert!(t.slot_of(pid).is_none(),"refusal must dispose of the Created child");
+   assert!(!t.entries[current].handles.has_process(pid),"refusal must close the new parent handle");
+   assert_eq!(t.entries[current].handles.live_count(),handles);
+   assert_eq!(PUBLISHED.load(Ordering::Relaxed),0);
+  }
+ }
+}
+fn publication_gap_accounting(){
+ // Profile activation and enrollment each invalidate a formerly admitted
+ // unaccounted NoFs construction. Legacy copies require both restrictions.
+ for legacy in [false,true] {
+  for change in 0..4 {
+   let(init,_,console,_,_)=setup();
+   let caller=unsafe{table()}.claim(1,absd_kernel::program::EXTERNAL_WORKLOAD as usize).unwrap();
+   let(parent,handle,pid)={
+    let t=unsafe{table()};t.entries[caller].state=ProcessState::Running;t.entries[caller].may_spawn=true;
+    let parent=t.entries[caller].pid;
+    let handle=t.entries[init].handles.insert(Object::Process(parent),RIGHT_KILL).unwrap();
+    let child=t.claim(parent,absd_kernel::program::IMAGE as usize).unwrap();
+    (parent,handle,t.entries[child].pid)
+   };
+   if legacy && change==1{assert_eq!(syscalls::enroll(init,console,handle),FSD_CONSTRUCTOR_V1);}
+   if legacy && change==2{assert!(unsafe{pipes()}.enable_profile());}
+   if !legacy{sched::staged::store_unaccounted_nofs(caller,pid,702);}
+   let handles=unsafe{table()}.entries[caller].handles.live_count();
+   smp_user::arm(move||{
+    let t=unsafe{table()};assert_eq!(t.entries[caller].pid,parent);
+    assert_eq!(t.entries[t.slot_of(pid).unwrap()].state,ProcessState::Created);
+    assert!(t.entries[caller].handles.has_process(pid));
+    if change==1 || change==3{assert!(unsafe{pipes()}.enable_profile());}
+    if change==2 || change==3{assert_eq!(syscalls::enroll(init,console,handle),FSD_CONSTRUCTOR_V1);}
+   });
+   let result=if legacy{syscalls::publish_legacy(caller,pid)}else{sched::staged::commit(caller,702)};
+   assert_publication(caller,pid,handles,result,if change==0{Ok(())}else{Err(ERROR_RIGHTS)});
+  }
+ }
+ println!("PASS actual publication gap: Legacy and unaccounted NoFs recheck profile/enrollment; refusal disposes child and parent handle");
+ for closing in 0..4 {
+  let(init,fsd,console,_,_)=setup();
+  let caller=unsafe{table()}.claim(1,absd_kernel::program::EXTERNAL_WORKLOAD as usize).unwrap();
+  let t=unsafe{table()};t.entries[caller].state=ProcessState::Running;t.entries[caller].may_spawn=true;
+  let parent=t.entries[caller].pid;
+  let handle=t.entries[init].handles.insert(Object::Process(parent),RIGHT_KILL).unwrap();
+  assert_eq!(syscalls::enroll(init,console,handle),FSD_CONSTRUCTOR_V1);
+  let child=unsafe{table()}.claim_with_binding(parent,absd_kernel::program::IMAGE as usize,u64::MAX-1,SpawnBinding::ParentBoundV1).unwrap();
+  let pid=unsafe{table()}.entries[child].pid;
+  let reservation=syscalls::constructed_flags(caller,pid,703,SPAWN_PARENT_BOUND_V1|SPAWN_FSD_ROOT_LOCAL|SPAWN_NO_FSD);
+  sched::staged::store_nofs(caller,pid,703,reservation);
+  let handles=unsafe{table()}.entries[caller].handles.live_count();
+  smp_user::arm(move||{
+   assert_eq!(unsafe{table()}.entries[child].state,ProcessState::Created);
+   assert!(unsafe{table()}.entries[caller].handles.has_process(pid));
+   match closing{1=>unsafe{syscalls::fence_fsd_process(fsd)},2=>unsafe{syscalls::fence_fsd_process(child)},3=>unsafe{syscalls::fence_fsd_process(caller)},_=>{}}
+  });
+  let result=sched::staged::commit(caller,703);
+  assert_publication(caller,pid,handles,result,if closing==0{Ok(())}else{Err(ERROR_STALE)});
+ }
+ println!("PASS actual publication gap: Constructed rechecks issuer/account/constructor liveness after complete; rollback and live-account control");
+}
 fn main(){
+ // Removing post-gap admission or treating Constructed as an eternal proof
+ // must fail against the real publisher, including parent-handle rollback.
+ publication_gap_accounting();
+ for case in 0..6 {
+  let transition=case%3;
+  let mut caller=0;let mut handle=0;let mut pid=0;
+  let(init,_,console,_,_)=setup_profile_before(transition!=0,|init,_|{
+   caller=unsafe{table()}.claim(1,absd_kernel::program::EXTERNAL_WORKLOAD as usize).unwrap();
+   let t=unsafe{table()};t.entries[caller].state=ProcessState::Runnable;t.entries[caller].may_spawn=true;
+   let parent=t.entries[caller].pid;
+   handle=t.entries[init].handles.insert(Object::Process(parent),RIGHT_KILL).unwrap();
+   let child=t.claim(parent,absd_kernel::program::IMAGE as usize).unwrap();pid=t.entries[child].pid;
+   sched::staged::store_unaccounted_nofs(caller,pid,700);
+  });
+  if transition==2{assert_eq!(syscalls::enroll(init,console,handle),FSD_CONSTRUCTOR_V1);}
+  assert_eq!(if case<3{sched::staged::completes(caller,700)}else{sched::staged::publisher_admits(caller,700)},transition==0,"unaccounted NoFs stage must be refused after profile activation, with or without enrollment");
+  assert!(unsafe{table()}.slot_of(pid).is_none(),"completion refusal/drop must discard the Created child");
+ }
+ println!("PASS unaccounted NoFs: unchanged-policy control; profile activation and constructor enrollment refuse publication and discard stage");
+
  let _=setup_profile(true);println!("PASS actual bootstrap: negotiated classes, real init Console, complete census, atomic issuer/profile enable and no anonymous fallback");
  for closing in 0..4 {
   let (init,fsd,console,_,_)=setup();

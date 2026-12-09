@@ -1,0 +1,12 @@
+REGIONS OBSERVER {"v":1,"type":"claim","boot":"000102030405060708090a0b0c0d0e0f","pid":1,"inc":1,"parent":0,"program":4294967295,"heap_start":550024249344,"heap_end":550829555712,"directories":1}
+REGIONS OBSERVER {"v":1,"type":"begin","boot":"000102030405060708090a0b0c0d0e0f","pid":1,"inc":1,"parent":0,"program":4294967295,"events":24,"checkpoints":3,"published":false,"stack_used":128}
+REGIONS OBSERVER {"v":1,"type":"peak","boot":"000102030405060708090a0b0c0d0e0f","pid":1,"inc":1,"name":"user","value":4,"event":2,"user":4,"tables":4,"stack":0,"present":false,"total":0,"used":0,"held":0}
+REGIONS OBSERVER {"v":1,"type":"peak","boot":"000102030405060708090a0b0c0d0e0f","pid":1,"inc":1,"name":"tables","value":5,"event":8,"user":0,"tables":5,"stack":8,"present":false,"total":0,"used":0,"held":0}
+REGIONS OBSERVER {"v":1,"type":"peak","boot":"000102030405060708090a0b0c0d0e0f","pid":1,"inc":1,"name":"stack","value":8,"event":3,"user":4,"tables":4,"stack":8,"present":false,"total":0,"used":0,"held":0}
+REGIONS OBSERVER {"v":1,"type":"peak","boot":"000102030405060708090a0b0c0d0e0f","pid":1,"inc":1,"name":"total","value":16,"event":3,"user":4,"tables":4,"stack":8,"present":false,"total":0,"used":0,"held":0}
+REGIONS OBSERVER {"v":1,"type":"peak","boot":"000102030405060708090a0b0c0d0e0f","pid":1,"inc":1,"name":"held","value":0,"event":0,"user":0,"tables":0,"stack":0,"present":false,"total":0,"used":0,"held":0}
+REGIONS OBSERVER {"v":1,"type":"coverage","boot":"000102030405060708090a0b0c0d0e0f","pid":1,"inc":1,"name":"heap","value":4,"checkpoint":1,"allocator_event":3,"heap_pages":4,"leaves":1,"tables":4,"user_pages":4,"low":550024249344,"high":550024265728}
+REGIONS OBSERVER {"v":1,"type":"coverage","boot":"000102030405060708090a0b0c0d0e0f","pid":1,"inc":1,"name":"leaves","value":2,"checkpoint":2,"allocator_event":9,"heap_pages":1,"leaves":2,"tables":5,"user_pages":1,"low":550026346496,"high":550026350592}
+REGIONS OBSERVER {"v":1,"type":"coverage","boot":"000102030405060708090a0b0c0d0e0f","pid":1,"inc":1,"name":"last","value":0,"checkpoint":3,"allocator_event":23,"heap_pages":0,"leaves":0,"tables":0,"user_pages":0,"low":0,"high":0}
+REGIONS OBSERVER {"v":1,"type":"final","boot":"000102030405060708090a0b0c0d0e0f","pid":1,"inc":1,"event":24,"user":0,"tables":0,"stack":0,"present":false,"total":0,"used":0,"held":0,"closed":true}
+REGIONS OBSERVER {"v":1,"type":"end","boot":"000102030405060708090a0b0c0d0e0f","pid":1,"inc":1,"records":10,"digest":"4b1278c6"}

@@ -1,4 +1,4 @@
-.Dd November 3, 2026
+.Dd December 2, 2026
 .Dt DF 1
 .Os ABSD
 .Sh NAME
@@ -6,6 +6,9 @@
 .Nd report shared filesystem space and session mount access
 .Sh SYNOPSIS
 .Nm
+.Op Fl h
+.Nm
+.Fl -help
 .Sh DESCRIPTION
 Print one filesystem's data capacity, used and available space in
 1024-byte units, rounded-up percentage used, and commit sequence.
@@ -19,11 +22,15 @@ These are views of the same filesystem, not separate Unix filesystems.
 All sessions share the same free space; there are no per-session quotas.
 The commit column is an observation, not a commit request.
 .Pp
-There are no operands or options: even
-.Ql --
+.Fl h
+shows sizes in powers of 1024, with suffixes such as
+.Ql K
 and
-.Fl Fl help
-are usage errors.
+.Ql M .
+The filesystem identity, percentage, commit sequence and mount access
+columns have the same meaning in both forms.
+The command takes no path operands.
+.Pp
 The command requires this process's active file-server channel.
 A direct block handle does not substitute for it.
 An absent channel, a channel lent to a running child, or file-server refusal
@@ -31,12 +38,13 @@ is reported on standard error.
 No data or mount authority is changed.
 .Sh EXIT STATUS
 0 for a successful report; 1 for a file-server request failure;
-2 if any argument is supplied.
+2 for an invalid argument.
 .Sh EXAMPLES
 .Bd -literal -offset indent
-df
+df -h
 .Ed
 .Sh SEE ALSO
+.Xr access 1 ,
 .Xr stat 1 ,
 .Xr sync 1 ,
 .Xr filesystem 7 ,

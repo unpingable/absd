@@ -21,6 +21,14 @@ assert production.count(needle) == 3
 first = production.index(needle)
 second = production.index(needle, first + 1)
 third = production.index(needle, second + 1)
+# #263: a nonblocking wait on a running child is a poll where the process
+# asked for that (sshd does, once, before it serves), and only there.
+poll = 'if nonblocking && still_running(handle) { return 0; }'
+assert production.count(poll) == 2
+poll_pc = production.index(poll, production.index(poll) + 1)
+opted = 'if !POLLED_WAITS.load(Ordering::Relaxed) { return false; }'
+assert production.count(opted) == 1
+assert (ROOT / 'ssh/src/main.rs').read_text().count('absd_runtime::process::poll_nonblocking_waits(true);') == 1
 outcome_pc = (ROOT / 'runtime/src/outcome_pc.rs').read_text()
 crash_record = (ROOT / 'runtime/src/crash_record.rs').read_text()
 keep = 'crate::crash_record::LAST.keep(pid as u64, &full);'
@@ -58,6 +66,9 @@ with tempfile.TemporaryDirectory(prefix='absd-process-wait-') as temporary:
                                  ('missing-crash-owned-reap', production[:second] + production[second + len(needle):], 101),
                                  ('missing-pc-owned-reap', production[:third] + production[third + len(needle):], 101),
                                  ('crash-record-not-kept', production.replace(keep, ''), 101),
+                                 ('timed-wait-on-running-child', production.replace(poll, '', 1), 101),
+                                 ('timed-pc-wait-on-running-child', production[:poll_pc] + production[poll_pc + len(poll):], 101),
+                                 ('polled-without-asking', production.replace(opted, ''), 101),
                                  *((name, None, 101) for name in policy_mutants)]:
         rust = work / (name + '.rs')
         binary = work / name

@@ -44,12 +44,12 @@ COUNTERFACTUALS = [
          '    }\n')]),
     # 39a1ac47: the own-channel STAT on the short child budget.
     ('short-own-budget', 'fsd', [(
-        'stat_kind_from(call(Frame::request(op::STAT).bytes(path).finish()))',
+        'stat_kind_from(call(Frame::request(op::STAT).bytes(path)))',
         'stat_kind_on(state.own.unwrap(), path)')]),
     # 39a1ac47's budget fixed, but the own channel asked although lent.
     ('unguarded-lent-own', 'fsd', [(
-        'stat_kind_from(call(Frame::request(op::STAT).bytes(path).finish()))',
-        'stat_kind_from(exchange_within(state.own.unwrap(), Frame::request(op::STAT).bytes(path).finish(), None))')]),
+        'stat_kind_from(call(Frame::request(op::STAT).bytes(path)))',
+        'stat_kind_from(exchange_within(state.own.unwrap(), Frame::request(op::STAT).bytes(path).into(), None))')]),
 ]
 
 
@@ -57,6 +57,15 @@ def fixture_for(process, fsd_path):
     server = (ROOT / 'ssh/src/fsd_server.rs').read_text()
     storage = (ROOT / 'runtime/src/storage.rs').read_text()
     ssh = (ROOT / 'ssh/src/absd.rs').read_text()
+    host = (ROOT / 'src/sh_host.rs').read_text()
+    command_begin = host.find('            let narrowed_mounts =')
+    if command_begin < 0:
+        command_begin = host.index('            let mut command = Command::new(&stage.program);')
+    command_end = host.index('            if let Some(size) = absd_runtime::terminal::size()', command_begin)
+    # The /bin/rg stdin marker (W3) follows env_clear inside this span; it is not cwd code.
+    rg = host.find('            if stage.program == "/bin/rg" {', command_begin, command_end)
+    if rg >= 0:
+        command_end = rg
     check = process.index('    validate_child_cwd(accounted_plan.as_ref(),')
     check_end = process.index('\n', check) + 1
     begin = process.index('    let plan = match accounted_plan')
@@ -72,7 +81,9 @@ def fixture_for(process, fsd_path):
     fixture = fixture.replace('#[path = "@ROOT@/runtime/src/fsd.rs"]', f'#[path = "{fsd_path}"]')
     replacements = {
         '@ROOT@': str(ROOT),
-        '@NOTDIR@': re.search(r'(?:pub )?const SPAWN_NOT_A_DIRECTORY[^;]+;', process)[0],
+        # The wrapper's start-pipe wait (F3) names these constants.
+        '@NOTDIR@': '\n'.join(re.search(rf'(?:pub )?const {name}[^;]+;', process)[0] for name in
+                              ('SPAWN_NOT_A_DIRECTORY', 'SPAWN_SESSION_START_BUSY', 'START_RETRY_TICKS', 'START_RETRY_LIMIT')),
         '@CONTROL@': server[control_begin:control_end],
         '@SESSION@': item(ssh, 'fn session_mounts('),
         '@STAT@': item(storage, 'pub(crate) fn stat_kind('),
@@ -81,6 +92,7 @@ def fixture_for(process, fsd_path):
         '@WRAPPER@': item(process, 'pub unsafe extern "C" fn __absd_std_process_spawn_image('),
         '@CWDCHECK@': process[check:check_end],
         '@PREPARE@': process[begin:end],
+        '@SH_COMMAND@': host[command_begin:command_end],
     }
     for key, value in replacements.items():
         fixture = fixture.replace(key, value)

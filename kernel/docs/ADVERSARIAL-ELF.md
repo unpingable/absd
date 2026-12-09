@@ -1,5 +1,12 @@
 # Adversarial ELF / `spawn_image` qualification
 
+The qualification narrative below is historical at its pinned source. The
+#255 development region contract now refuses writable executable PT_LOAD
+segments before construction. Its two RWX matrix cases expect `-8`, with
+unchanged rollback/next-control requirements. Native validation of that revised
+matrix was observed in development at `8a8b9b02`; the old successful execution
+evidence is not reused as a W^X result. See [the region contract](ADDRESS-SPACE-REGIONS.md).
+
 Bounded spike, 2026-10-02, from kernel `main` 4212fff. The question: can
 caller-controlled image bytes make the loader overflow arithmetic, create
 inconsistent mappings, violate segment permissions, accept an invalid entry

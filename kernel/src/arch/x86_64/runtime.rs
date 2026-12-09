@@ -51,33 +51,27 @@ pub(crate) unsafe fn assert_departed(index: usize) {
     let process = unsafe { &table().entries[index] };
     let rsp: u64;
     let cr3: u64;
+    let cr4: u64;
     unsafe {
         asm!("mov {}, rsp", out(reg) rsp, options(nostack, preserves_flags));
         asm!("mov {}, cr3", out(reg) cr3, options(nostack, preserves_flags));
+        asm!("mov {}, cr4", out(reg) cr4, options(nostack, preserves_flags));
     }
-    let tss_rsp0 = cpu::tss_rsp0();
-    let base = process.task.kernel_stack_base;
-    let top = process.task.kernel_stack_top;
-    assert!(base != 0 && top > base, "outgoing task has no kernel stack");
-    assert!(
-        cpu::on_cpu_stack(rsp),
-        "handoff is not on a CPU-owned stack"
-    );
-    assert!(rsp < base || rsp >= top, "CPU still uses outgoing stack");
-    assert!(
-        tss_rsp0 < base || tss_rsp0 > top,
-        "TSS still names outgoing stack"
-    );
-    assert_eq!(
-        tss_rsp0,
-        cpu::entry_stack_top(),
-        "TSS is not on CPU entry stack"
-    );
-    assert_ne!(
-        cr3, process.address_space.root,
-        "CPU still loads outgoing CR3"
-    );
-    assert_eq!(cr3, core::ptr::addr_of!(boot_pml4) as u64);
+    let departure = absd_kernel::departure::X86Departure {
+        stack_base: process.task.kernel_stack_base,
+        stack_top: process.task.kernel_stack_top,
+        rsp,
+        on_cpu_stack: cpu::on_cpu_stack(rsp),
+        tss_rsp0: cpu::tss_rsp0(),
+        cpu_entry_top: cpu::entry_stack_top(),
+        process_root: process.address_space.root,
+        cr3,
+        boot_root: core::ptr::addr_of!(boot_pml4) as u64,
+        cr4,
+    };
+    if let Err(reason) = departure.check() {
+        panic!("{reason}");
+    }
 }
 
 pub(crate) fn fresh_fpu(_task: &mut absd_kernel::process::Task) {
@@ -133,6 +127,30 @@ pub(crate) unsafe fn frame_arguments(frame: *const u64) -> [u64; 3] {
 pub(crate) unsafe fn set_frame_result(frame: *mut u64, value: i64) {
     unsafe {
         core::ptr::write_volatile(frame.add(14), value as u64);
+    }
+}
+/// The native syscall trap instruction, `int 0x80`. Native syscalls enter
+/// only through it (the BSP and AP stubs, IDT vector 0x80).
+pub(crate) const SYSCALL_TRAP: &[u8] = &[0xcd, 0x80];
+
+/// From a syscall's saved frame: the user address after the trapping
+/// instruction, and whether the frame was taken from user mode (CPL 3).
+pub(crate) unsafe fn trap_return(frame: *const u64) -> (u64, bool) {
+    unsafe {
+        (
+            core::ptr::read_volatile(frame.add(15)),
+            core::ptr::read_volatile(frame.add(16)) & 3 == 3,
+        )
+    }
+}
+
+/// Resumes the task at its trap (`SYSCALL_TRAP`) instead of after it, with
+/// every register unchanged, so the same syscall is issued again. Callers
+/// verify the trap first (`syscalls::console_write_retry`).
+pub(crate) unsafe fn restart_syscall(frame: *mut u64) {
+    unsafe {
+        let rip = core::ptr::read_volatile(frame.add(15));
+        core::ptr::write_volatile(frame.add(15), rip - SYSCALL_TRAP.len() as u64);
     }
 }
 

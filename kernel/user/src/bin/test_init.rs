@@ -2,12 +2,16 @@
 #![no_std]
 #![no_main]
 use core::fmt::Write;
+#[path = "../test_init/console_retry.rs"]
+mod console_retry;
 #[path = "../test_init/hostile.rs"]
 mod hostile;
 #[path = "../init_assertions.rs"]
 mod init_assertions;
 #[path = "../init_bootstrap.rs"]
 mod init_bootstrap;
+#[path = "../init_failure.rs"]
+mod init_failure;
 #[path = "../init_profile.rs"]
 mod init_profile;
 // #185: the mode-0 qualification suite, moved unchanged from production init.
@@ -47,7 +51,7 @@ const ENROLL_STREAM: bool = !env!("ABSD_ENROLL_STREAM").is_empty();
 static mut MACHINE: u64 = 0;
 absd_user::entry!(main);
 fn main(start: Start) -> i32 {
-    let mut console = start.console;
+    let console = start.console;
     let _ = console.write_str("USER INIT STARTED\n");
     // Only the extracted recovery scenario uses its original startup handle.
     // Every other extracted mode still closes machine authority immediately.
@@ -56,6 +60,8 @@ fn main(start: Start) -> i32 {
     if suite {
         unsafe { MACHINE = start.machine };
     }
+    let mut phase = "startup";
+    let mut client_progress = init_suite::ClientServiceProgress::default();
     let result =
         if !machine_recovery && !suite && start.machine != 0 && close(start.machine).is_err() {
             Err("machine handle close")
@@ -68,12 +74,27 @@ fn main(start: Start) -> i32 {
             // Keep the predecessor's enrollment refusal before any duplicate/spawn.
             Err("enroll build: only a durable boot")
         } else {
+            phase = match start.arg {
+                program::INIT_MODE_SUITE => "suite-topology",
+                program::INIT_MODE_FUZZ => "fuzz",
+                program::INIT_MODE_MACHINE_RECOVER_TEST => "machine-recovery",
+                program::INIT_MODE_SMP_LIFECYCLE => "smp-lifecycle",
+                program::INIT_MODE_SMP_CREATED_STOP => "smp-created-stop",
+                program::INIT_MODE_HOSTILE => "hostile",
+                program::INIT_MODE_RT_TEST => "rt-test",
+                program::INIT_MODE_RT_CLASS => "rt-class",
+                _ => "fpu",
+            };
             match start.arg {
                 program::INIT_MODE_SUITE => {
                     init_topology::topology_reservation().and_then(|reserve| {
                         let _ = console.write_str("init: spawning demonstration programs\n");
-                        init_suite::run(console, reserve)
-                            .and_then(|()| init_suite::verify_machine_right(console))
+                        phase = "suite";
+                        init_suite::run(console, reserve, &mut client_progress)?;
+                        phase = "machine-rights";
+                        init_suite::verify_machine_right(console)?;
+                        phase = "console-retry";
+                        console_retry::run(console)
                     })
                 }
                 program::INIT_MODE_FUZZ => init_bootstrap::bootstrap_child(console, program::FUZZ),
@@ -94,7 +115,16 @@ fn main(start: Start) -> i32 {
             0
         }
         Err(step) => {
-            let _ = writeln!(console, "init: FAILED at {step}");
+            if let Some((generation, phase)) = client_progress.location {
+                init_failure::report(
+                    console,
+                    step,
+                    Some(generation),
+                    format_args!("client-service-{phase}"),
+                );
+            } else {
+                init_failure::report(console, step, None, phase);
+            }
             99
         }
     }

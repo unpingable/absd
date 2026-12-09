@@ -31,6 +31,7 @@ path = [
     "docs/**",
     "fbcon/**",
     "examples/**",
+    "host/**",
     "provenance/**",
     "scripts/**",
     "src/**",
@@ -123,6 +124,74 @@ decision = "Owner, 2026-10-19: elect OFL-1.1 for the exact RC1 font after source
 notice-files = ["LICENSES/OFL-1.1.txt"]
 
 # REUSE-IgnoreEnd
+
+# docs/FREEBSD.md. Built on FreeBSD 15.1 with the base system's clang 19.1.7
+# and LLD (the binary's own .comment and FreeBSD ABI note say so;
+# scripts/test-freebsd-fixture.py checks them and the hash). No GNU toolchain
+# or library is in it. It is a static executable, so besides sbin/md5 and
+# libmd it contains parts of FreeBSD's libc (including jemalloc and gdtoa),
+# libsys, csu and compiler-rt. The FreeBSD COPYRIGHT file is kept beside it.
+# The notices of the other components in it (jemalloc, gdtoa, compiler-rt)
+# are in tests/fixtures/freebsd/NOTICE.*, one file per component, verbatim from FreeBSD
+# releng/15.1. The fixture is a test input embedded only in the
+# freebsd-sha256 test ISO, never in a release image; anything that
+# distributes it carries those files and COPYRIGHT.freebsd with it.
+[[files]]
+path = "tests/fixtures/freebsd/sha256"
+class = "imported"
+origin = "Unmodified FreeBSD releng/15.1 sbin/md5/md5.c built as sha256, statically linked with libmd and the base libc on FreeBSD 15.1 (clang 19.1.7, LLD 19.1.7); sha256 614443dd3d4d85f1b0c4da330c72f880e948fc62fdd769c43a06b594691f6fbb; carried from the #155 candidate 538a9005"
+upstream-license = "BSD-2-Clause"
+upstream-notice = "Copyright (c) 1992-2026 The FreeBSD Project and contributors"
+license = "BSD-2-Clause"
+decision = "Owner, 2026-12-03 ABSD #155: authorized a useful unmodified FreeBSD consumer as a test fixture"
+notice-files = ["tests/fixtures/freebsd/COPYRIGHT.freebsd", "tests/fixtures/freebsd/NOTICE.jemalloc", "tests/fixtures/freebsd/NOTICE.gdtoa", "tests/fixtures/freebsd/NOTICE.compiler-rt", "LICENSES/BSD-2-Clause.txt"]
+
+[[files]]
+path = "tests/fixtures/freebsd/NOTICE.jemalloc"
+class = "imported"
+origin = "FreeBSD releng/15.1 contrib/jemalloc/COPYING, verbatim under a first-party heading"
+upstream-license = "BSD-2-Clause"
+upstream-notice = "Copyright (C) 2002-present Jason Evans; 2007-2012 Mozilla Foundation; 2009-present Facebook, Inc."
+license = "BSD-2-Clause"
+decision = "Steward, 2026-12-05: write the owed notice text for the FreeBSD fixture's static components, recorded per component"
+notice-files = ["LICENSES/BSD-2-Clause.txt"]
+
+# gdtoa's own notice (Lucent, 1998-2001) is a short permissive notice in the
+# HPND family, not BSD-2-Clause text; FreeBSD's additions to it are
+# BSD-2-Clause. It is recorded under BSD-2-Clause on the steward's
+# instruction of 2026-12-05 (jemalloc and gdtoa under their BSD notices);
+# giving the Lucent wording its own identifier would be a licence-policy
+# change for the owner. The notice file carries both texts in full, which
+# is what the terms require.
+[[files]]
+path = "tests/fixtures/freebsd/NOTICE.gdtoa"
+class = "imported"
+origin = "FreeBSD releng/15.1: the notice of contrib/gdtoa/gdtoa.c and of lib/libc/gdtoa/_hdtoa.c, verbatim under first-party headings"
+upstream-license = "BSD-2-Clause"
+upstream-notice = "Copyright (C) 1998-2001 by Lucent Technologies (own permissive notice); Copyright (c) 2004-2008 David Schultz (BSD-2-Clause)"
+license = "BSD-2-Clause"
+decision = "Steward, 2026-12-05: write the owed notice text for the FreeBSD fixture's static components, recorded per component"
+notice-files = ["LICENSES/BSD-2-Clause.txt"]
+
+[[files]]
+path = "tests/fixtures/freebsd/NOTICE.compiler-rt"
+class = "imported"
+origin = "FreeBSD releng/15.1 contrib/llvm-project/compiler-rt/LICENSE.TXT, verbatim under a first-party heading"
+upstream-license = "Apache-2.0 WITH LLVM-exception"
+upstream-notice = "Copyright (c) 2009-2019 by the contributors listed in CREDITS.TXT"
+license = "Apache-2.0 WITH LLVM-exception"
+decision = "Steward, 2026-12-05: write the owed notice text for the FreeBSD fixture's static components, recorded per component"
+notice-files = ["LICENSES/Apache-2.0.txt", "LICENSES/LLVM-exception.txt"]
+
+[[files]]
+path = "tests/fixtures/freebsd/COPYRIGHT.freebsd"
+class = "imported"
+origin = "FreeBSD releng/15.1 COPYRIGHT"
+upstream-license = "BSD-2-Clause"
+upstream-notice = "Copyright (c) 1992-2026 The FreeBSD Project."
+license = "BSD-2-Clause"
+decision = "Owner, 2026-12-03 ABSD #155: authorized a useful unmodified FreeBSD consumer as a test fixture"
+notice-files = ["LICENSES/BSD-2-Clause.txt"]
 
 [[files]]
 path = "tests/fixtures/terminal-startup.bin"

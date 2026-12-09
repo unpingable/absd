@@ -1,0 +1,10 @@
+SPAWN OK pid=1 parent=0 program=init
+SPAWN OK pid=1 parent=0 program=init
+SPAWN OK pid=2 parent=1 program=external-workload
+SPAWN OK pid=3 parent=2 program=external-workload
+MEM CREATE id=0 generation=0 pages=1 custodian=3 scope=creator
+SPAWN OK pid=4 parent=3 program=external-workload
+MEM TRANSITION COMPLETE root=0xa76000
+MEM END PENDING id=0 frames=2
+MEM END reason=custodian-ended id=0 generation=0 custodian=3 frames=2 handles=2 mappings=2
+USER FAULT pid=4 vector=14 address=0x0000008010000ff8 error=0x0000000000000004

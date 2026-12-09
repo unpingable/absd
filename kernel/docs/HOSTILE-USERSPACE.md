@@ -39,7 +39,11 @@ lifecycle/kill cases), and the Makefile reads every term from source through
 `scripts/kernel_capacities.py`, so a capacity change moves the expectation
 instead of breaking it. The pipe phase now adds one
 handle refusal instead of one pipe-object refusal, changing the complete
-battery's expected totals from handle=33/pipe=1 to handle=34/pipe=0. These are
+battery's expected totals from handle=33/pipe=1 to handle=34/pipe=0. The
+state-handles case then gained 24 wide-rights refusals (rights-widen lane:
+`duplicate` and a one-record `spawn_many_copy`, each with bits 8, 9, 10, 31,
+32 and 63, alone and beside READ), each counted once as a handle refusal, so
+the total is handle=58. These are
 source-derived contract expectations; they are not a new canonical run or a
 qualification result. Independent contract review and the canonical targets
 must verify the current pair before those outcomes are accepted.
@@ -663,7 +667,7 @@ was discovered; this does not qualify AP userspace FPU transfer or SMT RT
 timing from another lane.
 
 Logs: `build/fpu-integration-20261003-8676a47bbea5/`; guarded SMP logs:
-`/tank/nfs/afpu-8676a47bbea5/`. The 101-entry `evidence.sha256` manifest has
+retained with the guarded SMP evidence. The 101-entry `evidence.sha256` manifest has
 SHA-256 `af7c88496558720d9df22799e7b8e0262eb4ce88bbcd55040040819a6bff268d`;
 each entry was independently verified. Disposable ISOs and scratch device
 images may be reclaimed after terminal review; the qualified executable,

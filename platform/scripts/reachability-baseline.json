@@ -19,7 +19,7 @@
     "scripts/check-userland-toybox.py": "standalone helpers/tools/matrices",
     "scripts/clang-guest-matrix.py": "standalone helpers/tools/matrices",
     "scripts/clang-guest-selftest.py": "owned-by-preparation",
-    "scripts/cports-matrix-selftest.py": "owned-by-preparation",
+    "scripts/clock-authority-matrix.py": "standalone helpers/tools/matrices",
     "scripts/fixture-import-matrix.py": "standalone helpers/tools/matrices",
     "scripts/fixtures/storage-fence-frozen/served-matrix.py": "frozen-fixture modules",
     "scripts/fixtures/storage-fence-frozen/ssh_absd.py": "frozen-fixture modules",
@@ -27,13 +27,10 @@
     "scripts/fsd-release-load.py": "standalone helpers/tools/matrices",
     "scripts/fsx-experiment.py": "standalone helpers/tools/matrices",
     "scripts/llvm-heap-peak.py": "standalone helpers/tools/matrices",
-    "scripts/llvm-o0-registry.py": "standalone helpers/tools/matrices",
     "scripts/model-storage-fence.py": "standalone helpers/tools/matrices",
     "scripts/model_recovery_point.py": "standalone helpers/tools/matrices",
     "scripts/mtime-matrix.py": "standalone helpers/tools/matrices",
-    "scripts/native-dhcp-directed-arp-matrix.py": "native protocol matrices/controls",
     "scripts/native-dhcp-directed-arp-test.py": "native protocol matrices/controls",
-    "scripts/native-dhcp-matrix.py": "native protocol matrices/controls",
     "scripts/native-dhcp-refusal-matrix.py": "native protocol matrices/controls",
     "scripts/native-dhcp-refusal-peer.py": "native protocol matrices/controls",
     "scripts/native-dhcp-refusal-tests.py": "native protocol matrices/controls",
@@ -116,6 +113,8 @@
     "scripts/native-tls-rejection-evidence-test.py": "native protocol matrices/controls",
     "scripts/native-tls-rejection-evidence.py": "native protocol matrices/controls",
     "scripts/native-udp-matrix.py": "native protocol matrices/controls",
+    "scripts/net-default-grant.py": "standalone helpers/tools/matrices",
+    "scripts/net-https-default.py": "standalone helpers/tools/matrices",
     "scripts/nq_fixture.py": "standalone helpers/tools/matrices",
     "scripts/p2-bound-qemu.py": "standalone helpers/tools/matrices",
     "scripts/qualification/composition/recovery-seams.py": "standalone helpers/tools/matrices",
@@ -167,7 +166,11 @@
     "scripts/u1-endurance.py": "standalone helpers/tools/matrices",
     "userland/diff/test.py": "host tests/controls",
     "userland/hexdump/test.py": "host tests/controls",
-    "userland/test_tar.py": "host tests/controls"
+    "userland/test_tar.py": "host tests/controls",
+    "scripts/native-c-llvm-notices.py": "owned-by-preparation",
+    "scripts/native-c-picolibc-notices.py": "owned-by-preparation",
+    "scripts/test_native_c_rand48.py": "owned-by-preparation",
+    "scripts/test_native_c_source_notices.py": "owned-by-preparation"
   },
   "first_baseline_correction": {
     "owner": "integration steward",
@@ -198,6 +201,36 @@
     "before": 194,
     "after": 197
   },
+  "integration_only_guest_correction": {
+    "owner": "integration steward",
+    "decision": "integration steward 2026-11-28, post-Preview 3 landing gates: keep these guest rows out of the gate host inventory and record the scripts here",
+    "reason": "Both scripts boot QEMU guests (net-default-grant.py also needs real outbound network), and the gate host runs no QEMU, so their proposed inventory rows are integration-only and no static root reaches them. Admitted as debt, not as passing coverage; remove an entry when a deck cell or an inventory row calls its script.",
+    "added": [
+      "scripts/clock-authority-matrix.py",
+      "scripts/net-default-grant.py"
+    ],
+    "before": 158,
+    "after": 160
+  },
+  "sbase_recipe_tests_correction": {
+    "owner": "integration steward",
+    "decision": "integration steward 2026-11-28, second post-Preview 3 composition: record these recipe tests here; the steward admits them in the prehandoff reachability admissions",
+    "reason": "cports/sbase/build.sh runs each test against the Linux reference build of its command before the ABSD build. The analyzer graphs only files under scripts/ and test*.py files, so build.sh is not parsed, and scripts/ports-collection.py calls it through a wrapper the analyzer does not follow: no static root reaches them. Admitted as debt, not as passing coverage; remove an entry when a root the analyzer sees calls its test.",
+    "added": [
+      "cports/sbase/test-basename.py",
+      "cports/sbase/test-cal.py",
+      "cports/sbase/test-cols.py",
+      "cports/sbase/test-fold.py",
+      "cports/sbase/test-mktemp.py",
+      "cports/sbase/test-pathchk.py",
+      "cports/sbase/test-rev.py",
+      "cports/sbase/test-sha512sum.py",
+      "cports/sbase/test-tsort.py",
+      "cports/sbase/test-yes.py"
+    ],
+    "before": 160,
+    "after": 170
+  },
   "entry_reasons": {
     "scripts/test-ed-replacement.py": {
       "owning_step": "scripts/build-userland.sh",
@@ -214,10 +247,87 @@
       "witness_sha256": "c2c19a8c6a76a66d2069aaa775d582bb9b7ac0d737772b288663a58ebe34a91c",
       "reason": "Existing owning preparation step invokes the test; current static roots cannot establish this execution. Steward 2026-11-15 2345; observation is not guest coverage."
     },
-    "scripts/cports-matrix-selftest.py": {
-      "owning_step": "scripts/build-cports.sh after Linux products",
-      "witness_sha256": "4b1835ed93cabee7c7f72cb2c9c153bf85219ec182403a77627f65ace46a337f",
-      "reason": "Actual added producer-side preflight PASS; owning preparation script is outside current static roots, same owned-by-preparation boundary. No new graph-root mechanism."
+    "scripts/clock-authority-matrix.py": {
+      "owning_step": "integration-only guest run off the gate host (clock-authority row of the TLS clock slice 1 gate row proposal)",
+      "reason": "Integration-only guest script, run off crow. Evidence is in lane records: the post-Preview 3 composition lane's gojira-08 run (CLOCK AUTHORITY OK checks=108). Steward 2026-11-28; a lane record is not gate coverage."
+    },
+    "scripts/net-default-grant.py": {
+      "owning_step": "integration-only guest run off the gate host (net-default-grant-guest and net-legacy-policy-guest rows of the network slice 2a gate row proposal)",
+      "reason": "Integration-only guest script, run off crow; it needs real outbound network. Evidence is in lane records: the slice 2a author's runs c6 and f5 and the post-Preview 3 composition lane's gojira-08 run (NET DEFAULT GRANT OK checks=64, NET LEGACY POLICY OK checks=23). Steward 2026-11-28; a lane record is not gate coverage. Its host tests and mutant sweep (scripts/test-net-default-grant.py) are reached and are not covered by this entry."
+    },
+    "scripts/net-https-default.py": {
+      "owning_step": "integration-only guest run off the gate host (net-https-default-guest and net-https-pinned-kept-guest rows of the HTTPS-by-default gate row proposal)",
+      "reason": "Integration-only guest script, run off crow; its default run needs real outbound network, its --pinned run makes no connection. Evidence is in lane records: the HTTPS lane's gojira run absd-fable-net-https-16 at dfea2428 (NET HTTPS DEFAULT OK checks=55, NET HTTPS PINNED KEPT OK checks=19) and the fifth composition's guest pair at the composed head. Steward 2026-11-29; a lane record is not gate coverage. Its host checks (scripts/test-https-fetch-peer.py, through scripts/test-private-https-fetch-operator.py) and the trust mutants (scripts/test-net-default-grant.py) are reached and are not covered by this entry."
+    },
+    "scripts/native-c-llvm-notices.py": {
+      "owning_step": "native C LLVMSupport notice regeneration, run by hand as provenance.toml:836 generator names (cxx/README.md:447): python3 -I scripts/native-c-llvm-notices.py WORKTREE LLVM_TARBALL MAPS_DIR",
+      "reason": "Needs the pinned llvm-project-18.1.8.src.tar.xz (sha256 0b58557a, cxx/PIN) and the relink link maps (relink/bin/*.map) written by scripts/build-llvm-kit.sh; neither is in the tree or the gate input pins, so check-all cannot run it. Admitted as debt, not as passing coverage (W3 composition 2026-12-04, steward decision: no tarballs in the gate pins)."
+    },
+    "scripts/native-c-picolibc-notices.py": {
+      "owning_step": "native C Picolibc notice regeneration, run by hand as provenance.toml:882 generator names: python3 -I scripts/native-c-picolibc-notices.py WORKTREE PACKET PICOLIBC_TARBALL --sources",
+      "reason": "Needs the #121 licence-intake packet (source-inputs.json and texts/) and picolibc-1.8.12.tar.xz (sha256 64e8c412); the packet is not in the tree or the gate input pins, so check-all cannot run it. Admitted as debt, not as passing coverage (W3 composition 2026-12-04, steward decision: no tarballs in the gate pins)."
+    },
+    "scripts/test_native_c_source_notices.py": {
+      "owning_step": "native C notice check, run with the notice regeneration and the native C image audit materials: python3 -I scripts/test_native_c_source_notices.py PICOLIBC_TARBALL PACKET (native-c-distribution-20261203 logs/s1-test_native_c_source_notices.log)",
+      "reason": "Needs picolibc-1.8.12.tar.xz (sha256 64e8c412) and the #121 licence-intake packet; the packet is not in the tree or the gate input pins, so check-all cannot run it. Admitted as debt, not as passing coverage (W3 composition 2026-12-04, steward decision: no tarballs in the gate pins)."
+    },
+    "scripts/test_native_c_rand48.py": {
+      "owning_step": "native C share check, docs/OPERATOR-RUNBOOK.md:178: python3 -I scripts/test_native_c_rand48.py MATERIALS PREVIOUS_SHARE_TAR, beside the native C image audit (scripts/native-c-image-audit.py N3)",
+      "reason": "Needs the pinned native C materials (guest/share.tar at the scripts/native_c.py pin) and the ABI-2 share it was built from (sha256 b8aac73b); neither is in the tree or the gate input pins, so check-all cannot run it. Admitted as debt, not as passing coverage (W3 composition 2026-12-04, steward decision: no tarballs in the gate pins)."
     }
+  },
+  "port_recipe_reached_correction": {
+    "owner": "integration steward",
+    "decision": "oracle-hardening lane 2026-11-28 (item 5 of the steward's dispatch): the analyzer now parses cports/*/build.sh and follows a module-level subprocess wrapper such as scripts/ports-collection.py's run(); remove the entries it reaches",
+    "reason": "scripts/check-all.sh -> scripts/test-ports-collection.py -> scripts/ports-collection.py, whose run() calls cports/sbase/build.sh (each test-$name.py over the build's allowlist case) and scripts/build-cports.sh (scripts/cports-matrix-selftest.py). Static potential callers, as for every other reached file; not execution coverage.",
+    "removed": [
+      "cports/sbase/test-basename.py",
+      "cports/sbase/test-cal.py",
+      "cports/sbase/test-cols.py",
+      "cports/sbase/test-fold.py",
+      "cports/sbase/test-mktemp.py",
+      "cports/sbase/test-pathchk.py",
+      "cports/sbase/test-rev.py",
+      "cports/sbase/test-sha512sum.py",
+      "cports/sbase/test-tsort.py",
+      "cports/sbase/test-yes.py",
+      "scripts/cports-matrix-selftest.py"
+    ],
+    "before": 170,
+    "after": 159
+  },
+  "https_default_guest_correction": {
+    "owner": "integration steward",
+    "decision": "integration steward 2026-11-29, fifth composition: keep the HTTPS guest rows out of the gate host inventory and record the script here",
+    "reason": "scripts/net-https-default.py boots a QEMU guest, and its default run needs real outbound network (static.crates.io and a.b.github.io through QEMU user networking); the gate host runs no QEMU and no network, so its proposed inventory rows are integration-only and no static root reaches it. Admitted as debt, not as passing coverage; remove the entry when a deck cell or an inventory row calls the script.",
+    "added": [
+      "scripts/net-https-default.py"
+    ],
+    "before": 159,
+    "after": 160
+  },
+  "native_c_release_tools_correction": {
+    "owner": "integration steward",
+    "decision": "integration steward 2026-12-04, W3 composition: admit the native C release/packaging tools here; do not add their materials to the gate input pins",
+    "reason": "These five need external release materials (pinned LLVM tarball and relink link maps, the #121 licence-intake packet, the native C materials share and the ABI-2 share) that check-all does not have; entry_reasons names each input and the command that runs it. Remove an entry when a root the analyzer sees calls its script.",
+    "added": [
+      "scripts/native-c-llvm-notices.py",
+      "scripts/native-c-picolibc-notices.py",
+      "scripts/picolibc_notice_rules.py",
+      "scripts/test_native_c_rand48.py",
+      "scripts/test_native_c_source_notices.py"
+    ],
+    "before": 157,
+    "after": 162
+  },
+  "w3_fixtures_reached_correction": {
+    "owner": "integration steward",
+    "decision": "followups-20261204 lane, W3 review (3) Later: in-repo source-notice and rand48 controls wired into check-all",
+    "reason": "scripts/check-all.sh -> scripts/test_native_c_source_notices_control.py imports scripts/picolibc_notice_rules.py, so it is reached; scripts/test_native_c_source_notices.py is only imported (its packet check still needs the #121 packet and tarball) and stays admitted debt, as does scripts/test_native_c_rand48.py (the pinned materials check).",
+    "removed": [
+      "scripts/picolibc_notice_rules.py"
+    ],
+    "before": 162,
+    "after": 161
   }
 }

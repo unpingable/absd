@@ -45,6 +45,9 @@ into one server process and nowhere else.
 
 ## File server
 
+See [native filesystem hierarchy v0](NATIVE-HIERARCHY.md) for the path
+conventions and replacement boundaries of presented views.
+
 `absd-fsd` (`fsd/`: protocol, mount lists, dispatcher, host-tested;
 `ssh/src/fsd_main.rs`: the process) serves every other process over pipe
 channels init minted at boot. Each channel carries a mount list and an
@@ -112,6 +115,87 @@ Revalidation of the exclusive-writer invariant for this shape:
   session for the operator to delete from.
 - The SQLite VFS still needs a mount in its own process (`with_fs`); SQLite
   over a file server channel is not built.
+
+### Routed mounts (absd-coord#124)
+
+The file server can serve part of one view from a file helper on another
+channel instead of from the local filesystem (`fsd/src/route.rs`). It is
+the mechanism and its first test consumer only: no shipped program starts
+a helper yet, and there is no `mount` command. The lease profile refuses
+all three requests below (`-95`).
+
+- A helper channel is a spare its session gave up. A process on a bound
+  spare sends HELPER (`u32` helper protocol, now 1): its opens, mounts and
+  routes go, it is served nothing from then on, and the reply's status is
+  its one-based spare number in the session's DERIVE list. The server
+  writes forwarded requests on that channel's reply pipe and reads their
+  answers from its request pipe.
+  The helper ends when its session derives or underives that spare again,
+  or is released or rebound, when the channel's pipe ends, or when its
+  process is gone (only the spare's two keepers, sshd and the session's
+  process, still hold its ends and nothing it sent is unread).
+- A view attaches a routed mount to itself with ATTACH (helper spare number,
+  export number, mount point) on its own channel. Attaching is a right,
+  not ambient: the session's own channel (its root view) may attach any
+  live helper of its session; a derived view may attach only what its
+  DERIVE granted. DERIVE's optional trailer `u8 1, u8 helper, u64 export,
+  u16 length, export path` uses the same spare numbering and grants one
+  helper incarnation's export from that path down (`/` for all of it).
+  The child's route starts there. An ATTACH for a different helper or
+  export from a derived view is `-13`. The grant ends with the
+  derivation and with the helper. A grant for a helper and export the
+  child already holds a narrowed copy of must lie inside that copy, so a
+  child narrowed to a subtree never reaches the export outside it.
+  The mount point must be a directory the view already sees under one of
+  its own mounts, so attaching shows it no name it could not see; routed
+  mounts in one view do not nest, and a local mount below the point is
+  refused. The local directory underneath is hidden while the mount
+  stands and is seen again after. CONTROL attaches nothing. ATTACH returns
+  the session-local mount number, also carried in the routed filesystem
+  identity. Derived copies keep the same number.
+- A mount belongs to the view that attached it. A child gets it only
+  through DERIVE: whole when the child's mounts cover the mount point,
+  narrowed to a subtree when the child was given a directory inside it,
+  and not at all otherwise. A mount attached later is not added to
+  children already made. A derivation that would split routes past four
+  (`MAX_ROUTES`) is refused. DETACH (mount point) in the view that attached
+  the mount ends it there and in every view derived from it; in a derived
+  view it drops only that view's copy.
+- Each HELPER mints a new incarnation, and a mount remembers the one it
+  was attached to: a later helper on the same channel number answers
+  nothing for it. Requests under a mount whose helper has ended get `-5`
+  until it is detached.
+- The file server decides access; the helper supplies names, attributes
+  and bytes. The helper is sent an export number and a path below that
+  export. It is never sent the session, the view's own path or a handle
+  number, and it keeps no state for the server: an open file is the
+  opaque identifier the helper returned for it. Attributes come back
+  read-only and with a filesystem identity of the mount's own, whatever
+  the helper said; its refusals are narrowed to those a read-only tree can
+  give. A reply that is not what the request allows is answered `-5`.
+- Read-only: OPEN for reading, CLOSE, READ_AT, FSTAT, STAT, READ_DIR (the
+  whole directory in one reply) and CANONICAL. Every mutation under a
+  routed mount is refused without being forwarded. Nothing is cached.
+- A forwarded request parks only the channel that sent it. Other channels
+  are served as if it did not exist. Forwarded request numbers advance
+  within the session binding, including across helper replacements. If
+  the helper has not answered after about three seconds
+  (`DEADLINE_TICKS`, below the runtime client's own
+  five-second exchange budget) the asker gets `-110`, and a later answer
+  is dropped. A helper may be owed at most 16 answers (`MAX_PENDING`); one
+  more request is refused `-16` at once. Only frames of requests still
+  pending wait to be written to it, so a helper that stops reading costs
+  bounded memory.
+
+Proven natively by `scripts/fsd-matrix.py` (`FSD ROUTED MOUNT OK`, `FSD
+ROUTE BLACKHOLE ISOLATION OK`) with a test helper uploaded to the session,
+never installed (`src/bin/fsd_route_probe.rs`).
+
+Not built: a real helper (the NFS helper of #124 and its network grant),
+a shell command that makes a helper and attaches it to the shell's view
+(the native test borrows the session channel from inside a pipeline),
+a way for the runtime to send an attach grant with the DERIVE it makes for
+a child, MOUNTS listing a routed mount, or the runtime's knowledge of `-110`.
 
 ## On-disk layout
 
@@ -356,8 +440,8 @@ of a later unrelated child. `scripts/test-spawn-cwd.py` checks these boundaries
 against the runtime code and actual host FSD dispatcher; it does not prove a
 live guest login or hardware generation transfer.
 
-The in-development accounted spawn path has a separate, opt-in server lease
-mode. Its 48 reservation slots require an exact reservation generation and a
+The accounted spawn path has a separate server lease mode, selected with
+the accounted profile. Its 48 reservation slots require an exact reservation generation and a
 kernel observation of committed publication before serving data. Preparation
 records filesystem effects before attempting them. Fencing closes the lease's
 open files and synchronizes accepted writes; failed settlement stays unknown.
@@ -459,9 +543,16 @@ existing cell and read-only copy. The controller takes its parent ends or
 publisher from the exact ticket after spawn; cancellation cannot affect a
 successor arm. Eager optional arms refuse on the accounted path. The SSH
 controller selects these deferred resources when its own channel is private.
-The paired kernel init offers the explicit experimental
-`ABSD_FSD_ACCOUNTED=1` bootstrap; default-profile promotion and native
-qualification remain pending. Accounted roots, including direct
+The paired kernel init offers the `ABSD_FSD_ACCOUNTED=1` bootstrap.
+`scripts/served_kernel.py` selects it for every served image unless
+`ABSD_FSD_ACCOUNTED=0` asks for the legacy profile, and keeps the legacy
+profile for every non-served image (an accounted init refuses those modes).
+Owner GO 2026-11-29 made accounted the default for interactive operator SSH
+sessions; the release manifest records the selection
+(`build.kernel_image.ABSD_FSD_ACCOUNTED`) from the build record for the shipped
+ISO's SHA-256. Reconstruction rebuilds with the recorded selection. Older
+manifests with no profile field replay the legacy profile.
+Accounted roots, including direct
 exec such as `ssh host make`, and descendants retain their inherited spawn
 ceiling for nested make/compiler execution. The kernel still refuses callers
 without spawn authority. The shell-only spawn restriction remains in the legacy
@@ -519,10 +610,63 @@ closes the store: it cannot know whether its last commit reached the device.
 A writable mount flushes before it selects a superblock, so init's
 replacement acts only on state the device has made durable.
 
+**Read cache.** The serving file server keeps up to 1,008 recently read
+file data blocks (just under 4 MiB) in memory, as an ordinary buffer cache. Data the
+server has already read from the device and acknowledged may be served
+from that cache until it is evicted, so a fault the medium develops later
+in such a block is not seen by a cached read: it is reported on the next
+actual device read of it. A read that misses reads no sector the caller
+did not ask for, cached or not, and a block is kept only when one request
+covered all of it (read-ahead, below, is the one exception to the first). Writes through the mount update cached blocks, and any
+device error empties the cache as it poisons the mount. The library's own
+default is no cache (`Fs::set_read_cache`).
+
+**Read extents.** A read that misses the cache and asks for more than one
+block of a file whose blocks follow one another on the device is handed to
+the device as one request of up to 128 sectors (64 KiB,
+`Device::read_extent`), where the device takes requests that long. An
+extent starts on a sector boundary and covers only whole sectors the read
+asked for, of blocks that are not cached; an unaligned head, a last partial
+sector and a file whose blocks are scattered are read block by block as
+before. On ABSD an extent is one `block_read_many` request and so one
+device command where the backend takes reads that long. The kernel
+answers `-22` to a read longer than its backend moves in one command (an
+older kernel to any read longer than a run); the runtime then halves the
+length until a read is taken and uses that length for the rest of the
+process, so a backend that takes 16, 32 or 64 sectors serves an extent at
+that length (a bound that is not a power of two is used at the power of
+two below it), and one that takes eight costs the single-threaded file
+server four refused requests once and is read in runs as before. The
+length is never raised again in that process. Nothing in the file system
+or the runtime names a backend or its transfer size. A failed extent fails the read and poisons the mount, as a
+failed run in the same read did. This is conventional extent I/O; it
+changes how many commands a cold sequential read costs, nothing else.
+
+**Read-ahead.** When a read smaller than 64 KiB continues the previous
+read of the same file and the block after it is not cached, the serving
+file server reads the blocks that follow (of that file, consecutive on the
+device, not cached, at most 16) in one extent request and caches them, so
+a program that reads a file in small pieces costs about one device command
+per 64 KiB instead of one per piece. A first read, a read that does not
+continue the last one, and a read of 64 KiB or more read nothing ahead.
+The window's buffer is 64 KiB of the server's heap; the cache holds 1,008
+blocks beside it, so the two together take what the cache alone took.
+Read-ahead reads sectors nobody has asked for yet. If such a request fails,
+the failure is not reported to anyone, nothing of it is kept, the mount is
+not poisoned, and read-ahead stays off until the next mount; the read that
+actually asks for those bytes meets the device itself. A device command
+that fails can still have side effects below the file system (an ATA
+controller that fails a DMA command falls back to PIO for the rest of the
+boot), now possibly on behalf of bytes no reader asked for. Where the
+device takes no read longer than a run there is no read-ahead; where it
+takes some longer length, read-ahead uses it. Up to four files are
+followed at once. This is conventional sequential read-ahead with a fixed
+window.
+
 **Device runs.** The library hands the device runs of up to eight
 consecutive sectors (`Device::read_run`/`write_run`): a metadata half in
 page-sized pieces, a file's bytes one run per 4 KiB block (never crossing
-a block), and format's blank scan in eight-sector steps from wherever it
+a block; reads may instead use an extent, above), and format's blank scan in eight-sector steps from wherever it
 starts. On ABSD a run is one `block_read_many`/`block_write_many` request
 (syscalls 43 and 44), one device command instead of eight; a kernel
 without them answers `-38` and the runtime falls back to single sectors

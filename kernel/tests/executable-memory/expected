@@ -1,0 +1,7 @@
+EXECMEM private result=42
+EXECMEM private NONE read fault=14 error=0x4
+EXECMEM private RO write fault=14 error=0x7
+EXECMEM private restored read-write OK
+EXECMEM private RO NONE restore unmap OK
+EXECMEM shared result=42
+EXECMEM OK

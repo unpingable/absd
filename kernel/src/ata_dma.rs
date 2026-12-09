@@ -45,6 +45,40 @@ pub fn descriptor(address: u64, bytes: usize) -> Option<[u32; 2]> {
     Some([address as u32, 0x8000_0000 | bytes as u32])
 }
 
+/// Most PRDs one read uses: one per bounce page of a 64 KiB transfer.
+pub const TABLE_ENTRIES: usize = 16;
+
+/// How many PRDs `bytes` at `address` take: one per 4 KiB page of a
+/// page-aligned buffer, so no descriptor can cross a 64 KiB boundary
+/// wherever the buffer lies. `None` for a transfer the table cannot hold.
+pub fn entries(address: u64, bytes: usize) -> Option<usize> {
+    if bytes == 0
+        || bytes > TABLE_ENTRIES * 4096
+        || !bytes.is_multiple_of(512)
+        || address & 0xfff != 0
+        || address.checked_add(bytes as u64)? > 1u64 << 32
+    {
+        return None;
+    }
+    Some(bytes.div_ceil(4096))
+}
+
+/// PRD `index` of the table for `bytes` at `address`: a whole page, or the
+/// ragged tail, with EOT on the last only. A transfer of at most one page
+/// is the single descriptor `descriptor` gives.
+pub fn entry(address: u64, bytes: usize, index: usize) -> Option<[u32; 2]> {
+    let count = entries(address, bytes)?;
+    if index >= count {
+        return None;
+    }
+    let offset = index * 4096;
+    let mut entry = descriptor(address + offset as u64, (bytes - offset).min(4096))?;
+    if index + 1 != count {
+        entry[1] &= !0x8000_0000;
+    }
+    Some(entry)
+}
+
 /// Interrupt alone is insufficient: all requested bytes must have retired.
 pub fn complete(bus_master: u8, ata: u8) -> bool {
     bus_master & 7 == 4 && ata & (0x80 | 0x20 | 0x08 | 0x01) == 0
@@ -102,6 +136,54 @@ mod tests {
         ] {
             assert_eq!(descriptor(address, bytes), None);
         }
+    }
+    #[test]
+    fn table_is_one_descriptor_per_page_with_one_eot() {
+        // Up to a page: exactly the single descriptor.
+        for bytes in [512, 2048, 4096] {
+            assert_eq!(entries(0x10_0000, bytes), Some(1));
+            assert_eq!(entry(0x10_0000, bytes, 0), descriptor(0x10_0000, bytes));
+            assert_eq!(entry(0x10_0000, bytes, 1), None);
+        }
+        // 64 KiB straddling a 64 KiB boundary: sixteen page descriptors.
+        let base = 0x1_f000u64;
+        assert_eq!(entries(base, 65536), Some(TABLE_ENTRIES));
+        let mut total = 0u64;
+        for index in 0..TABLE_ENTRIES {
+            let entry = entry(base, 65536, index).unwrap();
+            assert_eq!(u64::from(entry[0]), base + index as u64 * 4096);
+            assert_eq!(entry[1] & 0xffff, 4096);
+            assert_eq!(entry[1] & 0x7fff_0000, 0);
+            assert_eq!(entry[1] >> 31 == 1, index == TABLE_ENTRIES - 1);
+            assert!((u64::from(entry[0]) & 0xffff) + u64::from(entry[1] & 0xffff) <= 65536);
+            total += u64::from(entry[1] & 0xffff);
+        }
+        assert_eq!(total, 65536);
+        assert_eq!(entry(base, 65536, TABLE_ENTRIES), None);
+        // A ragged tail: 9 sectors is one page and one sector, EOT last.
+        assert_eq!(entries(base, 9 * 512), Some(2));
+        assert_eq!(entry(base, 9 * 512, 0), Some([base as u32, 4096]));
+        assert_eq!(
+            entry(base, 9 * 512, 1),
+            Some([base as u32 + 4096, 0x8000_0000 | 512])
+        );
+        assert_eq!(entry(base, 9 * 512, 2), None);
+    }
+    #[test]
+    fn table_refusals() {
+        for (address, bytes) in [
+            (0x10_0000u64, 0usize),
+            (0x10_0000, 513),
+            (0x10_0000, 65536 + 512),
+            (0x10_0800, 4096),
+            (0xffff_f000, 8192),
+            (1u64 << 32, 512),
+            (!0xfff, 512),
+        ] {
+            assert_eq!(entries(address, bytes), None, "{address:#x} {bytes}");
+            assert_eq!(entry(address, bytes, 0), None, "{address:#x} {bytes}");
+        }
+        assert_eq!(entries(0xffff_0000, 65536), Some(TABLE_ENTRIES));
     }
     #[test]
     fn completion_requires_exact_success() {

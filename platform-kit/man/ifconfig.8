@@ -1,0 +1,76 @@
+.Dd November 7, 2026
+.Dt IFCONFIG 8
+.Os ABSD
+.Sh NAME
+.Nm ifconfig
+.Nd inspect the selected interface and retained network configuration
+.Sh SYNOPSIS
+.Nm
+.Op Fl a
+.Nm
+.Fl Fl help
+.Sh DESCRIPTION
+.Nm
+provides a read-only view of ABSD's currently selected network interface.
+No argument and
+.Fl a
+select the same view; this is not an inventory of independently admitted
+interfaces.
+The label
+.Dq selected
+describes the current selection within this boot. It is not a stable
+general interface index or a promise of identity across replacement.
+PCI Ethernet inventory can also identify inactive hardware, without claiming
+that each enumerated controller is an admitted interface.
+.Pp
+Current kernel observations identify the selected driver, PCI function,
+MAC address, carrier, initialization or disabled state, and available raw
+receive/transmit frame counters.
+Unavailable readings are identified as unknown rather than repeated from an
+earlier up indication or presented as measured zero counters.
+Carrier up does not establish peer reachability; carrier down does not
+identify a physical cable fault.
+.Pp
+The IPv4 address, prefix and gateway are a separate retained sample from
+the SSH configuration owner, labeled with its source and age.
+The reader checks its boot and recovery binding and freshness; stale,
+wrong-boot or invalid samples are unavailable instead of current addressing.
+See
+.Xr net-status 1
+for that sample's publication and age policy.
+A valid retained sample is not a live network or service-liveness check,
+and does not establish an installed route or successful packet exchange.
+The device observation and retained sample are separate acquisitions, not
+an atomic snapshot.
+Device facts are printed before optional retained sampling.
+That sampling has one 1000-tick budget for server admission and all file
+requests together. Missing, incompatible or stalled storage leaves the
+retained address unavailable while the printed device facts remain usable.
+.Pp
+Administrative up/down state, MTU, speed, duplex and physical jack mapping
+are unavailable. No BSD interface flags are inferred from carrier or driver
+initialization. There is no route, socket, DHCP or IPv6 inventory.
+.Pp
+Mutation and unsupported argument forms are refused before acquisition.
+Use
+.Xr config 8
+for supported desired configuration changes; this command has no mutation
+path and grants no device or configuration administration authority.
+.Fl Fl help
+prints usage without acquiring observations.
+.Sh EXIT STATUS
+.Bl -tag -width Ds
+.It 0
+A snapshot was acquired, possibly with explicitly unavailable fields, or
+help was requested. This status does not mean the interface is healthy.
+.It 1
+Required observation acquisition failed.
+.It 2
+Invalid, unsupported or mutation arguments; no observation was requested.
+.El
+.Sh SEE ALSO
+.Xr interfaces 1 ,
+.Xr net-status 1 ,
+.Xr netstat 1 ,
+.Xr network.conf 5 ,
+.Xr config 8

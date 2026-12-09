@@ -95,3 +95,52 @@ Wrong model/size have host negative coverage only, and the unallocated tail
 between state and backup GPT has no separate runtime zero check. Positive
 host filesystem inspection is first exercised by boot 7 (`cold-first`). These
 limits do not grant physical admission or a normal served-boot claim.
+
+## Served installs for Igner (Igner install plan S1-S5)
+
+`native_installer.py --operator-image IMG --boot-line physical|rehearsal --model MODEL`
+builds a served artifact. The payload (`ABSDINS1`, now the Multiboot2 module
+`absd-install-payload` rather than bytes embedded in the kernel) also describes
+the 2 GiB state partition, filled with a 2g-profile operator image (its
+`network.conf` and `authorized_keys`, from `build-operator-image.sh --disk-profile 2g`;
+the address is a build input of that image). The installed disk is the ESP with
+GRUB and the served kernel, plus that image as partition 2. The installed
+`GRUB.CFG` line is `durable=0 net fsd served ... block-partition=GUID ahci-write=SERIAL`;
+the physical variant adds `dma-contain=ahci@05:00.1,rtl8125@NIC net-rtl8125`, the
+rehearsal variant omits them, and both keep `halt-on-exit`. The installer kernel is
+the served kernel itself.
+
+The installer media menu is on the graphics console. `INSPECT ONLY` is the default
+(30 s timeout; it writes nothing) and prints `INSTALL PLAN`, `INSTALL LAYOUT`,
+`INSTALL TOKEN t` and `INSTALL REFUSED consent`. The `INSTALL` entry carries
+`install-overwrite=TYPETOKEN`, which the kernel refuses as malformed: the owner
+presses `e` and types the token. Both entries carry `install-payload=CRC`, the
+payload CRC32 written by the builder; the kernel refuses `payload-crc` before the
+token if the module differs (a stick that reads back wrong the same way each time).
+The commit holds one AHCI link session from before its re-IDENTIFY to its last
+write (any connect/PhyRdy change, DET change or port recovery ends it and every
+later command is refused) and prints `INSTALL ERASE n/2305 MiB` every 256 MiB.
+A physical build requires `--model` and `--authorized-keys` (the image must hold
+exactly that key, never the rehearsal key or the rehearsal image's local-login
+verifier), and any served build refuses an image MANIFEST listing private material
+(seeds, tokens, private keys). The policy is `consent-bound-overwrite`: the token
+is CRC32 over the identity, LBA 0..2048, the last 33 sectors and the payload CRC
+(`native_installer.token` mirrors the kernel; a shared golden value pins both). The
+commit boot re-IDENTIFYs, recomputes the token, zeroes LBA 0..4,720,639 and the last
+33 sectors, flushes, then writes as before. LBA 4,720,640..N-34 is never read or
+written. Physical admission is `docs/hardware/IGNER-CONTAINMENT.md` (kernel), "Native install".
+
+`native-installer-e2e.py` runs `scripts/native_installer_igner.py` for a
+rehearsal-variant served artifact (`--operator-key` is the private half of the image's
+key): the containment word set with the production kernel (including a wrong and a
+missing `install-payload=`); inspect with the token recomputed on the host; the shipped
+commit entry unedited (`token-word`); a wrong token and a stale one (disk changed after inspect);
+the overwrite of a disk holding the old 2026-11-05 Igner layout, checked by GPT,
+payload, ESP files, state partition against the operator image, both install regions
+exactly zeros plus payload records, erase progress, an unchanged
+unallocated span and three FLUSH CACHE EXT; then two cold boots of the installed disk
+that reach sshd, write files over SFTP, `sync`, `shutdown`, and read them back with the
+same host key, the host reader agreeing and the storage fence clean after each.
+QEMU 8.2.2's AMD-Vi model has no IVRS EFRSup, so install and served boots are
+uncontained on QEMU's emulated disk model; the real model and containment are proved
+only on Igner.

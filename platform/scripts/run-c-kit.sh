@@ -6,6 +6,8 @@
 # A program listed in c/tests/kit/divergences.txt must differ from Linux:
 # its ABSD output is pinned in c/tests/kit/absd-expected/<program>.out and
 # the boot must match that exactly (status 0 and reclamation still enforced).
+# A row keyed embedded:<program> diverges on this route only; on the shell
+# route that program must equal Linux.
 # ABSD_SKIP_BUILD=1 reuses build-c-kit.sh output; a kit without a
 # kit/BUILT-FROM stamp, or whose stamp names another commit or other archive
 # hashes, is refused (rebuild it). ABSD_C_GCC=1 adds a second
@@ -72,6 +74,7 @@ rm -rf "$work"; mkdir -p "$work/linux"
 # Self-checks of the toolchain guards: the ELF checker must refuse an
 # unresolved weak reference, and absd-cc must emit stack-clash probes.
 self=$work/selfcheck; mkdir -p "$self"
+sh "$root/scripts/check-c-cc-inputs.sh" "$kit/bin/absd-cc" "$self/shared-basenames"
 printf '%s\n' 'extern void missing(void) __attribute__((weak)); int main(void){missing(); return 0;}' > "$self/weak.c"
 "$kit/bin/absd-cc" -o "$self/weak" "$self/weak.c"
 if python3 -I "$root/scripts/check-c-elf.py" "$self/weak" --map "$self/weak.map" > "$self/weak.check"; then
@@ -165,7 +168,7 @@ run_embedded() {
     cases | grep -v "^shell${tab}" | while IFS="$tab" read -r route program stdin args; do
         id=$program; [ "$stdin" = - ] || id=$program.${stdin%.*}
         input=$work/$id.input expected=$work/$id.expected
-        reason=$(awk -F "$tab" -v p="$program" '$1 == p { print $2 }' "$tests/divergences.txt")
+        reason=$(awk -F "$tab" -v p="$program" '$1 == p || $1 == "embedded:" p { print $2 }' "$tests/divergences.txt")
         boot_expected=$expected
         if [ -n "$reason" ]; then
             boot_expected=$tests/absd-expected/$program.out

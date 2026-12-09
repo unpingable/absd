@@ -30,6 +30,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod access;
 pub mod civil;
 pub mod exact_exchange;
 pub mod client_startup;
@@ -52,6 +53,11 @@ pub mod readiness;
 pub mod recovery;
 pub mod release;
 pub mod resume;
+pub mod route;
+#[cfg(test)]
+mod route_tests;
+#[cfg(test)]
+mod wire_golden_tests;
 mod server;
 pub mod slow;
 #[cfg(test)]

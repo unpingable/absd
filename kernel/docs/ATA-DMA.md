@@ -29,10 +29,12 @@ physical transfer setup. The model/virtualization gates intentionally exclude
 ordinary physical disks. A future physical driver needs its own mode negotiation
 and controller timing qualification.
 
-The BSP device lock serializes requests. Two static identity-mapped, 4 KiB aligned
-kernel pages hold the bounce buffer and one EOT PRD. Both have addresses below
-4 GiB; the data transfer is 1–8 sectors, even aligned and cannot cross a 64 KiB
-boundary. The PRDT page cannot cross that boundary either. No user address reaches
+The BSP device lock serializes requests. A static identity-mapped, 4 KiB aligned
+64 KiB bounce buffer and one PRDT page hold the data and its descriptors. Both have
+addresses below 4 GiB. A write is 1–8 sectors and a read 1–128 (`block_read_many`'s
+longer read bound; PIO keeps 1–8 for both); the table has one PRD per bounce page, EOT on the last, so no
+descriptor can cross a 64 KiB boundary wherever the buffer lies. The PRDT page
+cannot cross that boundary either. No user address reaches
 the device. Sequentially consistent fences order CPU writes before command/start
 and completion before CPU reads. The pages remain allocated for the entire boot.
 
@@ -58,6 +60,24 @@ backend cannot turn an uncompleted guest command into success.
 The admission log prints observed PCI function/ID, BAR4 and IDENTIFY word88;
 once-per-direction first-complete markers distinguish selection from successful
 DMA completion. Existing block request counters remain unchanged.
+
+A read longer than a page is checked at three levels. The lifecycle test above
+drives the actual driver: one bus-master start, one task-file count and one
+READ DMA per long read, nothing published on any failure, and no bus-master
+start, count write or command write for a request the driver refuses (the stub
+observes those three ports, not every port). `make block-probe-test` requires
+`ATA DMA first-complete read sectors=128` and no `BLOCK LONG READ REFUSED` line
+on ATA, and that refusal line naming the backend on every other device. With
+`BLOCK_TRACE=1` the same boot also records QEMU's command-issue events
+(`ide_bus_exec_cmd`, `pci_nvme_io_cmd`), its transfer events, and the paths that
+bypass those dispatchers (AHCI NCQ, NVMe admin commands, PIO sectors), and
+`scripts/block-probe-commands.py` requires that between the probe's bracket
+reads those records show exactly one DMA read per long read the device took and
+none at all for one it refused. The probe separates the calls with single-sector
+reads of addresses used once, so the records between two of them are one call's. That is the order and shape of the records the
+script names, in the emulator's own account; it is not a bus trace, a path
+that emits none of those records is not seen, and attributing a record to a
+call assumes each separating read was issued by its own call.
 
 Host controls exercise exact admission, selected-mode refusal, address/count and
 64 KiB/4 GiB boundaries, and every BM/ATA completion error bit. `python3 scripts/test-ata-dma.py` additionally runs the actual driver against

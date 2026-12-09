@@ -4,10 +4,9 @@ Disposition: `LIVE_EVOLUTION_CAPTURED_AND_DEFERRED`.
 
 This note records a direction for replacing running code on an ABSD machine
 without a reboot, assigns each form of it a class of `docs/MATURITY-BACKLOG.md`,
-and names what would promote it. It opens no implementation lane, changes
-nothing in the current `INSTALL_UPDATE_RECOVERY` tranche, and does not
-reinterpret ordinary release update or rollback as live update. Where it
-says "do not design", that is the instruction, not a gap to fill.
+and names what would promote it. Product work in the current
+`INSTALL_UPDATE_RECOVERY` tranche uses ordinary reboot-based update and
+rollback.
 
 The [ownership boundaries](OWNERSHIP-BOUNDARIES.md) define restart classes
 as falsifiable contracts. Restartable does not imply transparent restart;
@@ -16,7 +15,8 @@ These classes are independent of the L0–L4 mechanism ladder. Stable logical
 identity, versioned state schemas, explicit authorized rebind and successor
 acceptance outside the replaced component constrain any future mechanism.
 Whole-kernel generation replacement remains a required long-term capability
-and a present architectural constraint; L3/L4 implementation remains deferred.
+and a present architectural constraint. L3 and L4 product implementation
+remain deferred.
 
 ## Ordinary update is not live evolution
 
@@ -194,7 +194,13 @@ negotiation, release manifests, lifecycle fencing, robust persistent-state
 migration, bounded diagnostics, rollback semantics, and mature hardware and
 device behavior. Do not design detailed protocol semantics yet.
 
-### L4: whole-kernel generation replacement (deep P4, do not design)
+### L4: whole-kernel generation replacement (deep P4, lab research)
+
+E36 O1 (firmware avoidance, `c60bfc5`), O2 (one declared task, `96e450f`),
+and O2b (selective grant transfer, `f07df2a`) each have a recorded single
+occurrence under QEMU TCG with one vCPU. The commits are on lab branches
+outside `latest`. These occurrences carry no ABSD continuity claim.
+The E36 work is frozen at those research boundaries.
 
 ```text
 kernel generation A
@@ -313,7 +319,7 @@ NOW                         L0 staged reboot, update, rollback
 AFTER U1, IF EARNED         L1 userspace component replacement (L1a before L1b)
 ONLY WITH A CONCRETE NEED   L2 bounded kernel live patching
 PLATFORM-MATURE FUTURE      L3 component-generation replacement
-DO NOT TOUCH                L4 whole-kernel generation replacement
+LAB RESEARCH                L4 whole-kernel generation replacement
 ```
 
 The ordering is intentionally conservative and reflects operational risk and

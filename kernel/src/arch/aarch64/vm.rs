@@ -4,7 +4,7 @@ use absd_kernel::memory::{Frame, FrameAllocator, FrameError, FrameOwner, PAGE_SI
 const ENTRY_PRESENT: u64 = 1;
 const ENTRY_USER: u64 = 1 << 6;
 const ENTRY_NO_EXECUTE: u64 = 1 << 54;
-use absd_kernel::process::{AddressSpace, PageTableSlot};
+use absd_kernel::process::AddressSpace;
 
 pub const PAGE_TABLE_ENTRIES: usize = 512;
 pub const ADDRESS_MASK: u64 = 0x0000_ffff_ffff_f000;
@@ -91,15 +91,72 @@ pub unsafe fn create(
     Some(space)
 }
 
+/// Finds a leaf through the owned directory, without a per-process slot array.
+/// # Safety
+/// The space and its table frames must remain live under the caller's ownership.
+pub unsafe fn leaf_table(space: &AddressSpace, address: u64) -> Option<u64> {
+    if space.directory == 0 || !(USER_REGION_BASE..USER_REGION_END).contains(&address) {
+        return None;
+    }
+    let link = unsafe { read_entry(space.directory, ((address >> 21) & 511) as usize) };
+    (link & 3 == 3).then_some(link & ADDRESS_MASK)
+}
+
 /// Why a page could not be mapped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MapError {
+    /// Writable executable user pages are never admitted.
+    BadPermissions,
     /// Unaligned or outside the user region.
     BadAddress,
     /// The page already has a mapping.
     AlreadyMapped,
     /// No page-table slot or no frame was available.
     NoMemory,
+}
+
+/// Exact additional data/leaf/directory frames for an unmapped range.
+/// The caller retains allocator/address-space serialization through mapping.
+///
+/// # Safety
+/// `space` is a valid owned hierarchy and remains serialized during this read.
+pub unsafe fn mapping_frames(
+    space: &AddressSpace,
+    address: u64,
+    pages: u64,
+) -> Result<usize, MapError> {
+    let end = pages
+        .checked_mul(PAGE_SIZE)
+        .and_then(|bytes| address.checked_add(bytes))
+        .ok_or(MapError::BadAddress)?;
+    if pages == 0
+        || !address.is_multiple_of(PAGE_SIZE)
+        || address < USER_REGION_BASE
+        || end > USER_REGION_END
+    {
+        return Err(MapError::BadAddress);
+    }
+    let mut needed = usize::try_from(pages).map_err(|_| MapError::BadAddress)?;
+    let mut previous_leaf = usize::MAX;
+    let mut previous_directory = usize::MAX;
+    for page in (address..end).step_by(PAGE_SIZE as usize) {
+        if unsafe { is_mapped(space, page) } {
+            return Err(MapError::AlreadyMapped);
+        }
+        let leaf = ((page - USER_REGION_BASE) >> 21) as usize;
+        if leaf != previous_leaf {
+            if unsafe { leaf_table(space, page) }.is_none() {
+                needed += 1;
+            }
+            let directory = leaf / PAGE_TABLE_ENTRIES;
+            if directory != previous_directory && space.directory == 0 {
+                needed += 1;
+            }
+            previous_directory = directory;
+            previous_leaf = leaf;
+        }
+    }
+    Ok(needed)
 }
 
 /// Maps one zeroed, process-owned frame at `address` and returns its physical
@@ -124,37 +181,34 @@ pub unsafe fn map_user_page(
     {
         return Err(MapError::BadAddress);
     }
+    if writable && executable {
+        return Err(MapError::BadPermissions);
+    }
+    let needed = unsafe { mapping_frames(space, address, 1) }?;
+    if !frames.can_allocate_pages(FrameOwner::UserPage(pid), needed) {
+        return Err(MapError::NoMemory);
+    }
     let directory_index = ((address >> 21) & 0x1ff) as usize;
-    let slot_index = if let Some(index) = space
-        .page_tables
-        .iter()
-        .position(|slot| slot.frame != 0 && slot.directory_index == directory_index)
-    {
-        index
+    let link = unsafe { read_entry(space.directory, directory_index) };
+    let table = if link & ENTRY_PRESENT != 0 {
+        if link & 3 != 3 {
+            return Err(MapError::BadAddress);
+        }
+        link & ADDRESS_MASK
     } else {
-        let index = space
-            .page_tables
-            .iter()
-            .position(|slot| slot.frame == 0)
-            .ok_or(MapError::NoMemory)?;
-        let table_frame = frames
+        if space.tables >= absd_kernel::frame_geometry::MAX_LEAF_TABLES {
+            return Err(MapError::NoMemory);
+        }
+        let frame = frames
             .allocate(FrameOwner::PageTable(pid))
             .ok_or(MapError::NoMemory)?;
         unsafe {
-            zero_frame(table_frame);
-            write_entry(
-                space.directory,
-                directory_index,
-                table_frame.start_address() | 3,
-            );
+            zero_frame(frame);
+            write_entry(space.directory, directory_index, frame.start_address() | 3);
         }
-        space.page_tables[index] = PageTableSlot {
-            directory_index,
-            frame: table_frame.start_address(),
-        };
-        index
+        space.tables += 1;
+        frame.start_address()
     };
-    let table = space.page_tables[slot_index].frame;
     let page_index = ((address >> 12) & 0x1ff) as usize;
     if unsafe { read_entry(table, page_index) } & ENTRY_PRESENT != 0 {
         return Err(MapError::AlreadyMapped);
@@ -174,6 +228,19 @@ pub unsafe fn map_user_page(
         write_entry(table, page_index, backing.start_address() | flags);
     }
     Ok(backing.start_address())
+}
+
+/// ARM64 shares anonymous mapping with the portable syscall layer. Runtime
+/// protection transitions are not implemented here and syscall 83 refuses.
+pub unsafe fn map_anonymous_user_page(
+    frames: &mut FrameAllocator,
+    space: &mut AddressSpace,
+    pid: u32,
+    address: u64,
+    writable: bool,
+    executable: bool,
+) -> Result<u64, MapError> {
+    unsafe { map_user_page(frames, space, pid, address, writable, executable) }
 }
 
 /// Whether `address` has a present user mapping in the owned tables.
@@ -215,41 +282,63 @@ pub unsafe fn find_unmapped_run(
 /// # Safety
 ///
 /// `space` must have been produced by `create`. If it is the active CR3 the
-/// caller is responsible for the TLB (`invalidate_page` or a CR3 reload).
+/// caller must instead use `unmap_user_page_fenced`; this wrapper is only
+/// for a never-executed root or one whose translations are already fenced.
+#[allow(dead_code)] // Inactive-root host fixtures; runtime uses the fenced form.
 pub unsafe fn unmap_user_page(
     frames: &mut FrameAllocator,
     space: &mut AddressSpace,
     pid: u32,
     address: u64,
 ) -> Result<(), FrameError> {
-    let directory_index = ((address >> 21) & 0x1ff) as usize;
-    let Some(slot) = space
-        .page_tables
-        .iter()
-        .find(|slot| slot.frame != 0 && slot.directory_index == directory_index)
-    else {
+    // Only for a never-executed or already fully fenced address space.
+    unsafe { unmap_user_page_fenced(frames, space, pid, address, |_, _| {}) }
+}
+
+/// Removes the PTE while retaining its frame charge, completes the caller's
+/// translation fence, and then permits physical-frame reuse.
+///
+/// # Safety
+/// The caller serializes this address space and completes every required
+/// local/remote invalidation in `fence` before it returns. The callback may
+/// inspect ownership but cannot allocate or free through its shared borrow.
+pub unsafe fn unmap_user_page_fenced(
+    frames: &mut FrameAllocator,
+    space: &mut AddressSpace,
+    pid: u32,
+    address: u64,
+    fence: impl FnOnce(&FrameAllocator, u64),
+) -> Result<(), FrameError> {
+    let Some(table) = (unsafe { leaf_table(space, address) }) else {
         return Err(FrameError::NotAllocated);
     };
     let page_index = ((address >> 12) & 0x1ff) as usize;
-    let entry = unsafe { read_entry(slot.frame, page_index) };
+    let entry = unsafe { read_entry(table, page_index) };
     if entry & (ENTRY_PRESENT | ENTRY_USER) != (ENTRY_PRESENT | ENTRY_USER) {
         return Err(FrameError::NotAllocated);
     }
-    frames.free(Frame(entry & ADDRESS_MASK), FrameOwner::UserPage(pid))?;
-    unsafe {
-        write_entry(slot.frame, page_index, 0);
+    let frame = Frame(entry & ADDRESS_MASK);
+    // Refuse a wrong owner before changing either the PTE or its count.
+    match frames.state(frame) {
+        absd_kernel::memory::FrameState::Allocated(owner) if owner == FrameOwner::UserPage(pid) => {
+        }
+        absd_kernel::memory::FrameState::Allocated(owner) => {
+            return Err(FrameError::WrongOwner(owner));
+        }
+        _ => return Err(FrameError::NotAllocated),
     }
+    unsafe {
+        write_entry(table, page_index, 0);
+    }
+    fence(frames, address);
+    frames.free(frame, FrameOwner::UserPage(pid))?;
     Ok(())
 }
 
 /// Physical address backing a user virtual address, via the owned tables.
 pub unsafe fn translate(space: &AddressSpace, address: u64) -> Option<u64> {
-    let directory_index = ((address >> 21) & 0x1ff) as usize;
-    let slot = space
-        .page_tables
-        .iter()
-        .find(|slot| slot.frame != 0 && slot.directory_index == directory_index)?;
-    let entry = unsafe { read_entry(slot.frame, ((address >> 12) & 0x1ff) as usize) };
+    let table = unsafe { leaf_table(space, address) }?;
+    let entry = unsafe { read_entry(table, ((address >> 12) & 0x1ff) as usize) };
     if entry & (ENTRY_PRESENT | ENTRY_USER) != (ENTRY_PRESENT | ENTRY_USER) {
         return None;
     }
@@ -269,21 +358,28 @@ pub unsafe fn destroy(
     pid: u32,
 ) -> Result<usize, FrameError> {
     let mut released = 0;
-    for slot in space.page_tables.iter_mut() {
-        if slot.frame == 0 {
-            continue;
-        }
-        for index in 0..PAGE_TABLE_ENTRIES {
-            let entry = unsafe { read_entry(slot.frame, index) };
-            if entry & ENTRY_PRESENT != 0 {
-                frames.free(Frame(entry & ADDRESS_MASK), FrameOwner::UserPage(pid))?;
-                released += 1;
+    if space.directory != 0 {
+        for leaf in 0..PAGE_TABLE_ENTRIES {
+            let link = unsafe { read_entry(space.directory, leaf) };
+            if link & ENTRY_PRESENT == 0 {
+                continue;
             }
+            assert_eq!(link & 3, 3, "user directory contains a block mapping");
+            let table = link & ADDRESS_MASK;
+            for index in 0..PAGE_TABLE_ENTRIES {
+                let entry = unsafe { read_entry(table, index) };
+                if entry & ENTRY_PRESENT != 0 {
+                    frames.free(Frame(entry & ADDRESS_MASK), FrameOwner::UserPage(pid))?;
+                    released += 1;
+                }
+            }
+            frames.free(Frame(table), FrameOwner::PageTable(pid))?;
+            released += 1;
+            unsafe { write_entry(space.directory, leaf, 0) };
+            space.tables -= 1;
         }
-        frames.free(Frame(slot.frame), FrameOwner::PageTable(pid))?;
-        released += 1;
-        *slot = PageTableSlot::EMPTY;
     }
+    debug_assert_eq!(space.tables, 0);
     for level in [&mut space.directory, &mut space.pdpt, &mut space.root] {
         if *level != 0 {
             frames.free(Frame(*level), FrameOwner::PageTable(pid))?;
@@ -291,5 +387,6 @@ pub unsafe fn destroy(
             *level = 0;
         }
     }
+    space.heap_hint = 0;
     Ok(released)
 }

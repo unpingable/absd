@@ -144,6 +144,13 @@ int absd_spawn_fits(const char *path, const char *const *argv, size_t argc);
 #define ABSD_SPAWN_RT_NOT_A_FILE (-2012)
 #define ABSD_SPAWN_RT_IMAGE_TOO_LARGE (-2013)
 #define ABSD_SPAWN_RT_NOT_A_DIRECTORY (-2014)
+#define ABSD_SPAWN_RT_NOT_PERMITTED (-2015)
+/* An accounted start refused at a fixed session ceiling, named by the
+   runtime only when the kernel's own-account occupancy confirms it. */
+#define ABSD_SPAWN_RT_SESSION_PROCESS_LIMIT (-2016)
+#define ABSD_SPAWN_RT_SESSION_LEASE_LIMIT (-2017)
+#define ABSD_SPAWN_RT_SESSION_PIPE_LIMIT (-2018)
+#define ABSD_SPAWN_RT_SESSION_START_BUSY (-2019)
 
 /* The one translation from a runtime hook's negative result to this libc's
    errno. The runtime's own codes map to the POSIX errno a caller acts on

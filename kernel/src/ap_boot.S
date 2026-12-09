@@ -28,7 +28,7 @@ ap_trampoline_start:
     orl $0x900, %eax               /* EFER.LME | EFER.NXE */
     wrmsr
     movl %cr0, %eax
-    orl $0x80000001, %eax          /* PG | PE */
+    orl $0x80010001, %eax          /* PG | WP | PE: read-only binds from the first paged instruction */
     movl %eax, %cr0
     ljmpl *ap_trampoline_far-1b(%bx)
 
@@ -50,8 +50,10 @@ ap_trampoline_cr3:
 .global ap_trampoline_gdt
 ap_trampoline_gdt:
     .quad 0
-    .quad 0x00af9a000000ffff      /* CPL0 long code */
-    .quad 0x00af92000000ffff      /* CPL0 data */
+    /* Accessed bits already set: the CPU never writes this page, which is
+       read-only while it executes. */
+    .quad 0x00af9b000000ffff      /* CPL0 long code */
+    .quad 0x00af93000000ffff      /* CPL0 data */
 .global ap_trampoline_stack
 ap_trampoline_stack:
     .quad 0                        /* installer: AP_BOOT_STACK top */
@@ -86,6 +88,9 @@ ap_trampoline_end:
 .code64
 .global ap_ipi_stub
 ap_ipi_stub:
+    pushfq                          /* a ring-3 AC must not suspend SMAP */
+    andq $~0x40000, (%rsp)
+    popfq
     pushq %rax
     pushq %rcx
     pushq %rdx
@@ -127,10 +132,16 @@ ap_ipi_stub:
 
 .global ap_spurious_stub
 ap_spurious_stub:
+    pushfq                          /* a ring-3 AC must not suspend SMAP */
+    andq $~0x40000, (%rsp)
+    popfq
     iretq                           /* xAPIC spurious vector gets no EOI */
 
 .global ap_unexpected_stub
 ap_unexpected_stub:
+    pushfq                          /* a ring-3 AC must not suspend SMAP */
+    andq $~0x40000, (%rsp)
+    popfq
     andq $-16, %rsp
     call ap_unexpected              /* marks failure and exits local VM */
     ud2

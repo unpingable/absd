@@ -30,15 +30,10 @@ the kernel's boot identity and the boot tick counter, as
 prints them.
 .It recovery
 how the previous generation of services ended, as the file server recorded
-it for this boot before serving anything: its
-.Li FSD RECOVERY
-line in
-.Pa /var/log/fsd
-(or
-.Pa /var/log/fsd.0
-after a rotation) following this boot's
-.Li started: boot
-line.
+it for this boot in
+.Pa /var/log/fsd-recovery
+before serving requests.
+The fixed record survives ordinary log rotation.
 .Ar previous
 is
 .Li none
@@ -58,10 +53,11 @@ it reaches its budget
 .Pq Xr afterboot 8 .
 .Ar seq
 numbers the generations of this disk.
-Only this boot's line is read: when it is not in either log (rotated out
-or dropped), the line says
+The verdict must match this boot's identity.
+When the file is missing, unreadable, malformed, or for a different boot,
+the line says
 .Li unknown
-and why.
+and gives the reason.
 Why a failed generation failed is printed on the console only;
 .Nm
 does not say.
@@ -91,9 +87,9 @@ Implementation identity stays unknown. A retained recovery record is not a
 promise of the current server's process identity or latest restart.
 .Pp
 .Li recovery_not_retained
-also covers a session without a mounted
-.Pa /var/log ;
-it does not distinguish a missing mount from an expired record.
+means the recovery file is missing or outside the session's
+.Pa /var/log
+mount.
 .Pp
 The payload is bounded to 8192 bytes. File-server requests can still stall;
 the payload bound is not a command deadline. Remote acquisition needs its

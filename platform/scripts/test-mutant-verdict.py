@@ -195,16 +195,28 @@ class Verdict(unittest.TestCase):
         self.assertEqual(verdict_module().cargo_verdict(OK_LOG, 0, ["consumption_and_charge_boundaries"])[0], "SURVIVED")
 
     def test_cli_exit_codes(self):
+        incomplete = FAILED_LOG.split("\ntest result:", 1)[0]
+        cases = (
+            (OK_LOG, 0, "SURVIVED", 1),
+            (FAILED_LOG, 101, "KILLED", 0),
+            (COMPILE_ERROR_LOG, 101, "INVALID", 2),
+            (FAILED_LOG, 124, "INVALID", 2),  # Timeout after a complete failure summary.
+            (FAILED_LOG, -9, "INVALID", 2),   # A direct subprocess was killed.
+            (incomplete, 101, "INVALID", 2),
+            (OTHER_FAILED_LOG, 101, "WRONG", 3),
+        )
         with tempfile.TemporaryDirectory(prefix="absd-verdict-cli-") as temporary:
             log = Path(temporary) / "c.log"
-            for text, rc, want in ((FAILED_LOG, 101, 0), (OK_LOG, 0, 1), (COMPILE_ERROR_LOG, 101, 2), (OTHER_FAILED_LOG, 101, 3)):
-                log.write_text(text)
-                # The real command line, by its literal path (no mutant targets this test).
-                result = subprocess.run([sys.executable, "-I", str(ROOT / "scripts/mutant_verdict.py"),
-                                         "cargo", "--log", str(log), "--rc", str(rc),
-                                         "--expect", "consumption_and_charge_boundaries"],
-                                        capture_output=True, text=True)
-                self.assertEqual(result.returncode, want, result.stdout + result.stderr)
+            for text, rc, verdict, verdict_exit in cases:
+                with self.subTest(rc=rc, verdict=verdict, verdict_exit=verdict_exit):
+                    log.write_text(text)
+                    # The real command line, by its literal path (no mutant targets this test).
+                    result = subprocess.run([sys.executable, "-I", str(ROOT / "scripts/mutant_verdict.py"),
+                                             "cargo", "--log", str(log), "--rc", str(rc),
+                                             "--expect", "consumption_and_charge_boundaries"],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, verdict_exit, result.stdout + result.stderr)
+                    self.assertTrue(result.stdout.startswith(f"VERDICT {verdict} "), result.stdout)
 
 
 STORAGE_MUTANTS = {

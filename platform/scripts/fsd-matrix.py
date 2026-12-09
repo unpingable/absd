@@ -35,6 +35,21 @@ Markers (each printed only when every check behind it held):
   SESSION FAILURE ISOLATION OK   a session that breaks its channel's
                                  framing, faults, or is killed affects no
                                  other session, and its slot serves again
+  FSD ROUTED MOUNT OK            (#124) a session's spare becomes a file
+                                 helper (/home/operator/fsd-route-probe,
+                                 src/bin/fsd_route_probe.rs, uploaded, never
+                                 installed); the session's root view
+                                 attaches it and lists, reads (35- and
+                                 36-byte answers too) and is refused writes
+                                 through it; local files around it are
+                                 served throughout and seen again after
+                                 DETACH
+  FSD ROUTE BLACKHOLE ISOLATION OK
+                                 (#124) a helper that reads and never
+                                 answers: its asker gets -110 after the
+                                 deadline and goes on at once; the session's
+                                 own channel and a second session keep
+                                 doing local work meanwhile
 """
 
 import argparse
@@ -419,7 +434,77 @@ class FsdMatrix(sm.Matrix):
         serial = t.serial()
         self.check("the file server never failed", "FSD FAILED" not in serial, serial[-600:])
         self.mark("SESSION FAILURE ISOLATION OK")
+        self.routed_mount()
         t.stop()
+
+    def routed_mount(self):
+        """absd-coord#124: a routed mount in the session's root view, a
+        working helper and a black-holed one. The pipeline gives the helper
+        and the worker one of the shell's two spares each (derived before
+        anything is attached); the asker, third, borrows the session channel
+        and attaches from the root view, which needs no grant."""
+        t = self.t
+        probe = "/home/operator/fsd-route-probe"
+        rc, out, err = self.ssh(f"cat > {probe}", stdin=(t.root / "fsd-route-probe.elf").read_bytes(), timeout=600)
+        self.check("the route probe is uploaded", rc == 0, f"{rc} {err!r}")
+
+        def pipeline(mode, millis):
+            return f"{probe} helper {mode} | {probe} work relay {millis} | {probe} ask {mode}"
+
+        def result(text, word):
+            found = [line for line in text.splitlines() if line.startswith(word + " ")]
+            return found[-1] if found else ""
+
+        rc, out, err = self.ssh(pipeline("serve", 4000), timeout=300)
+        text = out.decode(errors="replace") + err.decode(errors="replace")
+        helper, ask, work = (result(text, w) for w in ("HELPER", "ASK", "WORK"))
+        print(f"  {helper}\n  {ask}\n  {work}", flush=True)
+        self.check("a helper serves its subtree: listed (35 entries too), read whole (35 and 36 bytes too), read-only, writes refused, local files around it served",
+                   rc == 0 and ask.startswith("ASK serve OK") and helper.startswith("HELPER serve OK")
+                   and work.startswith("WORK OK"), f"rc={rc} {text[-1500:]!r}")
+        self.check("the helper was asked and answered", re.search(r"read=([1-9][0-9]*) answered=\1\b", helper) is not None, helper)
+        self.mark("FSD ROUTED MOUNT OK")
+
+        def concurrent(command):
+            # A second session's local work spans `command`'s.
+            other = self.shell_async([f"{probe} work 9000"])
+            time.sleep(0.5)
+            rc, out, err = self.ssh(command, timeout=300)
+            ro, oo, eo = self.finish(other)
+            return rc, out, err, ro, result("\n".join(lines(eo)), "WORK"), eo
+
+        # Control: the same two workers with nothing routed, for comparison.
+        crc, cout, cerr, cro, csecond, ceo = concurrent(f"{probe} work 4500")
+        control = result("\n".join(lines(cerr)), "WORK")
+        print(f"  control, nothing routed: session {control}\n  control, second session: {csecond}", flush=True)
+        worst = lambda line: int(m.group(1)) if (m := re.search(r"max_ms=(\d+)", line)) else 10**9
+        # Ordinary contention between two writers costs up to about a second
+        # an operation on this storage (measured: 1.3 s). The falsifier is
+        # the deadline: a server that waited on the helper would hold every
+        # local operation for the whole 3 s (route::DEADLINE_TICKS).
+        bound = 2000
+        self.check("control: two sessions' local work with nothing routed",
+                   crc == 0 and cro == 0 and control.startswith("WORK OK") and csecond.startswith("WORK OK"),
+                   f"{control!r} {csecond!r} {cerr!r} {ceo!r}")
+
+        # The black hole, with a second session's local work spanning it.
+        rc, out, err, ro, second, eo = concurrent(pipeline("blackhole", 8000))
+        text = out.decode(errors="replace") + err.decode(errors="replace")
+        helper, ask, work = (result(text, w) for w in ("HELPER", "ASK", "WORK"))
+        print(f"  {helper}\n  {ask}\n  {work}\n  second session: {second}", flush=True)
+        self.check("a black-holed helper: its asker gets -110 after the deadline and goes on at once",
+                   rc == 0 and ask.startswith("ASK blackhole OK") and "first=-110" in ask
+                   and helper.startswith("HELPER blackhole OK") and "answered=0" in helper, f"rc={rc} {text[-1500:]!r}")
+        self.check(f"the session's own channel kept doing local work while the asker waited (worst op under {bound} ms, deadline 3000)",
+                   work.startswith("WORK OK relay") and worst(work) < bound, work)
+        self.check(f"a second session kept doing local work meanwhile (worst op under {bound} ms, deadline 3000)",
+                   ro == 0 and second.startswith("WORK OK") and worst(second) < bound, f"{ro} {second!r} {eo!r}")
+        rc, out, err = self.ssh("cat /home/operator/route-beside; ls /home/operator/route-124")
+        self.check("afterwards the session's files are as before", rc == 0 and lines(out) == ["beside", "underneath"], f"{rc} {out!r} {err!r}")
+        serial = t.serial()
+        self.check("the file server never failed", "FSD FAILED" not in serial, serial[-600:])
+        self.mark("FSD ROUTE BLACKHOLE ISOLATION OK")
+        self.ssh(f"rm -r /home/operator/route-124; rm /home/operator/route-beside /home/operator/route-written {probe}")
 
     def wait_for(self, predicate, timeout=30):
         deadline = time.monotonic() + timeout

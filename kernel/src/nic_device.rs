@@ -3,14 +3,8 @@
 //! This is a closed three-controller dispatch, not a driver registry or new ABI.
 use crate::{e1000, i219_device, rtl8125_device};
 use absd_kernel::nic::NicInfo;
+pub use absd_kernel::nic_link::Backend;
 pub use e1000::{Identity, SendError};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Backend {
-    Legacy,
-    I219,
-    Rtl8125,
-}
 
 static mut BACKEND: Backend = Backend::Legacy;
 static mut IDENTITY: Option<Identity> = None;
@@ -87,11 +81,7 @@ pub fn probe() -> Result<Identity, NicError> {
 pub fn observation() -> [u8; absd_kernel::observation::BYTES] {
     crate::kernel_lock::assert_bsp_device_access();
     let before = crate::sched::now();
-    let driver = match backend() {
-        Backend::Legacy => 1,
-        Backend::I219 => 2,
-        Backend::Rtl8125 => 3,
-    };
+    let driver = u64::from(backend().tag());
     let initialized = present();
     let identity = unsafe { *core::ptr::addr_of!(IDENTITY) }.map(|identity| {
         (
@@ -153,11 +143,13 @@ pub fn present() -> bool {
 }
 pub fn info() -> Option<NicInfo> {
     crate::contain::poll();
-    let info = match backend() {
+    let selected = backend();
+    let info = match selected {
         Backend::I219 => i219_device::info(),
         Backend::Rtl8125 => rtl8125_device::nic_info(),
         Backend::Legacy => e1000::info(),
-    };
+    }
+    .map(|info| selected.stamp(info));
     if let Some(info) = &info {
         note_link(info.flags & absd_kernel::nic::NIC_FLAG_LINK_UP != 0);
     }

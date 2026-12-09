@@ -132,8 +132,9 @@ pub fn button_progress() {
     if progress.expired {
         // This terminal cause must be visible even after managed startup
         // capture ended and journal persistence is no longer available.
-        crate::serial::emergency_presentation();
-        write("ACPI POWER BUTTON outcome=unclean reason=lifecycle-timeout fallback=stop\n");
+        crate::serial::emergency_line(
+            "ACPI POWER BUTTON outcome=unclean reason=lifecycle-timeout fallback=stop\n",
+        );
         crate::exit_qemu(1);
     }
 }

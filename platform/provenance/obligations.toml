@@ -10,6 +10,9 @@
 #             "max" is the accepted count: growth past it fails the check.
 # origin:     the review that raised it.
 
+[release_acknowledgements]
+ccadb-root-store = "The root store data comes from the Common CA Database (CCADB) and is used under CDLA-Permissive-2.0 and the CCADB Data Usage Terms. Its use implies no endorsement by the CCADB or its contributors."
+
 # ------------------------------------------------------------ licensing
 
 [[obligation]]
@@ -297,9 +300,24 @@ applies_to = ["binary"]
 origin = "licence-gate-20261029"
 status = "open"
 note = """Owner decision 2026-10-29 (PICOLIBC-LICENCE-TEXTS.md): Other-1, Other-4, Other-5, Other-15, Other-16, UCB-1 and UCB-2 accepted for Picolibc 1.8.12 at the pinned tarball (sha256 64e8c412...7fa) on conditions: the exact licence and copyright texts in the distribution notices; the Cygnus Support and University of California, Berkeley acknowledgements in the release documentation (UCB-2's exact sentence "This product includes software developed by the University of California, Berkeley and its contributors"); both verified mechanically against the linked-member inventory; nothing implying endorsement.
-Mechanism: scripts/picolibc-provenance.py writes c/picolibc/NOTICES.txt (each label's text as COPYING.picolibc writes it, each consumed input's own header verbatim, the acknowledgements); the licence gate fails when a consumed input ships without its entry, a label's text differs from the reviewed text, or a required acknowledgement is absent; `provenance.py notices operator-image` bundles the notice and lists the acknowledgements in NOTICES.md. Release documentation beyond the notice bundle must carry the acknowledgements too: that step is not yet done and is this obligation's open part.
+Mechanism: scripts/picolibc-provenance.py writes c/picolibc/NOTICES.txt (each label's text as COPYING.picolibc writes it, each consumed input's own header verbatim, the acknowledgements); the licence gate fails when a consumed input ships without its entry, a label's text differs from the reviewed text, or a required acknowledgement is absent; `provenance.py notices operator-image` bundles the notice and lists the acknowledgements in NOTICES.md. Release documentation beyond the notice bundle must carry the acknowledgements too: their canonical text is docs/RELEASE-ACKNOWLEDGEMENTS.md (2026-11-12, #121 review task 9), also in operator/native-c.NOTICE; the licence gate reads that file ([licence_policy] acknowledgements_document) and fails when one is absent; the open part is that published release notes and the release documentation outside this repository copy them. Owner decision 2026-11-12 (#121): the nine accepted texts' scope extends to the host SDK and the native C development image (provenance/config.toml scope_extension); the 26 unapproved labels stay pending.
 Per text: Other-1, Other-4, Other-5, Other-15: preserve the copyright, permission and required disclaimer or notice text in the forms each specifies. Other-16 (Cygnus): notice duplicated; distribution materials acknowledge Cygnus Support; no endorsement. UCB-1 (Berkeley): notice duplicated; distribution materials acknowledge UC Berkeley; no endorsement. UCB-2 (Berkeley): source distributions retain the notice; distributions including binaries display the acknowledgement above; no endorsement. BSD-2-Clause, BSD-3-Clause: source retains, and binary distribution reproduces, the notice, conditions and disclaimer. SunPro (accepted 2026-10-29, second decision): preserve the SunPro notice.
 FreeBSD-1 (libc/include/fenv.h, Copyright (c) 2017 SiFive Inc., sha256 876d003f...24c7, consumed by 6 linked members): accepted 2026-10-29 (second decision) as an owner interpretation of "the FreeBSD License" as BSD-2-Clause, scoped to that file in Picolibc 1.8.12. Not a certified SPDX match: the reviewer notes the text does not distinguish BSD-2-Clause from BSD-2-Clause-Views (same obligations). Obligation: the SiFive copyright notice, the header's grant text and the BSD-2-Clause terms in the distribution notices (c/picolibc/NOTICES.txt carries all three; the gate checks them). Review again if the Picolibc version or the header bytes change, or a linked member begins to incorporate code from it (today: only unreferenced declarations; slice-licgate lane r3/freebsd-1)."""
+
+# https-fetch's built-in root store (tls/src/roots.rs): the webpki-roots
+# crate, CCADB data under CDLA-Permissive-2.0. Not Mozilla's MPL-2.0
+# certdata.txt, which the licence policy denies.
+[[obligation]]
+id = "LIC-ROOT-STORE-CDLA"
+title = "Carry the CDLA-Permissive-2.0 text and the CCADB attribution with any image or source release that carries https-fetch's root store"
+kind = "mechanical"
+applies_to = ["source", "binary"]
+origin = "net-https-default-20261128"
+status = "open"
+note = """Owner decision 2026-11-29 (OQ-20261128T180618Z): CDLA-Permissive-2.0 is approved solely for the pinned webpki-roots dataset and is not on the general allowlist. The exception webpki-roots-ccadb-dataset in provenance/config.toml names the exact identity: webpki-roots 1.0.12, archive sha256 7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297, upstream commit b5d2438fce188490ae60193c187a3b0b02f61d54, 112 anchors with the pin 1925fc997229d40eae5749d78d23e26a70d9477ed170fb60c60188681ef330a5 (tls/src/roots.rs). Any other version, digest or CDLA input fails the gate until the owner decides again.
+Conditions, each time an artifact carries /bin/https-fetch built with the store: section 2.1, the agreement's text accompanies the data (the crate's LICENSE in the notices bundle that `provenance.py notices operator-image-fetch` writes; LICENSES/CDLA-Permissive-2.0.txt, the same bytes, in the source); the CCADB Data Usage Terms, attribution to the Common CA Database (the sentence is in https-fetch(1) and docs/NATIVE-HTTPS-FETCH.md; the release acknowledgements need it as well) and no use of its or a contributor's name as endorsement. There is no source-availability condition.
+Stays open as the standing notice obligation; a release discharges it for that release."""
+acknowledgement_key = "ccadb-root-store"
 
 [[obligation]]
 id = "LIC-PUBLIC-EXPORT-EXAMINATION"

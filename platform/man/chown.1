@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 22, 2026
+.Dd November 29, 2026
 .Dt CHOWN 1
 .Os ABSD
 .Sh NAME
@@ -7,12 +7,11 @@
 .Nd explain absent Unix ownership commands and native filesystem access
 .Sh STATUS
 Not provided as an ABSD executable.
-This is an informational manual page, not a command or an alias in
-.Pa /bin .
-Invoking
-.Nm
-still fails as an unknown command.
 .Sh WHY
+On Unix, use
+.Nm
+to assign a file to a user or group, often so that another account or service
+can manage it.
 Native ABSD filesystem objects have no Unix owner, group, UID/GID identity,
 or mode bits.
 There is no inode ownership metadata for
@@ -32,8 +31,23 @@ shows this session's mount access,
 shows native object metadata without owner or group fields, and
 .Xr stat 1
 shows object identity, the object read-only flag, the covering mount, and
-this session's access.
-These are inspection tools, not ownership or access-changing commands.
+the mount's access when the process has an active FSD channel.
+.Pp
+To limit a native program's filesystem access when launching it,
+.Xr absd-sh 1
+provides the prefixes
+.Ic ro
+and
+.Ic nofs
+for a read-only view or no filesystem channel, respectively.
+They do not apply to interpreted builtins or scripts.
+See
+.Xr chmod 1
+for an example.
+.Sh LIMITS
+SSH and enrolled local sessions share one operator identity.
+There is no command to transfer custody of a file or its grants to
+another account, and there are no per-file ownership fields to change.
 .Sh PLANNED
 Under absd-coord issue #261,
 .Ql access show

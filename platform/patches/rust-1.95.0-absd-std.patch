@@ -1434,7 +1434,7 @@ new file mode 100644
 index 0000000..c79f915
 --- /dev/null
 +++ b/library/std/src/sys/process/absd.rs
-@@ -0,0 +1,1035 @@
+@@ -0,0 +1,1040 @@
 +//! ABSD: `std::process` two ways (the kernel's `docs/PROCESS-STARTUP.md`).
 +//!
 +//! **From a file.** A process that holds the kernel's spawn right and no
@@ -1529,6 +1529,11 @@ index 0000000..c79f915
 +        -2012 => (IsADirectory, "the program path is not a regular file"),
 +        -2013 => (FileTooLarge, "the program image exceeds 32 MiB"),
 +        -2014 => (NotADirectory, "the working directory is not a directory"),
++        -2015 => (PermissionDenied, "this process has no spawn right: it was started without one (see process(7))"),
++        -2016 => (QuotaExceeded, "this session is at its limit of 8 processes, counting its shell: wait for one to end (see process(7))"),
++        -2017 => (QuotaExceeded, "this session is at its limit of 8 file-server leases, one per program with file access: wait for one to end (see process(7))"),
++        -2018 => (QuotaExceeded, "this session is at its limit of 24 pipes for program input and output: wait for a program to end (see process(7))"),
++        -2019 => (ResourceBusy, "another program in this session is starting, and a session starts one at a time: try again (see process(7))"),
 +        -2101 => (PermissionDenied, "init refused the spawn: not permitted"),
 +        -2102 => (ResourceBusy, "init refused the spawn: slot unavailable"),
 +        -2103 => (InvalidInput, "init refused the spawn: malformed request"),

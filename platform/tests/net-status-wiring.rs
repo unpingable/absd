@@ -158,3 +158,75 @@ fn owner_readback_change_republishes_and_unknown_clears_prior_binding() {
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn application_standing_is_published_at_once_for_policy_and_bounded_for_grant_counts() {
+    use absd_fsd::net_status::{AppPolicy, Appnet};
+    use diagnostics::GRANT_COUNT_TICKS;
+    let dir = directory("appnet");
+    let path = dir.join("sample");
+    let watch = NetWatch {
+        carrier: Carrier::Up,
+        disabled: Some(false),
+    };
+    let read = |path: &std::path::Path| Record::parse(&std::fs::read(path).unwrap()).unwrap();
+    let standing = |policy, generation, live| Appnet { policy, generation, live, capacity: 6 };
+    let mut diagnostics = owner();
+    // Never told: the version 2 record, as before.
+    diagnostics.fresh_to(&path, &watch, observation(1000, 1000, false, false));
+    assert_eq!(&std::fs::read(&path).unwrap()[..8], b"ABSDNET2");
+    assert_eq!(read(&path).appnet, None);
+    // Told: the next fresh sample carries it, without waiting for the hourly period.
+    diagnostics.set_appnet(standing(AppPolicy::Default, 1, 0));
+    diagnostics.fresh_to(&path, &watch, observation(1001, 1001, false, false));
+    assert_eq!(&std::fs::read(&path).unwrap()[..8], b"ABSDNET3");
+    assert_eq!((read(&path).end, read(&path).appnet), (1001, Some(standing(AppPolicy::Default, 1, 0))));
+    // Unchanged standing: nothing is written.
+    diagnostics.fresh_to(&path, &watch, observation(1002, 1002, false, false));
+    assert_eq!(read(&path).end, 1001);
+    // A grant count alone waits out its bound, then is published.
+    diagnostics.set_appnet(standing(AppPolicy::Default, 1, 1));
+    diagnostics.fresh_to(&path, &watch, observation(1001 + GRANT_COUNT_TICKS - 1, 1001 + GRANT_COUNT_TICKS - 1, false, false));
+    assert_eq!((read(&path).end, read(&path).appnet.unwrap().live), (1001, 0));
+    diagnostics.fresh_to(&path, &watch, observation(1001 + GRANT_COUNT_TICKS, 1001 + GRANT_COUNT_TICKS, false, false));
+    assert_eq!((read(&path).end, read(&path).appnet.unwrap().live), (1001 + GRANT_COUNT_TICKS, 1));
+    // A revocation is not held back by that bound, even one tick later.
+    let revoked = standing(AppPolicy::File, 2, 0);
+    diagnostics.set_appnet(revoked);
+    diagnostics.fresh_to(&path, &watch, observation(1002 + GRANT_COUNT_TICKS, 1002 + GRANT_COUNT_TICKS, false, false));
+    assert_eq!((read(&path).end, read(&path).appnet), (1002 + GRANT_COUNT_TICKS, Some(revoked)));
+    // A publication made for another reason carries the current count with it.
+    diagnostics.set_appnet(standing(AppPolicy::File, 2, 1));
+    diagnostics.fresh_to(&path, &watch, observation(1003 + GRANT_COUNT_TICKS, 1003 + GRANT_COUNT_TICKS, true, false));
+    assert_eq!(read(&path).appnet.unwrap().live, 1);
+    assert!(oplog::take().is_empty());
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn a_failed_application_publication_is_retried_by_the_file_bound_not_every_sample() {
+    use absd_fsd::net_status::{AppPolicy, Appnet};
+    let dir = directory("appnet-failed");
+    let parent = dir.join("missing");
+    let path = parent.join("sample");
+    let watch = NetWatch {
+        carrier: Carrier::Up,
+        disabled: Some(false),
+    };
+    let mut diagnostics = owner();
+    diagnostics.set_appnet(Appnet { policy: AppPolicy::Default, generation: 1, live: 0, capacity: 6 });
+    diagnostics.fresh_to(&path, &watch, observation(1000, 1000, false, false)); // fails: no directory
+    assert_eq!(oplog::take().len(), 1);
+    std::fs::create_dir(&parent).unwrap();
+    // The standing has not changed since the attempt, so it does not force another write.
+    diagnostics.fresh_to(&path, &watch, observation(1001, 1001, false, false));
+    assert!(!path.exists());
+    // The file's own five-second retry writes it.
+    diagnostics.fresh_to(&path, &watch, observation(6000, 6000, false, false));
+    let record = Record::parse(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record.appnet.map(|a| a.policy), Some(AppPolicy::Default));
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(parent).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}

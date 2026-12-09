@@ -3,6 +3,336 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=ABSD_USER_LINUX_L1");
+    let linux_l1 = env::var("ABSD_USER_LINUX_L1").unwrap_or_else(|_| "0".into());
+    assert!(["0", "1"].contains(&linux_l1.as_str()));
+    if linux_l1 == "1" {
+        let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"))
+            .parent()
+            .expect("kernel root")
+            .join("tests/fixtures/linux-l1");
+        let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+        let object = out.join("linux_l1.o");
+        let image = out.join("linux_l1.elf");
+        for name in ["linux_l1.S", "linux_l1.ld"] {
+            println!("cargo:rerun-if-changed={}", root.join(name).display());
+        }
+        assert!(
+            std::process::Command::new("as")
+                .arg("--64")
+                .arg("-o")
+                .arg(&object)
+                .arg(root.join("linux_l1.S"))
+                .status()
+                .expect("assemble Linux L1 fixture")
+                .success()
+        );
+        assert!(
+            std::process::Command::new("ld")
+                .arg("-static")
+                .arg("-T")
+                .arg(root.join("linux_l1.ld"))
+                .arg("-o")
+                .arg(&image)
+                .arg(&object)
+                .status()
+                .expect("link Linux L1 fixture")
+                .success()
+        );
+        println!("cargo:rerun-if-env-changed=ABSD_LINUX_L1_FIXTURE_EMBED");
+        println!(
+            "cargo:rustc-env=ABSD_LINUX_L1_FIXTURE_EMBED={}",
+            image.display()
+        );
+    } else {
+        embed("ABSD_LINUX_L1_FIXTURE_EMBED", "linux_l1.elf");
+    }
+    println!("cargo:rerun-if-env-changed=ABSD_USER_LINUX_L2");
+    let linux_l2 = env::var("ABSD_USER_LINUX_L2").unwrap_or_else(|_| "0".into());
+    assert!(["0", "1"].contains(&linux_l2.as_str()));
+    println!("cargo:rerun-if-env-changed=ABSD_LINUX_L2_BUSYBOX");
+    println!("cargo:rustc-check-cfg=cfg(absd_negative_full)");
+    println!("cargo:rerun-if-env-changed=ABSD_L2_NEGATIVE_FULL");
+    if env::var("ABSD_L2_NEGATIVE_FULL").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=absd_negative_full");
+    }
+    if let Ok(path) = env::var("ABSD_LINUX_L2_BUSYBOX") {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    if linux_l2 == "1" {
+        let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"))
+            .parent()
+            .expect("kernel root")
+            .join("tests/fixtures/linux-l2");
+        let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+        let object = out.join("declared_image.o");
+        let image = out.join("declared_image.elf");
+        let source = root.join("declared_image.S");
+        println!("cargo:rerun-if-changed={}", source.display());
+        assert!(
+            std::process::Command::new("as")
+                .arg("--64")
+                .arg("--defsym")
+                .arg("LINUX_ORACLE=0")
+                .arg("-o")
+                .arg(&object)
+                .arg(&source)
+                .status()
+                .expect("assemble declared-image fixture")
+                .success()
+        );
+        assert!(
+            std::process::Command::new("ld")
+                .arg("-pie")
+                .arg("--no-dynamic-linker")
+                .arg("-z")
+                .arg("pack-relative-relocs")
+                .arg("--build-id=0x000102030405060708090a0b0c0d0e0f10111213")
+                .arg("-o")
+                .arg(&image)
+                .arg(&object)
+                .status()
+                .expect("link declared-image fixture")
+                .success()
+        );
+        let supervised_object = out.join("supervised_tp_image.o");
+        assert!(
+            std::process::Command::new("as")
+                .arg("--64")
+                .arg("--defsym")
+                .arg("LINUX_ORACLE=0")
+                .arg("--defsym")
+                .arg("LINUX_SUPERVISED=1")
+                .arg("-o")
+                .arg(&supervised_object)
+                .arg(&source)
+                .status()
+                .expect("assemble supervised-TP fixture")
+                .success()
+        );
+        let supervised = out.join("supervised_tp_image.elf");
+        assert!(
+            std::process::Command::new("ld")
+                .arg("-pie")
+                .arg("--no-dynamic-linker")
+                .arg("-z")
+                .arg("pack-relative-relocs")
+                .arg("--build-id=0x000102030405060708090a0b0c0d0e0f10111213")
+                .arg("--entry=supervised_tp_entry")
+                .arg("-o")
+                .arg(&supervised)
+                .arg(&supervised_object)
+                .status()
+                .expect("link supervised-TP fixture")
+                .success()
+        );
+        println!(
+            "cargo:rustc-env=ABSD_SUPERVISED_TP_IMAGE_EMBED={}",
+            supervised.display()
+        );
+        for (name, fault, pairs) in [
+            ("memory_ops", 0, 0),
+            ("memory_fault", 1, 0),
+            ("memory_stress", 0, 1024),
+        ] {
+            let source = root.join("memory_ops.S");
+            println!("cargo:rerun-if-changed={}", source.display());
+            let object = out.join(format!("{name}.o"));
+            assert!(
+                std::process::Command::new("as")
+                    .arg("--64")
+                    .arg("--defsym")
+                    .arg(format!("FAULT_AFTER_RELEASE={fault}"))
+                    .arg("--defsym")
+                    .arg("ABSD_RULES=1")
+                    .arg("--defsym")
+                    .arg(format!("REPEAT_PAIRS={pairs}"))
+                    .arg("-o")
+                    .arg(&object)
+                    .arg(&source)
+                    .status()
+                    .expect("assemble memory fixture")
+                    .success()
+            );
+            let image = out.join(format!("{name}.elf"));
+            assert!(
+                std::process::Command::new("ld")
+                    .arg("-pie")
+                    .arg("--no-dynamic-linker")
+                    .arg("-z")
+                    .arg("pack-relative-relocs")
+                    .arg("--build-id=0x000102030405060708090a0b0c0d0e0f10111213")
+                    .arg("-o")
+                    .arg(&image)
+                    .arg(&object)
+                    .status()
+                    .expect("link memory fixture")
+                    .success()
+            );
+            let variable = match name {
+                "memory_ops" => "ABSD_MEMORY_OPS_IMAGE_EMBED",
+                "memory_fault" => "ABSD_MEMORY_FAULT_IMAGE_EMBED",
+                "memory_stress" => "ABSD_MEMORY_STRESS_IMAGE_EMBED",
+                _ => unreachable!(),
+            };
+            println!("cargo:rustc-env={variable}={}", image.display());
+        }
+        for (name, controller_loss, release_before_reply, write_errors) in [
+            ("transfer", 0, 0, 0),
+            ("transfer_loss", 1, 0, 0),
+            ("transfer_release", 0, 1, 0),
+            ("transfer_error", 0, 0, 1),
+            ("transfer_spin", 2, 0, 0),
+        ] {
+            let source = root.join("transfer.S");
+            println!("cargo:rerun-if-changed={}", source.display());
+            let object = out.join(format!("{name}.o"));
+            assert!(
+                std::process::Command::new("as")
+                    .arg("--64")
+                    .arg("--defsym")
+                    .arg(format!("CONTROLLER_LOSS={controller_loss}"))
+                    .arg("--defsym")
+                    .arg(format!("RELEASE_BEFORE_REPLY={release_before_reply}"))
+                    .arg("--defsym")
+                    .arg("SHORT_NATIVE_WRITE=1")
+                    .arg("--defsym")
+                    .arg(format!("WRITE_ERRORS={write_errors}"))
+                    .arg("-o")
+                    .arg(&object)
+                    .arg(&source)
+                    .status()
+                    .expect("assemble transfer fixture")
+                    .success()
+            );
+            let image = out.join(format!("{name}.elf"));
+            assert!(
+                std::process::Command::new("ld")
+                    .arg("-pie")
+                    .arg("--no-dynamic-linker")
+                    .arg("-z")
+                    .arg("pack-relative-relocs")
+                    .arg("--build-id=0x000102030405060708090a0b0c0d0e0f10111213")
+                    .arg("-o")
+                    .arg(&image)
+                    .arg(&object)
+                    .status()
+                    .expect("link transfer fixture")
+                    .success()
+            );
+            let variable = match name {
+                "transfer" => "ABSD_TRANSFER_IMAGE_EMBED",
+                "transfer_loss" => "ABSD_TRANSFER_LOSS_IMAGE_EMBED",
+                "transfer_release" => "ABSD_TRANSFER_RELEASE_IMAGE_EMBED",
+                "transfer_error" => "ABSD_TRANSFER_ERROR_IMAGE_EMBED",
+                "transfer_spin" => "ABSD_TRANSFER_SPIN_IMAGE_EMBED",
+                _ => unreachable!(),
+            };
+            println!("cargo:rustc-env={variable}={}", image.display());
+        }
+        let musl_object = out.join("musl_startup.o");
+        let musl_source = root.join("musl_startup.S");
+        println!("cargo:rerun-if-changed={}", musl_source.display());
+        assert!(
+            std::process::Command::new("as")
+                .arg("--64")
+                .arg("-o")
+                .arg(&musl_object)
+                .arg(&musl_source)
+                .status()
+                .expect("assemble musl fixture")
+                .success()
+        );
+        let musl_image = out.join("musl_startup.elf");
+        assert!(
+            std::process::Command::new("ld")
+                .arg("-pie")
+                .arg("--no-dynamic-linker")
+                .arg("-z")
+                .arg("pack-relative-relocs")
+                .arg("--build-id=0x000102030405060708090a0b0c0d0e0f10111213")
+                .arg("-o")
+                .arg(&musl_image)
+                .arg(&musl_object)
+                .status()
+                .expect("link musl fixture")
+                .success()
+        );
+        println!(
+            "cargo:rustc-env=ABSD_MUSL_IMAGE_EMBED={}",
+            musl_image.display()
+        );
+        let bulk_object = out.join("linux_l2_bulk.o");
+        let bulk_source = root.join("linux_l2_bulk.S");
+        println!("cargo:rerun-if-changed={}", bulk_source.display());
+        assert!(
+            std::process::Command::new("as")
+                .arg("--64")
+                .arg("-o")
+                .arg(&bulk_object)
+                .arg(&bulk_source)
+                .status()
+                .expect("assemble bulk Linux fixture")
+                .success()
+        );
+        let bulk_image = out.join("linux_l2_bulk.elf");
+        assert!(
+            std::process::Command::new("ld")
+                .arg("-pie")
+                .arg("--no-dynamic-linker")
+                .arg("-z")
+                .arg("pack-relative-relocs")
+                .arg("--build-id=0x000102030405060708090a0b0c0d0e0f10111213")
+                .arg("-o")
+                .arg(&bulk_image)
+                .arg(&bulk_object)
+                .status()
+                .expect("link bulk Linux fixture")
+                .success()
+        );
+        println!(
+            "cargo:rustc-env=ABSD_LINUX_L2_BULK_IMAGE={}",
+            bulk_image.display()
+        );
+        let publication = out.join("publication_image.elf");
+        assert!(
+            std::process::Command::new("ld")
+                .arg("-pie")
+                .arg("--no-dynamic-linker")
+                .arg("-z")
+                .arg("pack-relative-relocs")
+                .arg("--build-id=0x000102030405060708090a0b0c0d0e0f10111213")
+                .arg("--entry=publication_linux_exit")
+                .arg("-o")
+                .arg(&publication)
+                .arg(&object)
+                .status()
+                .expect("link supervised-publication fixture")
+                .success()
+        );
+        println!(
+            "cargo:rustc-env=ABSD_DECLARED_IMAGE_EMBED={}",
+            image.display()
+        );
+        println!(
+            "cargo:rustc-env=ABSD_PUBLICATION_IMAGE_EMBED={}",
+            publication.display()
+        );
+    } else {
+        embed("ABSD_DECLARED_IMAGE_EMBED", "declared_image.elf");
+        embed("ABSD_SUPERVISED_TP_IMAGE_EMBED", "supervised_tp_image.elf");
+        embed("ABSD_MEMORY_OPS_IMAGE_EMBED", "memory_ops.elf");
+        embed("ABSD_MEMORY_FAULT_IMAGE_EMBED", "memory_fault.elf");
+        embed("ABSD_MEMORY_STRESS_IMAGE_EMBED", "memory_stress.elf");
+        embed("ABSD_TRANSFER_IMAGE_EMBED", "transfer.elf");
+        embed("ABSD_TRANSFER_LOSS_IMAGE_EMBED", "transfer_loss.elf");
+        embed("ABSD_TRANSFER_RELEASE_IMAGE_EMBED", "transfer_release.elf");
+        embed("ABSD_TRANSFER_ERROR_IMAGE_EMBED", "transfer_error.elf");
+        embed("ABSD_TRANSFER_SPIN_IMAGE_EMBED", "transfer_spin.elf");
+        embed("ABSD_MUSL_IMAGE_EMBED", "musl_startup.elf");
+        embed("ABSD_LINUX_L2_BULK_IMAGE", "linux_l2_bulk.elf");
+        embed("ABSD_PUBLICATION_IMAGE_EMBED", "publication_image.elf");
+    }
     println!("cargo:rerun-if-env-changed=ABSD_FSD_ACCOUNTED");
     let accounted = env::var("ABSD_FSD_ACCOUNTED").unwrap_or_else(|_| "0".into());
     assert!(

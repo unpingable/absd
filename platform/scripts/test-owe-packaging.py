@@ -14,12 +14,40 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import operator_image as oi
 import operator_build_receipt as obr
 
-UTILS_COMMIT = "ed288eefc9d7322f4ff7c1aaf19b5a779a9e9542"
-UTILS_TREE = "044f72892095f4907c50a809213b0b0bab2a4f12"
-UTILS = Path(subprocess.check_output([
-    "/bin/sh", "-ec", "root=$1; . \"$2\"; absd_source UTILS",
-    "sh", str(ROOT), str(ROOT / "scripts/inputs.sh"),
-], text=True).strip())
+UTILS_COMMIT = "4606e24a1bcf4296222e881a18d5637460711be2"
+UTILS_TREE = "164fd909be8d23ee38669bf4960bc771f4786dba"
+
+
+def declared_utils():
+    """The utils input this run declares, resolved by scripts/inputs.sh as every
+    script resolves it (ABSD_UTILS_SOURCE first; the gates always set it), and
+    the reason when nothing is declared."""
+    run = subprocess.run([
+        "/bin/sh", "-ec", "root=$1; . \"$2\"; absd_source UTILS",
+        "sh", str(ROOT), str(ROOT / "scripts/inputs.sh"),
+    ], capture_output=True, text=True)
+    source = run.stdout.strip()
+    return (Path(source) if run.returncode == 0 and source else None), run.stderr.strip()
+
+
+def pinned_utils(test):
+    # The declared utils input must exist and be the pin; anything else is
+    # an explicit failure naming what to set, never a fallback.
+    source, why = declared_utils()
+    hint = f"set ABSD_UTILS_SOURCE to a checkout of {UTILS_COMMIT}"
+    if source is None:
+        test.fail(f"utils input is not declared ({why}): {hint}")
+    identity = []
+    for rev in ("HEAD", "HEAD^{tree}"):
+        run = subprocess.run(["git", "-C", str(source), "rev-parse", "--verify", rev],
+                             capture_output=True, text=True)
+        if run.returncode != 0:
+            test.fail(f"utils input {source} is not a checkout ({run.stderr.strip()}): {hint}")
+        identity.append(run.stdout.strip())
+    if tuple(identity) != (UTILS_COMMIT, UTILS_TREE):
+        test.fail(f"utils input {source} is {identity[0]} (tree {identity[1]}), "
+                  f"not the pin {UTILS_COMMIT} (tree {UTILS_TREE}): {hint}")
+    return source
 
 
 def load_native():
@@ -35,8 +63,7 @@ class OwePackagingTests(unittest.TestCase):
         text = (ROOT / "scripts/inputs.sh").read_text()
         self.assertIn(f"ABSD_UTILS_COMMIT={UTILS_COMMIT}", text)
         self.assertIn(f"ABSD_UTILS_TREE={UTILS_TREE}", text)
-        self.assertEqual(subprocess.check_output(["git", "-C", str(UTILS), "rev-parse", "HEAD"], text=True).strip(), UTILS_COMMIT)
-        self.assertEqual(subprocess.check_output(["git", "-C", str(UTILS), "rev-parse", "HEAD^{tree}"], text=True).strip(), UTILS_TREE)
+        pinned_utils(self)
         authpath_test = (ROOT / "scripts/test-authpath-packaging.py").read_text()
         self.assertIn(f"COMMIT = '{UTILS_COMMIT}'", authpath_test)
         self.assertIn(f"TREE = '{UTILS_TREE}'", authpath_test)
@@ -79,6 +106,7 @@ class OwePackagingTests(unittest.TestCase):
 
     def test_kernel_fault_is_opt_in_and_invalid_values_do_not_create_inputs(self):
         commands = []
+        environments = []
 
         class Process:
             def __init__(self, command, stdout=None, stderr=None):
@@ -94,18 +122,25 @@ class OwePackagingTests(unittest.TestCase):
             def kill(self):
                 raise AssertionError("successful fixture must not be killed")
 
-        def popen(command, **kwargs):
+        def popen(command, *, env, **kwargs):
             commands.append(command)
+            environments.append(env)
             return Process(command, **kwargs)
 
+        build_env = {"PATH": "/test/bin", "ABSD_FSD_ACCOUNTED": "1"}
         with tempfile.TemporaryDirectory() as work, \
+             mock.patch.dict(os.environ, build_env, clear=True), \
              mock.patch.object(oi, "kernel_make", return_value=["make"]), \
              mock.patch.object(oi.subprocess, "Popen", popen):
             oi.kernel_iso(Path("/kernel"), 0, "worker", work=Path(work))
             self.assertIn("LOGD_FAULT=0", commands[-1])
             self.assertNotIn("LOGD_FAULT=1", commands[-1])
-            oi.kernel_iso(Path("/kernel"), 0, "worker", work=Path(work), logd_fault="1")
+            self.assertIsNone(environments[-1])
+            oi.kernel_iso(Path("/kernel"), 0, "worker", work=Path(work), logd_fault="1",
+                          fsd_accounted="0")
             self.assertIn("LOGD_FAULT=1", commands[-1])
+            self.assertEqual(environments[-1], dict(build_env, ABSD_FSD_ACCOUNTED="0"))
+            self.assertEqual(dict(os.environ), build_env)
             before = len(commands)
             before_inputs = set(Path(work).glob("input-*.bin"))
             with self.assertRaises(ValueError):
@@ -220,9 +255,43 @@ class NativeContractTests(unittest.TestCase):
             module.OweMatrix.query(self.matrix(module, unknown))
 
     def test_utils_identity_does_not_depend_on_parent_environment(self):
+        # The identity is the tree's pin (scripts/inputs.sh), not whatever the
+        # parent exports. Only the declared input's location crosses: clearing
+        # it too would leave inputs.sh to pick an ambient ../absd-utils or
+        # absd-inputs.local.sh, a hidden input the gate never declared.
         module = load_native()
-        with mock.patch.dict(os.environ, {}, clear=True):
+        source = pinned_utils(self)
+        contrary = "0" * 40
+        with mock.patch.dict(os.environ, {"ABSD_UTILS_SOURCE": str(source),
+                                          "ABSD_UTILS_COMMIT": contrary,
+                                          "ABSD_UTILS_TREE": contrary}, clear=True):
             self.assertEqual(module.utils_identity(), (UTILS_COMMIT, UTILS_TREE))
+
+    def test_utils_identity_refuses_an_absent_or_other_input(self):
+        module = load_native()
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            # A tree with nothing beside it: no ../absd-utils, no absd-inputs.local.sh.
+            (work / "platform/scripts").mkdir(parents=True)
+            (work / "platform/scripts/inputs.sh").write_bytes((ROOT / "scripts/inputs.sh").read_bytes())
+            other = work / "other-utils"
+            other.mkdir()
+            git = ["git", "-C", str(other), "-c", "user.name=fixture", "-c", "user.email=fixture@invalid",
+                   "-c", "commit.gpgsign=false"]
+            quiet = dict(check=True, capture_output=True, env={"GIT_CONFIG_GLOBAL": os.devnull,
+                                                                "GIT_CONFIG_NOSYSTEM": "1", "PATH": os.defpath})
+            subprocess.run(git + ["init", "-q"], **quiet)
+            subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "not the pin"], **quiet)
+            with mock.patch.object(module.om.oi, "ROOT", work / "platform"):
+                with mock.patch.dict(os.environ, {}, clear=True), \
+                     self.assertRaisesRegex(ValueError, "no utils input is declared"):
+                    module.utils_identity()
+                with mock.patch.dict(os.environ, {"ABSD_UTILS_SOURCE": str(other)}, clear=True), \
+                     self.assertRaisesRegex(ValueError, f"utils source is not {UTILS_COMMIT}"):
+                    module.utils_identity()
+                with mock.patch.dict(os.environ, {"ABSD_UTILS_SOURCE": str(work / "absent")}, clear=True), \
+                     self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                    module.utils_identity()
 
     def test_fault_manifest_matches_the_fault_iso(self):
         module = load_native()

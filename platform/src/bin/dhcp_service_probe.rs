@@ -5,6 +5,9 @@ use absd_net::{
     NicLink,
     dhcp::{Owner, Policy},
 };
+
+#[path = "dhcp_service_probe/lifecycle.rs"]
+mod lifecycle;
 use absd_runtime::{
     RIGHT_READ, RIGHT_WRITE,
     process::{SPAWN_NO_SPAWN, spawn_image_raw},
@@ -184,7 +187,13 @@ fn run() -> Result<(), String> {
     }
 }
 fn main() -> std::process::ExitCode {
-    match run() {
+    let mut arguments = std::env::args().skip(1);
+    let result = match (arguments.next().as_deref(), arguments.next()) {
+        (None, None) => run(),
+        (Some("--direct-lease-lifecycle"), None) => lifecycle::run(),
+        _ => Err("expected no arguments or --direct-lease-lifecycle".into()),
+    };
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             println!("DHCP ERROR {error}");

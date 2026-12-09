@@ -5,8 +5,9 @@ import os
 import subprocess
 import tempfile
 ROOT=Path(__file__).resolve().parents[2]
+# The stand-in runtime is its own crate: ps shares its row decoder with top
+# as a module file, which names absd_runtime from the crate root.
 STUB=r'''
-mod absd_runtime {
     pub fn link_anchor() {}
     #[path="OBSERVATION"] pub mod observation;
     pub unsafe fn syscall3(number:u64,_:u64,address:u64,query:u64)->i64 {
@@ -24,15 +25,17 @@ mod absd_runtime {
         }
         0
     }
-}
 '''.replace('OBSERVATION',str(ROOT/'runtime/src/observation.rs'))
-actual='\n'.join(line for line in (ROOT/'src/bin/ps.rs').read_text().splitlines() if not line.startswith(('#!','//!')))
+# Keep ps's relative module paths anchored to the command tree.
+actual='\n'.join(line for line in (ROOT/'src/bin/ps.rs').read_text().replace('"../',f'"{ROOT/"src"}/').splitlines() if not line.startswith(('#!','//!')))
 with tempfile.TemporaryDirectory(prefix='absd-process-capacity-') as temp:
     wire=Path(temp)/'capacity-wire-tests'
     subprocess.run(['rustc','--edition=2024','--test',str(ROOT/'runtime/src/capacity_wire.rs'),'-o',str(wire)],check=True)
     subprocess.run([str(wire)],check=True)
-    source=Path(temp)/'ps.rs';binary=Path(temp)/'ps';source.write_text(STUB+actual)
-    subprocess.run(['rustc','--edition=2024','-Adead_code',str(source),'-o',str(binary)],check=True)
+    runtime=Path(temp)/'absd_runtime.rs';library=Path(temp)/'libabsd_runtime.rlib';runtime.write_text(STUB)
+    subprocess.run(['rustc','--edition=2024','--crate-type=rlib','--crate-name=absd_runtime',str(runtime),'-o',str(library)],check=True)
+    source=Path(temp)/'ps.rs';binary=Path(temp)/'ps';source.write_text(actual)
+    subprocess.run(['rustc','--edition=2024','-Adead_code','--extern',f'absd_runtime={library}',str(source),'-o',str(binary)],check=True)
     for mode in ('known','old','bad'):
         result=subprocess.run([str(binary)],env={**os.environ,'CAPACITY_CASE':mode},capture_output=True)
         if mode=='known':

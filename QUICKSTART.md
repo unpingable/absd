@@ -1,8 +1,8 @@
-# ABSD Developer Preview 3 quickstart
+# ABSD Developer Preview 4 quickstart
 
-ABSD Developer Preview 3 runs as a QEMU guest on an x86-64 Linux host.
+ABSD Developer Preview 4 runs as a QEMU guest on an x86-64 Linux host.
 This guide takes you from the downloaded files to an SSH session in the
-guest, an edited file that survives a reboot, and a clean removal.
+guest, a small C program that survives a reboot, and a clean removal.
 It needs no ABSD build tools.
 
 ## Check the host and the files
@@ -11,12 +11,12 @@ Use an Ubuntu 24.04 x86-64 host with QEMU 8.2, Python 3.11 or newer,
 the OpenSSH client and GNU coreutils. The Ubuntu packages are
 `qemu-system-x86`, `python3`, `openssh-client` and `coreutils`.
 The guest has one CPU, 256 MiB of memory, an e1000 network card and an
-IDE disk. The commands below select QEMU's software emulation (TCG),
-which is what this kit was tested with. It is slower than KVM.
+2 GiB IDE disk, distributed compressed. The commands below select QEMU's
+software emulation (TCG).
 
 You need four downloaded files in one directory: `SHA256SUMS`,
 `SHA256SUMS.source`, `QUICKSTART.md` (this guide) and
-`absd-preview-3-operator.tar.gz`.
+`absd-preview-4-operator.tar.gz`.
 
 The checksum lists show that the files match the lists. They cannot
 show who wrote the lists. You were given a SHA-256 value for
@@ -26,16 +26,16 @@ that value in place of `DIGEST` and run:
 ```sh
 echo "DIGEST  SHA256SUMS" | sha256sum -c --strict - &&
 sha256sum -c --strict SHA256SUMS &&
-mkdir preview3-operator &&
-tar -xzf absd-preview-3-operator.tar.gz -C preview3-operator &&
-cd preview3-operator &&
+mkdir preview4-operator &&
+tar -xzf absd-preview-4-operator.tar.gz -C preview4-operator &&
+cd preview4-operator &&
 sha256sum -c --strict SHA256SUMS &&
 python3 absd-try.py verify .
 ```
 
 Each step runs only if the one before it succeeded, so nothing is
 unpacked or run from a download that failed its check. The last line of
-output must begin `absd-try: VERIFIED release=absd-preview-3`. If it
+output must begin `absd-try: VERIFIED release=absd-preview-4`. If it
 does not, stop and download the files again.
 
 The first `SHA256SUMS` covers the kit, this guide and
@@ -44,9 +44,8 @@ the disk, the manifest and the helper scripts. The kit carries a copy of
 this guide. That copy is for use after the steps above. Do not start
 from an unpacked kit whose download you have not checked this way.
 
-The source and notice archives are not needed to run the preview. They
-total about 81 MB. If you download them, put them in the download
-directory and check them there with:
+You can run the preview with the four files above. If you download the
+source and notice archives, check them in the download directory.
 
 ```sh
 sha256sum -c --strict SHA256SUMS.source
@@ -103,7 +102,7 @@ forwarded to port 2222 on this host's loopback address, so run the
 command on the QEMU host. If that host is remote, log in to it first.
 
 The guest greets you with a banner. Its last two lines are
-`Release: absd-preview-3`, the same release name `verify` printed, and
+`Release: absd-preview-4`, the same release name `verify` printed, and
 `Authority is not ambient.`
 
 ## Edit a file and reopen it after shutdown
@@ -126,21 +125,44 @@ cd /home/operator
 echo 'echo previous-program' > preview-run.sh
 ed preview-run.sh
 1c
-echo preview3-edited-program
+echo preview4-edited-program
 .
 w
 q
 ```
 
 Run `/bin/absd-sh preview-run.sh` and check that it prints
-`preview3-edited-program`. Run `sync`, then `shutdown`. Wait for
+`preview4-edited-program`.
+
+## Compile and run a C program in the guest
+
+In the same guest session, start `ed hello.c` and enter these lines.
+
+```text
+a
+#include <stdio.h>
+int main(void) { puts("preview4-native-c-ok"); return 0; }
+.
+w
+q
+```
+
+```sh
+cc hello.c -o hello
+./hello
+sync
+shutdown
+```
+
+Expect `preview4-native-c-ok` from the program and
 `POWERED OFF cleanly (ACPI S5)` in the boot terminal.
 
 Run the same boot command again, then the same fingerprint check and
 login command. The `HOST KEY` line must show the same fingerprint as
 before. In the guest, run
 `cd /home/operator && /bin/absd-sh preview-run.sh` and check for the
-same output. End with `shutdown`.
+same output. Run `cat hello.c` and `./hello` to check that both the
+source and executable survived the reboot. End with `shutdown`.
 
 ## Remove the machine and the key
 
@@ -185,12 +207,13 @@ number of new machines.
 - A very long working directory path is fine. The helper then puts its
   enrollment socket in a private directory under `/tmp`.
 
-## Limits of this preview
+## Known limitations
 
-This kit has no C compiler in the guest (`/bin/cc` is absent) and no
-host C development kit. It has been tested under QEMU with TCG only.
-KVM, physical hardware, recovery after a crash, and full Unix
-compatibility are outside what this guide covers.
+The random filesystem id accounts for the differences between two builds of
+the disk image (see Known limitations in the source archive's `README.md`).
+
+The C example uses the compiler inside the QEMU guest. The kit targets
+TCG and the workflow above assumes a clean shutdown.
 
 As shipped, the guest opens no outbound connections. An HTTPS fetch
 client, `https-fetch`, is installed, but this disk has no network grant

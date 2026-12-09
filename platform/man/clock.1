@@ -1,4 +1,4 @@
-.Dd November 5, 2026
+.Dd November 27, 2026
 .Dt CLOCK 1
 .Os ABSD
 .Sh NAME
@@ -52,11 +52,41 @@ successful: inspect status for the actual outcome. It refuses without a
 configured provider or NIC owner. An unavailable carrier records a failure
 once and waits for carrier; automatic timeout retries back off to the normal
 interval and peer refusals use that interval. Peer replies remain unauthenticated estimates and
-never alter TLS anchor policy.
+never move the time TLS certificates are checked against.
+.Pp
+.Xr https-fetch 1
+checks certificates against this clock when its source is the hardware clock
+or an operator's
+.Cm set ,
+and against the hardware clock when the source is a network estimate.
+The operator's
+.Cm set
+and the machine's hardware clock are therefore the only sources of that
+time.
+A time provider still chooses between them: a successful reply within
+.Cm max-step-seconds
+replaces an operator's
+.Cm set ,
+and
+.Xr https-fetch 1
+then reads the hardware clock again, without a refusal even when that clock
+is wrong, provided it reads 2026 or later.
+The reply is unauthenticated, so a peer on the network path can cause or
+withhold that change.
+With a provider enabled,
+.Cm set
+does not lastingly govern the time certificates are checked against.
 .Pp
 The command requires an authenticated SSH or enrolled local shell with its
 operator control channel, and runs alone, without a pipeline or redirection.
-There is no ambient clock-write authority in ordinary applications. For
+There is no ambient clock-write authority in ordinary applications.
+A shell script the operator runs, by path or with
+.Ic sh Ar file ,
+is read by the session shell itself and acts as the operator:
+.Nm
+.Cm set
+in such a script sets the clock.
+A compiled program started from that script cannot. For
 read-only pipelines use
 .Nm date Fl -status .
 All corrections are boot-local; they do not persist to the RTC or through
@@ -66,5 +96,6 @@ reboot. No time-zone, NTS or clock-slew service is provided.
 2 on invalid shell usage. Network success is reported separately in status.
 .Sh SEE ALSO
 .Xr date 1 ,
+.Xr https-fetch 1 ,
 .Xr time.conf 5 ,
 .Xr absd-sh 1

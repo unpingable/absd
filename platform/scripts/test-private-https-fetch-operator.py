@@ -121,6 +121,14 @@ class PrivateHttpsFetchTests(unittest.TestCase):
                     sys.executable, "-I", str(root / "scripts/test-https-fetch-peer.py"),
                     str(candidates[0]), "--scratch", str(work / "peer"),
                 ], check=True)
+                # As https-fetch is built: the compiled-in root store is the pinned one.
+                pinned = subprocess.run([
+                    "cargo", "+1.95.0", "test", "--manifest-path", str(root / "tls/Cargo.toml"),
+                    "--target", "x86_64-unknown-linux-gnu", "--locked", "--offline", "-j2",
+                    "--lib", "--features", "root-store", "roots::tests",
+                ], env=env, check=True, capture_output=True, text=True)
+                self.assertIn("the_compiled_store_is_the_pinned_one ... ok", pinned.stdout)
+                self.assertIn("test result: ok. 2 passed", pinned.stdout)
             finally:
                 if ring.is_symlink() and ring.readlink() == work / "ring/ring":
                     ring.unlink()

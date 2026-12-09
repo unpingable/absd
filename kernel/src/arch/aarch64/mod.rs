@@ -1,5 +1,4 @@
 //! ARM64 execution state: private to ISA mechanisms, never a transfer ABI.
-use crate::process::MAX_USER_PAGE_TABLES;
 pub const ELF_MACHINE: u16 = 183;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PageTableSlot {
@@ -17,7 +16,8 @@ pub struct AddressSpace {
     pub root: u64,
     pub pdpt: u64,
     pub directory: u64,
-    pub page_tables: [PageTableSlot; MAX_USER_PAGE_TABLES],
+    /// Leaves are found through the owned directory; metadata stays small.
+    pub tables: usize,
     /// Every heap-window page below this address is mapped (0: none known).
     pub heap_hint: u64,
 }
@@ -26,7 +26,7 @@ impl AddressSpace {
         root: 0,
         pdpt: 0,
         directory: 0,
-        page_tables: [PageTableSlot::EMPTY; MAX_USER_PAGE_TABLES],
+        tables: 0,
         heap_hint: 0,
     };
 }
@@ -96,6 +96,10 @@ impl crate::arch::ExecutionState for ExecutionContext {
 impl ExecutionContext {
     pub fn as_ptr(&self) -> *const u64 {
         (self as *const Self).cast()
+    }
+    /// Resume at the `svc` (4 bytes) that trapped, registers unchanged.
+    pub fn restart_svc(&mut self) {
+        self.pc -= 4;
     }
 }
 

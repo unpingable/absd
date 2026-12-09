@@ -25,8 +25,9 @@ release directory (docs/RELEASE.md section 11).
       writes the reconstruction receipt (scripts/reconstruct-release.sh).
 
 The release directory is the one `scripts/release.py build` writes: the
-ISO, the release record, tree/ (bin and share/man), site-defaults/, and the
-importer and services. Every regular file in it is recorded except the
+serving ISO, release record, tree/, site defaults, importer and services,
+stage and selection ISOs, their kernel sidecars, and boot scripts.
+Every regular file in it is recorded except the
 manifest and a reconstruction receipt; each file names its origin in the
 platform build (commands/NAME, ports/NAME, manpages/PATH, NAME.elf) when its
 bytes equal that file, so a rebuild can be compared file by file.
@@ -51,7 +52,10 @@ import tomllib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import absd_inputs
+import restricted_input
 from served_kernel import RELEASE_FEATURES as SERVED_KERNEL_FEATURES
+from served_kernel import FSD_PROFILE_VARIABLE, built_fsd_accounted
+from served_kernel import validate_kernel_features
 
 # /3 binds the stripped boot ELF and retained original/full-debug artifact.
 # Older manifests are reconstructed at their own platform commit.
@@ -300,6 +304,15 @@ def table(doc, dotted):
     for part in dotted.split("."):
         doc = doc.get(part, {})
     return doc
+
+
+def validate_release_kernel_features(features):
+    if not isinstance(features, str):
+        raise Failed("build.kernel_image.EXTERNAL_KERNEL_FEATURES must be a string")
+    try:
+        validate_kernel_features(features, release=True)
+    except ValueError as error:
+        raise Failed(str(error)) from None
 
 
 # -- the host -----------------------------------------------------------------------
@@ -626,7 +639,13 @@ def expected_bin(platform, document=False):
 
 def build(release_dir, platform, kernel, rid=None, given=None, tarball=None, components=None, make_vars=None,
           receipts=(), partial=False, built=None, toolchain=None):
+    vars_ = dict(KERNEL_MAKE, **(make_vars or {}))
+    validate_release_kernel_features(vars_["EXTERNAL_KERNEL_FEATURES"])
     release_dir, platform, kernel = (pathlib.Path(p).resolve() for p in (release_dir, platform, kernel))
+    try:
+        restricted_input.require_publishable_tree(release_dir)
+    except restricted_input.Refused as error:
+        raise Failed(str(error)) from None
     rid = release_id(release_dir, rid)
     ident, ident_sources = identity(platform, release_dir, given or {})
     limitations = list(LIMITATIONS)
@@ -645,7 +664,24 @@ def build(release_dir, platform, kernel, rid=None, given=None, tarball=None, com
         if not partial:
             raise Failed(f"{release_dir}: tree/bin lacks {', '.join(absent)}")
         limitations.append(f"Partial manifest: tree/bin lacks {', '.join(absent)}.")
-    vars_ = dict(KERNEL_MAKE, **(make_vars or {}))
+    # The build record is bound to the ISO being shipped. An explicit
+    # selection from the caller is an assertion about that record.
+    requested_profile = vars_.get(FSD_PROFILE_VARIABLE)
+    if requested_profile is not None and requested_profile not in ("0", "1"):
+        raise Failed(f"{FSD_PROFILE_VARIABLE} must be 0 or 1")
+    try:
+        profile = built_fsd_accounted(kernel, release_dir / ISO)
+    except ValueError as error:
+        raise Failed(str(error)) from None
+    if profile is None:
+        if not partial or requested_profile is not None:
+            raise Failed(f"the boot image's {FSD_PROFILE_VARIABLE} is unrecorded: "
+                         "build it through served_kernel.py")
+        limitations.append(f"Partial manifest: the boot image's {FSD_PROFILE_VARIABLE} is unrecorded.")
+        profile = "unrecorded"
+    if requested_profile is not None and requested_profile != profile:
+        raise Failed(f"the requested {FSD_PROFILE_VARIABLE} disagrees with the ISO build record")
+    vars_[FSD_PROFILE_VARIABLE] = profile
     build_out, targets, kernel_image = build_table(platform, kernel, rid, vars_)
     import operator_image as oi
     kernel_snapshot = oi.public_source_identity(kernel)
@@ -702,6 +738,10 @@ def verify(release_dir, manifest=None):
     """Every digest the manifest names, recomputed. Returns the problems
     (empty when the release directory is intact) and the unlisted files."""
     release_dir = pathlib.Path(release_dir).resolve()
+    try:
+        restricted_input.require_publishable_tree(release_dir)
+    except restricted_input.Refused as error:
+        return [str(error)]
     doc = load(manifest or release_dir / MANIFEST)
     problems = []
     files = table(doc, "artifacts.files")
@@ -784,6 +824,10 @@ def compare(manifest, platform, iso, built_kernel_root=None, release_dir=None):
     release-tool files (the record, site defaults) from the original
     release directory when given, else not compared. Returns (results,
     ok)."""
+    try:
+        restricted_input.require_publishable_path(iso)
+    except restricted_input.Refused as error:
+        raise Failed(str(error)) from None
     doc = load(manifest)
     platform = pathlib.Path(platform)
     results = {}
@@ -801,7 +845,7 @@ def compare(manifest, platform, iso, built_kernel_root=None, release_dir=None):
                             "rebuilt_sha256": sha256_file(path)}
         else:
             results[rel] = {"origin": "release tool", "result": "not rebuilt",
-                            "method": "generated by scripts/release.py from the identity and site defaults"}
+                            "method": "packaged by scripts/release.py"}
     rebuilt_artifacts = kernel_artifacts(iso)
     wanted_artifacts = table(doc, "artifacts.kernel")
     for suffix, field in ((".kernel.debug", "debug_sha256"), (".kernel.json", "correspondence_sha256")):
@@ -886,6 +930,8 @@ def main(argv=None):
     t = sub.add_parser("toolchain-check")
     t.add_argument("--manifest", required=True)
     t.add_argument("--rust-src-tarball")
+    k = sub.add_parser("kernel-features", help="validate and print the recorded reconstruction features")
+    k.add_argument("--manifest", required=True)
     c = sub.add_parser("compare")
     c.add_argument("--manifest", required=True)
     c.add_argument("--platform-root", required=True)
@@ -922,6 +968,15 @@ def main(argv=None):
                 here["toolchain.rustc"]["commit_hash"][:9], here["toolchain.kernel_rustc"]["commit_hash"][:9],
                 here["toolchain.rust_src"]["library_fingerprint"][:16],
                 "checked" if args.rust_src_tarball else "not-given"))
+        elif args.command == "kernel-features":
+            doc = load(args.manifest)
+            try:
+                features = doc["build"]["kernel_image"]["EXTERNAL_KERNEL_FEATURES"]
+            except (KeyError, TypeError):
+                raise Failed("manifest lacks build.kernel_image.EXTERNAL_KERNEL_FEATURES; "
+                             "the kernel feature selection must be recorded") from None
+            validate_release_kernel_features(features)
+            print(features)
         else:
             results, ok = compare(args.manifest, args.platform_root, args.iso, args.kernel_root)
             extra = dict(item.split("=", 1) for item in args.note)

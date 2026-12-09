@@ -107,7 +107,7 @@ impl Authority {
         pid: u64,
         handles: &mut HandleTable,
         value: u64,
-        rights: u8,
+        rights: u32,
     ) -> Result<u64, i64> {
         let h = handles.lookup(value).map_err(handle_error)?;
         match h.object {
@@ -147,7 +147,7 @@ impl Authority {
         }
     }
 
-    pub fn release(&mut self, object: Object, rights: u8) {
+    pub fn release(&mut self, object: Object, rights: u32) {
         match object {
             Object::KeyboardControl(Control::Admin { owner, generation })
                 if rights & RIGHT_WRITE != 0

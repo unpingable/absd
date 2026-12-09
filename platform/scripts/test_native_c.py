@@ -39,6 +39,7 @@ exit 8
                 tool.chmod(0o755)
             (root / 'source file.c').write_text('int main(void);')
             (root / 'second.c').write_text('int second(void);')
+            (root / 'library.a').write_text('archive fixture')
             env = dict(os.environ, ABSD_CC_ROOT=str(kit))
             def cc(*args):
                 return subprocess.run(['/bin/sh', str(script), *args], cwd=root,
@@ -47,6 +48,7 @@ exit 8
                 (('-c', 'source file.c'), 'source file.o'),
                 (('-c', 'second.c', '-o', 'second.o'), 'second.o'),
                 (('source file.o', 'second.o', '-o', 'program'), 'program'),
+                (('source file.o', 'second.o', 'library.a', '-o', 'program'), 'program'),
                 (('source file.c', 'second.c', '-I', 'include dir',
                   '-D', 'ANSWER=42', '-o', 'program'), 'program'),
                 (('source file.c', 'second.c', '-Iinclude dir',
@@ -75,7 +77,7 @@ exit 8
             (root / 'operator').mkdir()
             (root / 'operator/cc').write_bytes(b'#!/bin/sh\necho cc\n')
             (root / 'operator/cc1.rsp').write_bytes(b'-O0\n')
-            materials = {'relink/BUILT-FROM': b'receipt\n'}
+            materials = {'relink/BUILT-FROM': b'retained-llvm-kit /data/kit\nreceipt\n'}
             for name in ('cc1-fe-o0', 'llc', 'lld'):
                 materials['relink/bin/' + name + '.stripped'] = ('tool-' + name).encode()
             stream = io.BytesIO()
@@ -97,17 +99,24 @@ exit 8
                 'name = "picolibc"\nversion = "1.8.12"\n'
                 'notice_files = ["operator/COPYING.picolibc"]\n')
             (root / 'operator/COPYING.picolibc').write_bytes(b'fixture Picolibc notice\n')
-            with mock.patch.object(native_c, 'PINS', pins):
+            # The fixture share has no Picolibc archives; the member table
+            # check has its own tests (test_native_c_members.py).
+            members = mock.Mock(check=lambda root, archives: 0, Mismatch=ValueError,
+                                PREFIX='/share/absd-clang/lib/', ARCHIVES=('libc.a', 'libm.a'), TABLE='table')
+            with mock.patch.object(native_c, 'PINS', pins), \
+                    mock.patch.object(native_c, '_members_module', lambda: members):
                 installed = dict(native_c.files(root, root))
                 self.assertEqual(installed['/share/absd-clang/include/stdio.h'], b'header bytes\n')
                 self.assertEqual(installed['/share/absd-clang/bin/llc'], b'tool-llc')
                 self.assertEqual(installed['/bin/cc'], b'#!/bin/sh\necho cc\n')
-                self.assertEqual(installed['/share/absd-clang/BUILT-FROM'], b'receipt\n')
+                self.assertEqual(installed['/share/absd-clang/BUILT-FROM'], b'retained-llvm-kit (build directory of the retained LLVM kit; local, not recorded)\nreceipt\n')
                 self.assertIn(b'Picolibc #121 distribution HOLD', installed['/share/absd-clang/NOT-FOR-PUBLICATION'])
                 self.assertIn('/share/absd-clang/NOTICE', installed)
                 self.assertIn('/share/absd-clang/notices/llvm/LICENSE.TXT', installed)
                 self.assertIn('/share/absd-clang/notices/compiler-rt/COPYING.compiler-rt', installed)
                 self.assertIn('/share/absd-clang/notices/picolibc/COPYING.picolibc', installed)
+                self.assertEqual(hashlib.sha256(installed['/share/absd-clang/notices/rust/COPYRIGHT-library.html']).hexdigest(),
+                                 native_c.RUST_LIBRARY_NOTICE[1])
                 (root / 'man').mkdir()
                 (root / 'man/cc.1').write_text('.Dt CC 1\n.Nd native compiler\n')
                 pages = root / 'manpages'
@@ -239,5 +248,28 @@ exit 8
                 self.assertEqual((root / f'prog.cc-{pid}/1.o').read_text(), 'stale\n')
                 self.assertEqual([p.name for p in root.glob('prog.cc-*')], [f'prog.cc-{pid}'])
                 self.assertEqual((root / 'prog').read_text(), 'lld\n')
+
+    def test_notice_names_every_kind_of_change_to_the_llvm_tools(self):
+        """Apache-2.0 4(b): the shipped NOTICE states that the tools are
+        modified and where every modification lives, including the glue
+        files compiled in place of LLVM's own."""
+        notice = (Path(__file__).resolve().parents[1] / native_c.NOTICE_FILES['NOTICE']).read_text()
+        flat = ' '.join(notice.split())
+        self.assertIn('modified, relinked LLVM tools', flat)
+        for where in ('cxx/patches/llvm', 'cxx/glue/llvm-support', 'cxx/glue/llvm-images'):
+            self.assertIn(where, flat)
+            self.assertTrue((Path(__file__).resolve().parents[1] / where).is_dir(), where)
+
+    def test_rust_library_notice_is_copied_only_with_its_pinned_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            toolchain = Path(directory)
+            env = {'ABSD_RUST_TOOLCHAIN': str(toolchain)}
+            with self.assertRaisesRegex(native_c.Refused, 'unreadable'):
+                native_c.rust_library_notice(env)
+            path = toolchain / native_c.RUST_LIBRARY_NOTICE[0]
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'<html>another toolchain</html>\n')
+            with self.assertRaisesRegex(native_c.Refused, 'digest differs'):
+                native_c.rust_library_notice(env)
 
 if __name__ == '__main__': unittest.main()

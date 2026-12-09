@@ -67,72 +67,65 @@ pub(super) struct Recovery {
     power_retry: Option<u8>,
 }
 
-/// The service supervisor consumes the old private runtime. Only the stable
-/// Console service and service-owned PCI claim continue across this boundary.
-pub(super) fn successor(mut old: Runtime) -> Runtime {
-    assert_eq!(old.phase, Phase::Clean);
-    assert!(old.recover && !old.shutdown && old.cleanable);
-    assert!(old.successors < MAX_SUCCESSORS);
-    let retired = old.quiet.unwrap().1;
-    let previous = old.generation;
-    old.controller.round = old.controller.round.checked_add(1).expect("bounded rounds");
-    old.controller.failed = false;
-    old.controller.armed_this_round = false;
-    old.watch_power.advance(ticks());
-    if let Some(port) = old.watch_power.successor() {
+/// Start the private successor in the fenced generation's existing storage.
+/// The BSP holds exclusive access and may be on its 16 KiB exit stack.
+pub(super) fn start_successor(runtime: &mut Runtime) {
+    assert_eq!(runtime.phase, Phase::Clean);
+    assert!(runtime.recover && !runtime.shutdown && runtime.cleanable);
+    assert!(runtime.successors < MAX_SUCCESSORS);
+    let retired = runtime.quiet.unwrap().1;
+    let previous = runtime.generation;
+    runtime.controller.round = runtime
+        .controller
+        .round
+        .checked_add(1)
+        .expect("bounded rounds");
+    runtime.controller.failed = false;
+    runtime.controller.armed_this_round = false;
+    runtime.watch_power.advance(ticks());
+    if let Some(port) = runtime.watch_power.successor() {
         power_refused(port);
     }
-    let mut next = Runtime {
-        controller: old.controller,
-        keyboard: None,
+    runtime.keyboard = None;
+    runtime.port = 0;
+    runtime.slot = 0;
+    runtime.ring = Producer::new(TRANSFER_RING_TRBS);
+    runtime.outstanding = None;
+    runtime.reports = Reports::new();
+    runtime.phase = Phase::Recovering;
+    runtime.phase_tick = ticks();
+    runtime.phase_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    runtime.generation = previous.checked_add(1).expect("bounded generations");
+    runtime.quiet = None;
+    runtime.accepted_reports = 0;
+    runtime.max_events = 0;
+    runtime.test_race = false;
+    runtime.race_deadline = None;
+    runtime.race_done = false;
+    runtime.last_report_tick = ticks();
+    runtime.idle_reported = false;
+    runtime.successors += 1;
+    runtime.recovery = Some(Recovery {
+        step: Step::Reset,
+        pending: None,
+        retired,
         port: 0,
-        slot: 0,
-        ring: Producer::new(TRANSFER_RING_TRBS),
-        outstanding: None,
-        reports: Reports::new(),
-        phase: Phase::Recovering,
-        last_tick: old.last_tick,
-        phase_tick: ticks(),
-        phase_tsc: unsafe { core::arch::x86_64::_rdtsc() },
-        generation: previous.checked_add(1).expect("bounded generations"),
-        quiet: None,
-        cleanable: true,
-        observe: old.observe,
-        accepted_reports: 0,
-        max_events: 0,
-        test_race: false,
-        race_deadline: None,
-        race_done: false,
-        last_report_tick: ticks(),
-        idle_reported: false,
-        recover: true,
-        shutdown: false,
-        successors: old.successors + 1,
-        watch_power: old.watch_power,
-        recovery: Some(Recovery {
-            step: Step::Reset,
-            pending: None,
-            retired,
-            port: 0,
-            speed: 0,
-            length: 0,
-            packet: 0,
-            ports: [0; 256],
-            page_bytes: 0,
-            fixture_reported: false,
-            enumeration_hold: None,
-            power_retry: None,
-        }),
-        recovery_test: old.recovery_test,
-    };
+        speed: 0,
+        length: 0,
+        packet: 0,
+        ports: [0; 256],
+        page_bytes: 0,
+        fixture_reported: false,
+        enumeration_hold: None,
+        power_retry: None,
+    });
     let _ = writeln!(
         serial::Serial,
         "USB KEYBOARD SUCCESSOR retired={previous} generation={} attempt={}",
-        next.generation,
-        next.successors
+        runtime.generation,
+        runtime.successors
     );
-    next.set_phase(Phase::Recovering);
-    next
+    runtime.set_phase(Phase::Recovering);
 }
 
 impl Recovery {

@@ -74,7 +74,7 @@ RUST_WS = frozenset("\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004
 CAPACITY_FIELDS = ("slots", "pool", "net_sockets", "net_closing", "processes", "handles", "pipes", "cells",
                    "frames", "heap_pages_peak")
 CHILD = re.compile(r"^SSH SESSION CHILD pid=(?P<pid>\d+) spawn_right=(?P<spawn_right>\w+) argv0=(?P<argv0>\S+) "
-                   r"fs_slot=(?P<fs_slot>\d+) spares=\[(?P<spares>[\d, ]*)\] control=(?P<control>\w+)\r?$", re.MULTILINE)
+                   r"fs_slot=(?P<fs_slot>\d+) spares=\[(?P<spares>[\d, ]*)\] (?:spawn_source=(?P<spawn_source>kernel|decided) )?control=(?P<control>\w+)\r?$", re.MULTILINE)
 EXEC = re.compile(r'^sshd: conn (?P<conn>\d+): exec (?P<text>".*")(?P<refused> refused: .*)?\r?$', re.MULTILINE)
 RELEASE = re.compile(r"^SSH FS RELEASE slot=(?P<slot>\d+) spares=\[(?P<spares>[\d, ]*)\] closed=(?P<closed>-?\d+)\r?$",
                      re.MULTILINE)

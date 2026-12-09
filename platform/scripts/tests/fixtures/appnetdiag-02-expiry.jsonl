@@ -1,0 +1,13 @@
+{"event": "request", "local": ["127.0.0.1", 50567], "monotonic_ns": 736476418853291, "peer": ["127.0.0.1", 43878], "request": 1}
+{"event": "write-begin", "local": ["127.0.0.1", 50567], "monotonic_ns": 736476419062075, "peer": ["127.0.0.1", 43878], "request": 1}
+{"event": "write-complete", "local": ["127.0.0.1", 50567], "monotonic_ns": 736476424190448, "peer": ["127.0.0.1", 43878], "request": 1}
+{"event": "no-peer-event-before-local-close", "local": ["127.0.0.1", 50567], "monotonic_ns": 736476424211087, "peer": ["127.0.0.1", 43878], "request": 1}
+{"event": "local-close", "local": ["127.0.0.1", 50567], "monotonic_ns": 736476424211087, "peer": ["127.0.0.1", 43878], "request": 1}
+{"event": "exhaust-begin", "monotonic_ns": 736477512226963}
+{"event": "request", "local": ["127.0.0.1", 50567], "monotonic_ns": 736477846961965, "peer": ["127.0.0.1", 43894], "request": 2}
+{"event": "write-begin", "local": ["127.0.0.1", 50567], "monotonic_ns": 736477847223008, "peer": ["127.0.0.1", 43894], "request": 2}
+{"event": "write-complete", "local": ["127.0.0.1", 50567], "monotonic_ns": 736477852685191, "peer": ["127.0.0.1", 43894], "request": 2}
+{"event": "expiry-peer-reset", "local": ["127.0.0.1", 50567], "lower_ns": 736507787530890, "monotonic_ns": 736507822461100, "peer": ["127.0.0.1", 43894], "request": 2, "source": "socket-error", "upper_ns": 736507822461100, "window": "within"}
+{"event": "local-close", "local": ["127.0.0.1", 50567], "monotonic_ns": 736507822636221, "peer": ["127.0.0.1", 43894], "request": 2}
+{"eligible_requests": [2], "ended_ns": 736508096283988, "event": "exhaust-selection", "monotonic_ns": 736508096283988, "selected_request": 2, "started_ns": 736477512226963, "status": "unique"}
+{"active_requests": [], "event": "diagnostic-terminal", "monotonic_ns": 736512138782860, "observer_admission_failures": [], "selected_request": 2, "status": "complete"}

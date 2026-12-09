@@ -45,7 +45,9 @@
 use core::fmt::Write;
 
 use absd_kernel::amdvi::scope::Driver;
-use absd_kernel::syscall::{BLOCK_MAX_TRANSFER_SECTORS, BLOCK_SECTOR_BYTES};
+use absd_kernel::syscall::{
+    BLOCK_MAX_READ_SECTORS, BLOCK_MAX_TRANSFER_SECTORS, BLOCK_SECTOR_BYTES,
+};
 
 pub use absd_kernel::maintenance_target::BlockId;
 use absd_kernel::maintenance_target::{
@@ -141,8 +143,48 @@ fn ram_error(error: ram_block::Error) -> BlockError {
 /// backend, and no boot option can change that.
 pub const WRITES_BUILT: bool = !cfg!(feature = "block-read-only");
 
-/// Largest request `read_sectors`/`write_sectors` accept: one page.
+/// Largest request `write_sectors` accepts, and `read_sectors` on every
+/// backend: one page.
 pub const MAX_TRANSFER_SECTORS: usize = BLOCK_MAX_TRANSFER_SECTORS as usize;
+/// Largest request `read_sectors` accepts on a backend that moves it in one
+/// command without a single-page bounce (`read_limit`).
+pub const MAX_READ_SECTORS: usize = BLOCK_MAX_READ_SECTORS as usize;
+
+/// The longest read `backend` takes as one command. ATA with bus-master
+/// DMA moves up to 64 KiB (one PRD per bounce page) and the RAM device is
+/// a copy. ATA PIO keeps one page: its per-sector data phases are bounded
+/// as they were. NVMe, AHCI and virtio-blk move data through one declared
+/// bounce page, so a longer read there would be either several commands or
+/// a wider DMA window; neither is done, and their limit stays one page.
+pub fn read_limit(backend: Backend) -> usize {
+    match backend {
+        Backend::Ata if ata::long_reads() => MAX_READ_SECTORS,
+        Backend::Ram => MAX_READ_SECTORS,
+        Backend::Ata | Backend::Nvme | Backend::Ahci | Backend::Virtio => MAX_TRANSFER_SECTORS,
+    }
+}
+
+/// Once per boot: the first read refused for being longer than its
+/// backend's one command, so a log shows which outcome a backend gave.
+static mut LONG_READ_REFUSED: bool = false;
+
+fn long_read_refused(backend: Backend) {
+    unsafe {
+        if core::ptr::read(core::ptr::addr_of!(LONG_READ_REFUSED)) {
+            return;
+        }
+        core::ptr::write(core::ptr::addr_of_mut!(LONG_READ_REFUSED), true);
+    }
+    serial::write("BLOCK LONG READ REFUSED backend=");
+    serial::write(match backend {
+        Backend::Ata => "ata",
+        Backend::Nvme => "nvme",
+        Backend::Ahci => "ahci",
+        Backend::Ram => "ram",
+        Backend::Virtio => "virtio",
+    });
+    serial::write(" limit=8\n");
+}
 
 /// Completion interrupts observed; incremented by `block_stub` (ATA only;
 /// the NVMe and AHCI backends poll with interrupts masked).
@@ -362,7 +404,8 @@ fn ahci_error(error: ahci_block::AhciError) -> BlockError {
         ahci_block::AhciError::Command(ahci_command::Completion::Timeout) => BlockError::Timeout,
         ahci_block::AhciError::Refused(_)
         | ahci_block::AhciError::Command(_)
-        | ahci_block::AhciError::Retired => BlockError::Device,
+        | ahci_block::AhciError::Retired
+        | ahci_block::AhciError::LinkChanged => BlockError::Device,
     }
 }
 
@@ -1028,8 +1071,14 @@ fn check_span_for(id: BlockId, lba: u64, sectors: usize) -> Result<(Device, u64)
 /// one request. Anything else is a malformed request, reported like a
 /// range error.
 pub fn transfer_sectors(bytes: usize) -> Result<usize, BlockError> {
+    read_transfer_sectors(bytes, MAX_TRANSFER_SECTORS)
+}
+
+/// As `transfer_sectors`, bounded to `limit` sectors (a backend's
+/// `read_limit`).
+pub fn read_transfer_sectors(bytes: usize, limit: usize) -> Result<usize, BlockError> {
     let sectors = bytes / BLOCK_SECTOR_BYTES;
-    if bytes == 0 || !bytes.is_multiple_of(BLOCK_SECTOR_BYTES) || sectors > MAX_TRANSFER_SECTORS {
+    if bytes == 0 || !bytes.is_multiple_of(BLOCK_SECTOR_BYTES) || sectors > limit {
         return Err(BlockError::OutOfRange);
     }
     Ok(sectors)
@@ -1094,8 +1143,19 @@ pub fn write_sector(lba: u64, buffer: &[u8; BLOCK_SECTOR_BYTES]) -> Result<(), B
 }
 
 pub fn read_sectors_for(id: BlockId, lba: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
-    let result = transfer_sectors(buffer.len())
-        .and_then(|sectors| check_span_for(id, lba, sectors))
+    // The span is resolved before the length is held to the backend's
+    // limit, and both before any backend call: a read longer than this
+    // device's backend takes is refused with no transfer command issued
+    // (resolution itself services containment, as for every request).
+    let result = read_transfer_sectors(buffer.len(), MAX_READ_SECTORS)
+        .and_then(|sectors| check_span_for(id, lba, sectors).map(|found| (found, sectors)))
+        .and_then(|((found, lba), sectors)| {
+            if sectors > read_limit(found.backend) {
+                long_read_refused(found.backend);
+                return Err(BlockError::OutOfRange);
+            }
+            Ok((found, lba))
+        })
         .and_then(|(found, lba)| match found.backend {
             Backend::Ata => ata::read_sectors(lba, buffer),
             Backend::Nvme => nvme::read_sectors(lba, buffer).map_err(nvme_error),

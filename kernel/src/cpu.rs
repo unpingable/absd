@@ -34,6 +34,15 @@ const ENTRY_STACK_BYTES: usize = 16 * 1024;
 const REPORT_STACK_BYTES: usize = 8 * 1024;
 const DOUBLE_FAULT_STACK_BYTES: usize = 16 * 1024;
 const TRANSITION_STACK_BYTES: usize = 16 * 1024;
+/// The handlers on these leave at once: a ring-3 arrival is copied to the
+/// entry stack and a ring-0 arrival to the report stack.
+const FAULT_IST_STACK_BYTES: usize = 8 * 1024;
+
+/// The BSP's NMI and machine-check stacks. Only the BSP loads the IDT whose
+/// gates name them; the AP-user IDT uses its common entry's nesting guard.
+static mut BSP_NMI_STACK: Stack<FAULT_IST_STACK_BYTES> = Stack([0; FAULT_IST_STACK_BYTES]);
+static mut BSP_MACHINE_CHECK_STACK: Stack<FAULT_IST_STACK_BYTES> =
+    Stack([0; FAULT_IST_STACK_BYTES]);
 
 #[repr(C, align(16))]
 struct Stack<const N: usize>([u8; N]);
@@ -76,11 +85,18 @@ pub struct CpuLocal {
     double_fault_seen: u8,
     kernel_fault_expected: u8,
     reporting: u8,
+    /// Armed by the boot-time fault-stack probe: the NMI and machine-check
+    /// stubs then record their stack and return instead of reporting.
+    fault_stack_probe: u8,
+    fault_stack_probe_rsp: u64,
     entry_stack: Stack<ENTRY_STACK_BYTES>,
     report_stack: Stack<REPORT_STACK_BYTES>,
     double_fault_stack: Stack<DOUBLE_FAULT_STACK_BYTES>,
     transition_stack: Stack<TRANSITION_STACK_BYTES>,
     return_frame: [u64; SAVED_FRAME_WORDS],
+    /// SYSCALL does not switch stacks; preserve user RSP before loading RSP0.
+    linux_user_rsp: u64,
+    active_thread_pointer: u64,
     /// The user context of this CPU's latest ring-3 exception, in
     /// `ExecutionContext` order, spilled by the exception stub before it
     /// clobbers anything (boot.S / ap_user.S). Zeroed when consumed.
@@ -117,11 +133,15 @@ impl CpuLocal {
             double_fault_seen: 0,
             kernel_fault_expected: 0,
             reporting: 0,
+            fault_stack_probe: 0,
+            fault_stack_probe_rsp: 0,
             entry_stack: Stack([0; ENTRY_STACK_BYTES]),
             report_stack: Stack([0; REPORT_STACK_BYTES]),
             double_fault_stack: Stack([0; DOUBLE_FAULT_STACK_BYTES]),
             transition_stack: Stack([0; TRANSITION_STACK_BYTES]),
             return_frame: [0; SAVED_FRAME_WORDS],
+            linux_user_rsp: 0,
+            active_thread_pointer: 0,
             crash_frame: [0; absd_kernel::syscall::CRASH_REGS_X86_64_WORDS],
         }
     }
@@ -136,12 +156,15 @@ pub const BREAKPOINT_SEEN_OFFSET: usize = offset_of!(CpuLocal, breakpoint_seen);
 pub const PAGE_FAULT_SEEN_OFFSET: usize = offset_of!(CpuLocal, page_fault_seen);
 pub const DOUBLE_FAULT_SEEN_OFFSET: usize = offset_of!(CpuLocal, double_fault_seen);
 pub const KERNEL_FAULT_EXPECTED_OFFSET: usize = offset_of!(CpuLocal, kernel_fault_expected);
+pub const FAULT_STACK_PROBE_OFFSET: usize = offset_of!(CpuLocal, fault_stack_probe);
+pub const FAULT_STACK_PROBE_RSP_OFFSET: usize = offset_of!(CpuLocal, fault_stack_probe_rsp);
 pub const TSS_RSP0_OFFSET: usize = offset_of!(CpuLocal, tss) + offset_of!(TaskStateSegment, rsp);
 pub const ENTRY_STACK_TOP_OFFSET: usize = offset_of!(CpuLocal, entry_stack) + ENTRY_STACK_BYTES;
 pub const REPORT_STACK_TOP_OFFSET: usize = offset_of!(CpuLocal, report_stack) + REPORT_STACK_BYTES;
 pub const TRANSITION_STACK_TOP_OFFSET: usize =
     offset_of!(CpuLocal, transition_stack) + TRANSITION_STACK_BYTES;
 pub const RETURN_FRAME_OFFSET: usize = offset_of!(CpuLocal, return_frame);
+pub const LINUX_USER_RSP_OFFSET: usize = offset_of!(CpuLocal, linux_user_rsp);
 pub const CRASH_FRAME_OFFSET: usize = offset_of!(CpuLocal, crash_frame);
 
 #[repr(C, packed)]
@@ -168,6 +191,11 @@ fn descriptor() -> DescriptorPointer {
     let mut pointer = DescriptorPointer { limit: 0, base: 0 };
     unsafe {
         asm!("sgdt [{}]", in(reg) &raw mut pointer, options(nostack, preserves_flags));
+    }
+    // A low-region BSP names its GDT through the kernel alias; identity is
+    // anchored on the storage the table lives in, so compare that address.
+    if cfg!(feature = "low-region") && pointer.base >= absd_kernel::layout::KERNEL_ALIAS_BASE {
+        pointer.base -= absd_kernel::layout::KERNEL_ALIAS_BASE;
     }
     pointer
 }
@@ -355,6 +383,13 @@ pub fn take_pending_preempt() -> bool {
     }
 }
 
+/// The RFLAGS a ring-3 fault interrupted, from the exception stub's spill
+/// (fifteen general registers, then RIP, CS, RFLAGS), left in place.
+#[cfg(feature = "entry-ac-check")]
+pub fn crash_frame_flags() -> u64 {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*local()).crash_frame[17])) }
+}
+
 /// The registers the exception stub spilled for this CPU's ring-3 fault,
 /// zeroing the staging copy so nothing outlives its consumer (#231).
 pub fn take_crash_regs() -> absd_kernel::syscall::CrashRegs {
@@ -367,6 +402,22 @@ pub fn take_crash_regs() -> absd_kernel::syscall::CrashRegs {
 }
 pub fn user_fpu() -> *mut FpuState {
     unsafe { core::ptr::addr_of_mut!((*local()).user_fpu) }
+}
+
+pub fn restore_thread_pointer(value: u64) {
+    unsafe {
+        let active = core::ptr::addr_of_mut!((*local()).active_thread_pointer);
+        if core::ptr::read_volatile(active) != value {
+            asm!(
+                "wrmsr",
+                in("ecx") absd_kernel::thread_pointer::IA32_FS_BASE,
+                in("eax") value as u32,
+                in("edx") (value >> 32) as u32,
+                options(nostack, preserves_flags),
+            );
+            core::ptr::write_volatile(active, value);
+        }
+    }
 }
 
 pub fn entry_stack_top() -> u64 {
@@ -407,9 +458,79 @@ pub fn on_cpu_stack(rsp: u64) -> bool {
     false
 }
 
+#[derive(Clone, Copy)]
+pub enum FaultStack {
+    Nmi,
+    MachineCheck,
+}
+
+/// The BSP stack an NMI or machine check runs on: (bottom, top).
+fn bsp_fault_stack(which: FaultStack) -> (u64, u64) {
+    let bottom = match which {
+        FaultStack::Nmi => core::ptr::addr_of!(BSP_NMI_STACK) as u64,
+        FaultStack::MachineCheck => core::ptr::addr_of!(BSP_MACHINE_CHECK_STACK) as u64,
+    };
+    (bottom, bottom + FAULT_IST_STACK_BYTES as u64)
+}
+
+/// Boot-time proof, on the BSP, that an NMI or machine check arriving in
+/// ring 0 does not use the interrupted stack pointer. Raises the vector as a
+/// software interrupt (same gate, same stack switch) with RSP pointing at an
+/// unmapped address, as it may after SYSCALL. Without a dedicated stack the
+/// frame push faults and the boot ends in a double fault; with one, the stub
+/// records where it ran. True when that was the vector's own stack.
+pub fn probe_fault_stack(which: FaultStack) -> bool {
+    unsafe extern "C" {
+        fn fault_stack_probe(machine_check: u64);
+    }
+    assert!(is_bootstrap_processor());
+    let (bottom, top) = bsp_fault_stack(which);
+    unsafe {
+        let local = local();
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*local).fault_stack_probe_rsp), 0);
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*local).fault_stack_probe), 1);
+        fault_stack_probe(matches!(which, FaultStack::MachineCheck) as u64);
+        let armed = core::ptr::read_volatile(core::ptr::addr_of!((*local).fault_stack_probe));
+        let rsp = core::ptr::read_volatile(core::ptr::addr_of!((*local).fault_stack_probe_rsp));
+        // The frame is five words below the top the TSS names.
+        armed == 0 && rsp == top - 40 && rsp >= bottom
+    }
+}
+
 pub fn arm_kernel_fault() {
     unsafe {
         core::ptr::write_volatile(core::ptr::addr_of_mut!((*local()).kernel_fault_expected), 1)
+    }
+}
+
+/// An armed fault that did not happen is withdrawn, so a later real fault
+/// is never mistaken for it.
+#[cfg(feature = "test-init")]
+pub fn disarm_kernel_fault() {
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*local()).kernel_fault_expected), 0)
+    }
+}
+
+#[cfg(feature = "test-init")]
+pub fn clear_page_fault_seen() {
+    unsafe { core::ptr::write_volatile(core::ptr::addr_of_mut!((*local()).page_fault_seen), 0) }
+}
+
+/// The error code of the last armed kernel page fault (`page_fault_stub`).
+#[unsafe(no_mangle)]
+static mut KERNEL_FAULT_ERROR: u64 = 0;
+
+/// What the last armed kernel page fault was: its error code and address.
+#[cfg(feature = "test-init")]
+pub fn kernel_fault_cause() -> (u64, u64) {
+    let address: u64;
+    unsafe {
+        core::arch::asm!("mov {}, cr2", out(reg) address, options(nostack, preserves_flags));
+        (
+            core::ptr::read_volatile(core::ptr::addr_of!(KERNEL_FAULT_ERROR)),
+            address,
+        )
     }
 }
 
@@ -492,13 +613,66 @@ pub fn install_tss_and_gdt() {
             core::ptr::addr_of_mut!((*tss).ist).cast::<u64>(),
             core::ptr::addr_of!((*cpu).double_fault_stack) as u64 + DOUBLE_FAULT_STACK_BYTES as u64,
         );
+        if id == 0 {
+            for (ist, top) in [
+                (
+                    absd_kernel::arch::NMI_IST,
+                    bsp_fault_stack(FaultStack::Nmi).1,
+                ),
+                (
+                    absd_kernel::arch::MACHINE_CHECK_IST,
+                    bsp_fault_stack(FaultStack::MachineCheck).1,
+                ),
+            ] {
+                core::ptr::write_unaligned(
+                    core::ptr::addr_of_mut!((*tss).ist)
+                        .cast::<u64>()
+                        .add(usize::from(ist) - 1),
+                    top,
+                );
+            }
+        }
         (*tss).io_map_base = TSS_SIZE as u16;
-        let [low, high] = tss_descriptor(tss as u64, TSS_SIZE - 1);
+        // On a low-region kernel the BSP's descriptor tables and its
+        // double-fault stack are named through the kernel alias, which every
+        // root maps, including a split root that has no kernel identity map.
+        // RSP0 stays an identity value here; the return to a split root
+        // raises it (split_root.S).
+        let alias = if cfg!(feature = "low-region") && id == 0 {
+            absd_kernel::layout::KERNEL_ALIAS_BASE
+        } else {
+            0
+        };
+        if alias != 0 {
+            core::ptr::write_unaligned(
+                core::ptr::addr_of_mut!((*tss).ist).cast::<u64>(),
+                core::ptr::addr_of!((*cpu).double_fault_stack) as u64
+                    + DOUBLE_FAULT_STACK_BYTES as u64
+                    + alias,
+            );
+            // So are the NMI and machine-check stacks: either can arrive
+            // under a split root.
+            for (ist, which) in [
+                (absd_kernel::arch::NMI_IST, FaultStack::Nmi),
+                (
+                    absd_kernel::arch::MACHINE_CHECK_IST,
+                    FaultStack::MachineCheck,
+                ),
+            ] {
+                core::ptr::write_unaligned(
+                    core::ptr::addr_of_mut!((*tss).ist)
+                        .cast::<u64>()
+                        .add(usize::from(ist) - 1),
+                    bsp_fault_stack(which).1 + alias,
+                );
+            }
+        }
+        let [low, high] = tss_descriptor(tss as u64 + alias, TSS_SIZE - 1);
         (*cpu).gdt[3] = low;
         (*cpu).gdt[4] = high;
         let pointer = DescriptorPointer {
             limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
-            base: core::ptr::addr_of!((*cpu).gdt) as u64,
+            base: core::ptr::addr_of!((*cpu).gdt) as u64 + alias,
         };
         asm!("lgdt [{}]", in(reg) &raw const pointer, options(readonly, nostack, preserves_flags));
         asm!("ltr ax", in("ax") TSS_SELECTOR, options(nostack, preserves_flags));

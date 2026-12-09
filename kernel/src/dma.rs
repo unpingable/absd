@@ -71,6 +71,19 @@ pub fn retain(owner: &'static str, set: usize, pages: &[u64]) {
     );
 }
 
+/// Takes custody of a contiguous region (the #218 udev experiment's): as
+/// [`retain`], with its true page count.
+#[cfg(feature = "udev-experiment")]
+pub fn retain_region(owner: &'static str, base: u64, bytes: u64) {
+    let total = RETAINED_SETS.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = writeln!(
+        Serial,
+        "DMA RETAINED owner={owner} set=0 pages={} first={:#x} custodian=dma release=never retained-sets={total}",
+        bytes / 4096,
+        base
+    );
+}
+
 /// Prints a `DMA ARM` line for every later arm (boot option `dma-report`).
 pub fn report_arms() {
     REPORT.store(true, Ordering::Release);

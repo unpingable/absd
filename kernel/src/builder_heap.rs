@@ -141,6 +141,16 @@ pub fn published(index: usize, pid: u64, parent: u64, program: usize) {
     }
 }
 
+/// Construction uses the same classification as publication, before a
+/// record exists. This does not widen ordinary or reserved service windows.
+pub fn construction_window_end(parent: u64, program: usize, ordinary: u64) -> u64 {
+    if class_of(parent, program).builder() {
+        BUILDER_CLASS_HEAP_END
+    } else {
+        ordinary
+    }
+}
+
 /// End of the caller's heap window: the class window for a compiler or
 /// tool, otherwise the ordinary bound it is given.
 pub fn window_end(index: usize, pid: u32, ordinary: u64) -> u64 {

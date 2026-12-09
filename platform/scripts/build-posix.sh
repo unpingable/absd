@@ -28,7 +28,7 @@ defined=$(llvm-nm-18 --defined-only --extern-only "$out/lib/libabsd-posix.a") ||
 defined=$(printf '%s\n' "$defined" | awk 'NF==3 {print $3}' | sort -u)
 # Picolibc's strerror hook _user_strerror is the kit's (c/libabs/strerror_hook.c,
 # R13), not the adapter's.
-want="access chdir chmod chown closedir fchmod fchown fcntl getcwd getegid geteuid getgid gethostname getrusage getuid ioctl lchown lstat mkdir opendir pclose popen readdir readlink realpath rename rmdir setegid seteuid setgid setuid signal stat symlink system utimes"
+want="access chdir chmod chown closedir fchmod fchown fcntl getcwd getegid geteuid getgid gethostname getrusage getuid ioctl lchown lstat mkdtemp mkdir opendir pclose popen readdir readlink realpath rename rmdir setegid seteuid setgid setuid signal stat symlink system utimes"
 if [ "$(printf '%s\n' $want | sort -u | tr '\n' ' ')" != "$(printf '%s\n' $defined | tr '\n' ' ')" ]; then
     echo "build-posix: defined symbols differ from the declared set" >&2
     printf '%s\n' $want | sort -u > "$out/posix-obj/want.txt"
@@ -37,7 +37,7 @@ if [ "$(printf '%s\n' $want | sort -u | tr '\n' ' ')" != "$(printf '%s\n' $defin
 fi
 undefined=$(llvm-nm-18 -u "$out/lib/libabsd-posix.a") || { printf '%s\n' "$undefined" >&2; exit 1; }
 undefined=$(printf '%s\n' "$undefined" | awk 'NF==2 {print $2}' | sort -u)
-allowed='^(__absd_std_(fs_(stat|stat_v2|fstat|mkdir|rmdir|rename|readdir|canonical|set_readonly|set_readonly_path)|chdir|getcwd)|absd_(fd_is_open|fd_handle|fd_access_mode|fd_lock|stat_from_attr|stat_from_attr_v2|errno_from_native|open|close)|open|close|malloc|free|strlen|memcpy|memset|errno)$'
+allowed='^(__absd_std_(fs_(stat|stat_v2|fstat|mkdir|rmdir|rename|readdir|canonical|set_readonly|set_readonly_path)|chdir|getcwd)|absd_(fd_is_open|fd_handle|fd_access_mode|fd_lock|stat_from_attr|stat_from_attr_v2|errno_from_native|open|close)|open|close|malloc|free|strlen|memcmp|memcpy|memset|mkdir|getentropy|errno)$'
 bad=$(printf '%s\n' $undefined | grep -Ev "$allowed" || true)
 [ -z "$bad" ] || { echo "build-posix: unexpected undefined symbols: $bad" >&2; exit 1; }
 printf '%s\n' "ABSD POSIX libabsd-posix.a $(sha256sum "$out/lib/libabsd-posix.a" | cut -d' ' -f1) objects=$(ls "$out/posix-obj/"*.o | wc -l)"

@@ -1,0 +1,160 @@
+.Dd November 7, 2026
+.Dt ALIBI 1
+.Os ABSD
+.Sh NAME
+.Nm alibi
+.Nd explain scoped questions using current read-only observations
+.Sh SYNOPSIS
+.Nm
+.Op Cm check | explain
+.Op Cm interface | filesystem | network | storage | sshd
+.Op Fl Fl json
+.Op Fl Fl verbose
+.Sh DESCRIPTION
+.Nm
+asks whether the selected interface is reported unavailable, whether the
+current file-server binding reports zero free data blocks, and whether the
+init-attributed SSH process is absent from a fresh exact-PID process sample.
+With no topic, it answers the original interface and filesystem questions.
+.Cm check
+is the default.
+.Cm explain
+describes the questions and limitations without collecting evidence or
+issuing a verdict.
+.Pp
+.Pa /bin/why
+is a byte-identical alias.
+Both names accept the same topics:
+.Cm network
+selects the same interface question, and
+.Cm storage
+selects the same filesystem question.
+These aliases do not broaden either question.
+.Bl -tag -width filesystem
+.It Cm interface
+CLEAR means a current kernel record reports the selected NIC initialized,
+not quarantined, and with carrier up.
+DEGRADED means it reports uninitialized, quarantined, or carrier down.
+Unknown required flags without such a positive condition produce UNKNOWN.
+This does not establish addressing, routing, DNS, packet exchange or SSH
+availability, and does not explain an SSH failure.
+.It Cm filesystem
+CLEAR means a current, valid FSD SPACE reply reports free data blocks.
+DEGRADED means it reports zero free data blocks.
+The pool is shared by the filesystem behind this binding.
+Metadata space, successful writes, writability, device health and durability
+remain outside this question.
+.It Cm sshd
+CLEAR means a valid init-owned started attribution has a fresh exact live PID
+row in the capacity-bounded process scan.
+DEGRADED means that exact PID row is terminal.
+A waiting state is ordinary scheduling, not a hang.
+Missing attribution or a PID row, refused capacity, malformed input and
+incomplete scans produce UNKNOWN and never prove sshd stopped.
+Role attribution is not executable identity.
+SSH reachability and causality remain UNKNOWN.
+Latest generation is UNKNOWN when lifecycle coverage is overwritten, dropped,
+conflicting or changes before the tail recheck.
+The independent NIC observation does not establish SSH reachability or cause.
+.El
+.Pp
+Missing, denied, unsupported, malformed or stale required evidence produces
+UNKNOWN, never CLEAR.
+Boot identity or clock failure also produces UNKNOWN.
+A decision completed more than 1000 ticks after invocation start marks its
+retained evidence stale and returns UNKNOWN, even if acquisition was timely.
+The known decision offset and evidence remain visible.
+DEGRADED takes precedence over UNKNOWN when both questions are selected;
+each individual result remains visible.
+CLEAR is bounded exoneration of the selected accusation, not host health.
+Health reports and arbitrary stdout/stderr are not collected; their absence is
+not evidence. Only init-owned service.sshd lifecycle records attribute the PID.
+.Ss Acquisition and authority
+Collection uses inherited read-only Diagnostics for the kernel NIC record,
+init-owned lifecycle, capacity and process rows, the current FSD channel for
+SPACE, and boot identity and kernel ticks.
+It sends no probe, spawns no command, requests no filesystem mutation or
+device control, and acquires no additional authority.
+The existing kernel information provider may finish automatic fault
+containment of an already observed or disabled NIC fault while observing;
+it does not reset or re-enable the device.
+This is provider behavior, not an Alibi remediation request.
+Interface and SSH collection perform no FSD request after startup.
+.Pp
+The invocation shares a 1000-tick acquisition budget with no request retries.
+Ticks count delivered kernel timer events, not guaranteed wall time.
+The source windows are not an atomic snapshot.
+A missing FSD binding produces UNKNOWN once main is reached.
+Loading the command needs a functioning file server, and inherited FSD
+startup validation has its separate 60000-tick deadline: refusal exits 104
+before main and produces no receipt.
+ABI refusal similarly exits 103 before main.
+.Ss Output
+Default text starts with a readable subject and its scoped verdict, followed
+by reported NIC flags, data-block counts or the attributed PID and process
+state, independent NIC context, required-source status and
+completeness, decision freshness, important limitations and short counterevidence.
+Stale evidence is labelled as retained; denied, malformed, unavailable and
+partial sources remain obvious.
+It omits exact tick values, artifact identifiers and raw evidence JSON.
+.Pp
+.Fl Fl verbose
+shows the original full text detail, including exact question and reason,
+evidence, source errors, boot identity and acquisition/decision ticks.
+.Fl Fl json
+keeps the full machine receipt unchanged for the same observations.
+When both flags are present, JSON takes precedence.
+Explanation-only mode retains its full text and still issues no verdict.
+JSON uses
+.Li absd.alibi.v1 ,
+independent of Linux Alibi ReceiptV2.
+It records boot identity, acquisition ticks and decision completion offsets.
+No UTC timestamp or Linux MTTI compatibility is implied.
+Each question includes
+.Li would_change_verdict :
+new valid, timely initialized/unquarantined carrier-UP evidence supports
+interface CLEAR, while an unavailable-interface record supports DEGRADED;
+positive versus zero free blocks changes the filesystem verdict.
+A live exact PID supports SSH process CLEAR; a terminal exact PID supports
+DEGRADED; missing or conflicting evidence yields UNKNOWN, never a stopped claim.
+Missing, invalid or stale required evidence instead yields UNKNOWN.
+This states counterevidence, not a request to probe or change the system.
+Exact kernel and platform revisions are explicitly unknown; pin the deployed
+artifacts separately when recording a test.
+Output is bounded to 16384 bytes; overflow or output failure cannot yield a
+successful receipt.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+alibi
+alibi check interface --json
+why network
+why storage --json
+why sshd
+alibi explain sshd
+why --verbose
+alibi explain filesystem
+nofs why filesystem --json
+.Ed
+.Pp
+The last example removes the inherited FSD binding using the shell prefix;
+it produces UNKNOWN if the command can first be loaded.
+Use
+.Xr interfaces 1 ,
+.Xr df 1 ,
+.Xr ps 1
+and
+.Xr dmesg 1
+to inspect the underlying reports.
+They share sources with this command and are not independent causal witnesses.
+.Sh EXIT STATUS
+0 if every selected accusation is CLEAR; 1 if any is DEGRADED; 2 if any is
+UNKNOWN and none is DEGRADED; 64 for invalid arguments; 74 for output failure.
+Explanation-only output exits 0 when written successfully and issues no verdict.
+A missing or incomplete receipt, or pre-main exit 103 or 104, is not a
+diagnostic pass.
+.Sh SEE ALSO
+.Xr why 1 ,
+.Xr interfaces 1 ,
+.Xr df 1 ,
+.Xr absd-sh 1 ,
+.Xr afterboot 8

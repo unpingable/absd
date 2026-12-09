@@ -1,0 +1,55 @@
+.\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
+.Dd November 7, 2026
+.Dt MORE 1
+.Os ABSD
+.Sh NAME
+.Nm more
+.Nd page files and standard input with a bounded native pager
+.Sh SYNOPSIS
+.Nm
+.Op Fl n Ar LINES
+.Op Fl -
+.Op Ar FILE ...
+.Sh DESCRIPTION
+.Nm
+reads each named file, or standard input when no file is named.
+Interactive output is paged: Space advances one page, Enter advances one
+line, and q exits successfully without reading further input.
+Other keys are ignored.
+End of input and q return status 0.
+Ctrl-C uses the existing foreground interruption and restoration path.
+.Pp
+Output that is not a managed interactive terminal streams unchanged:
+redirects, pipes and non-PTY SSH output receive no prompts and no keyboard
+reads. Input bytes are never rewritten in this mode.
+.Pp
+The default page budget is 20 lines with an explicit size-unknown prompt;
+it is not a measured display size.
+.Fl n Ar LINES
+selects an explicit budget from 1 to 64 lines.
+Rendering wraps at 80 columns and does not retain the input; a line of
+exactly 80 columns takes one row.
+Tabs expand to the next multiple of 8 columns, printable ASCII passes
+through, and other bytes are rendered as
+.Ql . .
+Unterminated final lines are retained without adding a newline.
+.Pp
+File and selected-page input is independent of the foreground key channel.
+A command consuming terminal data as its input cannot also acquire those
+keys. Known refusal and I/O failure return status 1; usage errors return 2.
+There is no terminal emulation, termios authority, new syscall or spawn.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+more /etc/motd
+more -n 5 /var/log/journal
+dmesg | more
+man intro | more
+.Ed
+.Sh EXIT STATUS
+0 at end of input or q; 1 for input, output, keyboard or acquisition failure;
+2 for invalid options.
+.Sh SEE ALSO
+.Xr man 1 ,
+.Xr dmesg 1 ,
+.Xr keyboard 2 ,
+.Xr local-console 7

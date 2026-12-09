@@ -19,6 +19,9 @@ variants = {
 }
 source = root / 'src/readable_wait.rs'
 source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+# The positive control must run every test in the module: count them, so an
+# added test cannot leave a stale expected total.
+expected = source.read_text().count('#[test]')
 results = []
 for mutant, test in [('positive', None), *variants.items()]:
     # Caller admits storage/CPU and owns this isolated output directory.
@@ -36,7 +39,7 @@ for mutant, test in [('positive', None), *variants.items()]:
     text = (out / f'{mutant}.log').read_text()
     assert hashlib.sha256(source.read_bytes()).hexdigest() == source_hash, 'source changed during controls'
     if mutant == 'positive':
-        assert result.returncode == 0 and '26 passed; 0 failed' in text, text[-3000:]
+        assert result.returncode == 0 and f'{expected} passed; 0 failed' in text, text[-3000:]
     else:
         assert result.returncode == 101, (mutant, result.returncode)
         assert 'running 1 test' in text and '0 passed; 1 failed' in text, text[-3000:]
@@ -48,3 +51,8 @@ for mutant, test in [('positive', None), *variants.items()]:
     print(mutant, 'PASS' if mutant == 'positive' else 'REJECTED BY EXPECTED ASSERTION', flush=True)
 (out / 'RESULT.json').write_text(json.dumps({'source_sha256': source_hash, 'results': results,
     'scope': 'Actual wait-set, HandleTable, PipeTable, Process and ownership model host checks; not a native guest race observation.'}, indent=2) + '\n')
+# Each mutant line above printed only after its expected assertion held; the
+# count line is the summary the gate verifier reads.
+rejected = sum(1 for result in results if result['variant'] != 'positive')
+assert rejected == len(variants), (rejected, len(variants))
+print(f'WAIT READABLE MUTANTS {rejected}/{len(variants)} rejected', flush=True)

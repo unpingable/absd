@@ -30,7 +30,7 @@ class Conformance(unittest.TestCase):
 
     def test_source_projection_has_no_new_observation_calls(self):
         src = (ROOT / "src/bin/health.rs").read_text()
-        json_path = src[src.index("fn json_health()"):src.index("fn read(")]
+        json_path = src[src.index("fn json_health()"):src.index("fn read_recovery(")]
         for surface in ("frame_stats", "resource_census", "wall_clock", "nic::", "metadata("):
             self.assertNotIn(surface, json_path)
         self.assertNotIn("unwrap_or_default", json_path)

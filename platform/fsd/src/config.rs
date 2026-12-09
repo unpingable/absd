@@ -9,7 +9,7 @@ pub const ROOT: &[u8] = b"/absd/config";
 pub const SELECTOR: &[u8] = b"/absd/config/selector";
 #[path = "config_components.rs"]
 mod declarations;
-pub use declarations::{COMPONENTS, LABELS, MAX_FILE, MIN_TRIAL_SECONDS, MAX_TRIAL_SECONDS, NAMES, PATHS};
+pub use declarations::{COMPONENTS, LABELS, MAX_FILE, MIN_TRIAL_SECONDS, MAX_TRIAL_SECONDS, NAMES, NET_ACCESS, PATHS, REQUIRED};
 pub const STATE_BYTES: usize = 56;
 pub const GET: u8 = 0;
 pub const READ: u8 = 1;
@@ -92,19 +92,52 @@ impl State {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot(pub [Vec<u8>; COMPONENTS.len()]);
 impl Snapshot {
+    /// The required components, every optional one absent.
+    pub fn required(files: [Vec<u8>; REQUIRED]) -> Self {
+        let mut all: [Vec<u8>; COMPONENTS.len()] = core::array::from_fn(|_| Vec::new());
+        for (slot, file) in all.iter_mut().zip(files) {
+            *slot = file;
+        }
+        Self(all)
+    }
+    /// Optional entries a canonical encoding carries: up to the last
+    /// nonempty optional component, none when all are absent.
+    fn optional_entries(&self) -> usize {
+        self.0[REQUIRED..].iter().rposition(|file| !file.is_empty()).map_or(0, |last| last + 1)
+    }
+    /// A snapshot is the last field of every message that carries one. The
+    /// required components come first, each with a length. Optional entries
+    /// follow only while one of them is nonempty, so a snapshot with every
+    /// optional component absent is byte-for-byte the four-entry form, and a
+    /// four-entry snapshot decodes with them absent. A final empty optional
+    /// entry is refused: each snapshot has one encoding.
     pub fn decode(r: &mut Reader) -> Result<Self, Error> {
-        let mut files = core::array::from_fn(|_| Vec::new());
-        for file in &mut files {
+        let mut files: [Vec<u8>; COMPONENTS.len()] = core::array::from_fn(|_| Vec::new());
+        let entry = |r: &mut Reader| -> Result<Vec<u8>, Error> {
             let len = r.u16().ok_or(Error::Invalid)? as usize;
             if len > MAX_FILE {
                 return Err(Error::Invalid);
             }
-            *file = r.take(len).ok_or(Error::Invalid)?.to_vec();
+            Ok(r.take(len).ok_or(Error::Invalid)?.to_vec())
+        };
+        for file in &mut files[..REQUIRED] {
+            *file = entry(r)?;
+        }
+        let mut last = None;
+        for file in &mut files[REQUIRED..] {
+            if r.0.is_empty() {
+                break;
+            }
+            *file = entry(r)?;
+            last = Some(file.is_empty());
+        }
+        if last == Some(true) {
+            return Err(Error::Invalid);
         }
         Ok(Self(files))
     }
     pub fn encode(&self, out: &mut Vec<u8>) {
-        for file in &self.0 {
+        for file in &self.0[..REQUIRED + self.optional_entries()] {
             out.extend_from_slice(&(file.len() as u16).to_le_bytes());
             out.extend_from_slice(file);
         }
@@ -121,6 +154,11 @@ pub fn resolve(id: u64, logical: &[u8]) -> Option<Vec<u8>> {
         .iter()
         .position(|p| *p == logical)
         .map(|index| path(id, index))
+}
+
+/// Whether `logical` is an optional component's path.
+pub fn optional(logical: &[u8]) -> bool {
+    COMPONENTS.iter().any(|c| c.optional && c.logical == logical)
 }
 
 pub fn read<D: Device>(fs: &mut Fs<D>, path: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
@@ -248,7 +286,12 @@ impl Store {
         }
         let mut files = core::array::from_fn(|_| Vec::new());
         for (index, file) in files.iter_mut().enumerate() {
-            *file = read(fs, &path(id, index), MAX_FILE)?;
+            *file = match read(fs, &path(id, index), MAX_FILE) {
+                // A generation staged before the component existed, or one
+                // whose operator never supplied it: absent, read as empty.
+                Err(Error::NotFound) if COMPONENTS[index].optional => Vec::new(),
+                other => other?,
+            };
         }
         Ok(Snapshot(files))
     }
@@ -265,6 +308,10 @@ impl Store {
         for (index, bytes) in snapshot.0.iter().enumerate() {
             if bytes.len() > MAX_FILE {
                 return Err(Error::Invalid);
+            }
+            // An absent optional component has no file, in every generation.
+            if COMPONENTS[index].optional && bytes.is_empty() {
+                continue;
             }
             put(fs, &path(id, index), bytes)?;
         }
@@ -429,7 +476,10 @@ impl Store {
                 if !r.0.is_empty() {
                     return Err(Error::Invalid);
                 }
-                if snapshot.0[2] != self.snapshot(fs, state.good)?.0[2] {
+                // Authority is never provisional: neither the keys nor the
+                // application network policy change in a timed trial.
+                let good = self.snapshot(fs, state.good)?;
+                if snapshot.0[2] != good.0[2] || snapshot.0[NET_ACCESS] != good.0[NET_ACCESS] {
                     return Err(Error::Denied);
                 }
                 self.collect(fs, blocked)?;
@@ -456,6 +506,13 @@ impl Store {
                 let session = r.u64().ok_or(Error::Invalid)?;
                 let snapshot = Snapshot::decode(r)?;
                 if !r.0.is_empty() { return Err(Error::Invalid); }
+                // A stored optional component is never dropped by a write:
+                // only a writer that does not know it would send none, and
+                // that would silently undo the policy it holds.
+                let good = self.snapshot(fs, state.good)?;
+                if (REQUIRED..COMPONENTS.len()).any(|i| !good.0[i].is_empty() && snapshot.0[i].is_empty()) {
+                    return Err(Error::Denied);
+                }
                 self.collect(fs, blocked)?;
                 // Reservation never publishes provisional authority. A crash
                 // before final selection leaves the old good profile selected.

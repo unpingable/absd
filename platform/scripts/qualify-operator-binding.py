@@ -14,10 +14,12 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boot_artifacts as ba
+import kernel_artifacts
 import operator_boot_binding as ob
 import operator_build_receipt as br
 import operator_image as op
@@ -53,14 +55,32 @@ def platform_build(args):
     return receipt
 
 
+def verify_operator_iso(iso, original, grub):
+    boot, actual_grub = ob.iso_payload(iso.read_bytes())
+    ob.require(actual_grub == grub, "ISO critical member binding failed: GRUB differs")
+    debug, manifest = kernel_artifacts.sidecars(iso)
+    # Validate the bytes in the ISO, independently of its staging tree.
+    try:
+        with tempfile.TemporaryDirectory(prefix="absd-operator-kernel-") as temp:
+            extracted = Path(temp) / "boot.elf"
+            extracted.write_bytes(boot)
+            record = kernel_artifacts.verify(extracted, debug, manifest)
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        raise ob.BindingError(f"ISO kernel artifact correspondence failed: {error}") from None
+    ob.require(record["original"] == ob.digest(original),
+               "ISO kernel artifact differs from the checkout's full build output")
+    return {"kernel": record["boot"], "grub_config": ob.digest(actual_grub)}
+
+
 def inspect_media(out, kernel, build):
     binary = kernel / "build/external/target/debug/absd-kernel"
     config = kernel / "build/durable/iso-0/boot/grub/grub.cfg"
     # Exact canonical step-zero loader command, not a release/version label.
     grub = config.read_bytes()
     loader = ob.validate_operator_grub(grub)
-    iso = ob.verify_iso((out / op.ISO).read_bytes(), binary.read_bytes(), grub)
-    catalog = ob.verify_kernel_catalog(binary.read_bytes(), {
+    original = binary.read_bytes()
+    iso = verify_operator_iso(out / op.ISO, original, grub)
+    catalog = ob.verify_kernel_catalog(original, {
         "external-workload": (ROOT / "sshd.elf").read_bytes(),
         "file-server": (ROOT / "absd-fsd.elf").read_bytes(),
         "logd": (ROOT / "absd-logd.elf").read_bytes()})

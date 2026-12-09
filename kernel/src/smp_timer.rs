@@ -336,6 +336,12 @@ pub fn report_start() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ap_user_timer(frame: *mut u64) {
+    // Words 16 and 17 of the frame are the interrupted CS and RFLAGS; an
+    // interrupted kernel has nothing to count.
+    #[cfg(feature = "entry-ac-check")]
+    if unsafe { *frame.add(16) } & 3 == 3 {
+        crate::entry_ac::observe_ap_timer(unsafe { *frame.add(15) }, unsafe { *frame.add(17) });
+    }
     crate::smp_operator::check_stop();
     assert!(enabled());
     assert!(crate::cpu::id() > 0);

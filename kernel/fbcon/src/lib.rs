@@ -207,8 +207,28 @@ impl TextConsole {
 
     /// Fills the whole framebuffer with the background and homes the cursor.
     pub fn clear(&mut self, frame: &mut [u8]) {
-        for y in 0..self.geometry.height {
-            self.fill_span(frame, y, 0, self.geometry.width, self.background);
+        self.clear_batched(frame, self.geometry.height.max(1), |_| {});
+    }
+
+    /// Clears at most `rows_per_batch` rows before calling `between`.
+    /// The caller retains exclusive drawing ownership through the final
+    /// batch and cursor reset.
+    pub fn clear_batched(
+        &mut self,
+        frame: &mut [u8],
+        rows_per_batch: usize,
+        mut between: impl FnMut(&[u8]),
+    ) {
+        for start in (0..self.geometry.height).step_by(rows_per_batch) {
+            let end = start
+                .saturating_add(rows_per_batch)
+                .min(self.geometry.height);
+            for y in start..end {
+                self.fill_span(frame, y, 0, self.geometry.width, self.background);
+            }
+            if end < self.geometry.height {
+                between(frame);
+            }
         }
         self.extent = [0; MAX_ROWS];
         self.column = 0;
@@ -393,6 +413,36 @@ mod tests {
         bytes[..geometry.bytes_per_pixel]
             .copy_from_slice(&frame[at..at + geometry.bytes_per_pixel]);
         u32::from_le_bytes(bytes)
+    }
+
+    #[test]
+    fn batched_clear_yields_between_batches_and_resets_the_console() {
+        let geometry = geometry(1024, 211, 32);
+        let mut console = TextConsole::new(geometry);
+        let mut pixels = frame(&geometry);
+        console.set_colors(FOREGROUND, 0x123456);
+        console.write_bytes(&mut pixels, b"first\nsecond");
+        assert_ne!(console.position(), (0, 0));
+        assert_ne!(console.extent, [0; MAX_ROWS]);
+        pixels.fill(0xa5);
+        let mut boundaries = Vec::new();
+        console.clear_batched(&mut pixels, 16, |frame| {
+            let cleared = frame
+                .chunks_exact(geometry.pitch)
+                .take_while(|row| row[0] == 0x56)
+                .count();
+            boundaries.push(cleared);
+        });
+        assert_eq!(boundaries, (16..211).step_by(16).collect::<Vec<_>>());
+        assert_eq!(console.position(), (0, 0));
+        assert_eq!(console.extent, [0; MAX_ROWS]);
+        let visible = geometry.width * geometry.bytes_per_pixel;
+        for row in pixels.chunks_exact(geometry.pitch) {
+            let (pixels, remainder) = row[..visible].as_chunks::<4>();
+            assert!(remainder.is_empty());
+            assert!(pixels.iter().all(|&pixel| pixel == [0x56, 0x34, 0x12, 0]));
+            assert!(row[visible..].iter().all(|&byte| byte == 0xa5));
+        }
     }
 
     #[test]

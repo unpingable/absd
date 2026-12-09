@@ -1,0 +1,6 @@
+{
+  "disposition": "FAIL",
+  "kind": "CommandTimeout",
+  "ns": 142945725790073,
+  "reason": "ps-before-scratch: SSH command exceeded 0.095448476s; evidence=194-ps-before-scratch.json"
+}

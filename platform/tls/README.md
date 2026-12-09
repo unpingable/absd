@@ -22,7 +22,8 @@ or malformed WRITE reply does not establish zero effects: bytes may already
 have entered the native queue. The consumer drops the pipe and never replays
 that request; its typed native error remains part of the result.
 
-`PIN.json` records the admitted 14-package TLS union. `DEPENDENCY-CLOSURE.json`
+`PIN.json` records the admitted 14-package TLS union and, for `https-fetch`
+alone, `webpki-roots` (feature `root-store`, the built-in root store). `DEPENDENCY-CLOSURE.json`
 partitions those packages from existing native dependencies and off-target lock
 entries, with exact archive, manifest and licence-file identities. Its static
 feature analysis requires confirmation with locked offline Cargo feature trees
@@ -70,5 +71,6 @@ fenced handles cannot be rolled back or revived.
 
 The [HTTPS fetch client](../docs/NATIVE-HTTPS-FETCH.md), which the release
 image installs, reuses the same TLS engine beneath the shell
-application-network grant. Its file output and provisioned trust profile
-are separate from the fixture.
+application-network grant. Its file output, its built-in root store
+(`src/roots.rs`) and its optional pinned trust profile are separate from
+the fixture.

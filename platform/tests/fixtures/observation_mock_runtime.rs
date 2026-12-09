@@ -72,6 +72,7 @@ pub fn boot_id() -> Result<[u8; 16], i64> {
 }
 pub fn boot_millis() -> u64 { 60_000 }
 pub fn ticks() -> u64 { 60_000 }
+pub fn sleep_ticks(ticks: u64) { assert!((1001..=3_603_600).contains(&ticks)); }
 pub struct Frames { pub free_frames:u64, pub allocated_frames:u64, pub frame_bytes:u64, pub allocation_limit:Option<u64> }
 pub fn frame_stats() -> Result<Frames,i64> { Ok(Frames {free_frames:1000,allocated_frames:100,frame_bytes:4096,allocation_limit:None}) }
 pub struct Census { pub processes:u64,pub handles:u64,pub pipes:u64,pub cells:u64 }

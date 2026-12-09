@@ -41,7 +41,9 @@ here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
 import absd_fs  # noqa: E402
 import release_record as rr  # noqa: E402
+import served_kernel  # noqa: E402
 import storage_fence_state as guard
+from test_p2_boot_binding import iso as test_p2_iso  # noqa: E402
 
 
 def load(name):
@@ -196,10 +198,14 @@ def tripwire(*args, **kwargs):
 # -- the simulated importer (guest mode) ---------------------------------------
 
 ISO_MAGIC = b"FAKEISO\n"
+RESTRICTED_MARKER = (b"ABSD-RESTRICTED-INPUT\0alpine-busybox-static-1.38.0-r8\0"
+                     b"d49461299bd396c94798049581d5765285537fb21b2f68eb7d372767c28207f1")
+BUSYBOX_NOTE = bytes.fromhex(
+    "040000001400000003000000474e550031c146fe31ab4175cdaaab21a65e83ed7c66c970")
 
 
 def fake_kernel_iso(kernel, step, worker, options="", server="", input_bytes=b"", work=None,
-                    operator_smp=False, logger="", log=print, inspector=""):
+                    operator_smp=False, logger="", log=print, inspector="", *, batch_input=None, fsd_accounted=None):
     """What the kernel's durable-iso target would make, as a description:
     the step, the worker's digest, and the importer's input stream."""
     assert operator_smp is False, "release fixture models only the default UP profile"
@@ -210,10 +216,20 @@ def fake_kernel_iso(kernel, step, worker, options="", server="", input_bytes=b""
                                           "logger": sha(logger) if logger else None,
                                           "inspector": sha(inspector) if inspector else None,
                                           "input": input_bytes.hex()}).encode())
+    # served_kernel.py records the profile it built with beside the ISO.
+    served_kernel.record_built_profile(path, "1" if "served" in options.split() else "0")
     # The simulated producer also supplies its two fixed sidecar artifacts.
     pathlib.Path(str(path) + ".kernel.debug").write_bytes(b"FAKE FULL KERNEL\n")
     pathlib.Path(str(path) + ".kernel.json").write_text('{"fixture": "simulated importer"}\n')
     return path
+
+
+def fake_attach_import_input(template, data, work):
+    desc = json.loads(template.read_bytes()[len(ISO_MAGIC):])
+    desc["input"] = data.hex()
+    iso = work / "import.iso"
+    iso.write_bytes(ISO_MAGIC + json.dumps(desc).encode())
+    return iso
 
 
 def parse_stream(data):
@@ -289,19 +305,33 @@ def record_bytes(release_id, **identity):
 
 
 def make_release(path, release_id, commit=COMMIT_A, keys=True, manifest=True, schema="absd-release-manifest/1",
-                 manifest_id=None, manifest_identity=None, artifacts=True, **identity):
+                 manifest_id=None, manifest_identity=None, artifacts=True, extra_tree=None, **identity):
     path = pathlib.Path(path)
     (path / "tree" / "bin").mkdir(parents=True)
     (path / "tree" / "share").mkdir(parents=True)
     (path / "tree" / "bin" / "release").write_bytes(f"release command of {release_id}\n".encode())
     (path / "tree" / "share" / "intro.1").write_bytes(b".Dd manual\n")
+    for name, data in (extra_tree or {}).items():
+        (path / "tree" / name).parent.mkdir(parents=True, exist_ok=True)
+        (path / "tree" / name).write_bytes(data)
     (path / "site-defaults" / "etc").mkdir(parents=True)
     (path / "site-defaults" / "etc" / "network.conf").write_bytes(b"address 10.0.2.15\n")
     if keys:
         (path / "site-defaults" / "authorized_keys").write_bytes(b"ssh-ed25519 AAAAC3Nzfake operator\n")
-    for name in (rel.ISO, "fixture-import.elf", "absd-fsd.elf", "absd-fsd-regenerate.elf", "sshd.elf", "absd-logd.elf"):
+    for name in ("fixture-import.elf", "absd-fsd.elf", "absd-fsd-regenerate.elf", "sshd.elf", "absd-logd.elf"):
         (path / name).write_bytes(f"{name} of {release_id}\n".encode())
+    (path / rel.ISO).write_bytes(operator_iso(f"{rel.ISO} of {release_id}\n"))
     (path / "release").write_bytes(record_bytes(release_id, **identity))
+    importer = path / "fixture-import.elf"
+    packaged = [(name, step, b"") for step, name in rel.IMPORT_ISOS.items()]
+    packaged += [(rel.SELECT_ISO, 4, rel.em.stream(rel.selection_entries(release_id))),
+                 (rel.SELECT_CONFIG_ISO, 4, rel.em.stream(rel.selection_entries(release_id, True)))]
+    for name, step, data in packaged:
+        (path / name).write_bytes(ISO_MAGIC + json.dumps({"step": step, "worker": sha(importer),
+                                                        "input": data.hex()}).encode())
+        (path / (name + ".kernel.debug")).write_bytes(b"FAKE FULL KERNEL\n")
+        (path / (name + ".kernel.json")).write_text('{"fixture": "simulated importer"}\n')
+    (path / rel.SELECT_BOOT).write_text(f"#!/bin/sh\n# the durable boot of kernel {commit[:12]}\n")
     if manifest:
         ident = dict(rr.IDENTITY, **identity, **(manifest_identity or {}))
         (path / "release-manifest.toml").write_text(
@@ -318,6 +348,19 @@ def make_release(path, release_id, commit=COMMIT_A, keys=True, manifest=True, sc
     return path
 
 
+# The halt-only served GRUB line release.py build writes (`net fsd served`)
+# and the acpi-poweroff one of build-operator-image.sh's default ISO.
+GRUB_HALT = (b'insmod all_video\nset timeout=0\nmenuentry "ABSD durable step" {\n'
+             b'  multiboot2 /boot/absd-kernel durable=0 net fsd served nvme-write=absd\n  boot\n}\n')
+GRUB_POWEROFF = GRUB_HALT.replace(b"served nvme", b"served acpi-poweroff nvme")
+
+
+def operator_iso(tag, grub=GRUB_HALT):
+    """A minimal ISO9660 image whose kernel is `tag` and whose GRUB line is
+    `grub` (release.declared_end reads it; nothing boots it)."""
+    return test_p2_iso(tag.encode(), grub)
+
+
 def make_kernel(path, commit=COMMIT_A):
     path = pathlib.Path(path)
     path.mkdir(parents=True)
@@ -325,6 +368,8 @@ def make_kernel(path, commit=COMMIT_A):
     (path / ".absd-identity").write_text(commit + "\n")
     (path / "scripts").mkdir()
     (path / "scripts" / "durable-boot.sh").write_text(f"#!/bin/sh\n# the durable boot of kernel {commit[:12]}\n")
+    for name in rel.LAPTOP_BOOT_FILES:
+        (path / "scripts" / name).write_text("# host fixture\n")
     return path
 
 
@@ -373,6 +418,7 @@ class ReleaseToolRefusals(unittest.TestCase):
                                     lambda image, plan: {"peak_extra_blocks": 0, "free_blocks": 0, "data_blocks": 0}),
                                    (rel.em, "inspect_import_plan", lambda image, plan: (rel.em.import_plan_records(plan), {})), (rel.absd_fs, "fs_region", fake_fs_region),
                                    (rel.absd_fs, "select", fake_select), (rel, "import_files", tripwire),
+                                   (rel, "attach_import_input", tripwire),
                                    (rel, "Boot", tripwire), (rel.oi, "kernel_iso", tripwire),
                                    (rel, "run_boot", tripwire)):
             self.saved.append((owner, name, getattr(owner, name)))
@@ -400,6 +446,7 @@ class ReleaseToolRefusals(unittest.TestCase):
         fake disk. With build=False, any ISO build is still a tripwire, so
         a path that compiles fails the test."""
         rel.import_files = self.saved_value(rel, "import_files")
+        rel.attach_import_input = fake_attach_import_input
         rel.oi.kernel_iso = fake_kernel_iso if build else tripwire
         rel.run_boot = self.fake_boot
 
@@ -436,12 +483,13 @@ class ReleaseToolRefusals(unittest.TestCase):
         pathlib.Path(serial).write_bytes(console(text if ok else f"FIXTURE IMPORT FAILED {text}"))
         return "3" if ok else "7"
 
-    def with_cache(self, out, release, kernel):
+    def with_cache(self, out, release, kernel, *, requires_config=False):
         """OUT/releases/<id>/ as install or stage leaves it."""
         saved, rel.oi.kernel_iso = rel.oi.kernel_iso, fake_kernel_iso
         try:
             with tempfile.TemporaryDirectory(dir=out) as work:
-                rel.install_select_cache(rel.Target(out), rel.build_select_cache(kernel, release, work))
+                built = rel.build_select_cache(kernel, release, work, requires_config=requires_config)
+                rel.install_select_cache(rel.Target(out), built)
         finally:
             rel.oi.kernel_iso = saved
         return out / "releases" / release.id
@@ -452,10 +500,12 @@ class ReleaseToolRefusals(unittest.TestCase):
         write_disk(out / rel.IMAGE, files, **disk)
         (out / rel.TARGET).write_text("lab-1\n")
         (out / rel.LEDGER).write_text("".join(f"2026-10-12T00:00:0{i}Z {line}\n" for i, line in enumerate(ledger)))
-        for rid in ("rel-a", "rel-b"):
-            (out / "releases" / rid).mkdir(parents=True, exist_ok=True)
-            (out / "releases" / rid / rel.ISO).write_bytes(f"iso of {rid}\n".encode())
-        shutil.copyfile(out / "releases" / "rel-a" / rel.ISO, out / rel.ISO)
+        for release in (self.A, self.B):
+            slot = out / "releases" / release.id / rel.ISO
+            slot.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(release.path / rel.ISO, slot)
+        selected = "rel-b" if files.get(rr.SELECTED) == rr.selected_bytes("rel-b") else "rel-a"
+        shutil.copyfile(out / "releases" / selected / rel.ISO, out / rel.ISO)
         rel.storage_fence_resume.ensure_lock(out)
         return out
 
@@ -671,6 +721,123 @@ class ReleaseToolRefusals(unittest.TestCase):
         self.assertIn("target_directory", str(caught.exception))
         self.assertEqual(snapshot(out), before)
 
+    def test_verify_artifact_refuses_marked_iso_after_rename_without_sidecars(self):
+        renamed = self.work / "renamed-no-sidecars"
+        (self.A.path / rel.ISO).write_bytes(b"image" + RESTRICTED_MARKER)
+        self.A.path.rename(renamed)
+        self.A.path = renamed
+        self.A.manifest = renamed / "release-manifest.toml"
+        with self.assertRaisesRegex(rel.Failed, "restricted_input"):
+            self.A.verify_artifact(rel.ISO)
+
+    def test_verify_artifact_refuses_raw_busybox_fingerprint(self):
+        (self.A.path / rel.ISO).write_bytes(b"prefix" + BUSYBOX_NOTE + b"suffix")
+        with self.assertRaisesRegex(rel.Failed, "restricted_input"):
+            self.A.verify_artifact(rel.ISO)
+
+    def test_clean_native_artifact_still_verifies(self):
+        self.A.verify_artifact(rel.ISO)
+
+    def test_raw_busybox_bytes_in_release_tree_are_refused(self):
+        (self.A.path / "tree" / "bin" / "payload").write_bytes(b"embedded" + BUSYBOX_NOTE)
+        with self.assertRaisesRegex(rel.Failed, "restricted_input"):
+            self.A.verified_tree_files()
+
+    def test_release_tree_never_exempts_git_paths(self):
+        for name in ("tree/share/.git/payload", ".git/payload"):
+            with self.subTest(name=name):
+                path = self.A.path / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(BUSYBOX_NOTE)
+                with self.assertRaisesRegex(rel.Failed, "restricted_input"):
+                    self.A.verified_tree_files()
+                path.unlink()
+
+    def test_release_build_refuses_symlinked_input_before_creating_release(self):
+        root = self.A.path
+        (root / "commands").mkdir()
+        (root / "commands" / "release").write_bytes(b"rel-a")
+        restricted = self.work / "renamed-input"
+        restricted.write_bytes(BUSYBOX_NOTE)
+        (root / "sshd.elf").unlink()
+        (root / "sshd.elf").symlink_to(restricted)
+        out = self.work / "symlinked-input-release"
+        with mock.patch.object(rel.oi, "system_files", return_value=[]), \
+                mock.patch.object(rel.oi, "etc_files", return_value=[]), \
+                mock.patch.object(rel.oi, "kernel_iso", side_effect=fake_kernel_iso), \
+                mock.patch.object(rel.subprocess, "run", return_value=None):
+            with self.assertRaisesRegex(rel.Failed, "restricted_input"):
+                rel.cmd_build(Args(id="rel-a", platform=str(root), kernel=str(self.KA), out=str(out),
+                                   replace=False, etc=None, authorized_keys=None,
+                                   local_login_verifier=None), log=lambda _: None)
+        self.assertFalse(out.exists())
+
+    def test_release_build_refuses_external_site_inputs_before_creating_release(self):
+        root = self.A.path
+        (root / "commands").mkdir()
+        (root / "commands" / "release").write_bytes(b"rel-a")
+        (root / "operator" / "etc").mkdir(parents=True)
+        for kind in ("etc", "authorized_keys"):
+            with self.subTest(kind=kind):
+                external = self.work / f"restricted-{kind}"
+                if kind == "etc":
+                    external.mkdir()
+                    payload = external / "motd"
+                else:
+                    payload = external
+                payload.write_bytes(RESTRICTED_MARKER if kind == "authorized_keys" else BUSYBOX_NOTE)
+                out = self.work / f"external-{kind}-release"
+                with mock.patch.object(rel.oi, "system_files", return_value=[]), \
+                        mock.patch.object(rel.oi, "kernel_iso", side_effect=fake_kernel_iso), \
+                        mock.patch.object(rel.subprocess, "run", return_value=None):
+                    with self.assertRaises((rel.Failed, rel.oi.Failed)) as caught:
+                        rel.cmd_build(Args(id="rel-a", platform=str(root), kernel=str(self.KA), out=str(out),
+                                           replace=False, etc=str(external) if kind == "etc" else None,
+                                           authorized_keys=str(external) if kind == "authorized_keys" else None,
+                                           local_login_verifier=None), log=lambda _: None)
+                    self.assertIn("restricted_input", str(caught.exception))
+                self.assertFalse(out.exists())
+
+    def test_release_build_refuses_marked_iso_before_creating_release(self):
+        root = self.A.path
+        (root / "commands").mkdir()
+        (root / "commands" / "release").write_bytes(b"rel-a")
+        verifier = self.work / "login.verifier"
+        verifier.write_bytes(b"ABSD-LOCAL-1 operator " + b"0" * 64 + b"\n")
+        out = self.work / "restricted-release"
+
+        def marked_iso(*args, **kwargs):
+            built = fake_kernel_iso(*args, **kwargs)
+            built.write_bytes(built.read_bytes() + RESTRICTED_MARKER)
+            return built
+
+        with mock.patch.object(rel.oi, "system_files", return_value=[]), \
+                mock.patch.object(rel.oi, "etc_files", return_value=[]), \
+                mock.patch.object(rel.oi, "kernel_iso", side_effect=marked_iso), \
+                mock.patch.object(rel.subprocess, "run", return_value=None):
+            with self.assertRaisesRegex(rel.Failed, "restricted_input"):
+                rel.cmd_build(Args(id="rel-a", platform=str(root), kernel=str(self.KA), out=str(out),
+                                   replace=False, etc=None, authorized_keys=None,
+                                   local_login_verifier=str(verifier)), log=lambda _: None)
+        self.assertFalse(out.exists())
+
+    def test_release_build_refuses_raw_input_before_kernel_build(self):
+        root = self.A.path
+        (root / "commands").mkdir()
+        (root / "commands" / "release").write_bytes(b"rel-a")
+        (root / "sshd.elf").write_bytes(b"worker" + BUSYBOX_NOTE)
+        verifier = self.work / "raw-login.verifier"
+        verifier.write_bytes(b"ABSD-LOCAL-1 operator " + b"0" * 64 + b"\n")
+        out = self.work / "raw-input-release"
+        with mock.patch.object(rel.oi, "system_files", return_value=[]), \
+                mock.patch.object(rel.oi, "etc_files", return_value=[]), \
+                mock.patch.object(rel.subprocess, "run", return_value=None):
+            with self.assertRaisesRegex(rel.Failed, "restricted_input"):
+                rel.cmd_build(Args(id="rel-a", platform=str(root), kernel=str(self.KA), out=str(out),
+                                   replace=False, etc=None, authorized_keys=None,
+                                   local_login_verifier=str(verifier)), log=lambda _: None)
+        self.assertFalse(out.exists())
+
     def test_check_kernel_refuses_a_kernel_at_another_commit(self):
         out = self.a_selected()
         self.unchanged(out, sha(out / rel.IMAGE), rel.cmd_select, f"kernel checkout is at {COMMIT_B[:12]}, "
@@ -691,8 +858,9 @@ class ReleaseToolRefusals(unittest.TestCase):
 
     def test_check_kernel_refuses_a_missing_kernel_option(self):
         out = self.a_selected()
-        self.unchanged(out, sha(out / rel.IMAGE), rel.cmd_stage, f"give --kernel <a kernel checkout at "
-                       f"{COMMIT_B[:12]}> (release rel-b)", release=str(self.B.path), target=str(out))
+        self.unchanged(out, sha(out / rel.IMAGE), rel.cmd_install, f"give --kernel <a kernel checkout at "
+                       f"{COMMIT_B[:12]}> (release rel-b)", release=str(self.B.path), target=str(out),
+                       target_identity="lab-1")
 
     def test_kernel_commit_refuses_a_manifest_identity_mismatch(self):
         bad = rel.Release(make_release(self.work / "bad", "bad", manifest_identity={"fsd_protocol": rr.IDENTITY["fsd_protocol"]+1}))
@@ -715,15 +883,15 @@ class ReleaseToolRefusals(unittest.TestCase):
         self.refused(rel.cmd_install, "malformed release manifest:", release=str(bad), kernel=str(self.KA),
                      target=str(self.work / "out"), target_identity="lab-1")
 
-    def test_kernel_commit_reads_both_manifest_schemas(self):
-        # /2 adds the recorded kernel features; an installed /1 release still
-        # names its kernel the same way.
-        for schema in ("absd-release-manifest/1", "absd-release-manifest/2"):
+    def test_kernel_commit_reads_supported_manifest_schemas(self):
+        # /2 records kernel features and /3 binds the kernel artifacts.
+        # The three schemas name the kernel at the same location.
+        for schema in ("absd-release-manifest/1", "absd-release-manifest/2", "absd-release-manifest/3"):
             release = rel.Release(make_release(self.work / schema.replace("/", "-"), "rel-a", COMMIT_A, schema=schema))
             self.assertEqual(release.kernel_commit(), COMMIT_A)
 
     def test_kernel_commit_refuses_another_manifest_schema(self):
-        bad = make_release(self.work / "bad", "bad", schema="absd-release-manifest/3")
+        bad = make_release(self.work / "bad", "bad", schema="absd-release-manifest/999")
         self.refused(rel.cmd_install, "unsupported release manifest schema", release=str(bad), kernel=str(self.KA),
                      target=str(self.work / "out"), target_identity="lab-1")
 
@@ -791,6 +959,20 @@ class ReleaseToolRefusals(unittest.TestCase):
         out = self.a_selected()
         self.unchanged(out, sha(out / rel.IMAGE), rel.cmd_stage, "the disk is format 2; release old reads format 1: "
                        "migrate first", release=str(old.path), kernel=str(self.KA), target=str(out))
+
+    def native_release(self, name="rel-n", **identity):
+        """A release whose tree carries the native C toolchain (/share/absd-clang)."""
+        return rel.Release(make_release(self.work / name, name, COMMIT_B,
+                                        extra_tree={"share/absd-clang/bin/llc": b"llc\n"}, **identity))
+
+    def test_stage_refuses_the_native_c_toolchain_on_a_disk_below_2g(self):
+        native = self.native_release()
+        self.assertTrue(any("/share/absd-clang/" in path for path, _ in native.verified_tree_files()))
+        out = self.a_selected()
+        self.unchanged(out, sha(out / rel.IMAGE), rel.cmd_stage,
+                       "stage: the native C toolchain (/share/absd-clang/) needs --disk-profile 2g, not 128m",
+                       release=str(native.path), kernel=str(self.KB), target=str(out))
+        self.assertEqual(self.boots, [])
 
     def test_stage_refuses_a_release_already_on_the_disk(self):
         out = self.a_selected()
@@ -886,6 +1068,46 @@ class ReleaseToolRefusals(unittest.TestCase):
         receipt = self.assert_stage_refusal_only(out, before)
         self.assertEqual(receipt["release"], "unknown")
         self.assertEqual(receipt["phase"], "prepare")
+
+    def test_batch_stage_retries_private_file_prefix_and_publishes_only_after_verification(self):
+        self.guest()
+        out = self.a_selected()
+        image = out / rel.IMAGE
+        original = fake_tree(image)
+        before = sha(image)
+        source_inode = image.stat().st_ino
+        files = self.B.verified_tree_files()
+        args = Args(release=str(self.B.path), kernel=str(self.KB), target=str(out))
+        with (mock.patch.object(rel, "can_batch_import", return_value=True),
+              mock.patch.object(rel, "check_stage_layout"),
+              mock.patch.object(rel.storage_fence_host, "marker", return_value=((0, (), 0), original[guard.PATH]))):
+            def interrupted(_kernel, _release, candidate, pending, _work, _log, *, prepared):
+                self.assertEqual(prepared[1][6].name, "importer.iso")
+                self.assertEqual(pending, files)
+                self.assertNotEqual(candidate, image)
+                self.assertTrue(apply_importer(candidate, 2, pending[:1])[0])
+                raise KeyboardInterrupt
+            with mock.patch.object(rel, "batch_boot", interrupted), self.assertRaises(KeyboardInterrupt):
+                rel.cmd_stage(args, log=lambda _: None)
+            self.assertEqual(sha(image), before)
+            self.assertEqual(image.stat().st_ino, source_inode)
+            self.assertFalse(list((out / "receipts").glob("stage-rel-b-*.toml")))
+            failed, = (out / "receipts").glob("stage-failed-*.toml")
+            self.assertEqual(rel.read_toml_flat(failed)["stage"]["state"], "INDETERMINATE")
+
+            def resumed(_kernel, _release, candidate, pending, _work, _log, *, prepared):
+                self.assertEqual(prepared[1][6].name, "importer.iso")
+                self.assertEqual(pending, files[1:])
+                self.assertEqual(sha(image), before)
+                self.assertTrue(apply_importer(candidate, 2, pending)[0])
+                return []
+            with mock.patch.object(rel, "batch_boot", resumed):
+                rel.cmd_stage(args, log=lambda _: None)
+        self.assertEqual(fake_tree(image), dict(original, **dict(files)))
+        self.assertNotEqual(image.stat().st_ino, source_inode)
+        self.assertFalse((out / ".stage-import-rel-b").exists())
+        staged, = (out / "receipts").glob("stage-rel-b-*.toml")
+        self.assertEqual(rel.read_toml_flat(staged)["stage"]["importer_boots"], 1)
 
     def test_stage_importer_failure_is_indeterminate_before_and_after_commit(self):
         self.guest()
@@ -1259,7 +1481,8 @@ class ReleaseToolRefusals(unittest.TestCase):
         rel.cmd_stage(Args(release=str(self.B.path), kernel=str(self.KB), target=str(out)), log=lambda line: None)
         receipt = self.receipt_of(out, "stage-rel-b")["stage"]
         self.assertEqual(receipt["manifest"], sha(self.B.manifest))
-        self.assertEqual(receipt["manifest_verified"], "tree,record,fixture-import.elf(copy),iso(copy)")
+        self.assertEqual(receipt["manifest_verified"],
+                         "tree,record,fixture-import.elf,iso(copy),importer-media(copies),selection-cache(copies)")
         disk = read_disk(out / rel.IMAGE)["files"]
         self.assertEqual(disk["/releases/rel-b/bin/release"].encode("latin-1"), b"release command of rel-b\n")
 
@@ -1323,6 +1546,18 @@ class ReleaseToolRefusals(unittest.TestCase):
         self.refused(rel.cmd_migrate, "manifest_mismatch digest tree/bin/release", release=str(self.B.path),
                      kernel=str(self.KB), target=str(out))
         self.assertEqual(snapshot(out), before)
+        self.assertEqual(self.boots, [])
+
+    def test_migrate_refuses_the_native_c_toolchain_it_cannot_fit(self):
+        self.guest()
+        out = self.target(disk_files(self.A, selected="rel-a"), ("installed rel-a", "selected rel-a",
+                                                                  "accepted rel-a"), fs_format=1)
+        native = self.native_release()
+        before = snapshot(out)
+        self.refused(rel.cmd_migrate, "migrate: the native C toolchain (/share/absd-clang/) needs --disk-profile 2g",
+                     release=str(native.path), kernel=str(self.KB), target=str(out))
+        self.assertEqual(snapshot(out), before)
+        self.assertFalse((out / rel.IMAGE).with_suffix(".img.migrating").exists())
         self.assertEqual(self.boots, [])
 
     def test_migrate_never_discards_existing_private_recovery_state(self):
@@ -1394,6 +1629,190 @@ class ReleaseToolRefusals(unittest.TestCase):
         out = self.target(files)
         self.unchanged(out, sha(out / rel.IMAGE), rel.cmd_select, "no_release_tree", release=str(self.B.path),
                        kernel=str(self.KB), target=str(out))
+
+    def test_select_refuses_changed_staged_tree_or_slot_iso(self):
+        self.guest()
+        for changed in ("tree", "iso", "manifest"):
+            with self.subTest(changed=changed):
+                out = self.a_selected()
+                args = Args(target=str(out), release=str(self.B.path), kernel=str(self.KB))
+                rel.cmd_stage(args, log=lambda _: None)
+                if changed == "tree":
+                    tree = fake_tree(out / rel.IMAGE)
+                    tree["/releases/rel-b/bin/release"] = b"different staged file"
+                    write_disk(out / rel.IMAGE, tree)
+                elif changed == "iso":
+                    shutil.copyfile(self.A.path / rel.ISO, out / "releases" / "rel-b" / rel.ISO)
+                else:
+                    with self.B.manifest.open("ab") as handle:
+                        handle.write(b"\n# Replaced after staging\n")
+                self.boots.clear()
+                before = snapshot(out)
+                with self.assertRaisesRegex(rel.Failed, "staged_digest_mismatch"):
+                    rel.cmd_select(args, log=lambda _: None)
+                self.assertEqual(self.boots, [])
+                self.assertEqual(snapshot(out), before)
+                shutil.rmtree(out)
+
+    def test_select_refuses_cache_refresh_on_a_dirty_image(self):
+        self.guest()
+        files = disk_files(self.A, selected="rel-a", extra={guard.PATH: guard.encode("dirty")})
+        out = self.target(files)
+        before = snapshot(out)
+        self.refused(rel.cmd_select, "writable guard: unclean image", target=str(out),
+                     release=str(self.A.path), kernel=str(self.KA))
+        self.assertEqual(snapshot(out), before)
+        self.assertEqual(self.boots, [])
+
+    def selection_trial(self):
+        self.guest()
+        out = self.both()
+        self.managed_configuration(out)
+        tree = fake_tree(out / rel.IMAGE)
+        cfg = rel.config_generation
+        tree["/ssh/authorized_keys"] = b"retired key\n"
+        tree[cfg.generation_path(1, cfg.PATHS.index("/ssh/authorized_keys"))] = b"current key\n"
+        tree["/home/operator/committed-under-b"] = b"generation 2\n"
+        write_disk(out / rel.IMAGE, tree)
+        target = rel.Target(out)
+        shutil.copyfile(target.release_iso("rel-b"), target.iso)
+        with tempfile.TemporaryDirectory(dir=out) as work:
+            rel.install_select_cache(target, rel.build_select_cache(self.KA, self.A, work, requires_config=True))
+        return out, tree
+
+    def test_selection_restart_after_importer_and_host_publication_cuts(self):
+        for cut, chosen in (("intent", "rel-b"), ("before", "rel-b"), ("after", "rel-a"),
+                            ("iso-temporary", "rel-a"), (rel.ISO, "rel-a"), ("receipt", "rel-a"), (rel.LEDGER, "rel-a"),
+                            ("reconcile-receipt", "rel-a")):
+            with self.subTest(cut=cut):
+                out, before = self.selection_trial()
+                args = Args(target=str(out))
+                old_ledger = (out / rel.LEDGER).read_bytes()
+                initial_seq = read_disk(out / rel.IMAGE)["seq"]
+                first_cut = "after" if cut == "reconcile-receipt" else cut
+                self.cut_selection_process(rel.cmd_rollback, args, first_cut)
+                if cut == "iso-temporary":
+                    target = rel.Target(out)
+                    self.assertEqual(sha(target.iso), sha(target.release_iso("rel-b")))
+                with self.assertRaisesRegex(rel.Failed, "selection_pending"):
+                    rel.cmd_accept(Args(target=str(out), key="unused"), log=lambda _: None)
+                launch = []
+                self.assertEqual(rel.storage_fence_resume.precheck(out, log=launch.append), 7)
+                self.assertIn("selection_pending", "\n".join(launch))
+                with self.assertRaisesRegex(rel.Failed, "selection_pending"):
+                    rel.cmd_backup(Args(target=str(out), backup=str(self.work / "unused")), log=lambda _: None)
+                disk_after_cut = sha(out / rel.IMAGE)
+                if cut == "reconcile-receipt":
+                    self.cut_selection_process(rel.cmd_reconcile_selection, args, "receipt")
+                with mock.patch.object(rel, "run_boot", tripwire):
+                    rel.cmd_reconcile_selection(args, log=lambda _: None)
+                    rel.cmd_reconcile_selection(args, log=lambda _: None)
+                restarted = rel.Target(out)
+                after = restarted.tree()
+                self.assertEqual(after[rr.SELECTED], rr.selected_bytes(chosen, True))
+                self.assertEqual(sha(restarted.image), disk_after_cut)
+                self.assertEqual(sha(restarted.iso), sha(restarted.release_iso(chosen)))
+                excluded = {rr.SELECTED, guard.PATH}
+                if cut == "before":
+                    temp = "/absd/.absd-import-0000/file"
+                    excluded.add(temp)
+                    self.assertEqual(after[temp], b"uncommitted temporary")
+                self.assertEqual({p: d for p, d in after.items() if p not in excluded},
+                                 {p: d for p, d in before.items() if p not in excluded})
+                self.assertEqual(rel.config_generation.boot_view(after)["/ssh/authorized_keys"], b"current key\n")
+                self.assertNotIn("/home/operator/removed-under-b", after)
+                if cut in ("before", "after", "reconcile-receipt"):
+                    self.assertEqual(guard.parse(after[guard.PATH]), "dirty")
+                self.assertEqual(read_disk(restarted.image)["seq"], initial_seq + int(chosen == "rel-a"))
+                ledger = restarted.ledger.read_bytes()
+                self.assertTrue(ledger.startswith(old_ledger))
+                self.assertEqual(ledger.count(b" rolled_back rel-a "), int(chosen == "rel-a"))
+                self.assertEqual(len(list(restarted.receipts.glob("rolled_back-*.toml"))), int(chosen == "rel-a"))
+                shutil.rmtree(out)
+
+    def cut_selection_process(self, command, args, boundary):
+        """Exit a worker at a fixture commit or a real host rename."""
+        pid = os.fork()
+        if pid == 0:
+            original_replace = pathlib.Path.replace
+
+            def cut_after_replace(path, destination):
+                name = pathlib.Path(destination).name
+                if boundary == "iso-temporary" and name == rel.ISO:
+                    os._exit(73)
+                result = original_replace(path, destination)
+                if (name == boundary or (boundary == "receipt" and name.startswith("rolled_back-"))
+                        or (boundary == "intent" and name == "SELECTING")):
+                    os._exit(73)
+                return result
+
+            def cut_importer(_script, iso, image, _serial):
+                desc = json.loads(pathlib.Path(iso).read_bytes()[len(ISO_MAGIC):])
+                entries = parse_stream(bytes.fromhex(desc["input"]))
+                if desc["step"] != 4 or entries != [(rr.SELECTED, rr.selected_bytes("rel-a", True))]:
+                    os._exit(74)
+                if boundary == "before":
+                    state = read_disk(image)
+                    tree = fake_tree(image)
+                    tree["/absd/.absd-import-0000/file"] = b"uncommitted temporary"
+                    write_disk(image, tree, seq=state["seq"])
+                elif not apply_importer(image, 4, entries)[0]:
+                    os._exit(75)
+                os._exit(73)
+
+            try:
+                with mock.patch.object(pathlib.Path, "replace", cut_after_replace):
+                    if boundary in ("before", "after"):
+                        rel.run_boot = cut_importer
+                    command(args, log=lambda _: None)
+            except BaseException as error:
+                os.write(2, f"cut {boundary}: {error!r}\n".encode())
+                os._exit(76)
+            os._exit(77)
+        _, status = os.waitpid(pid, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 73, boundary)
+
+    def test_reconcile_selection_refuses_unrecognized_disk_state(self):
+        for changed in (rr.SELECTED, "/home/operator/committed-under-b"):
+            with self.subTest(changed=changed):
+                out, _ = self.selection_trial()
+                args = Args(target=str(out))
+                self.boot_fault = "interrupt-after"
+                with self.assertRaises(KeyboardInterrupt):
+                    rel.cmd_rollback(args, log=lambda _: None)
+                self.boot_fault = None
+                tree = fake_tree(out / rel.IMAGE)
+                tree[changed] = rr.selected_bytes("rel-c", True) if changed == rr.SELECTED else b"unexpected data"
+                write_disk(out / rel.IMAGE, tree)
+                preserved = snapshot(out)
+                with self.assertRaisesRegex(rel.Failed, "selection_unreconciled"):
+                    rel.cmd_reconcile_selection(args, log=lambda _: None)
+                self.assertEqual(snapshot(out), preserved)
+                shutil.rmtree(out)
+
+    def test_cached_rollback_checks_staged_digests_and_explicit_switch_refreshes_cache(self):
+        self.guest()
+        out = self.both()
+        cache = self.with_cache(out, self.A, self.KA)
+        original = fake_tree(out / rel.IMAGE)
+        changed = dict(original, **{"/releases/rel-a/bin/release": b"substituted"})
+        write_disk(out / rel.IMAGE, changed)
+        self.cache_refused(out, "staged_digest_mismatch")
+        write_disk(out / rel.IMAGE, original)
+        slot = rel.Target(out).release_iso("rel-a")
+        shutil.copyfile(self.B.path / rel.ISO, slot)
+        self.cache_refused(out, "staged_digest_mismatch")
+        shutil.copyfile(self.A.path / rel.ISO, slot)
+        record = cache / rel.SELECT_RECORD
+        legacy = "\n".join(line for line in record.read_text().splitlines()
+                           if not line.startswith(("tree_sha256 =", "boot_iso_sha256 =")))
+        record.write_text(legacy + "\n")
+        self.cache_refused(out, "select_cache_mismatch")
+        rel.cmd_rollback(Args(target=str(out), release=str(self.A.path), kernel=str(self.KA)), log=lambda _: None)
+        refreshed = rel.select_cache(rel.Target(out), "rel-a")
+        self.assertEqual(refreshed["boot_iso_sha256"], sha(slot))
+        self.assertEqual(rel.Target(out).selected(), "rel-a")
+        self.assertEqual([boot["step"] for boot in self.boots], [4])
 
     # rollback
 
@@ -1484,6 +1903,32 @@ class ReleaseToolRefusals(unittest.TestCase):
         self.assertNotEqual(desc["server"], sha(root / "absd-fsd-regenerate.elf"))
         self.assertEqual(desc["logger"], sha(root / "absd-logd.elf"))
         self.assertEqual((out / "absd-logd.elf").read_bytes(), (root / "absd-logd.elf").read_bytes())
+        artifacts = load("release_manifest.py").artifacts(out, root)
+        for step, name in rel.IMPORT_ISOS.items():
+            iso = out / name
+            desc = json.loads(iso.read_bytes()[len(ISO_MAGIC):])
+            self.assertEqual(desc["step"], step)
+            self.assertEqual(desc["worker"], sha(out / "fixture-import.elf"))
+            self.assertEqual(bytes.fromhex(desc["input"]), rel.BATCH_INPUT_SELECTOR)
+            for file in (iso, *rel.kernel_artifacts.sidecars(iso)):
+                self.assertEqual(artifacts[file.name]["sha256"], sha(file))
+        self.assertEqual(artifacts[rel.SELECT_BOOT]["sha256"], sha(out / rel.SELECT_BOOT))
+
+    def test_release_build_allows_a_missing_nested_output_parent(self):
+        root = self.A.path
+        (root / "commands").mkdir()
+        (root / "commands" / "release").write_bytes(b"rel-a")
+        verifier = self.work / "nested-login.verifier"
+        verifier.write_bytes(b"ABSD-LOCAL-1 operator " + b"0" * 64 + b"\n")
+        out = self.work / "absent-parent" / "nested-release"
+        with mock.patch.object(rel.oi, "system_files", return_value=[]), \
+                mock.patch.object(rel.oi, "etc_files", return_value=[]), \
+                mock.patch.object(rel.oi, "kernel_iso", side_effect=fake_kernel_iso), \
+                mock.patch.object(rel.subprocess, "run", return_value=None):
+            rel.cmd_build(Args(id="rel-a", platform=str(root), kernel=str(self.KA), out=str(out),
+                               replace=False, etc=None, authorized_keys=None,
+                               local_login_verifier=str(verifier)), log=lambda _: None)
+        self.assertTrue((out / rel.ISO).is_file())
 
     def test_operator_build_installs_normal_fsd_even_when_regenerate_is_available(self):
         out = self.work / "operator"
@@ -1517,6 +1962,27 @@ class ReleaseToolRefusals(unittest.TestCase):
                                              target_identity='lab-1', **({} if profile is None else {'disk_profile': profile})), log=lambda _: None)
                 self.assertFalse((out / rel.IMAGE).exists())
                 self.assertFalse((out / rel.TARGET).exists())
+
+    def test_batch_install_uses_one_format_boot_and_publishes_verified_bytes(self):
+        self.guest()
+        target = self.work / "batch-install"
+        args = Args(target=str(target), release=str(self.A.path), kernel=str(self.KA),
+                    target_identity="batch-install")
+        invoked = []
+
+        def format_boot(_kernel, _release, image, files, _work, _log, *, fresh):
+            self.assertTrue(fresh)
+            self.assertFalse((target / rel.IMAGE).exists())
+            self.assertTrue(apply_importer(image, 1, files)[0])
+            invoked.append(dict(files))
+            return []
+
+        with (mock.patch.object(rel, "can_batch_import", return_value=True),
+              mock.patch.object(rel, "batch_boot", format_boot)):
+            rel.cmd_install(args, log=lambda _: None)
+        self.assertEqual(invoked, [fake_tree(target / rel.IMAGE)])
+        receipt, = (target / "receipts").glob("install-rel-a-*.toml")
+        self.assertEqual(rel.read_toml_flat(receipt)["install"]["importer_boots"], 1)
 
     def test_install_seeds_one_fresh_guard_before_publishing(self):
         self.guest()
@@ -1561,12 +2027,47 @@ class ReleaseToolRefusals(unittest.TestCase):
         self.assertEqual(rel.Target(out).trees(), ["rel-a", "rel-b"])
         self.assertFalse(list(out.glob("release-cache-*")))
 
-    def test_stage_refuses_a_kernel_without_its_boot_script_before_writing(self):
+    def test_stage_runs_without_kernel_checkout_or_build_tools_on_path(self):
+        self.guest(build=False)
+        out = self.a_selected()
+        runtime = self.work / "runtime"
+        runtime.mkdir()
+        (runtime / "cp").symlink_to(shutil.which("cp"))
+        argv = ["release.py", "stage", "--release", str(self.B.path), "--target", str(out)]
+        with (mock.patch.dict(os.environ, {"PATH": str(runtime)}),
+              mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO())):
+            for tool in ("make", "cargo", "rustc"):
+                self.assertIsNone(shutil.which(tool))
+            rel.main()
+        self.assertEqual(rel.Target(out).trees(), ["rel-a", "rel-b"])
+        self.assertEqual(rel.Target(out).selected(), "rel-a")
+        self.assertEqual([boot["step"] for boot in self.boots], [1])
+
+    def test_stage_refuses_changed_copied_batch_importer_before_writing(self):
+        self.guest(build=False)
+        out = self.a_selected()
+        before = snapshot(out)
+        copyfile = shutil.copyfile
+
+        def corrupt_copy(source, dest, *args, **kwargs):
+            result = copyfile(source, dest, *args, **kwargs)
+            if pathlib.Path(source).name == "importer.iso":
+                pathlib.Path(dest).write_bytes(b"changed during copy")
+            return result
+
+        with (mock.patch.object(rel, "can_batch_import", return_value=True),
+              mock.patch.object(rel.shutil, "copyfile", side_effect=corrupt_copy)):
+            self.refused(rel.cmd_stage, "manifest_mismatch digest importer.iso (as copied",
+                         release=str(self.B.path), target=str(out))
+        self.assert_stage_refusal_only(out, before)
+        self.assertEqual(self.boots, [])
+
+    def test_stage_refuses_a_release_without_its_boot_script_before_writing(self):
         self.guest()
         out = self.a_selected()
-        (self.KB / "scripts" / "durable-boot.sh").unlink()
+        (self.B.path / rel.SELECT_BOOT).unlink()
         before = snapshot(out)
-        self.refused(rel.cmd_stage, "no scripts/durable-boot.sh", release=str(self.B.path), kernel=str(self.KB),
+        self.refused(rel.cmd_stage, "manifest_mismatch missing durable-boot.sh", release=str(self.B.path),
                      target=str(out))
         self.assert_stage_refusal_only(out, before)
         self.assertEqual(self.boots, [])
@@ -2520,6 +3021,9 @@ class ReleaseToolRefusals(unittest.TestCase):
                 put(self.target, guard.PATH, guard.encode("clean"))
                 return 0, b"going down for halt", b""
 
+            def raw_serial(self):
+                return self.serial().encode()
+
             def wait_end(self):
                 return 7 if fault == "halt-status" and self.name == "case7" else 3
 
@@ -3273,6 +3777,245 @@ class ReleaseToolRefusals(unittest.TestCase):
         self.assertEqual(sha(out / rel.IMAGE), before)
         self.assertEqual(guard.parse(fake_tree(out / rel.IMAGE)[guard.PATH]), "fresh")
 
+    # accept: the orderly end is the one the boot image declares
+
+    GRUB_HALT, GRUB_POWEROFF = GRUB_HALT, GRUB_POWEROFF
+    S5 = b"ACPI S5 POWEROFF pm1a=0x604 slp-typa=0 pm1b=0x0 slp-typb=0\n"
+
+    def operator_iso(self, out, grub):
+        (out / rel.ISO).write_bytes(operator_iso("fake absd kernel for accept\n", grub))
+
+    def fake_accept_boot(self, status, tail, *, before_shutdown=b""):
+        """A Boot that serves, writes the marker to the fake disk on the
+        accept session, and ends with `status` after `tail` on the console."""
+        case = self
+
+        class FakeBoot:
+            def __init__(self, target, iso, name, port):
+                self.target, self.iso = target, pathlib.Path(iso)
+                self.console = target.out / f"console-{name}.log"
+                self.console.write_bytes(b"ABSD KERNEL BOOT\nRELEASE OK release=rel-a\n" + before_shutdown)
+                case.boots.append(self.iso)
+
+            def wait_ready(self, release_id):
+                return {"fingerprint": "SHA256:fake", "host_key": "ssh-ed25519 AAAA", "generated": False}
+
+            def ssh(self, key, command, stdin=b""):
+                if command == "/bin/release":
+                    return 0, f"release={self.target.selected()}\n".encode(), b""
+                if command.startswith("/bin/cat > "):
+                    state = read_disk(self.target.image)
+                    files = {p: d.encode("latin-1") for p, d in state["files"].items()}
+                    files["/home/operator/.accept"] = stdin
+                    write_disk(self.target.image, files, seq=state["seq"])
+                    return 0, b"", b""
+                if command.startswith("/bin/cat "):
+                    return 0, fake_tree(self.target.image)["/home/operator/.accept"], b""
+                if command == "shutdown":
+                    with open(self.console, "ab") as handle:
+                        handle.write(tail)
+                    return 0, b"going down for halt\n", b""
+                raise AssertionError(command)
+
+            def wait_end(self):
+                return status
+
+            def raw_serial(self):
+                return self.console.read_bytes()
+
+            def serial(self):
+                return self.raw_serial().decode(errors="replace")
+
+            def refusal_lines(self):
+                return ""
+
+            def stop(self):
+                pass
+        return FakeBoot
+
+    def accept_with(self, grub, status, tail, *, before_shutdown=b"", **options):
+        out = self.a_selected(ledger=("installed rel-a", "selected rel-a"))
+        self.operator_iso(out, grub)
+        key = self.work / "key"
+        key.write_text("private key fixture\n")
+        rel.Boot = self.fake_accept_boot(status, tail, before_shutdown=before_shutdown)
+        lines = []
+        rel.cmd_accept(Args(target=str(out), key=str(key), port=2222, **options), log=lines.append)
+        return out, lines
+
+    def accept_refused(self, grub, status, tail, text, *, before_shutdown=b""):
+        with tempfile.TemporaryDirectory(dir=self.work) as work, mock.patch.object(self, "work", pathlib.Path(work)):
+            with self.assertRaises(rel.Failed) as caught:
+                self.accept_with(grub, status, tail, before_shutdown=before_shutdown)
+            self.assertIn(text, str(caught.exception))
+            out = self.work / "out"
+            self.assertNotIn("accepted", (out / rel.LEDGER).read_text())
+            self.assertEqual(list((out / "receipts").glob("accept-*")), [])
+        return str(caught.exception)
+
+    def test_declared_end_reads_the_boot_line_of_the_image(self):
+        out = self.a_selected()
+        for grub, end in ((self.GRUB_POWEROFF, "poweroff"), (self.GRUB_HALT, "halt"),
+                          (self.GRUB_HALT.replace(b"served nvme", b"served smp-operator=2 nvme"), "halt"),
+                          (self.GRUB_POWEROFF.replace(b"poweroff nvme", b"poweroff smp-operator=4 nvme"), "poweroff")):
+            with self.subTest(end=end, grub=grub):
+                self.operator_iso(out, grub)
+                self.assertEqual(rel.declared_end(out / rel.ISO), end)
+
+    def test_declared_end_refuses_an_image_that_declares_nothing(self):
+        out = self.a_selected()
+        (out / rel.ISO).write_bytes(b"not an ISO\n")
+        with self.assertRaisesRegex(rel.Failed, "boot_image_undeclared: .*cannot be read"):
+            rel.declared_end(out / rel.ISO)
+        self.operator_iso(out, self.GRUB_HALT.replace(b"served nvme", b"served debug nvme"))
+        with self.assertRaisesRegex(rel.Failed, "boot_image_undeclared: .*not a canonical operator line"):
+            rel.declared_end(out / rel.ISO)
+
+    def test_accept_accepts_the_acpi_poweroff_image_powering_off(self):
+        out, lines = self.accept_with(self.GRUB_POWEROFF, 0, self.S5)
+        self.assertTrue(any(line.startswith("RELEASE ACCEPTED id=rel-a") for line in lines), lines)
+        self.assertIn("accepted rel-a", (out / rel.LEDGER).read_text())
+        receipt = next((out / "receipts").glob("accept-rel-a-*")).read_text()
+        self.assertIn('declared_end = "poweroff"', receipt)
+        self.assertIn('orderly_end = "poweroff"', receipt)
+        self.assertIn("halt_status = 0", receipt)
+
+    def test_accept_accepts_the_halt_only_image_halting(self):
+        out, lines = self.accept_with(self.GRUB_HALT, 3, b"")
+        self.assertIn("accepted rel-a", (out / rel.LEDGER).read_text())
+        receipt = next((out / "receipts").glob("accept-rel-a-*")).read_text()
+        self.assertIn('declared_end = "halt"', receipt)
+        self.assertIn("halt_status = 3", receipt)
+
+    def test_accept_checks_persisted_file_and_records_digest(self):
+        path = "/etc/network.conf"
+        digest = hashlib.sha256(b"address 10.0.2.15\n").hexdigest()
+        out, _ = self.accept_with(self.GRUB_HALT, 3, b"", require_file_sha256=(path, digest))
+        receipt = self.receipt_of(out, "accept-rel-a")["checks"]
+        self.assertEqual(receipt["required_file"], path)
+        self.assertEqual(receipt["required_file_sha256"], digest)
+
+    def test_accept_refuses_missing_or_changed_required_file(self):
+        for path in ("/home/operator/missing", "/etc/network.conf"):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(rel.Failed, "readiness_file_mismatch"):
+                    self.accept_with(self.GRUB_HALT, 3, b"", require_file_sha256=(path, "0" * 64))
+                out = self.work / "out"
+                self.assertNotIn("accepted", (out / rel.LEDGER).read_text())
+                self.assertEqual(list((out / "receipts").glob("accept-*")), [])
+                shutil.rmtree(out)
+
+    def readiness_trial(self, *, tail=b"", guard_state="clean"):
+        self.guest()
+        out = self.both()
+        self.managed_configuration(out)
+        tree = fake_tree(out / rel.IMAGE)
+        tree[guard.PATH] = guard.encode(guard_state)
+        tree["/home/operator/created-under-b"] = b"keep me\n"
+        write_disk(out / rel.IMAGE, tree)
+        self.with_cache(out, self.A, self.KA, requires_config=True)
+        self.operator_iso(out, self.GRUB_HALT)
+        shutil.copyfile(out / rel.ISO, rel.Target(out).release_iso("rel-b"))
+        self.boots.clear()
+        rel.Boot = self.fake_accept_boot(3, tail)
+        return out, tree
+
+    def run_readiness_trial(self, out, digest):
+        return rel.cmd_accept(Args(target=str(out), key=str(self.work / "key"), port=2222,
+                                   require_file_sha256=("/home/operator/created-under-b", digest),
+                                   rollback_on_readiness_failure=True), log=lambda _: None)
+
+    def test_late_readiness_failure_selects_accepted_release_with_current_state(self):
+        out, before = self.readiness_trial()
+        with self.assertRaisesRegex(rel.Failed, "readiness_file_mismatch"):
+            self.run_readiness_trial(out, "0" * 64)
+        target = rel.Target(out)
+        after = target.tree()
+        self.assertEqual(after[rr.SELECTED], rr.selected_bytes("rel-a", True))
+        excluded = {rr.SELECTED, "/home/operator/.accept"}
+        self.assertEqual({k: v for k, v in after.items() if k not in excluded},
+                         {k: v for k, v in before.items() if k not in excluded})
+        self.assertEqual(sha(target.iso), sha(target.release_iso("rel-a")))
+        self.assertEqual([b["step"] for b in self.boots[1:]], [4])
+        self.assertEqual(target.last("rolled_back"), "rel-a")
+        self.assertEqual(target.last("accepted"), "rel-a")
+
+    def test_late_readiness_success_accepts_the_trial(self):
+        out, before = self.readiness_trial()
+        self.run_readiness_trial(out, hashlib.sha256(before["/home/operator/created-under-b"]).hexdigest())
+        target = rel.Target(out)
+        self.assertEqual(target.last("accepted"), "rel-b")
+        self.assertIsNone(target.last("rolled_back"))
+        self.assertEqual(target.selected(), "rel-b")
+
+    def test_late_readiness_failure_refuses_rollback_of_unclean_image(self):
+        out, _ = self.readiness_trial(guard_state="dirty")
+        with self.assertRaisesRegex(rel.Failed, "readiness_file_mismatch.*writable guard"):
+            self.run_readiness_trial(out, "0" * 64)
+        target = rel.Target(out)
+        self.assertEqual(target.selected(), "rel-b")
+        self.assertIsNone(target.last("rolled_back"))
+        self.assertEqual(len(self.boots), 1)
+
+    def test_late_readiness_rollback_refuses_kernel_distress(self):
+        out, _ = self.readiness_trial(tail=b"KERNEL FAULT vector=6\n")
+        with self.assertRaisesRegex(rel.Failed, "halt was not orderly"):
+            self.run_readiness_trial(out, "0" * 64)
+        target = rel.Target(out)
+        self.assertEqual(target.selected(), "rel-b")
+        self.assertIsNone(target.last("rolled_back"))
+        self.assertEqual(len(self.boots), 1)
+
+    def test_rollback_on_readiness_failure_requires_a_check(self):
+        out = self.both()
+        self.refused(rel.cmd_accept, "requires --require-file-sha256", target=str(out),
+                     key=str(self.work / "key"), port=2222, rollback_on_readiness_failure=True)
+        self.assertEqual(self.boots, [])
+
+    def test_accept_refuses_an_end_other_than_the_declared_one(self):
+        # The S5 fallback: an acpi-poweroff image that ended through debug-exit.
+        self.accept_refused(self.GRUB_POWEROFF, 3, b"ACPI S5 POWEROFF FAILED fallback=halt\n",
+                            "declares poweroff, the boot ended with halt (QEMU status 3)")
+        # A halt-only image never powers off: an S5 end is not the one it declares.
+        self.accept_refused(self.GRUB_HALT, 0, self.S5, "declares halt, the boot ended with poweroff (QEMU status 0)")
+        # Status 0 from a halt-only image without an S5 line is a stopped QEMU.
+        self.accept_refused(self.GRUB_HALT, 0, b"", "declares halt, the boot ended with no orderly end")
+        # Status 0 without the kernel's S5 line (SIGTERM to QEMU) is not a power-off.
+        self.accept_refused(self.GRUB_POWEROFF, 0, b"", "declares poweroff, the boot ended with no orderly end")
+        # An S5 line followed by its failure is not a power-off.
+        self.accept_refused(self.GRUB_POWEROFF, 0, self.S5 + b"ACPI S5 POWEROFF FAILED fallback=halt\n",
+                            "declares poweroff, the boot ended with no orderly end")
+        # The escalation and recovery markers still refuse a declared end.
+        self.accept_refused(self.GRUB_HALT, 3, b"SERVED SHUTDOWN ESCALATED\n", "the halt was not orderly (status 3)")
+
+    def test_accept_requires_terminal_s5_from_the_requested_shutdown(self):
+        for case, status, before, tail in (
+                ("stale S5", 0, self.S5, b""),
+                ("S5 started before shutdown", 0, self.S5[:-1], b"\n"),
+                ("S5 followed by more serial output", 0, b"", self.S5 + b"still running\n"),
+                ("new boot during shutdown", 0, b"", b"ABSD KERNEL BOOT\n" + self.S5),
+                ("missing S5", 0, b"", b""),
+                ("malformed S5", 0, b"", self.S5.replace(b"slp-typa=0", b"slp-typa=9")),
+                ("truncated S5", 0, b"", self.S5[:-1]),
+                ("failure exit despite S5", 7, b"", self.S5)):
+            with self.subTest(case=case):
+                self.accept_refused(self.GRUB_POWEROFF, status, tail, "the halt was not orderly",
+                                    before_shutdown=before)
+
+    def test_accept_refuses_s5_evidence_on_halt_only_image(self):
+        for tail in (self.S5, self.S5 + b"ACPI S5 POWEROFF FAILED fallback=halt\n"):
+            with self.subTest(tail=tail):
+                self.accept_refused(self.GRUB_HALT, 3, tail, "the halt was not orderly")
+
+    def test_accept_refuses_an_undeclared_image_before_booting(self):
+        out = self.a_selected(ledger=("installed rel-a", "selected rel-a"))
+        (out / rel.ISO).write_bytes(b"not an ISO\n")
+        key = self.work / "key"
+        key.write_text("private key fixture\n")
+        # rel.Boot is the tripwire: the refusal comes before any boot.
+        with self.assertRaisesRegex(rel.Failed, "boot_image_undeclared"):
+            rel.cmd_accept(Args(target=str(out), key=str(key), port=2222), log=lambda line: None)
+
 
 class RealImagePreflight(unittest.TestCase):
     """Refusals against a real ABSD filesystem image (scripts/absd_fs.py
@@ -3405,6 +4148,79 @@ class RealBoundaryPreflight(unittest.TestCase):
         (out / "receipts").mkdir()
         rel.storage_fence_resume.ensure_lock(out)
         return out
+
+    def check_stage_candidate_boundary(self, change, *, resume):
+        out = self.work / "out"
+        out.mkdir()
+        target = rel.Target(out)
+        release = rel.Release(make_release(self.work / "rel-b", "rel-b", COMMIT_B))
+        tree = self.files()
+        files = release.verified_tree_files()
+        # Model a filesystem with both a leading and a trailing region.
+        # Keep the real candidate copy, length, reads, locks and rename.
+        sector = rel.absd_image.SECTOR
+        region = rel.absd_image.Region(9, rel.absd_image.KIND_FS, 1, 1)
+        original = b"P" * sector + b"F" * sector + b"T" * sector
+        target.image.write_bytes(original)
+        identity = target.image.stat().st_ino
+        for owner, name, value in (
+            (rel.geometry, "is_writable_size", lambda _: True),
+            (rel.absd_image, "parse_layout", lambda *_: [region]),
+            (rel.storage_fence_host, "marker", lambda _: ((0, (), 0), tree[guard.PATH])),
+            (rel.oi, "verify_import_paths", lambda *_: None),
+            (rel.Target, "tree", lambda _: tree),
+        ):
+            patcher = mock.patch.object(owner, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        def corrupt(path):
+            with path.open("r+b") as image:
+                if change == "trailing byte":
+                    image.seek(-1, os.SEEK_END)
+                    image.write(b"!")
+                elif change == "append":
+                    image.seek(0, os.SEEK_END)
+                    image.write(b"!")
+                else:
+                    image.truncate(len(original) - 1)
+
+        messages = []
+        if resume:
+            with self.assertRaises(KeyboardInterrupt):
+                with rel.batch_stage_image(target, release, files, tree, messages.append) as (scratch, _, _):
+                    corrupt(scratch.image)
+                    raise KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                with rel.batch_stage_image(target, release, files, tree, messages.append) as (scratch, pending, _):
+                    self.assertEqual(pending, files)
+                    self.assertEqual(scratch.image.read_bytes(), original)
+                    raise KeyboardInterrupt
+            self.assertTrue(any("reconstructing private stage image" in line for line in messages), messages)
+        else:
+            with self.assertRaisesRegex(rel.Failed, "stage changed the layout or non-filesystem regions"):
+                with rel.batch_stage_image(target, release, files, tree, messages.append) as (scratch, _, _):
+                    corrupt(scratch.image)
+        self.assertEqual(target.image.stat().st_ino, identity)
+        self.assertEqual(target.image.read_bytes(), original)
+
+    def test_stage_resume_reconstructs_candidate_with_changed_trailing_byte(self):
+        self.check_stage_candidate_boundary("trailing byte", resume=True)
+
+    def test_stage_resume_reconstructs_candidate_with_append(self):
+        self.check_stage_candidate_boundary("append", resume=True)
+
+    def test_stage_resume_reconstructs_truncated_candidate(self):
+        self.check_stage_candidate_boundary("truncation", resume=True)
+
+    def test_stage_publication_refuses_changed_trailing_byte(self):
+        self.check_stage_candidate_boundary("trailing byte", resume=False)
+
+    def test_stage_publication_refuses_append(self):
+        self.check_stage_candidate_boundary("append", resume=False)
+
+    def test_stage_publication_refuses_truncation(self):
+        self.check_stage_candidate_boundary("truncation", resume=False)
 
     def manifest_target(self, **kw):
         out = self.work / "image-out"

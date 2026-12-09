@@ -166,8 +166,8 @@ impl Envelope {
 /// Why live DMA is refused outside the declared envelope.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Uncontained {
-    /// No hypervisor: a physical boot. ABSD programs no IOMMU, so nothing
-    /// confines the device's DMA (#111: no ABSD-uncontained physical DMA).
+    /// No hypervisor: a physical boot that is not a `dma-contain` boot, so
+    /// ABSD programs no IOMMU here (#111: no ABSD-uncontained physical DMA).
     NoHypervisor,
     /// A hypervisor other than KVM.
     Vendor([u8; 12]),
@@ -284,8 +284,8 @@ pub const KVM_SIGNATURE: [u8; 12] = *b"KVMKVMKVM\0\0\0";
 /// QEMU q35 MCH, as larry's `absd-vfio-guest` (`-machine q35`) presents it.
 pub const Q35_HOST_BRIDGE: u32 = 0x29c0_8086;
 
-/// The only envelope in which `net-rtl8125` and the DMA modes may set bus
-/// mastering: a KVM guest on QEMU q35, i.e. larry's VFIO launcher. This
+/// Outside a `dma-contain` boot (there `arm_contained` arms instead), the
+/// only envelope for bus mastering: a KVM guest on QEMU q35, larry's. This
 /// checks that the expected compatibility signals of such a VM are
 /// observed; it does not authenticate the hypervisor (a hostile or emulated
 /// platform can present the same signals). It does not, and cannot from

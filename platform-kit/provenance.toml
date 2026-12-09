@@ -1,0 +1,671 @@
+# File-level provenance and licensing inventory for the platform repository.
+# Convention and field meanings: docs/SOURCE-LICENSING.md.
+# Checked by scripts/spdx-check.py. The last rule that matches a path wins.
+#
+# First-party ABSD source is Apache-2.0 (owner decision 2026-10-10). `pending`
+# remains the value for anything whose licence is undecided: it is not a
+# grant, a public-domain dedication, or a statement that no copyright exists.
+#
+# Linked registry crates are not listed here. Their licences and notices are
+# the release tooling's dependency inventory.
+
+version = 1
+
+# First-party source, build inputs, tests, fixtures and records written for
+# ABSD. Named roots only: a new top-level directory is unclassified until
+# someone says what it is.
+[[files]]
+path = [
+    "*",
+    ".cargo/**",
+    "broker/**",
+    "compat/**",
+    "docs/**",
+    "durable/**",
+    "integration/**",
+    "fixtures/**",
+    "fs/**",
+    "fsd/**",
+    "man/**",
+    "media/**",
+    "net/**",
+    "observe/**",
+    "operator/**",
+    "perf/**",
+    "provenance/**",
+    "release/**",
+    "runtime/**",
+    "scripts/**",
+    "sh/**",
+    "sqlite/**",
+    "src/**",
+    "ssh/**",
+    "targets/**",
+    "tls/**",
+    "quic/**",
+    "tests/**",
+    "tools/**",
+    "vendor/README.md",
+]
+class = "first-party"
+license = "Apache-2.0"
+
+# The C application kit (c/: libabs, the POSIX adapter, absd-cc, headers,
+# tests and vectors) and the Stage 2 port harness (cports/), written for ABSD
+# by the C ecosystem campaign (docs/c-ecosystem-20261010). Lua, zlib, SQLite
+# and Picolibc are downloaded and verified by hash at build time
+# (cports/programs.tsv, c/picolibc/PIN), never vendored; only ABSD's own
+# build glue, expectations and records live here.
+[[files]]
+path = ["c/**", "cports/**"]
+class = "first-party"
+license = "Apache-2.0"
+
+# The enrollment key cases (coordination record #31 slice A): authorized_keys inputs
+# written for ABSD, each named for its verdict, that both the enroll worker's
+# unit test and the helper's test read. Some are deliberately not text (NUL,
+# form feed, non-ASCII). The keys are made-up ed25519 blobs of repeated bytes.
+[[files]]
+path = "ssh/enroll-cases/*.keys"
+class = "first-party"
+license = "Apache-2.0"
+
+# Startup-record vectors: bytes the broker's encoder emits for the C kit's
+# contract tests (broker/src/tests.rs, emit_startup_vectors, written only
+# when ABSD_EMIT_VECTORS names the directory).
+[[files]]
+path = ["c/vectors/startup/*.bin", "c/vectors/startup/*.json"]
+class = "generated"
+generator = "broker/src/tests.rs emit_startup_vectors (cargo test with ABSD_EMIT_VECTORS)"
+license = "Apache-2.0"
+
+# Exact encoder bytes shared with the kernel startup conformance test.
+[[files]]
+path = ["broker/fixtures/terminal-startup.bin", "broker/fixtures/terminal-startup.json"]
+class = "generated"
+kind = "generated"
+generator = "broker/src/tests.rs terminal_startup_shared_golden (encode_startup)"
+origin = "Synthetic first-party startup encoding; shared with kernel tests/fixtures/terminal-startup.bin, not an executable"
+license = "Apache-2.0"
+
+[[files]]
+path = "tests/fixtures/keyboard-startup.bin"
+class = "generated"
+kind = "generated"
+generator = "first-party broker startup encoder, checked by broker keyboard startup tests and kernel scripts/fixtures/keyboard-startup.rs"
+origin = "Synthetic role23/24 startup record shared with kernel tests/fixtures/keyboard-startup.bin; no executable or external data"
+license = "Apache-2.0"
+
+# Demand records of the Stage 2 ports: the symbols the upstream programs'
+# objects require (nm), what is left after a trial link against Picolibc,
+# and the compiler's diagnostics over the staged upstream sources named in
+# cports/programs.tsv. The .undef/.residual lists are symbol names only; the
+# compile logs are clang diagnostics, which quote the offending upstream
+# source lines (Lua 5.4.9 MIT, SQLite public domain) and the campaign
+# checkout path archived-occurrence — short
+# excerpts carried as diagnostics, not redistributed upstream sources.
+[[files]]
+path = ["cports/demand/*.undef.txt", "cports/demand/*.residual.txt", "cports/demand/*.compile.log"]
+class = "generated"
+generator = "cports/demand/collect.sh (clang -c, nm -u and a trial link over the staged upstream sources)"
+license = "Apache-2.0"
+
+# The base userland (userland/: the pin, the build glue, per-port patches,
+# demand records, expectations), written for ABSD by the base-userland lane
+# (DIRECTIVE-base-userland-20261012). As for Picolibc under c/**, the upstream
+# (sbase, MIT) is downloaded and verified by hash at build time
+# (userland/PIN, scripts/stage-userland.sh) and extracted beside the
+# repository, never vendored; only ABSD's own glue and records live here.
+[[files]]
+path = "userland/**"
+class = "first-party"
+license = "Apache-2.0"
+
+# Byte-stream regression output, including NUL bytes copied from the
+# first-party bin.dat fixture in scripts/check-userland.py.
+[[files]]
+path = "userland/expected/tee-binary"
+class = "generated"
+generator = "scripts/check-userland.py --update (pinned sbase tee host reference, cases.tsv tee-binary, FIXTURES bin.dat bytes(range(0, 40)))"
+license = "Apache-2.0"
+
+# Demand records of the base userland: symbol names each sbase utility's
+# objects require, their bucket and resolution, and per-utility compile/link/
+# gate outcomes; compile failures are quoted as one clang diagnostic line
+# naming an sbase file and line (no upstream source text beyond that line).
+[[files]]
+path = ["userland/DEMAND.tsv", "userland/DEMAND-SUMMARY.tsv"]
+class = "generated"
+generator = "scripts/userland-demand.py (absd-cc compile, nm, trial link and check-c-elf.py over the staged sbase tree named in userland/PIN)"
+license = "Apache-2.0"
+
+# The C++0 runtime lane (native-Clang campaign, DIRECTIVE-native-clang-20261012,
+# task T1): the pin, the CMake toolchain, the absd-c++ driver, the probe, its
+# expected output and the host check are first-party. As for Picolibc under
+# c/**, the upstream (LLVM 18.1.8: libc++, libc++abi, and later Clang and LLD;
+# Apache-2.0 WITH LLVM-exception) is downloaded and verified by hash
+# (cxx/PIN, scripts/stage-llvm.sh), extracted beside the repository and built
+# there (scripts/build-cxx-runtime.sh), never vendored; the archives and
+# headers it produces live outside the tree. A program absd-c++ links carries
+# libc++/libc++abi object code; the LLVM exception waives the notice
+# conditions (4(a), 4(b), 4(d)) for such embedded portions.
+[[files]]
+path = "cxx/**"
+class = "first-party"
+license = "Apache-2.0"
+
+# LLVM's own LICENSE.TXT, verbatim, kept beside the pin so a source or image
+# tree that carries libc++/libc++abi (or their headers) can carry it
+# (scripts/stage-llvm.sh refuses a staged tree whose LICENSE.TXT differs).
+[[files]]
+path = "cxx/llvm-project.LICENSE"
+class = "imported"
+origin = "llvm-project 18.1.8 (cxx/PIN), LICENSE.TXT"
+license = "Apache-2.0 WITH LLVM-exception"
+
+# The LLVM-on-the-kit port (task T2, cxx/README.md "LLVM on the kit"): the
+# declared patches against the pinned llvm-project 18.1.8, applied to a build
+# copy outside the tree by scripts/build-llvm-kit.sh. Each patch's context
+# and removed lines are LLVM's, its added lines first-party.
+[[files]]
+path = "cxx/patches/llvm/*.patch"
+class = "adapted"
+origin = "llvm-project 18.1.8 (cxx/PIN): libcxx/src, llvm/lib/Support, llvm/lib/TargetParser, llvm/lib/Passes, clang/lib/Frontend, lld"
+upstream-license = "Apache-2.0 WITH LLVM-exception"
+upstream-notice = "The LLVM project contributors (LLVM Project, llvmorg-18.1.8), cxx/llvm-project.LICENSE"
+license = "Apache-2.0 WITH LLVM-exception"
+
+# The ABSD OS layer of LLVMSupport, copied into the build copy as
+# lib/Support/ABSD/*.inc: written for the kit, in LLVM's Unix/*.inc shape,
+# with findProgramByName and writeFileWithEncoding (Program.inc) and the
+# Watchdog and Memory signatures kept from LLVM's Unix/ files.
+[[files]]
+path = "cxx/glue/llvm-support/*.inc"
+class = "adapted"
+origin = "llvm-project 18.1.8 (cxx/PIN): llvm/lib/Support/Unix/{Signals,Program,Memory,Watchdog}.inc"
+upstream-license = "Apache-2.0 WITH LLVM-exception"
+upstream-notice = "The LLVM project contributors (LLVM Project, llvmorg-18.1.8), cxx/llvm-project.LICENSE"
+license = "Apache-2.0 WITH LLVM-exception"
+
+# The symbol names Picolibc 1.8.12's libc.a and libm.a define (nm), kept so
+# that demand tables can be classified without the install present. The
+# upstream is Picolibc 1.8.12 under BSD-style licences (its COPYING.picolibc:
+# mostly BSD-3-Clause, with BSD-2-Clause and MIT parts); the list carries
+# symbol names only, and BSD-3-Clause is the single SPDX value that covers
+# the archives it was read from (campaign controller, 2026-10-12).
+[[files]]
+path = "cports/demand/picolibc-1.8.12-defined.txt"
+class = "generated"
+generator = "cports/demand/collect.sh (nm --defined-only over the pinned Picolibc 1.8.12 archives; c/picolibc/PIN)"
+origin = "picolibc 1.8.12 (symbol names only, from its built archives)"
+upstream-license = "BSD-3-Clause"
+license = "Apache-2.0"
+
+[[files]]
+path = ["Cargo.lock", "**/Cargo.lock", "pins/**"]
+class = "generated"
+generator = "cargo, from the first-party manifests and the staged upstream trees"
+license = "Apache-2.0"
+
+[[files]]
+path = ["provenance/inventory/**", "provenance/baseline/**"]
+class = "generated"
+generator = "scripts/provenance.py update"
+license = "Apache-2.0"
+
+# The NOTICE files of the owner's Apache-2.0 projects whose material this
+# repository patches and builds, verbatim, so that a source tree or image
+# that includes those programs can carry them (Apache-2.0 section 4(d)).
+[[files]]
+path = "provenance/upstream-notices/pulse.NOTICE"
+class = "imported"
+origin = "constellation-monitor public cut at 81c2354, NOTICE"
+license = "Apache-2.0"
+
+[[files]]
+path = "provenance/upstream-notices/nightshift.NOTICE"
+class = "imported"
+origin = "Nightshift at e2675dd, NOTICE"
+license = "Apache-2.0"
+
+# Verbatim copyright property of the Unifont 15.1.01 compiled font. The
+# owner's election applies to this font, not its GPL utility source or docs.
+[[files]]
+path = "provenance/boot-font/unifont-15.1.01.NOTICE"
+class = "imported"
+origin = "GNU Unifont 15.1.01 font/precompiled/unifont-15.1.01.bdf.gz, COPYRIGHT property; matches its PCF copyright"
+license = "OFL-1.1"
+decision = "Owner, 2026-10-19: elect OFL-1.1 for the exact RC1 font after source-version, COPYING, compiled copyright and byte-identical font reconstruction checks. Font notice data only; not a licence election for Unifont programs or documentation."
+notice-files = ["LICENSES/OFL-1.1.txt"]
+
+# Intel's BSD-3-Clause notice from the kernel's I219 driver, carried verbatim
+# so the operator-image notices reproduce it (kernel obligation I219-ON-MERGE;
+# BSD-3-Clause clause 2). The kernel source is unchanged; this is a copy of
+# lines 1-33 of src/i219.rs at kernel 101c61d82534b8c25b7295eb5a2fcd0e72cc5b3a.
+[[files]]
+path = "provenance/kernel-notices/i219-intel-BSD-3-Clause.NOTICE"
+class = "imported"
+origin = "absd-kernel 101c61d82534b8c25b7295eb5a2fcd0e72cc5b3a, src/i219.rs lines 1-33 (Intel's header, from FreeBSD sys/dev/e1000 at 833d39bd2e38421a14ea489a956261a0fa993fbc)"
+license = "BSD-3-Clause"
+notice-files = ["LICENSES/BSD-3-Clause.txt"]
+
+# Picolibc's upstream aggregate copyright file, carried verbatim as the
+# picolibc component's notice (provenance/config.toml). It states the terms of
+# every upstream file, including files ABSD neither builds nor ships (GPL-2.0
+# test sources, the AGPL-3.0 scripts/GeneratePicolibcCrossFile.sh); the
+# linked members' terms are c/picolibc/PROVENANCE.tsv's. The file's own terms
+# are its "Files: *" paragraph, label Default-1, reviewed as BSD-3-Clause in
+# c/picolibc/LICENCE-LABELS.tsv. Its wording is a verbatim upstream notice
+# exemption pinned by sha256 ([licence_policy] marker_exempt). As a COPYING
+# file it is licence metadata to spdx-check (no REUSE annotation needed, and
+# this rule is reported unused there); scripts/provenance.py reads the rule.
+[[files]]
+path = "provenance/linked-notices/picolibc-1.8.12/COPYING.picolibc"
+class = "imported"
+origin = "picolibc 1.8.12 (c/picolibc/PIN, picolibc-1.8.12.tar.xz sha256 64e8c412e1c40fa6eb1a72d2b5cdbcbfe6ceca4cbea454edbad54557ffc747fa), member picolibc-1.8.12/COPYING.picolibc (sha256 80a8d14adb2548513e9e86803bbc4b3c97423533efcea8e04fe9814996fb2974): the upstream aggregate copyright notice"
+license = "BSD-3-Clause"
+notice-files = ["LICENSES/BSD-3-Clause.txt"]
+
+# A private key kept as a test fixture. scripts/provenance.py refuses any
+# other credential-shaped file. It is the Ed25519 key whose seed is SHA-256
+# of the string "ABSD test fixture key, not a credential", derived by
+# scripts/reference_fixture.py (fixtures/ag-native/README.md): anyone can
+# derive it, so it is public by construction and must never be enrolled
+# anywhere. Its enrollment is a stub and the matrix that uses it never signs.
+# It replaced, on 2026-10-10, a key openssl had generated at random for the
+# first reference run (commit 000e2c1d), whose use on other hosts could not
+# be ruled out; that key remains in the development repository's history
+# and is in no source release.
+[[files]]
+path = "fixtures/ag-native/reference/i-fresh-ag/ag/secrets/**"
+class = "first-party"
+license = "Apache-2.0"
+kind = "test-key"
+
+# Credential-shaped text exists only as a negative fixture: the archive writer
+# must reject it. No key is generated, enrolled or used for authentication.
+[[files]]
+path = "scripts/test_app_a_vm_runner.py"
+class = "first-party"
+license = "Apache-2.0"
+kind = "test-key"
+
+# REUSE-IgnoreStart: the notices quoted below are upstream's, not this file's.
+
+# --- Carried patches -------------------------------------------------------
+# A patch is ABSD's change expressed against someone else's file: its context
+# and removed lines are upstream's, its added lines are first-party. Owner,
+# 2026-10-29: derived code is never labelled with terms other than its
+# upstream's, so each rule's license is the upstream's terms and ABSD's own
+# lines are its first-party-portion. The patch files are content-pinned by
+# scripts/verify-inputs.sh, carry no header, and are annotated in REUSE.toml.
+
+[[files]]
+path = "patches/rust-1.95.0-absd-std.patch"
+class = "adapted"
+origin = "rust-lang/rust 1.95.0, library/ (the pinned rust-src component); ABSD std-mtime 2026-10-17 adds first-party V2 metadata-hook forwarding and whole-second modified() presentation, preserving upstream notices and terms"
+upstream-license = "MIT OR Apache-2.0"
+upstream-notice = "The Rust Project Developers (see https://thanks.rust-lang.org), as rust-lang/rust REUSE.toml states for library/** at 1.95.0"
+license = "MIT OR Apache-2.0"
+first-party-portion = "Apache-2.0"
+in-artifacts = ["operator-image", "workload-images"]
+binary-actions = ["Every program links the standard library as modified by this patch: the Rust library notice set applies to every binary, and the modification should be stated where the library is credited."]
+
+[[files]]
+path = "patches/sunset-server-channel.patch"
+class = "adapted"
+origin = "sunset 0.6.0 (crates.io archive)"
+upstream-license = "0BSD"
+upstream-notice = "Sunset SSH is (c) 2022-2024 Matt Johnston and contributors"
+license = "0BSD"
+first-party-portion = "Apache-2.0"
+in-artifacts = ["operator-image"]
+binary-actions = ["sshd links sunset 0.6.0 as modified by this patch; say so where sunset is credited."]
+
+[[files]]
+path = "patches/sunset-terminal-metadata.patch"
+class = "adapted"
+origin = "sunset 0.6.0 (crates.io archive)"
+upstream-license = "0BSD"
+upstream-notice = "Sunset SSH is (c) 2022-2024 Matt Johnston and contributors"
+license = "0BSD"
+first-party-portion = "Apache-2.0"
+in-artifacts = ["operator-image"]
+binary-actions = ["sshd links sunset 0.6.0 as modified by this patch; say so where sunset is credited."]
+
+[[files]]
+path = "patches/ring-absd.patch"
+class = "adapted"
+origin = "ring 0.17.14 (crates.io archive), build.rs"
+upstream-license = "ISC"
+upstream-notice = "build.rs's own header: Copyright 2015-2016 Brian Smith, ISC permission notice (ring's LICENSE defers to per-file terms; the package-wide Apache-2.0 AND ISC does not describe this file)"
+license = "ISC"
+first-party-portion = "Apache-2.0"
+in-artifacts = ["workload-images", "operator-image-document"]
+binary-actions = ["The opt-in https-document command links the same reviewed ring adaptations; preserve ring modification notices and all three upstream licence files.", "ag-loopctl links ring 0.17.14 (BoringSSL-derived C and assembly) built with this patch: ring's three licence files accompany any image that carries it."]
+
+[[files]]
+path = ["patches/pulse-nq-load-support-absd.patch", "patches/pulse-absd-frame-pressure.patch", "observe/served.rs"]
+class = "adapted"
+origin = "constellation-monitor public cut at 81c2354 (the owner's project)"
+upstream-license = "Apache-2.0"
+upstream-notice = "NOTICE at that commit, carried verbatim as provenance/upstream-notices/pulse.NOTICE"
+license = "Apache-2.0"
+notice-files = ["provenance/upstream-notices/pulse.NOTICE"]
+in-artifacts = ["workload-images"]
+binary-actions = ["Apache-2.0 with a NOTICE file: the Pulse programs built from this material carry that NOTICE and the licence text in any image or source tree that includes them."]
+
+[[files]]
+path = ["patches/ag-store-absd.patch", "patches/ag-loopctl-absd.patch", "ag/Cargo.toml"]
+class = "adapted"
+origin = "AG at 21c8da0 (the owner's project); ag/Cargo.toml restates crates/ag-app/Cargo.toml; 2026-11-05 carried ABSD clock helper uses one fallible known/nonstale civil sample before dated operations, Unix unchanged"
+upstream-license = "Apache-2.0"
+upstream-notice = "LICENSE at that commit; no NOTICE file"
+license = "Apache-2.0"
+in-artifacts = ["workload-images"]
+
+[[files]]
+path = ["patches/nq-absd.patch", "nq/Cargo.toml"]
+class = "adapted"
+origin = "NQ-NG at 8057441 (the owner's project); nq/Cargo.toml restates crates/nq-app/Cargo.toml; 2026-11-05 carried ABSD command admission refuses unknown/stale civil dates except retained diagnostics/catalog reads, paired CannotEvaluate age projections reject future evidence; no profile/lock/schema change"
+upstream-license = "Apache-2.0"
+upstream-notice = "LICENSE at that commit; no NOTICE file"
+license = "Apache-2.0"
+in-artifacts = ["workload-images"]
+
+[[files]]
+path = "patches/nightshiftd-absd.patch"
+class = "adapted"
+origin = "Nightshift at e2675dd (the owner's project)"
+upstream-license = "Apache-2.0"
+upstream-notice = "NOTICE at that commit, carried verbatim as provenance/upstream-notices/nightshift.NOTICE"
+license = "Apache-2.0"
+notice-files = ["provenance/upstream-notices/nightshift.NOTICE"]
+in-artifacts = ["workload-images"]
+binary-actions = ["Apache-2.0 with a NOTICE file: the Nightshift programs built from this material carry that NOTICE and the licence text in any image or source tree that includes them."]
+
+# sbase's own LICENSE, verbatim: the MIT notice its permission requires to
+# accompany every copy, kept beside the pin so that any image or source
+# tree carrying an sbase-derived binary can carry it (scripts/stage-userland.sh
+# refuses a staged tree whose LICENSE differs).
+[[files]]
+path = "userland/sbase.LICENSE"
+class = "imported"
+origin = "sbase 0.1 (userland/PIN), LICENSE"
+license = "MIT"
+
+# The declared per-port patches against sbase 0.1 (userland/README.md): each
+# carries a header (failure, change, preserved ABSD behaviour) and context
+# lines of the sbase file it changes.
+[[files]]
+path = "userland/patches/*.patch"
+class = "adapted"
+origin = "sbase 0.1 (userland/PIN): the utility sources each patch names"
+upstream-license = "MIT"
+upstream-notice = "userland/sbase.LICENSE (Connor Lane Smith, Dimitris Papastamos, Laslo Hunhold and the sbase contributors)"
+decision = "Owner direction 2026-10-12 (base userland): bounded ports with explicit unsupported-feature behaviour and preserved provenance; each patch is declared in userland/README.md and stays under sbase's MIT terms wherever it is distributed."
+license = "MIT"
+first-party-portion = "Apache-2.0"
+
+# Whole-file save adaptation, retaining the existing sbase terms.
+[[files]]
+path = "userland/patches/ed-absd.patch"
+class = "adapted"
+origin = "sbase 0.1 ed.c (userland/PIN); #198 replaces fopen/truncate saves with exclusive same-directory temporary, checked writes, flush/fsync/close and replacing rename; abort cleanup retains the modified buffer. Existing signal, scratch and shell-refusal adaptations remain."
+upstream-license = "MIT"
+upstream-notice = "userland/sbase.LICENSE; upstream ed.c LICENSE reference is retained"
+decision = "Steward git-0a assignment 2026-11-08, existing owner bounded C-port scope: internal whole-file replacement without format or ABI change; source adaptation retains the existing sbase MIT terms and notices. No new distribution clearance."
+license = "MIT"
+first-party-portion = "Apache-2.0"
+
+# Source-specific bounded Toybox diff adaptation; host-only and not installed.
+# SOURCE.json pins the archive, selected upstream file, license, explicit patch
+# and adapted source. No accepted image includes this port yet.
+[[files]]
+path = ["userland/diff/diff.c", "userland/diff/diff.patch"]
+class = "adapted"
+origin = "Toybox 0.8.15 toys/pending/diff.c; tag a57b091d05ec366dcd4dd737784c03761cb6a4b1; archive SHA256 44e2bab43dfe2c171743297631ce558c6d9ed38b87a66fd751cef617574b375e (userland/diff/SOURCE.json)"
+upstream-license = "0BSD"
+upstream-notice = "Copyright 2014 Sandeep Sharma and Ashwini Kumar; author notices preserved in diff.c and diff.patch; release LICENSE carried verbatim."
+license = "0BSD"
+first-party-portion = "Apache-2.0"
+notice-files = ["userland/diff/LICENSE"]
+
+[[files]]
+path = "userland/diff/LICENSE"
+class = "imported"
+origin = "Toybox 0.8.15 LICENSE, verbatim; archive SHA256 44e2bab43dfe2c171743297631ce558c6d9ed38b87a66fd751cef617574b375e (userland/diff/SOURCE.json)"
+license = "0BSD"
+
+# --- Vendored crates -------------------------------------------------------
+# Content-pinned by scripts/verify-inputs.sh, so attribution lives in
+# REUSE.toml, LICENSES/ and vendor/README.md, not inside these directories.
+
+[[files]]
+path = "vendor/tempfile/**"
+class = "imported"
+origin = "tempfile 3.27.0 (crates.io archive, vcs sha1 5c8fa12e)"
+license = "MIT OR Apache-2.0"
+notice-files = ["vendor/tempfile/LICENSE-MIT", "vendor/tempfile/LICENSE-APACHE"]
+in-artifacts = ["workload-images"]
+
+[[files]]
+path = ["vendor/tempfile/src/file/imp/mod.rs", "vendor/tempfile/src/lib.rs"]
+class = "imported"
+origin = "tempfile 3.27.0, with three ABSD lines (vendor/README.md)"
+license = "MIT OR Apache-2.0"
+first-party-portion = "Apache-2.0"
+
+[[files]]
+path = "vendor/tempfile/src/file/imp/absd.rs"
+class = "first-party"
+license = "Apache-2.0"
+note = "ABSD file added inside an MIT OR Apache-2.0 crate; not part of upstream"
+
+[[files]]
+path = "vendor/rustc-literal-escaper/**"
+class = "imported"
+origin = "rust-lang/literal-escaper v0.0.5 as embedded in proc-macro2 1.0.106 (src/rustc_literal_escaper.rs, src/num.rs)"
+license = "MIT OR Apache-2.0"
+
+[[files]]
+path = ["vendor/rustc-literal-escaper/src/lib.rs", "vendor/rustc-literal-escaper/Cargo.toml"]
+class = "imported"
+origin = "as above; lib.rs gains four ABSD lines and the manifest is rewritten for the std workspace (vendor/README.md)"
+license = "MIT OR Apache-2.0"
+first-party-portion = "Apache-2.0"
+
+# First-party substitute crates: written for ABSD, taking only the crate and
+# feature names of ctrlc and nix. Their manifests used to carry the licence
+# string of the crate each stands in for; the owner removed those on
+# 2026-10-10, since a stub does not inherit a licence by imitating an API.
+[[files]]
+path = ["vendor/ctrlc-stub/**", "vendor/nix-absd/**"]
+class = "first-party"
+license = "Apache-2.0"
+
+# REUSE-IgnoreEnd
+
+# Bounded hexdump port: preserve exact Toybox attribution separately from glue.
+[[files]]
+path = ["userland/hexdump/hexdump.c", "userland/hexdump/hexdump.patch"]
+class = "adapted"
+origin = "Toybox 0.8.15 toys/pending/hexdump.c; archive and member SHA256 in userland/hexdump/SOURCE.json"
+upstream-license = "0BSD"
+upstream-notice = "Copyright 2021 Moritz Röhrich; userland/hexdump/LICENSE"
+decision = "Owner base-userland direction 2026-10-12 and controller r11 admission: six conventional modes, bounded standalone adaptation and explicit unsupported formats. Retain upstream formatter and 0BSD terms."
+license = "0BSD"
+notice-files = ["userland/hexdump/LICENSE"]
+
+[[files]]
+path = "userland/hexdump/LICENSE"
+class = "imported"
+origin = "Toybox 0.8.15 LICENSE; exact archive member SHA256 in userland/hexdump/SOURCE.json"
+license = "0BSD"
+
+[[files]]
+path = "man/toybox.7"
+class = "adapted"
+origin = "Toybox 0.8.15 LICENSE, copied in its LICENSE section"
+upstream-license = "0BSD"
+upstream-notice = "Copyright 2006, 2019 Rob Landley; exact source license userland/diff/LICENSE"
+decision = "Carry the admitted Toybox license into the installed manual; surrounding ABSD explanatory text is first-party."
+license = "0BSD"
+first-party-portion = "Apache-2.0"
+notice-files = ["userland/diff/LICENSE"]
+# This substantial sbase tar adaptation explicitly retains MIT terms.
+[[files]]
+path = "userland/patches/tar-absd.patch"
+class = "adapted"
+origin = "sbase 0.1 tar.c; archive pinned in userland/PIN"
+upstream-license = "MIT"
+upstream-notice = "userland/sbase.LICENSE"
+license = "MIT"
+decision = "Owner bounded base-userland scope; controller explicitly admitted substantial native ustar adaptation 2026-10-13. No claim original parser/extractor preserved; MIT notice carried."
+
+[[files]]
+path = "userland/tar-vectors/basic.ustar"
+class = "generated"
+generator = "Python 3.12.3 tarfile USTAR_FORMAT; userland/test_tar.py standard([('file', b'abc', 0o644)]) verifies exact regeneration"
+license = "Apache-2.0"
+
+# Development-only native HTTPS fixture; this patch adds the narrow ABSD
+# x86_64 fixture RNG cfg without changing the existing AG ring staging.
+[[files]]
+path = "patches/ring-absd-tls-fixture-rng.patch"
+class = "adapted"
+origin = "ring 0.17.14 (tls/PIN.json), src/rand.rs"
+upstream-license = "ISC"
+upstream-notice = "src/rand.rs's own header: Copyright 2015-2016 Brian Smith, ISC permission notice (ring's LICENSE defers to per-file terms; the package-wide Apache-2.0 AND ISC does not describe this file)"
+license = "ISC"
+first-party-portion = "Apache-2.0"
+in-artifacts = ["workload-images", "operator-image-document"]
+binary-actions = ["The opt-in https-document command links the same reviewed ring adaptations; preserve ring modification notices and all three upstream licence files.", "The private native TLS fixture links ring with the existing assembly patch and this fixture-only RNG cfg patch; all three ring licence files accompany retained or transferred fixture images."]
+
+# Only public certificates generated by the admitted fixture recipe belong here.
+# Private keys remain outside the source worktree and ordinary evidence.
+[[files]]
+path = "fixtures/native-tls/pki/*.der"
+class = "generated"
+generator = "scripts/native-tls-fixture-pki.sh (OpenSSL fixture PKI, sealed in PUBLIC-PKI.json before native build)"
+license = "Apache-2.0"
+
+# Per-member provenance of the Picolibc code the userland ports link
+# (owner decision 2026-10-29: file-level review). The table is generated;
+# the label map is the hand review it is generated from.
+[[files]]
+path = "c/picolibc/PROVENANCE.tsv"
+class = "generated"
+generator = "scripts/picolibc-provenance.py (pinned picolibc tarball and build, link maps of the gated userland port ELFs)"
+license = "Apache-2.0"
+
+# The distribution notice of the Picolibc code the userland ports link:
+# generated from the pinned tarball (each label's text and each linked
+# input's own header, verbatim, between REUSE-Ignore markers), and the
+# reviewed map of COPYING.picolibc labels it is generated with.
+[[files]]
+path = ["c/picolibc/NOTICES.txt", "c/picolibc/PROVENANCE.receipt.json"]
+class = "generated"
+generator = "scripts/picolibc-provenance.py (pinned picolibc tarball and build, link maps of the gated userland port ELFs)"
+license = "Apache-2.0"
+
+
+[[files]]
+path = "vendor/conch-parser/**"
+class = "imported"
+origin = "conch-parser 0.1.1 crates.io archive SHA256 baf61cea7edff80a7d8a9a4c219d391664715559e9d4e7129494b45278705a41; adaptations listed in vendor/README.md"
+license = "MIT OR Apache-2.0"
+first-party-portion = "Apache-2.0"
+notice-files = ["vendor/conch-parser/LICENSE-MIT", "vendor/conch-parser/LICENSE-APACHE"]
+in-artifacts = ["operator-image"]
+
+[[files]]
+path = "vendor/conch-parser/src/parse/mod.rs"
+class = "adapted"
+origin = "conch-parser 0.1.1 crates.io archive SHA256 baf61cea7edff80a7d8a9a4c219d391664715559e9d4e7129494b45278705a41; ABSD strict heredoc EOF/delimiter state, tab stripping, literal CR matching and unquoted line joining before delimiter comparison, described in vendor/README.md"
+upstream-license = "MIT OR Apache-2.0"
+license = "MIT OR Apache-2.0"
+first-party-portion = "Apache-2.0"
+notice-files = ["vendor/conch-parser/LICENSE-MIT", "vendor/conch-parser/LICENSE-APACHE"]
+in-artifacts = ["operator-image"]
+
+[[files]]
+path = "vendor/conch-parser/src/lexer.rs"
+class = "adapted"
+origin = "conch-parser 0.1.1 crates.io archive SHA256 baf61cea7edff80a7d8a9a4c219d391664715559e9d4e7129494b45278705a41; ABSD preserves CR as a literal shell word byte, described in vendor/README.md"
+upstream-license = "MIT OR Apache-2.0"
+license = "MIT OR Apache-2.0"
+first-party-portion = "Apache-2.0"
+notice-files = ["vendor/conch-parser/LICENSE-MIT", "vendor/conch-parser/LICENSE-APACHE"]
+in-artifacts = ["operator-image"]
+
+[[files]]
+path = "vendor/shell-glob/**"
+class = "imported"
+origin = "glob 0.3.3 crates.io archive SHA256 0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280; source unchanged, manifest adjustments in vendor/README.md"
+license = "MIT OR Apache-2.0"
+first-party-portion = "Apache-2.0"
+notice-files = ["vendor/shell-glob/LICENSE-MIT", "vendor/shell-glob/LICENSE-APACHE"]
+in-artifacts = ["operator-image"]
+
+# Exact-context adaptation of SQLite's Unix VFS clock refusal. Upstream is
+# the same pinned public-domain amalgamation already inventoried for cports.
+[[files]]
+path = "patches/sqlite-3.54.0-clock.patch"
+class = "adapted"
+origin = "SQLite amalgamation 3.54.0 sqlite3.c unixCurrentTimeInt64; cports/programs.tsv sha256 68e913b0fe8ec6b4e5f391c594a28872884e80d6cd042a1e50c957be46b5aa4d"
+upstream-license = "blessing"
+decision = "Composer 01a1aa64, 2026-11-05, implementing Claude git-0a 18:19Z CPA-030 correction: carry exact Unix VFS context from the already-pinned SQLite 3.54.0 C port under its existing public-domain dedication (SPDX blessing). Fits the existing internal C-port use, with exact dedication carried; no new upstream version, licensing policy expansion or distribution clearance. Independent delta review remains required."
+upstream-notice = "sqlite3.c public-domain dedication; same source terms recorded in provenance/config.toml cports/programs.tsv pin"
+license = "blessing"
+first-party-portion = "Apache-2.0"
+in-artifacts = ["C ports test executables"]
+
+[[files]]
+path = ["vendor/getrandom-rdrand/**", "runtime/src/random.rs"]
+class = "adapted"
+origin = "rust-random/getrandom 0.4.3 crates.io archive SHA-256 300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099; src/backends/rdrand.rs, src/utils/lazy_bool.rs and two util.rs helpers"
+upstream-license = "MIT OR Apache-2.0"
+upstream-notice = "2018-2026 The rust-random Project Developers; 2014 The Rust Project Developers"
+license = "MIT OR Apache-2.0"
+first-party-portion = "Apache-2.0"
+notice-files = ["vendor/getrandom-rdrand/LICENSE-MIT", "vendor/getrandom-rdrand/LICENSE-APACHE"]
+in-artifacts = ["operator-image", "workload-images"]
+binary-actions = ["Programs using std random link the adapted getrandom RDRAND mechanism; preserve its notices and state the module integration changes."]
+
+# Exact licence/copyright texts carried by the private #197 toolchain.
+[[files]]
+path = "provenance/linked-notices/native-c-197/llvm/LICENSE.TXT"
+class = "imported"
+origin = "llvm-project 18.1.8 (cxx/PIN), llvm/LICENSE.TXT; sha256 8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee"
+license = "Apache-2.0 WITH LLVM-exception"
+
+[[files]]
+path = "provenance/linked-notices/native-c-197/clang/LICENSE.TXT"
+class = "imported"
+origin = "llvm-project 18.1.8 (cxx/PIN), clang/LICENSE.TXT; sha256 ebcd9bbf783a73d05c53ba4d586b8d5813dcdf3bbec50265860ccc885e606f47"
+license = "Apache-2.0 WITH LLVM-exception"
+
+[[files]]
+path = "provenance/linked-notices/native-c-197/lld/LICENSE.TXT"
+class = "imported"
+origin = "llvm-project 18.1.8 (cxx/PIN), lld/LICENSE.TXT; sha256 f7891568956e34643eb6a0db1462db30820d40d7266e2a78063f2fe233ece5a0"
+license = "Apache-2.0 WITH LLVM-exception"
+
+[[files]]
+path = "provenance/linked-notices/native-c-197/libcxx/LICENSE.TXT"
+class = "imported"
+origin = "llvm-project 18.1.8 (cxx/PIN), libcxx/LICENSE.TXT; sha256 539dd7aed86e8a4f12cbdd0e6c50c189c7d74847e4fecc64ce2c6ee3a01da38b"
+license = "Apache-2.0 WITH LLVM-exception"
+
+[[files]]
+path = "provenance/linked-notices/native-c-197/libcxxabi/LICENSE.TXT"
+class = "imported"
+origin = "llvm-project 18.1.8 (cxx/PIN), libcxxabi/LICENSE.TXT; sha256 e2b35be49f7284a45b7baca8fc7b3ab7440e7902392b2528a457816b5bb2a15c"
+license = "Apache-2.0 WITH LLVM-exception"
+
+[[files]]
+path = "provenance/linked-notices/native-c-197/compiler-rt/COPYING.compiler-rt"
+class = "imported"
+origin = "Ubuntu libclang-rt-18-dev 1:18.1.3-1ubuntu1, /usr/share/doc/libclang-rt-18-dev/copyright; sha256 dc2a171c75ca72818f7f4312602f27cb0e4bf6d010a86e7073a3797cb228ddff"
+license = "Apache-2.0 WITH LLVM-exception"

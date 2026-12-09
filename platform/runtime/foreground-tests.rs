@@ -6,6 +6,8 @@ use std::{collections::VecDeque, sync::Mutex};
 mod child_endpoints;
 #[path = "src/foreground.rs"]
 mod foreground;
+#[path = "src/foreground_c.rs"]
+mod foreground_c;
 #[path = "src/keyboard_wire.rs"]
 mod keyboard_wire;
 use foreground::{Client, Error, TransportError};
@@ -80,6 +82,7 @@ pub fn write_within(_: u64, input: &[u8], _: u64) -> Result<usize, i64> {
 }
 fn reset() {
     foreground::cancel_next_child();
+    foreground::forget_probe();
     foreground::install(0, 0);
     *IO.lock().unwrap() = Io {
         next: 100,
@@ -333,4 +336,119 @@ fn delayed_ready_cannot_acknowledge_restoration() {
         client.release(),
         Err(Error::Unknown(TransportError::Protocol(_)))
     ));
+}
+#[test]
+fn stdin_kind_without_an_endpoint_is_no_terminal_and_reads_nothing() {
+    reset();
+    assert_eq!(foreground::stdin_kind(), Ok(None));
+    assert!(IO.lock().unwrap().closed.is_empty());
+}
+#[test]
+fn stdin_kind_reads_the_attested_hello_once_and_connect_gets_that_client() {
+    for kind in [InputKind::Terminal, InputKind::Stream] {
+        reset();
+        hello(kind, true);
+        assert_eq!(foreground::stdin_kind(), Ok(Some(kind)));
+        assert!(foreground::channel().is_none());
+        // Asked again: the recorded Hello, no second read.
+        assert_eq!(foreground::stdin_kind(), Ok(Some(kind)));
+        // The program's own connection is the probe's: the endpoint was
+        // not closed, and the conversation continues where it was.
+        let client = Client::connect().unwrap();
+        assert_eq!(client.provenance().stdin, kind);
+        assert!(!IO.lock().unwrap().closed.contains(&10));
+        // The probe itself sent the owner nothing.
+        assert!(sent().is_empty());
+        drop(client);
+        assert!(matches!(Client::connect(), Err(Error::Unavailable)));
+    }
+}
+#[test]
+fn stdin_kind_after_the_program_connected_is_that_hello() {
+    reset();
+    hello(InputKind::Terminal, false);
+    let client = Client::connect().unwrap();
+    assert_eq!(foreground::stdin_kind(), Ok(Some(InputKind::Terminal)));
+    drop(client);
+}
+#[test]
+fn stdin_kind_with_a_broken_hello_is_an_error_not_a_stream() {
+    reset();
+    foreground::install(10, 11);
+    feed(Kind::Declared, 0, 1, &[]);
+    let first = foreground::stdin_kind();
+    assert!(first.is_err());
+    assert!(IO.lock().unwrap().closed.contains(&10));
+    // The endpoint is gone, but a repeat ask is the same failure, never
+    // the "no endpoint" answer.
+    assert_eq!(foreground::stdin_kind(), first);
+    assert_eq!(foreground::stdin_kind(), first);
+}
+
+#[test]
+fn c_consumer_returns_actual_keys_and_requires_matching_restoration() {
+    use foreground_c::{
+        __absd_std_foreground_enter as enter, __absd_std_foreground_read as read,
+        __absd_std_foreground_restore as restore,
+    };
+    reset();
+    assert_eq!(enter(), -38);
+
+    for (input, output) in [(InputKind::Stream, true), (InputKind::Terminal, false)] {
+        reset();
+        hello(input, output);
+        assert_eq!(enter(), -95);
+        assert!(sent().is_empty());
+        assert_eq!(IO.lock().unwrap().closed, [10, 11]);
+    }
+
+    reset();
+    hello(InputKind::Terminal, true);
+    feed(Kind::Declared, 0, 1, &[]);
+    feed(Kind::Refused, 0, 2, &[Refusal::PendingInput as u8]);
+    feed(Kind::Ready, 9, 3, &[]);
+    feed(Kind::Key, 9, 3, b"\x1b[A");
+    feed(Kind::Key, 9, 3, b"discarded");
+    feed(Kind::Restored, 9, 4, &[]);
+    feed(Kind::Ready, 10, 5, &[]);
+    feed(Kind::Ready, 10, 6, &[]); // same correlation, wrong restoration kind
+    assert_eq!(enter(), -16);
+    assert_eq!(enter(), 0);
+    assert_eq!(enter(), -16);
+    let mut bytes = [0x55; 32];
+    assert_eq!(unsafe { read(core::ptr::null_mut(), bytes.len()) }, -14);
+    assert_eq!(unsafe { read(bytes.as_mut_ptr(), bytes.len() - 1) }, -22);
+    assert_eq!(bytes, [0x55; 32]);
+    assert_eq!(unsafe { read(bytes.as_mut_ptr(), bytes.len()) }, 3);
+    assert_eq!(&bytes[..4], b"\x1b[AU");
+    assert_eq!(restore(), 0);
+    assert_eq!(unsafe { read(bytes.as_mut_ptr(), bytes.len()) }, -38);
+    assert_eq!(enter(), 0);
+    assert_eq!(restore(), -74);
+    assert_eq!(restore(), -38);
+    assert_eq!(IO.lock().unwrap().closed, [10, 11]);
+    assert_eq!(
+        sent().iter().map(|frame| frame.kind).collect::<Vec<_>>(),
+        [
+            Kind::Declare,
+            Kind::Acquire,
+            Kind::Acquire,
+            Kind::Release,
+            Kind::Acquire,
+            Kind::Release
+        ]
+    );
+    assert_eq!(sent()[0].payload(), &[DataIntent::Unused as u8]);
+
+    reset();
+    hello(InputKind::Terminal, true);
+    feed(Kind::Declared, 0, 1, &[]);
+    feed(Kind::Ready, 9, 2, &[]);
+    feed(Kind::Ended, 9, 0, &[]);
+    assert_eq!(enter(), 0);
+    bytes.fill(0x55);
+    assert_eq!(unsafe { read(bytes.as_mut_ptr(), bytes.len()) }, -32);
+    assert_eq!(bytes, [0x55; 32]);
+    assert_eq!(restore(), -38);
+    assert_eq!(IO.lock().unwrap().closed, [10, 11]);
 }

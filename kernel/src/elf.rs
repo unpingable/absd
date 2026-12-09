@@ -446,6 +446,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn native_loader_still_refuses_non_load_metadata() {
+        for kind in [4_u32, 0x6474_e551] {
+            assert_eq!(
+                with(|b| {
+                    b[56] = 3;
+                    b[64 + 2 * 56..64 + 2 * 56 + 4].copy_from_slice(&kind.to_le_bytes());
+                }),
+                Err(ElfError::UnsupportedProgramHeader)
+            );
+        }
+    }
+
     /// Cases the parser accepts and leaves to the loader: placement outside
     /// the user window, page-sharing between segments, and `vaddr + memsz`
     /// ending exactly at `u64::MAX` (no add overflow). `populate` refuses

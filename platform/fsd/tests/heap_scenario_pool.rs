@@ -5,7 +5,7 @@
 //! `runtime/src/allocator.rs` is included as a module, so its
 //! `MapAllocator` serves this process's heap through the hooks below:
 //! `map` / `unmap` / `try_unmap` over a static arena of [`ARENA_PAGES`]
-//! pages (the guest's 32 MiB heap window, `MAX_GROW_PAGES`) with the
+//! pages (a 32 MiB model window, below the guest's 768 MiB one) with the
 //! kernel's contract as `tests/runtime_allocator.rs` models it: the lowest
 //! free run of pages, fresh pages zeroed, an unmap validated over its whole
 //! range (an invalid one ends the process). Nothing here allocates: the
@@ -71,7 +71,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use common::{Scenario, SimScope, Sim, guest_image, image, rest_census, run_scenario};
 
 const PAGE: usize = 4096;
-/// The guest's heap window (`allocator.rs` `MAX_GROW_PAGES`).
+/// The model's window: smaller than the guest's (`MAX_GROW_PAGES`).
 const ARENA_PAGES: usize = 8192;
 /// `allocator.rs`: a pooled growth maps at least this many pages.
 const MIN_GROW_PAGES: usize = 4;

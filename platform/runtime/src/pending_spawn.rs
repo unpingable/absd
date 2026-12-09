@@ -31,6 +31,7 @@ struct KernelOps {
     path: Vec<u8>,
     stdio: [u32; 3],
     flags: u64,
+    rights: u64,
     merge: bool,
     label_record: LabelRecord,
     control: Option<crate::session::ChildEnds>,
@@ -68,6 +69,7 @@ fn prepare(request: &RawSpawn) -> Result<KernelOps, i64> {
         let path = unsafe { bytes(request.path, request.path_length) }.to_vec();
         if path.is_empty() || path.contains(&0) { return Err(SPAWN_INVALID); }
         if !path.contains(&b'/') { return Err(SPAWN_NO_PATH_SEARCH); }
+        let rights = profile_rights(LaunchProfile::for_path(&path))?;
         let args: Vec<Vec<u8>> = unsafe { pairs(request.args, request.argc) }.iter().map(|a| a.to_vec()).collect();
         let env: Vec<Vec<u8>> = unsafe { pairs(request.env, request.envc) }.iter().map(|e| e.to_vec()).collect();
         for entry in &env {
@@ -116,7 +118,7 @@ fn prepare(request: &RawSpawn) -> Result<KernelOps, i64> {
                 request.cwd_length != 0 && !matches!(plan, crate::fsd::Plan::Escrow(_))),
         };
         crate::startup_layout::begin_job(&captured, |layout| KernelOps {
-            path: path.clone(), stdio: request.stdio, flags, merge, label_record,
+            path: path.clone(), stdio: request.stdio, flags, rights, merge, label_record,
             control: None, terminal: None, foreground: None, net: None, plan,
             created: None, owned: Owned(Vec::new()), copies: Vec::new(), layout, delivered: 0,
             startup: (0, 0), child_ends: [0; 3], parent_ends: [0; 3], close_after_start: [false; 3],
@@ -136,16 +138,16 @@ impl Ops for KernelOps {
     fn now(&mut self) -> u64 { crate::ticks() }
     fn begin(&mut self, request: Request, deadline: u64) -> Result<(), i64> {
         let frame = match request {
-            Request::Open => Frame::request(op::OPEN).u32(1).bytes(&cwd::resolve(&self.path)).finish(),
-            Request::Fstat(handle) => Frame::request(op::FSTAT).u64(handle).finish(),
-            Request::ReadAt { handle, offset, length } => Frame::request(op::READ_AT).u64(handle).u64(offset).u32(length).finish(),
+            Request::Open => Frame::request(op::OPEN).u32(1).bytes(&cwd::resolve(&self.path)),
+            Request::Fstat(handle) => Frame::request(op::FSTAT).u64(handle),
+            Request::ReadAt { handle, offset, length } => Frame::request(op::READ_AT).u64(handle).u64(offset).u32(length),
             Request::Reserve(token) => match &self.plan {
                 crate::fsd::Plan::Escrow(selection) => crate::fsd::reserve_frame(token, selection)?,
                 // A NoFs child has no lease: commit needs no request.
                 _ => return Err(-38),
             },
-            Request::Close(handle) => Frame::request(op::CLOSE).u64(handle).finish(),
-            Request::Custody(_) => Frame::request(op::LEASE_CUSTODY).finish(),
+            Request::Close(handle) => Frame::request(op::CLOSE).u64(handle),
+            Request::Custody(_) => Frame::request(op::LEASE_CUSTODY),
         };
         crate::fsd::resumable_begin(frame, deadline)
     }
@@ -159,7 +161,7 @@ impl Ops for KernelOps {
             + 2 * self.net.as_ref().map_or(0, |net| net.pairs().len());
         let label = self.label_record.as_ref().map_or(0, |record| record.as_ptr() as u64);
         // Created's drop aborts it on every refusal below.
-        let created = Created::begin(header, length, count, self.flags, label).map_err(image_error)?;
+        let created = Created::begin(header, length, count, self.flags, label, self.rights).map_err(image_error)?;
         let token = created.token.ok_or(-116i64)?;
         let (startup_reader, startup_writer) = pipe(&mut self.owned, Some(&created), 1)?;
         if let Some(control) = self.control.as_mut() { control.materialize(token)?; }

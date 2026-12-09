@@ -16,16 +16,16 @@ not the default.
 
 | Value | Default | `builder-profile` | `builder-large-envelope` |
 |---|---|---|---|
-| `USER_HEAP_PAGES` | 8,192 (32 MiB) | 98,304 (384 MiB) | 524,288 (2 GiB, from GiB 1) |
+| `USER_HEAP_PAGES` | 196,608 (768 MiB) | 98,304 (384 MiB) | 524,288 (2 GiB, from GiB 1) |
 | `KERNEL_STACK_PAGES` | 8 | 16 | 16 |
-| `MAX_LEAF_TABLES` | 32 | 224 (30 + 2 + 192 from the windows) | 1,056 |
+| `MAX_LEAF_TABLES` | 512 | 512 | 1,536 |
 | `MAX_FRAME_ADMISSION_FRAMES` | 65,536 | 131,072 | 131,072 |
 | init `EXTERNAL_WAIT_TICKS` | 120,000 | 7,200,000 | 28,800,000 |
 | Self-host fault diagnostics | off | on | on |
 
 The VM free-run search, the heap hint and the reservation-prefix arithmetic
-(`SERVICE_HEAP_PAGES`, `heap_search_end`) are on the default path; by default
-the prefix is the whole window, so they do not change what a process may map.
+(`SERVICE_HEAP_PAGES`, `heap_search_end`) are on the default path; reserved
+services keep their charged 32 MiB prefix inside the larger demand window.
 `abi/frame-admission-v0.toml` keeps the default 65,536, the pairing value.
 The kernel refuses an ABI-only selection of either feature at compile time:
 embedded programs and build.rs budgets follow the kernel feature
@@ -33,10 +33,11 @@ embedded programs and build.rs budgets follow the kernel feature
 
 Accounting under the profile is derived from the geometry, not fixed numbers:
 
-- Served init commits `SERVED_INIT_FRAMES = MAX_LEAF_TABLES x 512 +
-  MAX_LEAF_TABLES + 2 + USER_DIRECTORIES + KERNEL_STACK_PAGES`
-  (`src/frame_geometry.rs`), 16,427 by default and 114,931 under the profile.
-  build.rs passes it to init as `ABSD_SERVED_INIT_FRAMES`.
+- `native_service_frame_bound()` in `src/regions.rs` counts the pages in the
+  legal image, full stack and service heap windows, plus their distinct leaf
+  tables, the required upper tables and `KERNEL_STACK_PAGES`. The total is
+  24,635 by default and 114,931 under the builder profile. `build.rs` passes
+  it to served init as `ABSD_SERVED_INIT_FRAMES`.
 - Each served image's budget is `service_frames` of the exact linked ELF: the
   retained vectors are 9,333/9,434 by default, 99,629/99,730 under the profile.
   A served profile build therefore commits about 314k frames (about 1.2 GiB)

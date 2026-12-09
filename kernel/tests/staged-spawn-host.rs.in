@@ -5,6 +5,8 @@
 extern crate self as absd_kernel;
 #[path = "@ELF@"]
 mod elf;
+#[path = "@REGIONS@"]
+mod regions;
 #[path = "@GEOMETRY@"]
 mod frame_geometry;
 #[path = "@LAYOUT@"]
@@ -21,6 +23,8 @@ mod user_memory {
         panic!("issuer-only range validation belongs to real-table escrow fixture")
     }
 }
+// The production creation right (src/process.rs) is crate-private there;
+// this substitution carries only the parent the scheduler stub checks.
 mod init_entry {
     #[derive(PartialEq, Debug)]
     pub enum RootGrants {
@@ -115,7 +119,31 @@ impl Handles {
         !self.full
     }
 }
+// Process/frame effects remain substituted; the real participant predicate
+// consumes exact identities and these explicit lifecycle observations.
+mod process {
+    pub type ProcessTable = super::Table;
+    #[derive(Debug)]
+    pub struct CreationRight {
+        pub(crate) parent: u64,
+    }
+    impl CreationRight {
+        pub fn parent(&self) -> u64 {
+            self.parent
+        }
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct Identity { pub pid: u64, pub incarnation: u64 }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum ProcessState { Created, Runnable, Running, Waiting }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum StopState { Active }
+}
+use process::{Identity, ProcessState, StopState};
 struct Process {
+    state: ProcessState,
+    stop: StopState,
+    pending_end: Option<()>,
     pid: u64,
     incarnation: u64,
     parent: u64,
@@ -128,10 +156,26 @@ struct Process {
     task: Task,
     display_label: DisplayLabel,
     crash_record: bool,
+    execute_memory: bool,
 }
 impl Process {
+    // Mirrors process.rs: undefined bits are invalid; a request needs the grant.
+    fn execute_memory_request(&self, rights: u64) -> Result<bool, i64> {
+        if rights & !absd_kernel::syscall::RIGHT_EXECUTE_MEMORY != 0 { return Err(ERROR_INVALID); }
+        let requested = rights & absd_kernel::syscall::RIGHT_EXECUTE_MEMORY != 0;
+        if requested && !self.execute_memory { return Err(ERROR_RIGHTS); }
+        Ok(requested)
+    }
+    fn set_execute_memory(&mut self, granted: bool) {
+        assert!(matches!(self.state, ProcessState::Created));
+        self.execute_memory = granted;
+    }
+    fn identity(&self) -> Identity { Identity { pid: self.pid, incarnation: self.incarnation } }
     fn empty() -> Self {
         Self {
+            state: ProcessState::Created,
+            stop: StopState::Active,
+            pending_end: None,
             pid: 0,
             incarnation: 0,
             parent: 0,
@@ -144,6 +188,7 @@ impl Process {
             task: Task::default(),
             display_label: DisplayLabel::NONE,
             crash_record: false,
+            execute_memory: false,
         }
     }
 }
@@ -171,6 +216,7 @@ struct Host {
     stats: Stats,
     ranges: BTreeMap<usize, Vec<(u64, usize)>>,
     next: u64,
+    next_incarnation: u64,
     fail_construct: bool,
     fail_copy: bool,
     legacy_allowed: bool,
@@ -278,13 +324,14 @@ unsafe fn abort_spawn(pid: u64) {
 unsafe fn spawn_from<S: ImageSource + ?Sized>(
     _program: usize,
     source: &S,
-    parent: u64,
+    right: process::CreationRight,
     transfers: &[Transfer],
     _arg: u64,
     vector: bool,
     root: init_entry::RootGrants,
     _binding: SpawnBinding,
 ) -> Result<u64, SpawnError> {
+    let parent = right.parent();
     assert_eq!(root, init_entry::RootGrants::Withheld);
     assert!(vector);
     let image = elf::parse_source(source).map_err(|_| SpawnError::BadImage)?;
@@ -304,6 +351,9 @@ unsafe fn spawn_from<S: ImageSource + ?Sized>(
         .unwrap();
     let mut p = Process::empty();
     p.pid = pid;
+    p.parent = parent;
+    p.incarnation = h.next_incarnation;
+    h.next_incarnation += 1;
     p.address_space = AddressSpace(i + 1);
     p.retained = transfers.len();
     p.memory = vec![0; total];
@@ -344,9 +394,11 @@ mod sched {
     #[path = "@SCHED@"]
     pub(crate) mod staged;
 }
-unsafe fn read_transfers(current: usize, address: u64, out: &mut [Transfer]) -> Result<(), i64> {
+// Production's return shape (handle.rs); legacy records never request execute memory.
+struct SpawnCopy { handle_count: usize, execute_memory: bool }
+unsafe fn read_transfers(current: usize, address: u64, out: &mut [Transfer]) -> Result<SpawnCopy, i64> {
     if out.is_empty() {
-        return Ok(());
+        return Ok(SpawnCopy { handle_count: 0, execute_memory: false });
     }
     let mut bytes = vec![0; out.len() * 24];
     unsafe { copy_from_user(&AddressSpace(current + 1), address, &mut bytes) }
@@ -361,9 +413,12 @@ unsafe fn read_transfers(current: usize, address: u64, out: &mut [Transfer]) -> 
         }
         transfer.rights = rights;
     }
-    Ok(())
+    Ok(SpawnCopy { handle_count: out.len(), execute_memory: false })
 }
-unsafe fn publish_child(current: usize, pid: u64, no_spawn: bool) -> i64 {
+// The stub stands in for handle installation and activation only. It does not
+// apply the accounting gate, so the stage-level refusals stay separately red.
+unsafe fn publish_child(current: usize, pid: u64, no_spawn: bool, accounting: sched::staged::SpawnAccounting) -> i64 {
+    assert!(matches!(accounting, sched::staged::SpawnAccounting::Legacy), "legacy fixture published an accounted stage");
     if unsafe { table() }.entries[current].handles.full {
         unsafe { abort_spawn(pid) };
         return ERROR_TOO_MANY_HANDLES;
@@ -379,7 +434,16 @@ mod syscalls {
     use super::*;
     pub(crate) fn boot_identity()->Option<[u8;16]>{Some([0;16])}
     pub(crate) unsafe fn fsd_legacy_spawn_allowed(_:usize)->bool{unsafe{host()}.legacy_allowed}
-    pub(crate) unsafe fn fsd_construction_preflight(_: usize, _: u64) -> Result<(), i64> {
+    // The legacy decision issues the right, as fsd_enrollment::legacy_creation.
+    pub(crate) unsafe fn fsd_legacy_creation(current: usize) -> Option<process::CreationRight> {
+        let h = unsafe { host() };
+        h.legacy_allowed.then(|| process::CreationRight { parent: h.table.entries[current].pid })
+    }
+    // Mutant support only: a right issued without the decision.
+    pub(crate) unsafe fn fsd_legacy_creation_unchecked(current: usize) -> Option<process::CreationRight> {
+        Some(process::CreationRight { parent: unsafe { host() }.table.entries[current].pid })
+    }
+    pub(crate) unsafe fn fsd_construction_preflight(_: usize, _: u64) -> Result<process::CreationRight, i64> {
         panic!("account admission outside legacy fixture")
     }
     pub(crate) unsafe fn fsd_construction_created(_: usize, _: u64, _: u64, _: u64)
@@ -408,6 +472,8 @@ fn reset() {
     let mut entries = std::array::from_fn(|_| Process::empty());
     for (i, p) in entries[..2].iter_mut().enumerate() {
         p.pid = i as u64 + 1;
+        p.incarnation = i as u64 + 1;
+        p.state = ProcessState::Running;
         p.address_space = AddressSpace(i + 1);
     }
     unsafe {
@@ -416,6 +482,7 @@ fn reset() {
             stats: Stats::default(),
             ranges: BTreeMap::new(),
             next: 3,
+            next_incarnation: 3,
             fail_construct: false,
             fail_copy: false,
             legacy_allowed: true,
@@ -529,6 +596,13 @@ fn main() {
     unsafe{host()}.legacy_allowed=false;
     assert_eq!(syscalls::call(0,SYS_SPAWN_COMMIT,token,0,0),ERROR_RIGHTS);
     empty();pass("pre-enrollment-legacy-stage-cannot-publish-after-policy-activation");
+    // The gate every publication passes, evaluated on its own: the rule is the
+    // caller's standing at that turn, whatever the entry point checked earlier.
+    reset();
+    assert_eq!(unsafe{sched::staged::SpawnAccounting::Legacy.admit(0)},Ok(()));
+    unsafe{host()}.legacy_allowed=false;
+    assert_eq!(unsafe{sched::staged::SpawnAccounting::Legacy.admit(0)},Err(ERROR_RIGHTS));
+    empty();pass("publication-gate-refuses-an-unaccounted-copy-by-an-accounted-caller");
     reset();
     let token = begin(0, &b, SPAWN_NO_SPAWN);
     assert_eq!(load(0, token, &b, 0), 0);
@@ -599,6 +673,7 @@ fn main() {
         assert_eq!(answer, ERROR_INVALID);
         empty();
         assert!(syscalls::call(0, SYS_SPAWN_ABORT, token, 0, 0) < 0);
+        assert_eq!(unsafe { sched::staged::admit(0) }, Err(ERROR_AGAIN));
         let fresh = begin(0, &b, 0);
         assert_eq!(syscalls::call(0, SYS_SPAWN_ABORT, fresh, 0, 0), 0);
         empty();
@@ -610,15 +685,18 @@ fn main() {
     let new = begin(0, &b, 0);
     assert_ne!(old, new, "aborted PID reuse must not reuse a staging token");
     assert!(syscalls::call(0, SYS_SPAWN_ABORT, old, 0, 0) < 0);
+    assert_eq!(syscalls::call(0, SYS_SPAWN_ABORT, new, 0, 0), 0);
     empty();
     pass("token-generation-survives-pid-reuse");
     reset();
     let token = begin(0, &b, 0);
     assert!(load(0, token + 100, &b[..1], 0) < 0);
+    assert_eq!(load(0, token, &b[..1], 0), 0);
+    assert_eq!(syscalls::call(0, SYS_SPAWN_ABORT, token, 0, 0), 0);
     empty();
-    pass("wrong-token-clears-own");
+    pass("wrong-token-preserves-own");
     reset();
-    let _a = begin(0, &b, 0);
+    let a = begin(0, &b, 0);
     let z = begin(1, &b, 0);
     assert!(syscalls::call(0, SYS_SPAWN_ABORT, z, 0, 0) < 0);
     assert_eq!(
@@ -626,11 +704,50 @@ fn main() {
             .iter()
             .filter(|p| p.pid != 0)
             .count(),
-        1
+        2
     );
     assert_eq!(syscalls::call(1, SYS_SPAWN_ABORT, z, 0, 0), 0);
+    assert_eq!(syscalls::call(0, SYS_SPAWN_ABORT, a, 0, 0), 0);
     empty();
     pass("two-callers-token-isolation");
+    for reused_child in [false, true] {
+        reset();
+        let token = begin(0, &b, 0);
+        let target = if reused_child { 2 } else { 0 };
+        unsafe { table() }.entries[target].incarnation += 1;
+        let child_identity = unsafe { table() }.entries[2].identity();
+        let bytes = unsafe { table() }.entries[2].memory.clone();
+        let aborts = unsafe { stats() }.aborts;
+        for op in [SYS_SPAWN_LOAD, SYS_SPAWN_COMMIT, SYS_SPAWN_ABORT] {
+            assert_eq!(syscalls::call(0, op, token, u64::MAX, 0), ERROR_INVALID);
+            assert_eq!(unsafe { table() }.entries[2].identity(), child_identity);
+            assert_eq!(unsafe { table() }.entries[2].memory, bytes);
+            assert_eq!(unsafe { stats() }.aborts, aborts);
+        }
+        if reused_child {
+            // Dropping the old construction must not retire the successor.
+            unsafe { sched::staged::discard(0) };
+            assert_eq!(unsafe { table() }.entries[2].identity(), child_identity);
+            assert_eq!(unsafe { table() }.entries[2].memory, bytes);
+            assert_eq!(unsafe { stats() }.aborts, aborts);
+        }
+        pass(if reused_child { "old-child-incarnation-all-ops-and-drop-preserve-successor" }
+             else { "old-constructor-incarnation-all-ops-no-effect" });
+    }
+    reset();
+    let old = begin(0, &b, 0);
+    assert_eq!(syscalls::call(0, SYS_SPAWN_ABORT, old, 0, 0), 0);
+    let new = begin(0, &b, 0);
+    for op in [SYS_SPAWN_LOAD, SYS_SPAWN_COMMIT, SYS_SPAWN_ABORT] {
+        assert_eq!(syscalls::call(0, op, old, u64::MAX, 0), ERROR_INVALID);
+    }
+    assert_eq!(load(0, new, &b, 0), 0);
+    assert!(syscalls::call(0, SYS_SPAWN_COMMIT, new, 0, 0) > 0);
+    let published = unsafe { stats() }.publications;
+    assert_eq!(syscalls::call(0, SYS_SPAWN_ABORT, new, 0, 0), ERROR_INVALID);
+    assert_eq!(unsafe { stats() }.publications, published);
+    pass("stale-terminal-ops-preserve-successor-and-commit-is-terminal");
+
     reset();
     let _ = begin(0, &b, 0);
     register(0, &b);
@@ -673,6 +790,18 @@ fn main() {
         empty();
         pass(name);
     }
+    for (may_spawn, expected) in [(false, ERROR_RIGHTS), (true, ERROR_INVALID)] {
+        reset();
+        unsafe { table() }.entries[0].may_spawn = may_spawn;
+        assert_eq!(
+            syscalls::call(0, SYS_SPAWN_COMMIT, 0, 1, 0),
+            expected,
+            "spawn-right query with may_spawn={may_spawn}"
+        );
+        assert_eq!(unsafe { sched::staged::admit(0) }, Ok(()));
+        empty();
+    }
+    pass("commit-spawn-right-query");
     for op in [SYS_SPAWN_BEGIN, SYS_SPAWN_LOAD, SYS_SPAWN_COMMIT] {
         reset();
         let token = begin(0, &b, 0);

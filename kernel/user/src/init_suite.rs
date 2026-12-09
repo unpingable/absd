@@ -80,7 +80,11 @@ fn expect_client_service_process_baseline(reserve: usize) -> Result<(), &'static
     require_process_count(2 + reserve, "client service drained census")
 }
 
-pub(super) fn run(console: Console, reserve: usize) -> Result<(), &'static str> {
+pub(super) fn run(
+    console: Console,
+    reserve: usize,
+    client_progress: &mut ClientServiceProgress,
+) -> Result<(), &'static str> {
     // Phase 1: the demonstration programs.
     let a = spawn(program::HELLO_A).map_err(|_| "spawn hello-a")?;
     let b = spawn(program::HELLO_B).map_err(|_| "spawn hello-b")?;
@@ -514,7 +518,8 @@ pub(super) fn run(console: Console, reserve: usize) -> Result<(), &'static str> 
     verify_init_reaper(console)?;
     verify_supervision(console)?;
     verify_service_recovery(console)?;
-    verify_client_service(console, reserve)?;
+    verify_client_service(console, reserve, client_progress)?;
+    client_progress.location = None;
 
     // Phase 2: a worker applies a request and faults before reply. Its retained
     // cell stays inspectable while all process slots refuse the higher-
@@ -1473,7 +1478,19 @@ fn verify_service_recovery(console: Console) -> Result<(), &'static str> {
 /// while init explicitly replaces every worker. Generation is directory
 /// metadata; conditional transitions on `state` decide whether a request was
 /// applied, and init alone retains process handles.
-fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'static str> {
+#[derive(Default)]
+pub(super) struct ClientServiceProgress {
+    status_version: u64,
+    // The attempted status publication. A failed publication can precede
+    // the new worker's START, and a stale event can name a different generation.
+    pub(super) location: Option<(u64, u64)>,
+}
+
+fn verify_client_service(
+    console: Console,
+    reserve: usize,
+    progress: &mut ClientServiceProgress,
+) -> Result<(), &'static str> {
     let status = Cell::create(0).map_err(|_| "client service create status")?;
     let control = Cell::create(0).map_err(|_| "client service create control")?;
     let state = Cell::create(0).map_err(|_| "client service create state")?;
@@ -1484,7 +1501,6 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
         .map_err(|_| "client service inspect client")?
         .pid;
     require_process_count(2 + reserve, "client service baseline census")?;
-    let mut status_version = 0;
     let mut worker_pids = [0u64; 9];
 
     // Generation 1 fails before mutation. Publishing UNAVAILABLE only after
@@ -1493,7 +1509,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_COMMAND_FAULT,
         1,
         0,
@@ -1506,7 +1522,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_ACTIVE_FAULT,
         1,
         worker_pids[0],
@@ -1518,7 +1534,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_UNAVAILABLE,
         1,
         0,
@@ -1533,7 +1549,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_COMMAND_RETRY,
         2,
         0,
@@ -1546,7 +1562,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_ACTIVE_RETRY,
         2,
         worker_pids[1],
@@ -1557,7 +1573,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_COMPLETE_RETRY,
         2,
         worker_pids[1],
@@ -1567,7 +1583,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_STOP,
         2,
         worker_pids[1],
@@ -1584,7 +1600,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_COMMAND_STALE,
         3,
         0,
@@ -1597,7 +1613,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_ACTIVE_STALE,
         3,
         worker_pids[2],
@@ -1609,7 +1625,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_STALE_REFUSED,
         3,
         worker_pids[2],
@@ -1625,7 +1641,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_COMMAND_APPLY_FAULT,
         4,
         0,
@@ -1638,7 +1654,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_ACTIVE_APPLY_FAULT,
         4,
         worker_pids[3],
@@ -1650,7 +1666,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_COMMAND_RECONCILE,
         5,
         0,
@@ -1663,7 +1679,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_ACTIVE_RECONCILE,
         5,
         worker_pids[4],
@@ -1675,7 +1691,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_COMPLETE_RECONCILE,
         5,
         worker_pids[4],
@@ -1690,7 +1706,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_COMMAND_NORMAL,
         6,
         0,
@@ -1703,7 +1719,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_ACTIVE_NORMAL,
         6,
         worker_pids[5],
@@ -1715,7 +1731,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_COMPLETE_NORMAL,
         6,
         worker_pids[5],
@@ -1729,7 +1745,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_COMMAND_APPLY_FAULT,
         7,
         0,
@@ -1742,7 +1758,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_ACTIVE_APPLY_FAULT,
         7,
         worker_pids[6],
@@ -1760,7 +1776,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_PENDING_CAPACITY,
         8,
         0,
@@ -1789,7 +1805,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_ACTIVE_CAPACITY,
         8,
         worker_pids[7],
@@ -1801,7 +1817,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_COMPLETE_CAPACITY,
         8,
         worker_pids[7],
@@ -1826,7 +1842,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_PENDING_HEADROOM,
         9,
         0,
@@ -1843,7 +1859,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_ACTIVE_HEADROOM,
         9,
         worker_pids[8],
@@ -1855,7 +1871,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_COMPLETE_HEADROOM,
         9,
         worker_pids[8],
@@ -1885,7 +1901,7 @@ fn verify_client_service(console: Console, reserve: usize) -> Result<(), &'stati
     publish_client_service(
         status,
         control,
-        &mut status_version,
+        progress,
         program::CLIENT_SERVICE_FINISH,
         9,
         0,
@@ -1957,21 +1973,22 @@ fn service_worker_pid(child: Child, client_pid: u64, prior: &[u64]) -> Result<u6
 fn publish_client_service(
     status: Cell,
     control: Cell,
-    status_version: &mut u64,
+    progress: &mut ClientServiceProgress,
     phase: u64,
     generation: u64,
     worker_pid: u64,
     event_generation: u64,
     request: u64,
 ) -> Result<(), &'static str> {
+    progress.location = Some((generation, phase));
     let published = program::client_service_word(phase, generation, worker_pid);
     let next = status
-        .transition(*status_version, published)
+        .transition(progress.status_version, published)
         .map_err(|_| "client service publish status")?;
-    if next != *status_version + 1 {
+    if next != progress.status_version + 1 {
         return Err("client service status version");
     }
-    *status_version = next;
+    progress.status_version = next;
 
     let expected = program::client_service_word(phase, event_generation, request);
     let deadline = time().saturating_add(SUPERVISOR_WAIT_TICKS);

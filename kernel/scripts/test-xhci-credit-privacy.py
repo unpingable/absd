@@ -147,8 +147,7 @@ def main():
     if extra:
         raise SystemExit(f"xhci-credit-privacy: claim_credit called outside the event ring: {sorted(extra)}")
     print("xhci-credit-privacy: claim_credit only in " + ", ".join(sorted(CLAIMERS)))
-    target = work / "target"
-    if check(tree, target, work / "control.log") != 0:
+    if check(tree, work / "target-control", work / "control.log") != 0:
         raise SystemExit(f"privacy control: unmutated tree does not check ({work / 'control.log'})")
     print("xhci-credit-privacy: unmutated tree checks")
     for name, path, anchor, old, new, code in MUTANTS:
@@ -158,7 +157,7 @@ def main():
         (tree / path).write_text(text[:hit] + new + text[hit + len(old):])
         log = work / f"{name}.log"
         try:
-            status = check(tree, target, log)
+            status = check(tree, work / f"target-{name}", log)
         finally:
             (tree / path).write_text(text)
         output = log.read_text(errors="replace")

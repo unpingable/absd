@@ -16,7 +16,7 @@ use absd_kernel::syscall::{
 use absd_kernel::user_memory::{check_user_range, copy_from_user, copy_to_user};
 
 /// Resolves a NIC handle carrying `rights`.
-unsafe fn nic_handle(current: usize, handle: u64, rights: u8) -> Result<(), i64> {
+unsafe fn nic_handle(current: usize, handle: u64, rights: u32) -> Result<(), i64> {
     let found = unsafe { table() }.entries[current]
         .handles
         .lookup(handle)
@@ -68,9 +68,29 @@ pub(super) unsafe fn syscall_nic_send(current: usize, handle: u64, frame: u64, l
     }
 }
 
+static mut READY: Option<(usize, [u8; NIC_FRAME_MAX])> = None;
+
+/// The retained frame, under the rule both receive paths share: once the
+/// NIC is disabled the slot is emptied and the receive is `ERROR_IO`.
+unsafe fn deliver_buffered(space: &AddressSpace, address: u64) -> Option<i64> {
+    use absd_kernel::readable_wait::{Retained, take_retained_unless_disabled};
+    let (length, frame) = match unsafe {
+        take_retained_unless_disabled(core::ptr::addr_of_mut!(READY), e1000::disabled())
+    } {
+        Retained::Disabled => return Some(ERROR_IO),
+        Retained::Frame(frame) => frame,
+        Retained::Empty => return None,
+    };
+    let copied = unsafe { copy_to_user(space, address, &frame[..length]) }.is_ok();
+    delivered(if copied { Ok(Some(length)) } else { Err(()) })
+}
+
 /// Moves the next accepted frame into `address` of `space`: its length,
 /// `None` when nothing is waiting, or `ERROR_IO` once the NIC is disabled.
 unsafe fn deliver(space: &AddressSpace, address: u64) -> Option<i64> {
+    if let Some(result) = unsafe { deliver_buffered(space, address) } {
+        return Some(result);
+    }
     let copy = |frame: &[u8]| unsafe { copy_to_user(space, address, frame) }.is_ok();
     delivered(e1000::take_frame(copy))
 }
@@ -78,6 +98,9 @@ unsafe fn deliver(space: &AddressSpace, address: u64) -> Option<i64> {
 /// `deliver` for the scheduler pass: the driver may defer its own device
 /// state reads to once per tick while no frame is waiting.
 unsafe fn deliver_on_pass(space: &AddressSpace, address: u64) -> Option<i64> {
+    if let Some(result) = unsafe { deliver_buffered(space, address) } {
+        return Some(result);
+    }
     let copy = |frame: &[u8]| unsafe { copy_to_user(space, address, frame) }.is_ok();
     delivered(e1000::poll_frame(copy))
 }
@@ -88,6 +111,31 @@ fn delivered<E>(taken: Result<Option<usize>, E>) -> Option<i64> {
         Ok(None) => None,
         Err(_) => Some(ERROR_IO),
     }
+}
+
+/// Level readiness for `wait_readable`: retain one accepted frame for the
+/// following receive. A disabled NIC is ready so that receive reports its error.
+pub(crate) fn readiness() -> bool {
+    absd_kernel::readable_wait::nic_readiness(
+        crate::cpu::is_bootstrap_processor(),
+        unsafe { core::ptr::addr_of!(READY).read().is_some() },
+        e1000::disabled,
+        || {
+            let mut ready = false;
+            match e1000::poll_frame(|frame| {
+                let mut buffered = [0; NIC_FRAME_MAX];
+                buffered[..frame.len()].copy_from_slice(frame);
+                unsafe {
+                    READY = Some((frame.len(), buffered));
+                }
+                ready = true;
+                true
+            }) {
+                Ok(_) => ready,
+                Err(_) => true,
+            }
+        },
+    )
 }
 
 /// `nic_receive(handle, buffer, timeout)`.
@@ -103,6 +151,10 @@ pub(super) unsafe fn syscall_nic_receive(
     // Once the NIC is disabled, every receive is `ERROR_IO`; the buffer
     // check must not outrank that (docs/NETWORK.md).
     if e1000::disabled() {
+        // The same rule as a blocked receive: a retained frame does not
+        // outlive the disable.
+        let _ =
+            unsafe { absd_kernel::readable_wait::take_retained(core::ptr::addr_of_mut!(READY)) };
         return WaitOutcome::Done(ERROR_IO);
     }
     let table = unsafe { table() };

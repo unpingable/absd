@@ -18,9 +18,9 @@ import sys
 import time
 
 PINNED = {
-    "sha256": "97a1d995639ac6c51b8163d3251f161768f6c239962285eef0930106c28e085d",
+    "sha256": "c63c72b0c98b56b534f331bacb76cfc84ce0c351042aa34dc70066f5923e4285",
     "files": 2252,
-    "bytes": 45935602,
+    "bytes": 45936315,
 }
 
 RING_LOCK = "tls/tree/.ring-row.lock"

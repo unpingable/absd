@@ -21,6 +21,12 @@
 #   alternatives  the image-size alternatives: cc1 (no driver), cc1-fe (no
 #              code generator), llc, clang-o0 and cc1-fe-o0 (-O0 pipeline
 #              only); linked and gated the same way
+#   native     the three images the native C toolchain ships (cc1-fe-o0, llc,
+#              lld; needs gate and alternatives), stripped, with their link
+#              maps, gates and a path-free BUILT-FROM, in $out/native-c in the
+#              layout ABSD_NATIVE_C_TOOLCHAIN reads (relink/bin, relink/BUILT-FROM);
+#              with ABSD_NATIVE_LINK_KIT and ABSD_NATIVE_LINK_POSIX, relinked
+#              against that kit and adapter instead
 #   twin       the same configuration for x86_64-linux (host clang 18 and
 #              its libstdc++, glibc), clang and lld, in $out/twin
 #
@@ -42,6 +48,20 @@ max_load=${ABSD_LLVM_MAX_LOAD:-8}
 die() { echo "build-llvm-kit: $*" >&2; exit 1; }
 [ "$jobs" -le 4 ] 2>/dev/null || die "ABSD_LLVM_JOBS=$jobs: at most 4"
 [ -n "$out" ] && [ "$out" != / ] || die "ABSD_LLVM_BUILD is empty or /"
+# The native step's optional link kit (step_native), checked before anything
+# builds: both variables or neither, a kit with its archives and a BUILT-FROM
+# naming its commit (recorded as link-kit-commit), an existing adapter archive.
+link_kit= link_posix= link_kit_commit=
+if [ -n "${ABSD_NATIVE_LINK_KIT:-}${ABSD_NATIVE_LINK_POSIX:-}" ]; then
+    [ -n "${ABSD_NATIVE_LINK_KIT:-}" ] && [ -n "${ABSD_NATIVE_LINK_POSIX:-}" ] || die "set both ABSD_NATIVE_LINK_KIT and ABSD_NATIVE_LINK_POSIX, or neither"
+    link_kit=$(CDPATH= cd -- "$ABSD_NATIVE_LINK_KIT" 2>/dev/null && pwd) || die "ABSD_NATIVE_LINK_KIT: no directory $ABSD_NATIVE_LINK_KIT"
+    for f in absd-c.ld lib/libc.a lib/libm.a lib/libabs.a lib/libabs_builtins.a lib/crt0.o; do
+        [ -f "$link_kit/$f" ] || die "ABSD_NATIVE_LINK_KIT: $link_kit/$f absent"
+    done
+    link_kit_commit=$(sed -n 's/^commit \([0-9a-f]\{40\}\)$/\1/p' "$link_kit/BUILT-FROM" 2>/dev/null) || :
+    [ -n "$link_kit_commit" ] || die "ABSD_NATIVE_LINK_KIT: $link_kit/BUILT-FROM names no commit"
+    link_posix=$(realpath -e "$ABSD_NATIVE_LINK_POSIX" 2>/dev/null) && [ -f "$link_posix" ] || die "ABSD_NATIVE_LINK_POSIX: no archive $ABSD_NATIVE_LINK_POSIX"
+fi
 # The shared kit must be this checkout's, built cleanly (scripts/c_kit_source.py).
 python3 -I "$root/scripts/c_kit_source.py" kit "$root" "$kit"
 version=$(grep -v '^#' "$root/cxx/PIN" | awk -F'\t' 'NF == 6 { print $2 }')
@@ -492,10 +512,88 @@ step_alternatives() {
     built_from
 }
 
+# The native C toolchain's tools (scripts/native_c.py, operator/native-c.NOTICE):
+# cc1-fe-o0, llc and lld exactly as the gate and alternatives steps linked
+# and stripped them, beside their link maps (scripts/native-c-llvm-notices.py
+# reads them) and gates. BUILT-FROM names no path, so two builds of the same
+# inputs write the same bytes: the source commit and its cleanliness, the
+# pinned upstream, the host compiler, linker and build tools, every patch and
+# glue file, the kit, runtime and adapter archives the images link, and the
+# images. By default nothing relinks: the images are the build's own.
+#
+# ABSD_NATIVE_LINK_KIT=KIT and ABSD_NATIVE_LINK_POSIX=ARCHIVE (both or
+# neither) relink the same objects with the same commands against another
+# kit and POSIX adapter, for example the ones a pinned set was linked with:
+# objects compiled from this source do not depend on the kit's archives,
+# only the final link does. BUILT-FROM then names the link kit's archives.
+step_native() {
+    n=$out/native-c/relink
+    for i in cc1-fe-o0 llc lld; do
+        [ -f "$kitb/bin/$i.stripped" ] && [ -f "$kitb/bin/$i.map" ] || die "$kitb/bin/$i.stripped or .map absent: run the gate and alternatives steps first"
+        grep -q '^C ELF OK ' "$kitb/bin/$i.gate" || die "$kitb/bin/$i failed its gate ($kitb/bin/$i.gate)"
+    done
+    [ -n "$link_kit" ] || { link_kit=$kit link_posix=$out/posix/lib/libabsd-posix.a; }
+    rm -rf "$n"; mkdir -p "$n/bin"
+    if [ "$link_kit" = "$kit" ] && [ "$link_posix" = "$out/posix/lib/libabsd-posix.a" ]; then
+        for i in cc1-fe-o0 llc lld; do
+            cp "$kitb/bin/$i.stripped" "$kitb/bin/$i.map" "$kitb/bin/$i.gate" "$n/bin/"
+        done
+    else
+        # The final links as the alternatives and lld steps ran them.
+        drv=tools/clang/tools/driver/CMakeFiles/clang.dir alt=$kitb/alt
+        mkdir -p "$n/link"
+        for i in cc1-fe-o0 llc lld; do
+            case $i in
+                cc1-fe-o0) c=$(ninja -C "$kitb" -t commands bin/clang-18 | tail -n 1 | sed "s| $drv/driver.cpp.o| $alt/cc1-main.o $alt/PassBuilder.o0.o $alt/PassBuilderPipelines.o0.o $alt/frontend-no-targets.o|; s| $drv/clang-driver.cpp.o||; s| lib/libLLVMX86[A-Za-z]*\.a||g; s| -o bin/clang-18 | -o bin/$i |") ;;
+                *) c=$(ninja -C "$kitb" -t commands "bin/$i" | tail -n 1) ;;
+            esac
+            c=$(printf '%s' "$c" | sed -e "s|^: && ||; s| && :\$||" -e "s| --kit=$kit | --kit=$link_kit |" \
+                -e "s| --posix=$out/posix/lib/libabsd-posix.a | --posix=$link_posix |" -e "s| -o bin/$i | -o $n/link/$i |")
+            for want in " --kit=$link_kit " " --posix=$link_posix " " -o $n/link/$i "; do
+                case $c in *"$want"*) ;; *) die "cannot relink $i: its link command lacks${want% }" ;; esac
+            done
+            ( cd "$kitb" && nice -n 19 sh -c "$c" ) || die "relink $i failed"
+            gate_one "$n/link/$i" > /dev/null
+            grep -q '^C ELF OK ' "$n/link/$i.gate" || die "relinked $i failed its gate ($n/link/$i.gate)"
+            cp "$n/link/$i.stripped" "$n/link/$i.map" "$n/link/$i.gate" "$n/bin/"
+        done
+        rm -rf "$n/link"
+    fi
+    dirty=no
+    [ -z "$(git -C "$root" status --porcelain -- cxx scripts/build-llvm-kit.sh scripts/build-cxx-runtime.sh scripts/llvm-o0-registry.py)" ] || dirty=yes
+    pin=$(grep -v '^#' "$root/cxx/PIN" | awk -F'\t' 'NF == 6 { print $5 }')
+    {
+        printf 'platform-commit %s\n' "$(git -C "$root" rev-parse HEAD)"
+        printf 'dirty %s\n' "$dirty"
+        printf 'llvm-project %s sha256 %s\n' "$version" "$pin"
+        printf 'clang %s\n' "$(clang-18 --version | head -n 1)"
+        printf 'ld.lld %s\n' "$(ld.lld-17 --version)"
+        printf 'cmake %s\n' "$(cmake --version | head -n 1)"
+        printf 'ninja %s\n' "$(ninja --version)"
+        printf 'kit-commit %s\n' "$(sed -n 's/^commit //p' "$kit/BUILT-FROM")"
+        [ -z "$link_kit_commit" ] || printf 'link-kit-commit %s\n' "$link_kit_commit"
+        for f in lib/libc.a lib/libm.a lib/libabs.a lib/libabs_builtins.a lib/crt0.o absd-c.ld; do
+            printf 'kit-%s %s\n' "$f" "$(sha256sum "$link_kit/$f" | cut -d' ' -f1)"
+        done
+        for f in cxx/lib/libc++.a cxx/lib/libc++abi.a; do
+            printf '%s %s\n' "$f" "$(sha256sum "$out/$f" | cut -d' ' -f1)"
+        done
+        printf 'posix/lib/libabsd-posix.a %s\n' "$(sha256sum "$link_posix" | cut -d' ' -f1)"
+        for f in "$root"/cxx/patches/llvm/*.patch "$root"/cxx/glue/*/* "$root"/cxx/bin/absd-llvm-link "$root"/cxx/absd-llvm-toolchain.cmake "$root"/cxx/cmake/Platform/*.cmake "$root"/scripts/llvm-o0-registry.py; do
+            printf '%s %s\n' "${f#$root/}" "$(sha256sum "$f" | cut -d' ' -f1)"
+        done
+        for i in cc1-fe-o0 llc lld; do
+            printf 'image %s %s bytes=%s\n' "$i" "$(sha256sum "$n/bin/$i.stripped" | cut -d' ' -f1)" "$(stat -c %s "$n/bin/$i.stripped")"
+        done
+    } > "$n/BUILT-FROM"
+    cat "$n/BUILT-FROM"
+    echo "LLVM NATIVE TOOLS OK $n"
+}
+
 steps=${*:-source cxx posix tblgen configure support clang lld gate alternatives twin}
 for s in $steps; do
     case $s in
-        source|cxx|posix|tblgen|configure|support|clang|lld|gate|alternatives|twin) "step_$s" ;;
+        source|cxx|posix|tblgen|configure|support|clang|lld|gate|alternatives|native|twin) "step_$s" ;;
         *) die "unknown step $s" ;;
     esac
 done

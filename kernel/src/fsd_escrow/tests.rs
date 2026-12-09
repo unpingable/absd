@@ -10,7 +10,7 @@ use std::{
 };
 pub(crate) struct End {
     id: PipeId,
-    rights: u8,
+    rights: u32,
     pipes: Rc<RefCell<std::boxed::Box<PipeTable>>>,
     live: Rc<Cell<usize>>,
 }

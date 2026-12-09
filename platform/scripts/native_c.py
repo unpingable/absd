@@ -1,7 +1,10 @@
-"""Private #197 development composition; Picolibc distribution remains on hold."""
+"""The #197 native C composition. Private by default (NOT-FOR-PUBLICATION);
+release-eligible only for the release provenance/native-c-release-eligible.tsv
+names, when every file is on that list (scripts/native_c_release.py)."""
 from pathlib import Path, PurePosixPath
 import hashlib
 import io
+import os
 import tarfile
 import tomllib
 
@@ -10,21 +13,85 @@ PINS = {
     'relink/bin/cc1-fe-o0.stripped': 'c1351d1fa33040055b36abf48ab262b26a22eff4f0e16d688a29d5ecce87402c',
     'relink/bin/llc.stripped': 'b19a825b09ac9792b54089acfe2a09d5d03027b37d136d8051e22b1e2dc929f1',
     'relink/bin/lld.stripped': '7823deb45306fe2fa3983d9186207be708edca2b9c1dc4e1608b7fbd02378cdc',
-    'guest/share.tar': 'b8aac73b8ea3e86267d9cd2213614e6c40e8428018ca01f51c28ac0493afcf3b',
+    'guest/share.tar': '37a9dcc60cbece7dcbcbe90bfff5306664b10f9e72024ab10f4cf10d0ec1f11f',
 }
 
+# Every tracked file under provenance/linked-notices/native-c-197 installs at
+# notices/<same relative path>: the LLVM, libc++, compiler-rt, LLVMSupport
+# third-party, Rust crate and Picolibc label and source notices
+# (operator/native-c.NOTICE names each).
+NOTICE_ROOT = 'provenance/linked-notices/native-c-197'
+_notices = Path(__file__).resolve().parents[1] / NOTICE_ROOT
 NOTICE_FILES = {
     'NOTICE': 'operator/native-c.NOTICE',
-    **{f'notices/{name}/LICENSE.TXT': f'provenance/linked-notices/native-c-197/{name}/LICENSE.TXT'
-       for name in ('llvm', 'clang', 'lld', 'libcxx', 'libcxxabi')},
-    'notices/compiler-rt/COPYING.compiler-rt': 'provenance/linked-notices/native-c-197/compiler-rt/COPYING.compiler-rt',
+    **{f'notices/{rel}': f'{NOTICE_ROOT}/{rel}'
+       for rel in sorted(p.relative_to(_notices).as_posix() for p in _notices.rglob('*') if p.is_file())},
 }
+
+# The Rust standard library's notice for core and alloc in libabs.a and
+# compiler_builtins in libabs_builtins.a: copied at build time from the
+# pinned 1.95.0 toolchain (not tracked: it quotes terms of library
+# dependencies these archives do not link), refused unless its bytes are
+# exactly these.
+RUST_LIBRARY_NOTICE = ('share/doc/rust/COPYRIGHT-library.html',
+                       '90567e2718bf7fd65a71a3a43c5596488e80e5f51ed02bfea6fec54458b5f3d1')
+
 
 class Refused(ValueError):
     pass
 
 
-def files(root, kit):
+def rust_library_notice(env=os.environ):
+    """The pinned toolchain's COPYRIGHT-library.html, hash-checked."""
+    toolchain = Path(env.get('ABSD_RUST_TOOLCHAIN', str(Path.home() / '.rustup/toolchains/1.95.0-x86_64-unknown-linux-gnu')))
+    path = toolchain / RUST_LIBRARY_NOTICE[0]
+    try:
+        payload = path.read_bytes()
+    except OSError as error:
+        raise Refused(f'Rust library notice unreadable: {path}: {error.strerror}') from None
+    if hashlib.sha256(payload).hexdigest() != RUST_LIBRARY_NOTICE[1]:
+        raise Refused(f'{path}: Rust library notice digest differs from the pinned 1.95.0 toolchain')
+    return payload
+
+
+def _sibling(name):
+    """scripts/NAME.py, beside this file, however this was loaded."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + '.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _members_module():
+    return _sibling('native_c_members')
+
+
+def _release_module():
+    return _sibling('native_c_release')
+
+
+def public_receipt(receipt):
+    """The installed form of relink/BUILT-FROM: the pinned receipt with the
+    value of its one `retained-llvm-kit` line (a local build directory)
+    replaced; every other line verbatim. Refuses a receipt with another
+    absolute path, so no build-host path reaches an image."""
+    lines = receipt.decode().split('\n')
+    kit = [i for i, line in enumerate(lines) if line.startswith('retained-llvm-kit ')]
+    if len(kit) != 1:
+        raise Refused('relink/BUILT-FROM: expected one retained-llvm-kit line')
+    lines[kit[0]] = 'retained-llvm-kit (build directory of the retained LLVM kit; local, not recorded)'
+    if any(part in line for line in lines for part in ('/data', '/home', '/tmp', '/srv', '/mnt', '/root',
+                                                       '.lanes/', '.campaign-local', '/gojira/')):
+        raise Refused('relink/BUILT-FROM: an absolute local path remains')
+    return '\n'.join(lines).encode()
+
+
+def files(root, kit, release=None):
+    """The native C files an image adds, with the publication marker:
+    RELEASE-ELIGIBLE only when RELEASE is the release the committed list
+    names and every other file is on it byte for byte; otherwise
+    NOT-FOR-PUBLICATION. RELEASE None or empty is always private."""
     if not kit:
         return []
     root, kit = Path(root), Path(kit)
@@ -36,11 +103,10 @@ def files(root, kit):
         data[name] = payload
     result = [('/bin/cc', (root / 'operator/cc').read_bytes()),
               ('/share/absd-clang/cc1.rsp', (root / 'operator/cc1.rsp').read_bytes()),
-              ('/share/absd-clang/BUILT-FROM', data['relink/BUILT-FROM'])]
-    result.append(('/share/absd-clang/NOT-FOR-PUBLICATION',
-                   b'Private development only. Picolibc #121 distribution HOLD. Do not publish this toolchain or image.\n'))
+              ('/share/absd-clang/BUILT-FROM', public_receipt(data['relink/BUILT-FROM']))]
     result += [('/share/absd-clang/' + name, (root / source).read_bytes())
                for name, source in NOTICE_FILES.items()]
+    result.append(('/share/absd-clang/notices/rust/COPYRIGHT-library.html', rust_library_notice()))
     for name in ('cc1-fe-o0', 'llc', 'lld'):
         result.append(('/share/absd-clang/bin/' + name, data['relink/bin/' + name + '.stripped']))
     # Use the canonical component notice declaration, as the release notice
@@ -74,4 +140,19 @@ def files(root, kit):
                 raise Refused(f'duplicate native C path: {name}')
             seen.add(name)
             result.append((name, archive.extractfile(entry).read()))
+    # The committed member table (owner 2026-12-03, #121): the shipped
+    # archives' member set, names and bytes must match it. Its member-to-source
+    # correspondence is by name only (scripts/native_c_members.py).
+    native_c_members = _members_module()
+    shipped = dict(result)
+    try:
+        native_c_members.check(root, {name: shipped.get(native_c_members.PREFIX + name, b'')
+                                      for name in native_c_members.ARCHIVES})
+    except native_c_members.Mismatch as error:
+        raise Refused(f'Picolibc archives differ from {native_c_members.TABLE}: {error}') from None
+    release_rules = _release_module()
+    if release and not release_rules.eligibility(root, shipped, release):
+        result.append((release_rules.ELIGIBLE, release_rules.marker(release_rules.list_bytes(root), release)))
+    else:
+        result.append((release_rules.PRIVATE, release_rules.PRIVATE_TEXT))
     return result

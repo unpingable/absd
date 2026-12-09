@@ -6,9 +6,9 @@
 
 use absd_user::ledger::Ledger;
 use absd_user::{
-    BLOCK_MAX_TRANSFER_SECTORS, BLOCK_SECTOR_BYTES, Block, Cell, Console, Error, MultiStart,
-    Outcome, Pipe, RIGHT_KILL, RIGHT_READ, RIGHT_WRITE, SpawnHandleCopy, close, duplicate, program,
-    spawn_many_copy, wait,
+    BLOCK_MAX_READ_SECTORS, BLOCK_MAX_TRANSFER_SECTORS, BLOCK_SECTOR_BYTES, Block, Cell, Console,
+    Error, MultiStart, Outcome, Pipe, RIGHT_KILL, RIGHT_READ, RIGHT_WRITE, SpawnHandleCopy, close,
+    duplicate, program, spawn_many_copy, wait,
 };
 
 /// Step words handed to child copies of this probe.
@@ -29,7 +29,212 @@ const MULTI_BASE: u64 = 64;
 const PARTIAL_BASE: u64 = 96;
 const PARTIAL: usize = 3;
 
+/// The reads that bracket the long-read section in a device command trace.
+const LONG_BRACKET_SECTORS: usize = 5;
+const LONG_BRACKET_BEFORE: u64 = 11;
+const LONG_BRACKET_AFTER: u64 = 13;
+/// First of the single-sector addresses the section's ticks read, one each.
+const LONG_TICK_BASE: u64 = 20;
+/// The long reads' three fixed patterned regions, `LONG` sectors each; the
+/// fourth is the device's last `LONG` sectors
+/// (`scripts/block-probe-image-check.py` expects them on the image).
+const LONG_REGION: u64 = 1024;
+const LONG_OTHER: u64 = 1152;
+const LONG_THIRD: u64 = 1312;
+/// The longest read a backend may take, and a buffer two sectors longer:
+/// one for the request past the longest read, one sentinel beyond that
+/// (static: 64 KiB is not put on the two-page initial stack).
+const LONG: usize = BLOCK_MAX_READ_SECTORS as usize;
+const LONG_BYTES: usize = BLOCK_SECTOR_BYTES * LONG;
+/// What the long-read buffer holds before every call: 0xc6. Before the
+/// long reads the device holds only zeros, odd bytes (`pattern`,
+/// `long_pattern` and the ledger's first payload set the low bit) and the
+/// ledger's ASCII text, so no byte the kernel could have moved or left
+/// staged equals the sentinel, and no expected byte does either. A byte
+/// that survives a call was not written; a byte that changed was.
+const LONG_SENTINEL: u8 = 0xc6;
+static mut LONG_BUFFER: [u8; LONG_BYTES + 2 * BLOCK_SECTOR_BYTES] =
+    [0; LONG_BYTES + 2 * BLOCK_SECTOR_BYTES];
+
 absd_user::multi_entry!(main);
+
+/// Writes the patterned regions the long reads use, eight sectors at a
+/// time: the three fixed ones and the device's last `LONG` sectors (over
+/// the tail pattern the earlier steps left, which they are done with).
+/// Every byte is odd (`long_pattern`), and no run of eight bytes occurs
+/// at two places in the four regions.
+fn long_fixture(block: Block, sectors: u64) -> Result<(), &'static str> {
+    let mut page = [0u8; MULTI_BYTES];
+    for base in [LONG_REGION, LONG_OTHER, LONG_THIRD, sectors - LONG as u64] {
+        for run in 0..LONG / MULTI {
+            let lba = base + (run * MULTI) as u64;
+            for (index, byte) in page.iter_mut().enumerate() {
+                *byte = long_pattern(
+                    lba + (index / BLOCK_SECTOR_BYTES) as u64,
+                    index % BLOCK_SECTOR_BYTES,
+                );
+            }
+            block
+                .write_sectors(lba, &page)
+                .map_err(|_| "write long read fixture")?;
+        }
+    }
+    Ok(())
+}
+
+/// True when `span`, read from `lba`, holds exactly the fixture's bytes.
+fn long_fixture_holds(lba: u64, span: &[u8]) -> bool {
+    span.iter().enumerate().all(|(index, byte)| {
+        *byte
+            == long_pattern(
+                lba + (index / BLOCK_SECTOR_BYTES) as u64,
+                index % BLOCK_SECTOR_BYTES,
+            )
+    })
+}
+
+/// The long-read fixture's byte at `index` of sector `lba`: a mix of the
+/// byte's absolute position on the device (the SplitMix64 finalizer, a
+/// public-domain bit mixer, written out here), low bit set. Unlike `pattern`
+/// it has no period (that one repeats every 256 sectors and every 256
+/// bytes), so bytes taken from any other place in the four regions,
+/// whatever the displacement, do not compare equal over a run: no eight
+/// bytes of the fixture occur twice in it
+/// (`scripts/block-probe-image-check.py` checks that on the host).
+fn long_pattern(lba: u64, index: usize) -> u8 {
+    let mut mixed = lba * BLOCK_SECTOR_BYTES as u64 + index as u64;
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (mixed ^ (mixed >> 31)) as u8 | 1
+}
+
+/// Reads longer than a page. A backend either takes them all, and then
+/// every byte is the fixture's, or refuses them all with `Invalid` and
+/// leaves the destination untouched. One past the longest read is refused
+/// everywhere. Which outcome a backend must give is not this program's to
+/// know: the kernel reports it on the serial log and the harness holds it
+/// to the backend (Makefile `block-probe-test`).
+///
+/// Each span (9, 23 and 128 sectors of `LONG_REGION`) is read right after
+/// a full-length read of another region, and those alternate between
+/// `LONG_OTHER` and `LONG_THIRD`. So for every long read here, each sector
+/// slot it fills held different bytes just before it, whatever the kernel
+/// moved last: a sector that is not this transfer's cannot compare equal.
+/// The last read is the exact fit at the device's end, the fourth
+/// patterned region, right after a full read of `LONG_REGION`.
+///
+/// Every call whose device commands matter is separated from the next by
+/// a `tick`: a single-sector read of an address used once, so a device
+/// command trace attributes each command to one call.
+fn long_reads(block: Block, sectors: u64) -> Result<(), &'static str> {
+    let mut ticks = 0u64;
+    let mut tick = || {
+        let mut sector = [0u8; BLOCK_SECTOR_BYTES];
+        ticks += 1;
+        block
+            .read_sector(LONG_TICK_BASE + ticks - 1, &mut sector)
+            .map_err(|_| "tick read")
+    };
+    let long = unsafe { &mut *core::ptr::addr_of_mut!(LONG_BUFFER) };
+    long.fill(LONG_SENTINEL);
+    tick()?;
+    if block.read_sectors(0, &mut long[..LONG_BYTES + BLOCK_SECTOR_BYTES]) != Err(Error::Invalid)
+        || long.iter().any(|byte| *byte != LONG_SENTINEL)
+    {
+        return Err("read past the longest read");
+    }
+    tick()?;
+    let mut taken = None;
+    // One read of `bytes` into the start of `buffer`, held to the outcome
+    // the first one gave. The whole buffer is a sentinel first: a taken
+    // read must leave everything past its span untouched (nothing but the
+    // requested bytes is published), a refused one the whole buffer.
+    let mut read = |lba: u64, buffer: &mut [u8], bytes: usize| -> Result<bool, &'static str> {
+        buffer.fill(LONG_SENTINEL);
+        let (span, beyond) = buffer.split_at_mut(bytes);
+        match block.read_sectors(lba, span) {
+            Ok(()) if taken != Some(false) => {
+                taken = Some(true);
+                if !long_fixture_holds(lba, span) {
+                    return Err("long read content");
+                }
+                if beyond.iter().any(|byte| *byte != LONG_SENTINEL) {
+                    return Err("long read wrote past its span");
+                }
+                Ok(true)
+            }
+            Err(Error::Invalid) if taken != Some(true) => {
+                taken = Some(false);
+                if span
+                    .iter()
+                    .chain(beyond.iter())
+                    .any(|byte| *byte != LONG_SENTINEL)
+                {
+                    return Err("refused long read wrote its destination");
+                }
+                Ok(false)
+            }
+            _ => Err("long read"),
+        }
+    };
+    for (count, offset, other) in [
+        (MULTI + 1, 3u64, LONG_OTHER),
+        (3 * MULTI - 1, 40, LONG_THIRD),
+        (LONG, 0, LONG_OTHER),
+    ] {
+        read(other, long, LONG_BYTES)?;
+        tick()?;
+        read(LONG_REGION + offset, long, count * BLOCK_SECTOR_BYTES)?;
+        tick()?;
+    }
+    // One more separating read, of a patterned sector this section reads
+    // nowhere else.
+    let mut marked = [0u8; BLOCK_SECTOR_BYTES];
+    block
+        .read_sector(PARTIAL_BASE, &mut marked)
+        .map_err(|_| "patterned tick read")?;
+    if marked.iter().all(|byte| *byte == 0) {
+        return Err("patterned tick sector");
+    }
+    // The exact fit at the device's end: taken where long reads are, and
+    // then every byte is the fixture's (no zeros: a sector of zeros could
+    // come from anywhere).
+    let end = sectors - LONG as u64;
+    {
+        long.fill(LONG_SENTINEL);
+        let (span, beyond) = long.split_at_mut(LONG_BYTES);
+        match block.read_sectors(end, span) {
+            Ok(()) if taken == Some(true) => {
+                if beyond.iter().any(|byte| *byte != LONG_SENTINEL) {
+                    return Err("long read exact fit wrote past its span");
+                }
+                if !long_fixture_holds(end, span) {
+                    return Err("long read exact fit content");
+                }
+            }
+            Err(Error::Invalid)
+                if taken == Some(false)
+                    && span
+                        .iter()
+                        .chain(beyond.iter())
+                        .all(|byte| *byte == LONG_SENTINEL) => {}
+            _ => return Err("long read exact fit at end"),
+        }
+    }
+    tick()?;
+    // A long read that would straddle the device's end is refused whole.
+    if taken == Some(true) {
+        long.fill(LONG_SENTINEL);
+        if block.read_sectors(sectors - LONG as u64 + 1, &mut long[..LONG_BYTES])
+            != Err(Error::Invalid)
+            || long.iter().any(|byte| *byte != LONG_SENTINEL)
+        {
+            return Err("long read range");
+        }
+    }
+    tick()?;
+    Ok(())
+}
 
 fn pattern(lba: u64, index: usize) -> u8 {
     (lba as u8)
@@ -223,9 +428,8 @@ fn run(console: Console, block: Block, step: u64) -> Result<(), &'static str> {
     // that would straddle the device's end, an unrepresentable span, a
     // buffer that is not whole sectors, and a read-only copy. The refused
     // straddling write must leave the tail sectors exactly as written.
-    let mut oversize = [0u8; MULTI_BYTES + BLOCK_SECTOR_BYTES];
+    let oversize = [0u8; MULTI_BYTES + BLOCK_SECTOR_BYTES];
     if block.read_sectors(MULTI_BASE, &mut back[..0]) != Err(Error::Invalid)
-        || block.read_sectors(MULTI_BASE, &mut oversize) != Err(Error::Invalid)
         || block.write_sectors(MULTI_BASE, &oversize) != Err(Error::Invalid)
         || block.write_sectors(info.sectors - 4, &page) != Err(Error::Invalid)
         || block.read_sectors(info.sectors - 4, &mut back) != Err(Error::Invalid)
@@ -274,6 +478,28 @@ fn run(console: Console, block: Block, step: u64) -> Result<(), &'static str> {
     close(reader.raw()).map_err(|_| "close narrow multi")?;
     console
         .line(format_args!("BLOCK MULTI REFUSALS OK\n"))
+        .map_err(|_| "write")?;
+    // One line for both outcomes: this output is compared byte for byte on
+    // every backend. Which outcome a backend gave is the kernel's to report
+    // on the serial log (`ATA DMA first-complete read sectors=128`, or
+    // `BLOCK LONG READ REFUSED backend=...`).
+    // Two reads no other step makes (five sectors at these addresses)
+    // bracket the section, so a device command trace can be cut to it
+    // (scripts/block-probe-commands.py).
+    // A device too short for the fixture does not exercise long reads.
+    if info.sectors >= LONG_THIRD + 2 * LONG as u64 + 4 {
+        long_fixture(block, info.sectors)?;
+        let mut bracket = [0u8; LONG_BRACKET_SECTORS * BLOCK_SECTOR_BYTES];
+        block
+            .read_sectors(LONG_BRACKET_BEFORE, &mut bracket)
+            .map_err(|_| "read before long reads")?;
+        long_reads(block, info.sectors)?;
+        block
+            .read_sectors(LONG_BRACKET_AFTER, &mut bracket)
+            .map_err(|_| "read after long reads")?;
+    }
+    console
+        .line(format_args!("BLOCK LONG READ OK\n"))
         .map_err(|_| "write")?;
 
     // Negative controls: the device's edge, rights, and impossible rights.

@@ -1,0 +1,25 @@
+--- a/cols.c
++++ b/cols.c
+@@ -1,0 +2 @@
++#ifndef ABSD_COLS_NO_WINSIZE
+@@ -2,0 +4 @@
++#endif
+@@ -23,0 +26 @@
++#ifndef ABSD_COLS_NO_WINSIZE
+@@ -24,0 +28 @@
++#endif
+@@ -41,0 +46 @@
++#ifndef ABSD_COLS_NO_WINSIZE
+@@ -43,0 +49 @@
++#endif
+@@ -77 +83,5 @@
+-	for (cols = 1; (cols + 1) * maxlen + cols <= chars; cols++);
++	/* A column after the first costs maxlen + 1 cells. Do not count
++	 * empty columns beyond the input, even for arbitrarily wide output. */
++	cols = 1;
++	if (chars >= maxlen && b.nlines > 1)
++		cols += MIN(b.nlines - 1, (chars - maxlen) / (maxlen + 1));
+@@ -88 +98,2 @@
+-			if (j < cols - 1)
++			/* Pad only when this row has a following cell. */
++			if (j < cols - 1 && rows < b.nlines - (i + j * rows))

@@ -18,7 +18,7 @@ def function(path,signature):
     text=path.read_text();start=text.index(signature)
     return text[start:text.index('\n}\n',start)+3]
 serial=ROOT/'src/serial.rs'
-functions='\n'.join(function(serial,sig) for sig in ('pub fn write(', 'pub fn byte_out(', 'pub(crate) fn emergency_presentation('))
+functions='\n'.join(function(serial,sig) for sig in ('pub fn write(', 'pub fn byte_out(', 'pub(crate) fn emergency_presentation(', 'pub(crate) fn emergency_line('))
 button=function(args.acpi_source,'pub fn button_progress(')
 exit_source=function(ROOT/'src/main.rs','pub(crate) fn exit_qemu(')
 assert exit_source.splitlines()[1].strip()=='serial::emergency_presentation();', 'update terminal stop adapter if its production prefix changes'
@@ -48,6 +48,10 @@ mod serial {
     pub fn set(managed:bool){MANAGED_PRESENTATION.store(managed,Ordering::Release)}
     pub fn managed()->bool{MANAGED_PRESENTATION.load(Ordering::Acquire)}
     pub fn display_byte_out(b:u8){crate::UART.lock().unwrap().push(b)}
+    // The paced screen queue is outside this routing check (B3; serial-tx
+    // case button-fallback-screen covers it).
+    fn abandon_screen_backlog(){}
+    fn pacing_transition(){}
     SERIAL_FUNCTIONS
 }
 use serial::write;

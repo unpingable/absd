@@ -39,7 +39,7 @@ pub(super) unsafe fn call(current: usize, number: u64, a: u64, b: u64, c: u64) -
                 .is_some_and(|summary| summary.geometry == default_geometry());
             match unsafe { state().open(&mut table.entries[current].handles, pid, ready) } {
                 Ok(handle) => {
-                    crate::framebuffer::clear();
+                    crate::framebuffer::clear_display();
                     handle as i64
                 }
                 Err(error) => error,
@@ -81,7 +81,7 @@ pub(super) unsafe fn call(current: usize, number: u64, a: u64, b: u64, c: u64) -
         0x7fd3 => {
             let result = unsafe { state().mask(&table.entries[current].handles, a, b, c) };
             if result.is_ok() {
-                crate::framebuffer::clear();
+                crate::framebuffer::clear_display();
             }
             effect_result(result)
         }

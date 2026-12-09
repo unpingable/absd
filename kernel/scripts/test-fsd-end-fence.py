@@ -9,7 +9,7 @@ def item(source,marker):
  return source[start:end]
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('--work',type=Path,required=True);p.add_argument('--mutants',action='store_true');a=p.parse_args();a.work.mkdir(parents=True,exist_ok=False)
 env=dict(os.environ,CARGO_PROFILE_DEV_PANIC='unwind')
-build=subprocess.run(['cargo','build','--lib','--offline','--message-format=json'],cwd=ROOT,env=env,text=True,capture_output=True)
+build=subprocess.run(['cargo','build','--lib','--offline','--features','host-fixture','--message-format=json'],cwd=ROOT,env=env,text=True,capture_output=True)
 (a.work/'library-build.log').write_text(build.stdout+build.stderr)
 if build.returncode:raise SystemExit(build.returncode)
 records=[json.loads(line)for line in build.stdout.splitlines()]
@@ -32,15 +32,20 @@ assert complete.count(cache)==1
 values['@COMPLETE_STAGE@']=complete.replace(cache,'unsafe{synchronize_image(&child)};',1)
 
 values['@INSTALL_RESERVED@']=item(staged,'pub(crate) unsafe fn install_reserved(')
-values['@PUBLISH_UNPUBLISHED@']=item(staged,'impl Unpublished {')
+values['@PUBLISH_UNPUBLISHED@']=item(staged,'pub(crate) enum SpawnAccounting {')+'\n'+item(staged,'pub(crate) struct Constructed {')+'\n'+item(staged,'impl SpawnAccounting {')+'\n'+item(staged,'impl Unpublished {')
 
-values['@ABORT_SPAWN@']=item((ROOT/'src/sched.rs').read_text(),'pub unsafe fn abort_spawn(')
-values['@END_TRACE_EDGE@']=item((ROOT/'src/sched.rs').read_text(),'unsafe fn end_trace_edge(')
-values['@DISCARD_UNPUBLISHED@']=item((ROOT/'src/sched.rs').read_text(),'pub(crate) unsafe fn discard_unpublished(')
+sched=(ROOT/'src/sched.rs').read_text()
+abort_type=next(line for line in sched.splitlines() if line.startswith('struct KernelAbort('))
+values['@ABORT_EFFECTS@']=abort_type+'\n'+item(sched,'impl absd_kernel::spawn_transition::AbortEffects for KernelAbort {')
+values['@ABORT_SPAWN@']=item(sched,'pub unsafe fn abort_spawn(')
+values['@END_TRACE_EDGE@']=item(sched,'unsafe fn end_trace_edge(')
+values['@DISCARD_UNPUBLISHED@']=item(sched,'pub(crate) unsafe fn discard_unpublished(')
 values['@UNPUBLISHED_DROP@']=item(staged,'impl Drop for Unpublished')
 values['@ABORT_ARM@']=item((ROOT/'src/syscalls/staged_spawn.rs').read_text(),'        SYS_SPAWN_ABORT =>')
 values['@STAGED_SLOT@']=item(staged,'unsafe fn slot(')
+values['@VALIDATE_STAGE@']=item(staged,'pub(crate) unsafe fn validate(')
 values['@TAKE_STAGE@']=item(staged,'pub(crate) unsafe fn take(')
+for marker,name in [('@PUBLISH_CHILD@','unsafe fn publish_child('),('@PUBLISH_CHILD_INNER@','unsafe fn publish_child_inner('),('@DISCARD_CHILD_HANDLE@','unsafe fn discard_unpublished_child(')]:values[marker]=item(call,name)
 for marker, name in [('@PIPE_POLL@','unsafe fn pipe_poll('),('@PIPE_OPERATION@','unsafe fn pipe_operation('),('@TRY_PIPE_TRANSFER@','unsafe fn try_pipe_transfer('),('@SYSCALL_TRANSFER@','unsafe fn syscall_transfer(')]:values[marker]=item(call,name)
 source=(ROOT/'tests/fsd-end-fence-host.rs.in').read_text()
 for marker,value in values.items():source=source.replace(marker,value)
@@ -53,7 +58,10 @@ if compile.returncode:print(compile.stdout+compile.stderr);raise SystemExit(comp
 result=subprocess.run([str(a.work/'fixture')],capture_output=True,text=True);(a.work/'run.log').write_text(result.stdout+result.stderr);print(result.stdout+result.stderr,end='')
 if result.returncode:raise SystemExit(result.returncode)
 if a.mutants:
- for name,anchor,replacement in [('nofs-publishes-after-account-fence','unsafe { crate::syscalls::fsd_construction_live(reservation.target()) }?;',''),('kill-without-fence','unsafe { fence_fsd_process(index) };',''),('intent-without-fence','        unsafe { crate::syscalls::fence_fsd_process(slot) };',''),('target-without-load-gate','if !stage.is_complete() {\n        return Err(ERROR_AGAIN);\n    }',''),('target-destructive-lookup','let stage = unsafe { slot(current) }\n        .get(token)\n        .map_err(|_| ERROR_INVALID)?;\n    if !stage.is_complete()', 'let stage = unsafe { slot(current) }.take(token).map_err(|_| ERROR_INVALID)?;\n    if !stage.is_complete()'),('poll-becomes-wait','Ok(None) if poll => WaitOutcome::Done(absd_kernel::syscall::ERROR_AGAIN),',''),('allocation-after-attach','if state.attached || state.redeemed {\n        return Err(ERROR_INVALID);\n    }',''),('created-abort-without-fence','unsafe { crate::syscalls::fence_fsd_process(index) };',''),('commit-retains-handle-on-refusal','table.entries[current]\n                .handles\n                .close(handle)\n                .expect("new process handle changed before publication");','            let _ = handle;'),('commit-skips-stack-prevalidation','unsafe { check_user_range(&space, USER_STACK_TOP - 24, 16, true) }\n            .map_err(|_| ERROR_FAULT)?;','')]:
+ for name,anchor,replacement in [('publication-skips-post-gap-accounting','''            if let Err(code) = unsafe { accounting.admit(current) } {
+                unsafe { discard_unpublished_child(current, child, handle) };
+                return code;
+            }''',''),('constructed-admission-assumes-live-account','crate::syscalls::fsd_construction_live(construction.target)','Ok(())'),('nofs-publisher-forgets-construction','Some(_) => SpawnAccounting::UnaccountedConstruction(self.flags),','Some(_) => SpawnAccounting::Legacy,'),('nofs-skips-unaccounted-policy','SpawnAccounting::UnaccountedConstruction(child.flags).admit(current)','Ok::<(), i64>(())'),('nofs-publishes-after-account-fence','unsafe { crate::syscalls::fsd_construction_live(reservation.target()) }?;',''),('kill-without-fence','unsafe { fence_fsd_process(index) };',''),('intent-without-fence','        unsafe { crate::syscalls::fence_fsd_process(slot) };',''),('target-without-load-gate','if !stage.is_complete() {\n        return Err(ERROR_AGAIN);\n    }',''),('target-destructive-lookup','let stage = unsafe { slot(current) }\n        .get(token)\n        .map_err(|_| ERROR_INVALID)?;\n    if !stage.is_complete()', 'let stage = unsafe { slot(current) }.take(token).map_err(|_| ERROR_INVALID)?;\n    if !stage.is_complete()'),('poll-becomes-wait','Ok(None) if poll => WaitOutcome::Done(absd_kernel::syscall::ERROR_AGAIN),',''),('allocation-after-attach','if state.attached || state.redeemed {\n        return Err(ERROR_INVALID);\n    }',''),('created-abort-without-fence','unsafe { crate::syscalls::fence_fsd_process(index) };',''),('commit-retains-handle-on-refusal','table.entries[current]\n                .handles\n                .close(handle)\n                .expect("new process handle changed before publication");','            let _ = handle;'),('commit-skips-stack-prevalidation','unsafe { check_user_range(&space, USER_STACK_TOP - 24, 16, true) }\n            .map_err(|_| ERROR_FAULT)?;','')]:
   assert source.count(anchor)==1,name
   path=a.work/name;path.mkdir();(path/'fixture.rs').write_text(source.replace(anchor,replacement,1))
   compiled=subprocess.run(['rustc','--edition=2024','--cfg','feature="smp-scheduler-test"',str(path/'fixture.rs'),'--extern','absd_kernel='+str(library),'-L','dependency='+str(deps),'-o',str(path/'fixture')],capture_output=True,text=True)

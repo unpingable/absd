@@ -6,6 +6,8 @@ pub const BLOCK: u8 = 0x2e;
 pub const PIC_SPURIOUS_SLAVE: u8 = 0x2f;
 pub const SYSCALL: u8 = 0x80;
 pub const USB: u8 = 0xd0;
+/// #218 user-space device owner's MSI (`udev-experiment`), BSP only.
+pub const UDEV: u8 = 0xd1;
 pub const AP_TIMER: u8 = 0xe0;
 pub const AP_IPI: u8 = 0xf1;
 pub const BSP_ACK: u8 = 0xf2;
@@ -21,6 +23,7 @@ const _: () = {
         PIC_SPURIOUS_SLAVE,
         SYSCALL,
         USB,
+        UDEV,
         AP_TIMER,
         AP_IPI,
         BSP_ACK,

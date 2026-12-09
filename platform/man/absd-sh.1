@@ -38,7 +38,14 @@ Otherwise the named file is read as a script; $0 is its name.
 The upstream conch-parser grammar handles shell syntax.
 Evaluation uses ABSD process handles and explicit stream and filesystem
 transfer, without fork or Unix job control.
-Every directly spawned native command loses the spawn right.
+In the default (accounted) profile a native command keeps the session's
+bounded spawn right, so it can start programs itself, within the session's
+ceilings; see
+.Xr process 7 .
+In the legacy profile every directly spawned native command loses the spawn
+right; if such a command tries to start a program itself, the start is
+refused and a Rust program reports
+.Dq this process has no spawn right: it was started without one (see process(7)) .
 Interpreted scripts run inside the authority-holding shell and can compose
 native children, all supervised by that shell.
 .Ss Words and expansions
@@ -103,10 +110,18 @@ condition takes precedence over a pending request.
 Functions and parenthesized groups start with their own loop context.
 Outside an active loop, zero-argument break and continue print a diagnostic,
 return status 0 and allow following commands to run.
-Functions support positional arguments but no return builtin.
+Functions support positional arguments.
+.Ic return
+ends the current function or dot file and sets its status to
+an unsigned decimal argument from 0 through 255, or to the last command's
+status when called without an argument.
+In a parenthesized group or command substitution, the return ends execution
+only in that environment.
+Outside a function or dot file, it reports usage status 2 and the shell
+continues, even with errexit enabled.
 .Pp
 Builtins are cd, pwd, echo (including -n), exit, status, help, lastcrash,
-true, false, :, export, unset, set (-e, +e or --), shift, break, continue,
+true, false, :, export, unset, set (-e, +e or --), shift, break, continue, return,
 sh and dot (source).
 Plain ps asks the session server for this session's process list;
 ps with arguments invokes /bin/ps when that command is installed.
@@ -219,14 +234,31 @@ the file itself, without this shell-to-stdin copy.
 The prefixes ro and nofs give native commands read-only or no filesystem
 authority. They do not apply to interpreted builtins or scripts.
 .Pp
+.Ql access run --ro PATH -- COMMAND
+and its
+.Ql --hide
+form use the same native-stage path with an explicit narrower mount list.
+The shell resolves that list and installs it through the existing child-FSD
+binding before the command starts; it does not spawn a standalone access
+launcher. Direct
+.Pa /bin/access Cm run
+refuses instead.
+See
+.Xr access 1 .
+.Pp
 The prefix net
 .Pq for example Ql net https-fetch URL FILE
 hands one native command one of the session's two network request
 channels; its standard streams, pipelines and redirections are unchanged.
 The word grants nothing: the issuer in the network-interface holder decides
-every name resolution and outbound TCP connection against the operator's
-.Pa /etc/net-access.conf
-.Pq absent: everything is refused ,
+every name resolution and outbound TCP connection against the machine's
+.Cm net-access
+policy
+.Po
+.Pa /etc/net-access.conf ,
+.Xr net-access.conf 5 ;
+none: everything is refused
+.Pc ,
 under per-command and per-session totals and a fair share of the system's
 capacity, and revokes the command's grants when it ends (the issuer sees
 the channel's holders change), when the session ends, when the link goes
@@ -497,7 +529,7 @@ nonliteral descriptor-duplication targets,
 script builtins/functions/compound commands inside native pipelines,
 compound input redirection, parameter pattern removal, unsupported
 arithmetic operators, shell options beyond set --, numeric break/continue,
-return, read, trap, exec, eval, wait, local, getopts, ulimit, umask,
+read, trap, exec, eval, wait, local, getopts, ulimit, umask,
 jobs, fg and bg.
 These reserved unsupported builtin names fail with status 2 rather than
 falling through to an executable lookup.

@@ -52,6 +52,17 @@ pub const CLOSE: u8 = 4;
 /// shell does, after sshd confirms the end); a command that left its own
 /// HELLO unread would otherwise hand it to a successor.
 pub const HELLO: u8 = 5;
+/// Requester to issuer: which server-certificate trust this machine is
+/// provisioned for. The issuer answers from its own view of `/etc`; the
+/// requester's filesystem view may be narrower and cannot tell a hidden
+/// profile from an absent one. The request payload is one byte, the
+/// statement version asked for ([`TRUST_STATEMENT`]); the reply is a
+/// [`Trust`]. An issuer older than this operation refuses it as
+/// [`Refusal::Malformed`], and a requester must take any refusal or
+/// undecodable reply as "no trust stated" and stop.
+pub const TRUST: u8 = 6;
+/// Version of the [`Trust`] statement. A different layout takes a new number.
+pub const TRUST_STATEMENT: u8 = 1;
 pub const HEADER: usize = 12;
 /// The largest frame either direction carries (a STREAM WRITE or READ reply).
 pub const MAX_FRAME: usize = HEADER + stream::MAX_MESSAGE;
@@ -134,7 +145,7 @@ impl Refusal {
     pub fn text(self) -> &'static str {
         match self {
             Self::Malformed => "malformed request",
-            Self::NoPolicy => "no network access policy",
+            Self::NoPolicy => "no network access policy (config show net-access says why; config migrate installs the default where there is none)",
             Self::HostDenied => "destination not allowed by policy",
             Self::PortDenied => "port not allowed by policy",
             Self::NotResolved => "address is not a resolved answer for that name",
@@ -248,8 +259,68 @@ fn refusal(op: u8, refusal: Refusal, detail: Option<u8>) -> Vec<u8> {
     }
 }
 
+/// The issuer's statement of server-certificate trust ([`TRUST`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trust {
+    /// Nothing is provisioned: the client's built-in root store.
+    RootStore,
+    /// A pinned issuer profile is provisioned. The SHA-256 of the profile
+    /// file and of the issuer certificate file, as the issuer read them.
+    Pinned { profile: [u8; 32], issuer: [u8; 32] },
+}
+
+impl Trust {
+    /// From what the issuer found: the digest of each file, or `None` for a
+    /// file that is truly absent. An issuer certificate without a profile is
+    /// a broken provisioning and yields no statement; so must any read that
+    /// failed for another reason (the caller then has no digest pair to give).
+    pub fn of(profile: Option<[u8; 32]>, issuer: Option<[u8; 32]>) -> Option<Self> {
+        match (profile, issuer) {
+            (None, None) => Some(Self::RootStore),
+            (Some(profile), Some(issuer)) => Some(Self::Pinned { profile, issuer }),
+            _ => None,
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::RootStore => vec![TRUST_STATEMENT, 1],
+            Self::Pinned { profile, issuer } => {
+                let mut body = vec![TRUST_STATEMENT, 2];
+                body.extend_from_slice(profile);
+                body.extend_from_slice(issuer);
+                body
+            }
+        }
+    }
+
+    /// Exact layouts only: anything else is not a statement.
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        match body {
+            [TRUST_STATEMENT, 1] => Some(Self::RootStore),
+            [TRUST_STATEMENT, 2, digests @ ..] if digests.len() == 64 => Some(Self::Pinned {
+                profile: digests[..32].try_into().ok()?,
+                issuer: digests[32..].try_into().ok()?,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// The issuer's reply to a [`TRUST`] request with this payload. `stated` is
+/// `None` when the issuer could not establish what is provisioned.
+pub fn trust_reply(payload: &[u8], stated: Option<Trust>) -> Vec<u8> {
+    if payload != [TRUST_STATEMENT] {
+        return refusal(TRUST, Refusal::Malformed, None);
+    }
+    match stated {
+        Some(trust) => encode(Header { op: TRUST, status: 0, slot: 0, generation: 0 }, &trust.encode()),
+        None => refusal(TRUST, Refusal::Unavailable, None),
+    }
+}
+
 mod policy;
-pub use policy::{Context, Policy, PolicyError, never, normalize_name, parse_ipv4, restricted};
+pub use policy::{Context, Policy, PolicyError, QEMU_USER_RESOLVER, interactive_default, is_interactive_default, never, normalize_name, parse_ipv4, restricted};
 mod broker;
 pub use broker::{Broker, Engine, GrantObservation, Limits, Outcome, Principal, Scope as ScopeKey};
 pub mod http;
@@ -383,6 +454,25 @@ impl<P: Pipe> Client<P> {
             return Err(Error::Channel(-22));
         }
         Ok(body.chunks_exact(4).map(|c| c.try_into().unwrap()).collect())
+    }
+
+    /// The issuer's [`Trust`] statement. Any refusal, and any reply that is
+    /// not exactly a statement, is an error: there is no default.
+    pub fn trust(&mut self) -> Result<Trust, Error> {
+        let header = Header {
+            op: TRUST,
+            status: 0,
+            slot: 0,
+            generation: 0,
+        };
+        let (answer, body) = self.call(header, &[TRUST_STATEMENT], CALL_MS)?;
+        match Trust::decode(&body).filter(|_| answer.op == TRUST) {
+            Some(trust) => Ok(trust),
+            None => {
+                self.live = false;
+                Err(Error::Channel(-22))
+            }
+        }
     }
 
     /// `name`: the resolved name the address must be bound to, or `None`

@@ -7,6 +7,7 @@
 //! allow example.org 80 443            any context
 //! allow mirror.lan 80 in 10.1.0.0/16  answers must lie in the range (and may be private there)
 //! allow 192.168.1.10 8080 for local   a literal; only for local-console contexts
+//! allow any 80 443 for remote         every name, public answers only
 //! connections 2                       concurrent grants per scope
 //! opens 16                            OPENs per scope, in total
 //! bytes 1048576                       bytes per scope, in total, all grants
@@ -20,10 +21,21 @@
 //! private-answers no                  yes: private/special answers allowed for every name
 //! ```
 //!
-//! Exact names and IPv4 literals only: no wildcard, suffix or port range.
+//! Exact names and IPv4 literals only: no suffix or port range. The one
+//! wildcard is the word `any` in place of a name: every syntactically valid
+//! name, never a literal address, and never with `in`, so its answers pass
+//! the public-answers filter like any other name's. A rule that names a host
+//! replaces `any` for that host in the contexts the rule serves. A host
+//! called `any` cannot be named.
 //! Literal rules may name private or LAN addresses (owner ruling 1). Any
 //! unknown, duplicate, numeric-looking or out-of-range line refuses the
 //! whole file, which then denies everything.
+//!
+//! No policy at all denies everything. The interactive default
+//! ([`interactive_default`]) is an ordinary policy text: the configuration
+//! owner stores it as the `net-access` component of a machine whose image
+//! brought no file, where `config show net-access` prints it and
+//! `config apply` replaces it.
 use super::{Address, Refusal};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -43,6 +55,34 @@ pub const MAX_RULES: usize = 32;
 pub const MAX_PORTS: usize = 8;
 pub const MAX_POLICY_BYTES: usize = 4096;
 pub const POLICY_HEADER: &str = "absd-net-access/1";
+/// The word that stands for every name in an `allow` rule.
+pub const ANY: &str = "any";
+/// The resolver of QEMU's user network, which the built-in network
+/// configuration (10.0.2.15 via 10.0.2.2) describes.
+pub const QEMU_USER_RESOLVER: [u8; 4] = [10, 0, 2, 3];
+
+/// The interactive default: an operator's remote and local sessions may
+/// open ports 80 and 443 of any public name (outbound only; port 80 is
+/// plain HTTP, which `fetch` labels unauthenticated). Service and boot contexts are not
+/// named, so they get nothing from it. `resolver` is written when the
+/// machine's network names one; without it every RESOLVE is refused
+/// `NoResolver` until the operator applies a policy that has one.
+pub fn interactive_default(resolver: Option<[u8; 4]>) -> String {
+    let resolver = resolver.map_or(String::new(), |ip| alloc::format!("resolver {}.{}.{}.{}\n", ip[0], ip[1], ip[2], ip[3]));
+    alloc::format!("{POLICY_HEADER}\n{resolver}allow any 80 443 for remote\nallow any 80 443 for local\nbytes 67108864\n")
+}
+
+/// Whether `bytes` is exactly the interactive default, with any resolver
+/// line or none.
+pub fn is_interactive_default(bytes: &[u8]) -> bool {
+    let Ok(text) = core::str::from_utf8(bytes) else { return false };
+    if text == interactive_default(None) {
+        return true;
+    }
+    let mut lines = text.split('\n');
+    let resolver = lines.nth(1).and_then(|line| line.strip_prefix("resolver ")).and_then(parse_ipv4);
+    resolver.is_some_and(|ip| text == interactive_default(Some(ip)))
+}
 
 /// Where an execution principal's authority comes from. The same policy
 /// engine serves every context; a rule may be limited to one.
@@ -131,6 +171,8 @@ pub fn restricted(ip: [u8; 4]) -> bool {
 pub(super) enum Target {
     Name(String),
     Address([u8; 4]),
+    /// `any`: a rule's target only, never a request's.
+    Any,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,6 +321,7 @@ impl Policy {
         let target = match parse_ipv4(words[0]) {
             Some(ip) if never(ip) => return Err(error),
             Some(ip) => Target::Address(ip),
+            None if words[0] == ANY => Target::Any,
             None => match normalize_name(words[0]) {
                 Some(name) if name == words[0] => Target::Name(name),
                 _ => return Err(error),
@@ -330,10 +373,19 @@ impl Policy {
         Ok(Rule { target, ports, range, context })
     }
 
+    /// The rule that decides `target` in `context`: the one naming it, else,
+    /// for a name only, the `any` rule. A literal address is never `any`.
     fn rule_for(&self, target: &Target, context: Context) -> Option<&Rule> {
-        self.rules
-            .iter()
-            .find(|r| &r.target == target && r.context.is_none_or(|c| c == context))
+        let serving = |wanted: &Target| {
+            self.rules
+                .iter()
+                .find(|r| &r.target == wanted && r.context.is_none_or(|c| c == context))
+        };
+        match target {
+            Target::Name(_) => serving(target).or_else(|| serving(&Target::Any)),
+            Target::Address(_) => serving(target),
+            Target::Any => None,
+        }
     }
 
     /// Whether a name may be resolved in this context at all.
@@ -344,6 +396,12 @@ impl Policy {
         self.rule_for(&Target::Name(name.into()), context)
             .map(|_| ())
             .ok_or(Refusal::HostDenied)
+    }
+
+    /// Whether `port` of `name` is allowed in this context (the rule's
+    /// ports; answers are filtered separately when one arrives).
+    pub fn allows_port(&self, name: &str, port: u16, context: Context) -> bool {
+        self.check_port(Target::Name(name.into()), port, context).is_ok()
     }
 
     /// Whether a connection to `port` of this target is allowed.

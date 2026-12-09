@@ -1,0 +1,32 @@
+.Dd December 2, 2026
+.Dt REALPATH 1
+.Os ABSD
+.Sh NAME
+.Nm realpath
+.Nd print canonical names of existing paths
+.Sh SYNOPSIS
+.Nm
+.Op Fl e
+.Op Fl q
+.Op Fl -
+.Ar path ...
+.Sh DESCRIPTION
+Resolve each operand in the current process's filesystem view and print its
+absolute canonical name.
+Relative paths use the current working directory.
+.Fl e
+selects the default requirement that a path exist.
+.Fl q
+suppresses path diagnostics, with failed paths still reflected in the
+exit status.
+Processing continues after a failed path.
+Use
+.Ql --
+before an operand beginning with a dash.
+.Sh EXIT STATUS
+0 when all paths resolved, 1 for path or output failures, and 2 for
+invalid arguments.
+.Sh SEE ALSO
+.Xr pwd 1 ,
+.Xr stat 1 ,
+.Xr filesystem 7

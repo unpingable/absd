@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)); rendered by scripts/render-man.sh.
-.Dd November 22, 2026
+.Dd November 29, 2026
 .Dt CHMOD 1
 .Os ABSD
 .Sh NAME
@@ -7,12 +7,12 @@
 .Nd explain absent Unix permission commands and native filesystem access
 .Sh STATUS
 Not provided as an ABSD executable.
-This is an informational manual page, not a command or an alias in
-.Pa /bin .
-Invoking
-.Nm
-still fails as an unknown command.
 .Sh WHY
+On Unix,
+.Nm
+is used to control who can read, write, or execute a file.
+On ABSD, the practical questions are whether a file is read-only and
+whether a given program has a writable filesystem view.
 Native ABSD filesystem objects have no Unix user or group owners, UID/GID
 identity, mode bits, or access-control lists.
 There is therefore no per-inode Unix permission model for
@@ -41,22 +41,46 @@ Print the object read-only flag and identity as well as the covering mount
 and this session's access when an active FSD channel is available.
 .El
 .Pp
-These commands inspect state; they do not change the object flag or an FSD
-mount view.
-No shipped command currently sets the object read-only flag.
+To launch a native program with its visible mounts made read-only, use the
+.Ic ro
+prefix in
+.Xr absd-sh 1 .
+For example, compare
+.Ic df
+from the ordinary shell with
+.Ic ro df
+to see the child's mount access.
+The
+.Ic nofs
+prefix gives the program no filesystem channel.
+The narrowed view applies only to the launched program.
+The shell handles redirections with its own filesystem access.
+The
+.Ic ro
+and
+.Ic nofs
+prefixes apply only to native programs; they do not apply to interpreted
+builtins or scripts.
+.Pp
+.Xr tar 1 Fl x
+restores a regular file's native read-only flag during extraction.
+An archive member without owner-write is extracted as read-only.
+.Sh LIMITS
+There is no general-purpose command to toggle the flag on an existing
+object, choose grants for individual mounts, or set per-file read,
+write, or execute mode bits.
 .Sh PLANNED
 Under absd-coord issue #261,
 .Ql access show
 is planned to inspect the caller's effective FSD view and
 .Ql access run
-is planned to launch a program with a deliberately narrowed view.
-They are planned, not currently available.
-They will choose filesystem authority for a program, not emulate Unix
-owner, group, or mode semantics.
+is planned to select a narrower view for a launch.
+These commands are planned and not currently available.
 .Sh SEE ALSO
 .Xr chown 1 ,
 .Xr df 1 ,
 .Xr ls 1 ,
 .Xr stat 1 ,
+.Xr tar 1 ,
 .Xr filesystem 7 ,
 .Xr handles 7

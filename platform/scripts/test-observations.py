@@ -24,10 +24,27 @@ class Observations(unittest.TestCase):
         release = cls.out / 'libabsd_release.rlib'
         subprocess.run(['rustc', '--edition=2024', '--crate-name', 'absd_release',
                         '--crate-type=rlib', str(release_source), '-o', str(release)], check=True)
-        for name in ['ps', 'interfaces', 'sysinfo']:
+        for name in ['ps', 'interfaces', 'sysinfo', 'top']:
             subprocess.run(['rustc', '--edition=2024', str(ROOT / 'src/bin' / (name + '.rs')),
                             '--extern', 'absd_runtime=' + str(library), '--extern', 'absd_release=' + str(release), '-o', str(cls.out / name)],
                            env=env, check=True)
+
+    def test_top_repeats_and_limits_output(self):
+        result = self.run_cli('top', '-b', '-n', '2', '-d', '1', '-o', 'handles')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count(b'top: snapshot '), 2)
+        self.assertIn(b'allocator frames: 1000 free, 100 allocated', result.stdout)
+        self.assertIn(b'boot-worker', result.stdout)
+        for scenario in ('denied', 'label-malformed'):
+            result = self.run_cli('top', '-n', '1', scenario=scenario)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stdout, b'')
+        memory = self.run_cli('top', '--memory', '-n', '2', scenario='denied')
+        self.assertEqual(memory.returncode, 0, memory.stderr)
+        self.assertEqual(memory.stdout.count(b'allocator frames:'), 2)
+        self.assertNotIn(b'PID', memory.stdout)
+        self.assertEqual(self.run_cli('top', '--memory', '-o', 'pid').returncode, 2)
+        self.assertEqual(self.run_cli('top', '-n', '0').returncode, 2)
 
     def test_frame_peak_actual_producer_is_opt_in_and_named(self):
         result = self.run_cli('sysinfo', '--frame-peak')
@@ -135,21 +152,36 @@ class Observations(unittest.TestCase):
         metadata. Only the runtime that sends it, the decoder and ps may name
         it; nothing may key policy on it or print it outside ps's own field."""
         allowed = {'runtime/src/process.rs', 'runtime/src/observation.rs', 'runtime/src/display_label_wire.rs',
-                   'src/bin/ps.rs', 'runtime/observation-tests.rs', 'scripts/test-observations.py',
+                   'src/bin/ps.rs', 'src/process_rows.rs', 'runtime/observation-tests.rs', 'scripts/test-observations.py',
                    'scripts/test-process-construction.py', 'tests/fixtures/process_construction.rs.in',
                    # compiles the same runtime sources for the spawn unit's real-hook test
                    'scripts/test-spawn-runtime.py',
                    'tests/fixtures/observation_mock_runtime.rs',
                    # ps's own manual documents its own declared_name field
                    'man/ps.1'}
+        # The native C workflow qualification harness reads ps --json rows and selects the shell's
+        # bracketed child by kernel-observed fields alone (ppid, image, state, pid, incarnation). These
+        # files carry declared_name only as a recorded diagnostic copy, as recorded ps output in
+        # fixtures, and as test text proving a label flip changes no verdict; no predicate reads it,
+        # and the claim names no role, executable or phase. test_acquisition_compound.py's
+        # DeclaredLabelIsNeverRead is a regression guard for the production sources; the label-flip
+        # tests are the behavioural check.
+        harness = 'scripts/qualification/native-c-workflow/'
+        allowed |= {harness + name for name in (
+            'acquisition.py', 'evidence.py', 'workflow_fakes.py',
+            'test_acquisition_compound.py', 'test_acquisition_settlement.py',
+            'fixtures/batch-04-049-compound-scratch-bracket.stdout',
+            'fixtures/batch-04-050-compound-scratch-bracket.stdout',
+            'fixtures/batch-04-051-ps-settled.stdout',
+            'fixtures/loaded-control-027-compound-scratch-bracket.stdout')}
         names = ('display_label', 'declared_name', 'DISPLAY_LABELS', 'RECORD_WORD', 'reset_display_labels_for_test')
         listed = subprocess.run(['git', '-C', str(ROOT), 'grep', '-l', '-I', '-E', '|'.join(names)],
                                 capture_output=True, text=True, check=True).stdout.split()
         unexpected = sorted(set(listed) - allowed - {p for p in listed if p.endswith('.md')})
         self.assertEqual(unexpected, [], 'declared-label consumers outside display')
         # The image column is the kernel-observed index alone.
-        ps = (ROOT / 'src/bin/ps.rs').read_text()
-        image_name = ps[ps.index('fn image_name('):ps.index('\nstruct Row')]
+        rows = (ROOT / 'src/process_rows.rs').read_text()
+        image_name = rows[rows.index('fn image_name('):rows.index('\npub struct Row')]
         self.assertNotIn('declared', image_name)
         self.assertNotIn('display_label', image_name)
 

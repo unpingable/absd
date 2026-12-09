@@ -18,7 +18,13 @@
 //!
 //! HTTP ONLY. There is no TLS (#33): nothing fetched this way is
 //! authenticated, and it is not a trustworthy way to fetch software unless
-//! the artefact is verified independently (a published digest).
+//! the artefact is verified independently (a published digest). The result
+//! line ends with the word `unauthenticated`.
+//!
+//! Installed as /bin/fetch. The interactive default policy allows ports 80
+//! and 443 of any public name to an operator's sessions, so a plain
+//! `http://` URL works on a new machine; any other port needs the operator's
+//! own `net-access` rule (config(8), fetch(1)).
 //!
 //! Every connection, including each redirect target (at most 5), is a
 //! fresh RESOLVE and OPEN the issuer authorizes on its own. URL, redirect
@@ -210,7 +216,8 @@ fn run(args: &[String]) -> Result<i32, Fail> {
     }
     let (status, bytes) = finished.ok_or_else(|| Fail(5, format!("more than {MAX_REDIRECTS} redirects")))?;
     out.finish().map_err(|e| Fail(6, format!("output: {e}")))?;
-    eprintln!("fetch: {} {status} bytes={bytes}{}", url.text(), file.map(|f| format!(" -> {f}")).unwrap_or_default());
+    // Every result line says what this client cannot establish.
+    eprintln!("fetch: {} {status} bytes={bytes}{} unauthenticated", url.text(), file.map(|f| format!(" -> {f}")).unwrap_or_default());
     Ok(if (200..300).contains(&status) { 0 } else { 1 })
 }
 

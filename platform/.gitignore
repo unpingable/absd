@@ -56,6 +56,7 @@
 /netd-probe.elf
 /net-fetch.elf
 /appnet-probe.elf
+/fsd-route-probe.elf
 /.appnet-wire-work/
 /.appnet-wire-work.log
 /udp-client.elf
@@ -134,3 +135,4 @@
 /.logging-target-native/
 /.config-target-host/
 /.config-target-native/
+/runtime/exec-memory

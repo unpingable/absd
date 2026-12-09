@@ -21,7 +21,7 @@ import ssh_absd
 # them. Add a name here when a smoke starts to depend on a tool; this is not
 # the operator inventory.
 SMOKE_REQUIRED = {'echo', 'pwd', 'ls', 'cat', 'printenv', 'uname', 'mkdir', 'rm', 'mv',
-                  'net-status', 'man', 'logs', 'absd-sh'}
+                  'net-status', 'man', 'logs', 'access', 'absd-sh'}
 
 
 def served_names(extra=None):

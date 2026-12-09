@@ -103,6 +103,10 @@ impl SessionChild for Child {
 struct Spawn {
     children: Vec<Rc<RefCell<State>>>,
     exhausted: bool,
+    /// spawn_local answers StartBusy this many more times (#288 R2-2).
+    busy: usize,
+    /// cancel_local_start calls (#288 review F2).
+    local_cancels: usize,
     local_requests: usize,
     clock_requests: Vec<String>,
     configuration_origins: Vec<crate::config_owner::Origin>,
@@ -123,8 +127,13 @@ impl Spawner for Spawn {
         terminal: Option<&crate::tty::Terminal>,
     ) -> io::Result<Child> {
         self.local_requests += 1;
+        if self.busy > 0 {
+            self.busy -= 1;
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, StartBusy));
+        }
         self.spawn(command, terminal)
     }
+    fn cancel_local_start(&mut self) { self.local_cancels += 1; }
     fn clock_request(&mut self, words: &str) -> Result<String, String> {
         self.clock_requests.push(words.into());
         if words == "status" {
@@ -1399,7 +1408,7 @@ fn abandoned_exit_drain_reports_the_exact_discarded_count() {
                 );
                 m.poll(t + DRAIN_STALL, &mut s, true);
             }
-            _ => m.end_all(t),
+            _ => { m.end_all(t); }
         }
         assert!(m.sessions[0].child.is_none(), "{case}: session ended");
         render(&mut m, usize::MAX, &mut shown);
@@ -1689,4 +1698,79 @@ fn console_pass_keeps_the_read_when_the_queue_cannot_be_inspected() {
     pass(&mut m, &mut s, t, &mut queue);
     assert_eq!(queue.reads, [Ok(6)]);
     assert_eq!(s.children[0].borrow().input, b"blind\n");
+}
+
+/// #288 R2-2: a busy refusal is not a failure: no backoff, no failure count,
+/// one notice, and the start runs on a later pass without a new token.
+#[test]
+fn a_busy_local_start_is_retried_each_pass_without_backoff() {
+    let t = Instant::now() + Duration::from_secs(1);
+    let mut s = Spawn { busy: 3, ..Spawn::default() };
+    let mut m = Manager::new(true);
+    m.output.clear();
+    send(&mut m, &mut s, b"enrolled-token\r", t);
+    assert!(s.children.is_empty());
+    assert!(m.sessions[0].start_due && m.active(), "a busy start was not kept due");
+    assert_eq!(m.sessions[0].failures, 0);
+    assert!(m.sessions[0].next_login <= t, "a busy start backed off");
+    m.retry_due(t, &mut s);
+    m.retry_due(t, &mut s);
+    assert!(s.children.is_empty() && m.sessions[0].start_due);
+    m.retry_due(t, &mut s);
+    assert_eq!(s.children.len(), 1, "the due start never ran");
+    assert!(!m.sessions[0].start_due && m.sessions[0].child.is_some());
+    assert_eq!(s.local_requests, 4);
+    let mut shown = Vec::new();
+    while !m.output.is_empty() { m.output(|b| { shown.extend_from_slice(b); b.len() }); }
+    let text = String::from_utf8_lossy(&shown);
+    assert_eq!(text.matches("this console's session starts next").count(), 1, "{text}");
+    assert!(text.contains("Authenticated operator."), "{text}");
+    assert!(!text.contains("unavailable"), "{text}");
+}
+
+/// Ctrl-C gives a due start up; a later token starts afresh.
+#[test]
+fn ctrl_c_cancels_a_due_local_start() {
+    let t = Instant::now() + Duration::from_secs(1);
+    let mut s = Spawn { busy: usize::MAX, ..Spawn::default() };
+    let mut m = Manager::new(true);
+    send(&mut m, &mut s, b"enrolled-token\r", t);
+    assert!(m.sessions[0].start_due);
+    send(&mut m, &mut s, b"\x03", t);
+    assert!(!m.sessions[0].start_due);
+    assert_eq!(s.local_cancels, 1, "the backend still holds the next turn for a cancelled start");
+    let asked = s.local_requests;
+    m.retry_due(t, &mut s);
+    assert_eq!(s.local_requests, asked, "a cancelled start was asked again");
+    s.busy = 0;
+    send(&mut m, &mut s, b"enrolled-token\r", t);
+    assert_eq!(s.children.len(), 1);
+}
+
+/// Any other refusal names its reason instead of guessing at one.
+#[test]
+fn a_refused_local_start_names_its_reason() {
+    let t = Instant::now() + Duration::from_secs(1);
+    let mut s = Spawn { exhausted: true, ..Spawn::default() };
+    let mut m = Manager::new(true);
+    m.output.clear();
+    send(&mut m, &mut s, b"enrolled-token\r", t);
+    let mut shown = Vec::new();
+    while !m.output.is_empty() { m.output(|b| { shown.extend_from_slice(b); b.len() }); }
+    let text = String::from_utf8_lossy(&shown);
+    assert!(text.contains("Session unavailable: ") && !text.contains("resources or storage"), "{text}");
+    assert!(!m.sessions[0].start_due);
+}
+
+/// end_all reports a due start so the backend releases the turn it held.
+#[test]
+fn end_all_reports_a_due_local_start() {
+    let t = Instant::now() + Duration::from_secs(1);
+    let mut s = Spawn { busy: usize::MAX, ..Spawn::default() };
+    let mut m = Manager::new(true);
+    send(&mut m, &mut s, b"enrolled-token\r", t);
+    assert!(m.sessions[0].start_due);
+    assert!(m.end_all(t), "a due start was not reported");
+    assert!(!m.sessions[0].start_due);
+    assert!(!m.end_all(t), "nothing was due the second time");
 }

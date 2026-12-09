@@ -150,13 +150,14 @@ impl Effects for Machine {
         &mut self.table
     }
 
-    fn drain_resources(&mut self, slot: usize, pid: u64) {
+    fn drain_resources(&mut self, slot: usize, pid: u64) -> bool {
         let p = &self.table.entries[slot];
         assert_eq!(p.pid, pid);
         assert!(p.cpu_owner.is_none());
         assert_eq!(p.state, ProcessState::Terminating);
         assert_eq!(p.pending_end.unwrap().phase, DrainPhase::Draining);
         assert!(self.resources.remove(&pid), "resources drained twice");
+        true
     }
 
     fn before_reap(&mut self, slot: usize, pid: u64, _published: bool) {

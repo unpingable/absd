@@ -12,8 +12,32 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 UTILS = Path(subprocess.check_output(
     ['/bin/sh', '-ec', 'root=$1; . "$2"; absd_source UTILS', 'sh', str(ROOT), str(ROOT / 'scripts/inputs.sh')],
     text=True).strip())
-COMMIT = 'ed288eefc9d7322f4ff7c1aaf19b5a779a9e9542'
-TREE = '044f72892095f4907c50a809213b0b0bab2a4f12'
+COMMIT = '4606e24a1bcf4296222e881a18d5637460711be2'
+TREE = '164fd909be8d23ee38669bf4960bc771f4786dba'
+
+
+UNSETTLED = b'UNKNOWN: authority observation not settled\n'
+OVERWRITTEN = b'UNKNOWN: fixture events overwritten\n'
+
+
+def echo_window(transfers=8, reads=3, writes=2, closes=8, reason=b''):
+    """authpath run -- /bin/echo as rendered: the child's events, oldest first,
+    each close naming the transfer it closes."""
+    text = b'authpath: level 2 (pipe/handle seam); level 3 remains open\n' + reason
+    sequence = 100
+    for operation, count in ((b'spawn-transfer', transfers), (b'pipe-read', reads),
+                             (b'pipe-write', writes), (b'close', closes)):
+        for index in range(count):
+            sequence += 1
+            text += (b'Delegation: cross process\n' if operation == b'spawn-transfer' else b'Authority check\n')
+            text += b'  event=%d operation=%s enforcer=kernel\n' % (sequence, operation)
+            text += b'  Authority decision: ALLOWED (none)\n  Component-reported outcome: DONE\n'
+            if operation == b'spawn-transfer':
+                text += b'  lineage=UNKNOWN (not observed)\n'
+            else:
+                text += b'  observed-lineage-event=%d\n' % (101 + index)
+            text += b'  Independent effect witness: not established\n'
+    return text
 
 
 class AuthpathPackagingTests(unittest.TestCase):
@@ -142,8 +166,7 @@ class AuthpathPackagingTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         output = b'BEGINNING-OF-OUTPUT' + b'x' * 1700 + b'END-OF-OUTPUT'
-        success = (0, b'Delegation: cross process\nAuthority decision: ALLOWED\n'
-                   b'Component-reported outcome: DONE\nIndependent effect witness: not established\n', b'')
+        success = (0, echo_window(), b'')
         for failure_at in (0, 1):
             with self.subTest(failure_at=failure_at):
                 responses = [(0, output, b'')] if failure_at == 0 else [success, (0, output, b'')]
@@ -157,6 +180,105 @@ class AuthpathPackagingTests(unittest.TestCase):
                     module.AuthpathMatrix.authpath(FakeMatrix())
                 self.assertIn('BEGINNING-OF-OUTPUT', str(caught.exception))
                 self.assertIn('END-OF-OUTPUT', str(caught.exception))
+
+    def test_native_requires_an_ordinary_childs_whole_window(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('authpath_native', ROOT / 'scripts/authpath-native.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        def first_failure(output, rc=0):
+            failed = []
+            class FakeMatrix:
+                def ssh(self, command, timeout=None):
+                    return (rc, output, b'') if command == 'authpath run -- /bin/echo' else (0, b'', b'')
+                def check(self, description, condition, detail):
+                    if not condition:
+                        failed.append(description)
+                        raise AssertionError(detail)
+            try:
+                module.AuthpathMatrix.authpath(FakeMatrix())
+            except AssertionError:
+                pass
+            return failed[0]
+        whole = "an ordinary child's whole event window is read across pages"
+        complete = 'a real ordinary program runs under authpath'
+        # The whole window, complete, exit 0: the fake's next command then fails a later check.
+        self.assertNotIn(first_failure(echo_window(), rc=0), (whole, complete))
+        # The window check does not decide completeness. Exit 2, the unsettled
+        # reason or any other UNKNOWN line fails the completeness check, not the
+        # window check (authpath-child-settlement).
+        self.assertEqual(first_failure(echo_window(), rc=2), complete)
+        self.assertEqual(first_failure(echo_window(reason=UNSETTLED), rc=2), complete)
+        self.assertEqual(first_failure(echo_window(reason=UNSETTLED), rc=0), complete)
+        self.assertEqual(first_failure(echo_window() + b'UNKNOWN: something else\n', rc=0), complete)
+        # One page only, a count off by one, a repeated or unordered event, a close
+        # that names no transfer or the wrong one, or a read that says the window
+        # itself is not whole.
+        self.assertEqual(first_failure(echo_window(transfers=4, closes=4), rc=0), whole)
+        self.assertEqual(first_failure(echo_window(closes=7, reads=4), rc=0), whole)
+        self.assertEqual(first_failure(echo_window(transfers=9, closes=9), rc=0), whole)
+        self.assertEqual(first_failure(echo_window(reads=4), rc=0), whole)
+        self.assertEqual(first_failure(echo_window() + b'  event=121 operation=close enforcer=kernel\n', rc=0), whole)
+        self.assertEqual(first_failure(echo_window() + b'  event=7 operation=close enforcer=kernel\n', rc=0), whole)
+        last = b'  event=121 operation=close enforcer=kernel\n  Authority decision: ALLOWED (none)\n  Component-reported outcome: DONE\n  observed-lineage-event=108\n'
+        self.assertIn(last, echo_window())
+        for lineage in (b'  observed-lineage-event=107\n', b'  observed-lineage-event=evicted (edge existed; record overwritten)\n',
+                        b'  lineage=UNKNOWN (not observed)\n'):
+            unlinked = echo_window().replace(last, last.replace(b'  observed-lineage-event=108\n', lineage))
+            self.assertEqual(first_failure(unlinked, rc=0), whole)
+        for reason in (b'authority event window incomplete', b'authority event query failed (-13)',
+                       b'authority observation changed during capture'):
+            self.assertEqual(first_failure(echo_window(reason=b'UNKNOWN: ' + reason + b'\n'), rc=2), whole)
+            self.assertEqual(first_failure(echo_window(reason=b'UNKNOWN: ' + reason + b'\n'), rc=0), whole)
+
+    def test_costs_and_loss_follow_the_settlement_contract(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('authpath_native', ROOT / 'scripts/authpath-native.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        def passes(method, response, **kw):
+            class FakeMatrix:
+                def ssh(self, command, timeout=None):
+                    return (0, b'', b'') if command == 'echo measured' else response
+                def check(self, description, condition, detail):
+                    if not condition:
+                        raise AssertionError(description)
+            try:
+                method(FakeMatrix(), **kw)
+            except AssertionError:
+                return False
+            return True
+        costs, loss = module.AuthpathMatrix.costs, module.AuthpathMatrix.loss
+        self.assertTrue(passes(costs, (0, echo_window(), b''), samples=1))
+        self.assertFalse(passes(costs, (2, echo_window(), b''), samples=1))
+        self.assertFalse(passes(costs, (2, echo_window(reason=UNSETTLED), b''), samples=1))
+        self.assertFalse(passes(costs, (0, echo_window(reason=UNSETTLED), b''), samples=1))
+        self.assertFalse(passes(costs, (0, echo_window(closes=7), b''), samples=1))
+        self.assertFalse(passes(costs, (0, echo_window(reason=b'UNKNOWN: authority event window incomplete\n'), b''), samples=1))
+        head = b'authpath: level 2 (pipe/handle seam); level 3 remains open\n'
+        self.assertTrue(passes(loss, (2, head + OVERWRITTEN, b'')))
+        self.assertFalse(passes(loss, (0, head + OVERWRITTEN, b'')))
+        # Not observed, the unsettled reason that hid the verdict, nothing, or a
+        # second reason: each fails (authpath-loss-observation).
+        self.assertFalse(passes(loss, (2, head + b'UNKNOWN: fixture overwrite not observed\n', b'')))
+        self.assertFalse(passes(loss, (2, head + UNSETTLED, b'')))
+        self.assertFalse(passes(loss, (0, head, b'')))
+        self.assertFalse(passes(loss, (2, head, b'')))
+        self.assertFalse(passes(loss, (2, head + b'No authority events were retained for this authorized target.\n', b'')))
+        self.assertFalse(passes(loss, (2, head + OVERWRITTEN + b'UNKNOWN: authority event query failed (-13)\n', b'')))
+        # Each restored expectation names its row; the loss text has its own.
+        native = (ROOT / 'scripts/authpath-native.py').read_text()
+        self.assertEqual(native.count('authpath-child-settlement'), 3)
+        self.assertEqual(native.count('authpath-loss-observation'), 1)
+        loss_source = native[native.index('    def loss(self):'):native.index('    def costs(self')]
+        self.assertIn('authpath-loss-observation', loss_source)
+        self.assertNotIn('authpath-child-settlement', loss_source)
+        # A pass says what it showed.
+        self.assertIn('receipt["run_completeness"] = RUN_COMPLETENESS', native)
+        self.assertIn('receipt["loss_observation"] = LOSS_OBSERVATION', native)
+        self.assertIn('run=exit-0-settled loss=fixture-start-overwritten', native)
+        self.assertIn('exits 0', module.RUN_COMPLETENESS)
+        self.assertIn('2026-11-18', native)
 
     def test_deliberate_loss_runs_after_costs(self):
         native = (ROOT / 'scripts/authpath-native.py').read_text()

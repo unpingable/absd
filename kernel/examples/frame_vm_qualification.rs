@@ -43,7 +43,7 @@ impl Drop for Arena {
 fn main() {
     unsafe {
         construction_failures();
-        retained_leaf_and_fixed_slots();
+        growth_refusal_and_geometry_bound();
         contention_and_reuse();
     }
     println!("HOST VM QUALIFICATION OK actual_vm_source=true physical_identity_substitution=true");
@@ -92,8 +92,11 @@ unsafe fn construction_failures() {
     println!("HOST VM CONSTRUCTION OK partial_roots=2 quota_and_withdrawal=true");
 }
 
-unsafe fn retained_leaf_and_fixed_slots() {
-    let arena = Arena::new(256);
+unsafe fn growth_refusal_and_geometry_bound() {
+    let leaves = absd_kernel::frame_geometry::MAX_LEAF_TABLES;
+    let charge = 2 * leaves + 2 + absd_kernel::layout::USER_DIRECTORIES;
+    let capacity = charge + 16;
+    let arena = Arena::new(capacity);
     let mut f = arena.pool();
     f.admit(1, 4).unwrap();
     let mut space = unsafe { vm::create(&mut f, 1, 0) }.unwrap();
@@ -102,11 +105,11 @@ unsafe fn retained_leaf_and_fixed_slots() {
         Err(vm::MapError::NoMemory)
     );
     assert!(!unsafe { vm::is_mapped(&space, USER_HEAP_BASE) });
-    assert_eq!(f.reservation(1), Some((4, 4))); // the new leaf is retained and charged
+    assert_eq!(f.reservation(1), Some((4, 3))); // refusal allocates neither leaf nor backing
     unsafe { vm::destroy(&mut f, &mut space, 1) }.unwrap();
     f.retire_reservation(1).unwrap();
-    assert_eq!((f.free_frames(), f.idle_reserved_frames()), (256, 0));
-    f.admit(2, 128).unwrap();
+    assert_eq!((f.free_frames(), f.idle_reserved_frames()), (capacity, 0));
+    f.admit(2, charge).unwrap();
     let mut space = unsafe { vm::create(&mut f, 2, 0) }.unwrap();
     for i in 0..absd_kernel::process::MAX_USER_PAGE_TABLES {
         unsafe {
@@ -122,19 +125,19 @@ unsafe fn retained_leaf_and_fixed_slots() {
         .unwrap();
     }
     let used = f.frames_owned_by(2);
-    assert!(used < 128);
+    assert_eq!(used, charge);
     assert_eq!(
         unsafe {
             vm::map_user_page(
                 &mut f,
                 &mut space,
                 2,
-                USER_REGION_BASE + 32 * (1 << 21),
+                absd_kernel::layout::USER_REGION_END,
                 true,
                 false,
             )
         },
-        Err(vm::MapError::NoMemory)
+        Err(vm::MapError::BadAddress)
     );
     assert_eq!(f.frames_owned_by(2), used);
     unsafe { vm::destroy(&mut f, &mut space, 2) }.unwrap();
@@ -145,9 +148,11 @@ unsafe fn retained_leaf_and_fixed_slots() {
             f.allocated_frames(),
             f.idle_reserved_frames()
         ),
-        (256, 0, 0)
+        (capacity, 0, 0)
     );
-    println!("HOST VM LIMITS OK retained_leaf_charged=true fixed_slots_not_backing=true");
+    println!(
+        "HOST VM LIMITS OK failed_growth_unchanged=true geometry_bound=true actual_leaf_frames_charged=true"
+    );
 }
 
 unsafe fn contention_and_reuse() {

@@ -78,6 +78,10 @@ mod receiver {
     use super::*;
     use std::{cell::RefCell,time::{Instant,Duration}};
     use control::Frame as ControlFrame;
+    // As ssh/src/absd.rs names it. #263: read_request looks at the requests
+    // pipe through this before it reads (crate::pipe_read::control_frame,
+    // the production file, included below).
+    use crate::absd_runtime::fsd as fsd_client;
     const CONTROL_LOOK:Duration=Duration::from_millis(10);
     const PIPE_WAIT_TICKS:u64=1;
     const ERROR_TIMEOUT:i64=-110;
@@ -112,6 +116,7 @@ harness=r'''
 use std::io;
 SERVER_READER
 #[path="CONTROL_PATH"] mod control;
+#[path="PIPE_READ_PATH"] mod pipe_read;
 #[path="KEY_WIRE_PATH"] mod key_wire;
 #[path="CONFIG_REQUEST_PATH"] mod config_request;
 mod appnet_session {
@@ -190,8 +195,14 @@ mod absd_runtime {
         Ok(n)
     }
     pub mod fsd {
-        pub fn pipe_info(_:u64)->Result<[u64;4],i64> {
-            let n=super::INPUT.lock().unwrap().len() as u64;
+        // The kernel's words: available, space, readers, writers. Handle 3
+        // is sshd's end of the session's requests pipe, the bounded FIFO the
+        // shell writes; its words are that FIFO's own, so sshd's look before
+        // a read sees exactly what the read would find. Any other handle is
+        // the shell's reply pipe, as before.
+        pub fn pipe_info(handle:u64)->Result<[u64;4],i64> {
+            let held=if handle==3 {super::FIFO.lock().unwrap().len()} else {super::INPUT.lock().unwrap().len()};
+            let n=held as u64;
             Ok([n,1024-n,1,1])
         }
     }
@@ -236,7 +247,10 @@ fn reply_timeout() {
 }
 fn typed_refusal_and_local_encoding_refusal_stay_reusable() {
     let mut shell=fresh_shell();absd_runtime::bounded();absd_runtime::input(vec![]);absd_runtime::reset_written();
-    assert_eq!(shell.session_request(SessionRequest::Configuration(&vec![1;16406])).unwrap_err().kind(),io::ErrorKind::InvalidInput);
+    // One byte past the CONFIG bound, which is five maximal components since
+    // net-access joined the four (16405 before it).
+    assert_eq!(control::MAX_APPLY_REQUEST,20504);
+    assert_eq!(shell.session_request(SessionRequest::Configuration(&vec![1;control::MAX_APPLY_REQUEST+1])).unwrap_err().kind(),io::ErrorKind::InvalidInput);
     assert!(!shell.ended);assert!(shell.control.is_some());assert_eq!(absd_runtime::closed(),(0,0));assert!(absd_runtime::written().is_empty());
     receiver::status(1);
     assert_eq!(shell.session_request(SessionRequest::Configuration(&followup())).unwrap(),(1,"ok".into()));
@@ -251,7 +265,7 @@ fn main() {
     let mut shell=fresh_shell();
     // The actual native request caller must reject before Control::ask can
     // write, and preserve every byte across 256-byte primitive short writes.
-    for length in [4108usize,8207,12306,16405] {
+    for length in [4108usize,8207,12306,16405,20504] {
         absd_runtime::reset_written();absd_runtime::input(vec![]);absd_runtime::bounded();
         let payload=vec![0xa5;length];
         assert_eq!(shell.session_request(SessionRequest::Configuration(&payload)).unwrap(),(0,"ok".into()));
@@ -272,7 +286,7 @@ fn main() {
         failed.prompt_input(1);let before=absd_runtime::written();assert_retired(&mut failed,&before);
     }
     absd_runtime::bounded();absd_runtime::reset_written();
-    let error=shell.session_request(SessionRequest::Configuration(&vec![0xa5;16406])).unwrap_err();
+    let error=shell.session_request(SessionRequest::Configuration(&vec![0xa5;control::MAX_APPLY_REQUEST+1])).unwrap_err();
     assert_eq!(error.kind(),io::ErrorKind::InvalidInput);
     assert!(absd_runtime::written().is_empty(),"oversize CONFIG published a request prefix");
     assert!(!shell.ended,"local refusal must leave the channel available");
@@ -330,7 +344,7 @@ fn main() {
     assert!(shell.ended);
     assert!(shell.control.as_ref().unwrap().prompt_cancelled,"failed ack cleared cancellation");
 }
-'''.replace('CONTROL_PATH',str(ROOT/'ssh/src/control.rs')).replace('KEY_WIRE_PATH',str(ROOT/'runtime/src/keyboard_wire.rs')).replace('KEYBOARD_PATH',str(ROOT/'src/sh_keyboard.rs')).replace('FOREGROUND_CODECS',foreground_codecs).replace('ABSD_STRUCT',absd_struct).replace('ABSD_CONSTRUCTOR',absd_constructor).replace('CONTROL_SOURCE',control).replace('PROMPT_METHOD',method).replace('DISCARD_METHOD',discard).replace('READ_METHOD',read).replace('PLAIN_LIMIT',plain_limit).replace('BIN_DIR_CONST',bin_dir).replace('PLAIN_READ',plain_read).replace('REQUEST_METHOD',request_method).replace('SESSION_REQUEST',request_enum).replace('SERVER_READER',reader_module).replace('CONFIG_REQUEST_PATH',str(ROOT/'ssh/src/config_request.rs')).replace('CONFIGURATION_HOLDS',configuration_holds).replace('MAX_NETS',max_nets)
+'''.replace('CONTROL_PATH',str(ROOT/'ssh/src/control.rs')).replace('PIPE_READ_PATH',str(ROOT/'ssh/src/pipe_read.rs')).replace('KEY_WIRE_PATH',str(ROOT/'runtime/src/keyboard_wire.rs')).replace('KEYBOARD_PATH',str(ROOT/'src/sh_keyboard.rs')).replace('FOREGROUND_CODECS',foreground_codecs).replace('ABSD_STRUCT',absd_struct).replace('ABSD_CONSTRUCTOR',absd_constructor).replace('CONTROL_SOURCE',control).replace('PROMPT_METHOD',method).replace('DISCARD_METHOD',discard).replace('READ_METHOD',read).replace('PLAIN_LIMIT',plain_limit).replace('BIN_DIR_CONST',bin_dir).replace('PLAIN_READ',plain_read).replace('REQUEST_METHOD',request_method).replace('SESSION_REQUEST',request_enum).replace('SERVER_READER',reader_module).replace('CONFIG_REQUEST_PATH',str(ROOT/'ssh/src/config_request.rs')).replace('CONFIGURATION_HOLDS',configuration_holds).replace('MAX_NETS',max_nets)
 with tempfile.TemporaryDirectory(prefix='absd-prompt-ack-') as temp:
     src=Path(temp)/'test.rs'; binary=Path(temp)/'test';src.write_text(harness)
     subprocess.run(['rustc','--edition=2024','-Adead_code',str(src),'-o',str(binary)],check=True)

@@ -36,7 +36,7 @@ def main():
     refused(root, retired, 'relink/BUILT-FROM')
     print('RETIRED ABI-1 SET REFUSED')
     installed = dict(native_c.files(root, successor))
-    assert installed['/share/absd-clang/BUILT-FROM'] == (successor / 'relink/BUILT-FROM').read_bytes()
+    assert installed['/share/absd-clang/BUILT-FROM'] == native_c.public_receipt((successor / 'relink/BUILT-FROM').read_bytes())
     for tool in ('cc1-fe-o0', 'llc', 'lld'):
         assert installed['/share/absd-clang/bin/' + tool] == (successor / f'relink/bin/{tool}.stripped').read_bytes()
     print(f'ABI-2 MATERIALS ADMITTED files={len(installed)}')

@@ -1,7 +1,14 @@
 //! Small x86_64 descriptor encodings used by the boot-time exception path.
 
+pub mod linux_syscall;
+
 pub const TSS_SELECTOR: u16 = 0x18;
 pub const DOUBLE_FAULT_IST: u16 = 1;
+/// NMI and machine check ignore the interrupt flag, so either can arrive in
+/// ring 0 while RSP is not the kernel's (the instructions after SYSCALL).
+/// Each takes its own known-good stack. IST 2 is the BSP's IPI stack.
+pub const NMI_IST: u16 = 3;
+pub const MACHINE_CHECK_IST: u16 = 4;
 pub const TSS_SIZE: u32 = 104;
 pub const USER_CODE_SELECTOR: u64 = 0x2b;
 pub const USER_DATA_SELECTOR: u64 = 0x33;
@@ -102,6 +109,8 @@ mod tests {
     #[test]
     fn double_fault_gate_selects_ist_one() {
         assert_eq!(interrupt_gate_options(DOUBLE_FAULT_IST), 0x8e01);
+        assert_eq!(interrupt_gate_options(super::NMI_IST), 0x8e03);
+        assert_eq!(interrupt_gate_options(super::MACHINE_CHECK_IST), 0x8e04);
     }
 
     #[test]

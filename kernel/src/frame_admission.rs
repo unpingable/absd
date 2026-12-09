@@ -313,7 +313,8 @@ pub fn read_request(
         return Err(ERROR_FAULT);
     }
     let request = SpawnReservedRequest::from_bytes(&raw);
-    if request.program_and_flags & !SPAWN_PROGRAM_MASK & !SPAWN_NO_SPAWN != 0
+    if request.program_and_flags & !SPAWN_PROGRAM_MASK & !(SPAWN_NO_SPAWN | SPAWN_ACCOUNTED_ONLY)
+        != 0
         || request.copies_count > MAX_SPAWN_HANDLES as u64
         || !(1..=MAX_FRAME_ADMISSION_FRAMES).contains(&request.total_frames)
     {
@@ -343,6 +344,10 @@ mod refusal_tests {
         for (flags, count, total, expected) in [
             (0, 0, 1, true),
             (SPAWN_NO_SPAWN, 64, MAX_FRAME_ADMISSION_FRAMES, true),
+            (SPAWN_ACCOUNTED_ONLY, 1, 1, true),
+            (SPAWN_ACCOUNTED_ONLY | SPAWN_NO_SPAWN, 1, 1, true),
+            (SPAWN_ACCOUNTED_ONLY << 1, 1, 1, false),
+            (SPAWN_ACCOUNTED_ONLY | SPAWN_PARENT_BOUND_V1, 1, 1, false),
             (SPAWN_CONSOLE, 0, 1, false),
             (0, 65, 1, false),
             (0, 0, 0, false),

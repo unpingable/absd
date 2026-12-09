@@ -88,8 +88,13 @@ class Decisions(unittest.TestCase):
             subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
                             'commit', '-qm', 'curated public snapshot'], check=True)
             upstream = '1' * 40
-            self.assertNotEqual(subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', upstream],
-                                              capture_output=True).returncode, 0)
+            # The absent ID is manifest fixture data. Check the object inventory
+            # without asking Git to resolve it as a build input.
+            objects = subprocess.check_output(
+                ['git', '-C', str(repo), 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)'],
+                text=True,
+            )
+            self.assertNotIn(upstream, objects.splitlines())
             manifest = Path(tmp) / 'release.toml'
             manifest.write_text('schema="absd-release-manifest/3"\n[source]\nkernel_commit="' + upstream
                                 + '"\nkernel_repository="' + str(repo) + '"\n[source.kernel_snapshot]\nkind="public"\n')

@@ -138,13 +138,13 @@ impl DisplayState {
         Ok(handle)
     }
 
-    pub fn retain(&mut self, rights: u8) {
+    pub fn retain(&mut self, rights: u32) {
         if rights & RIGHT_WRITE != 0 {
             self.writers += 1;
         }
     }
 
-    pub fn release(&mut self, rights: u8) {
+    pub fn release(&mut self, rights: u32) {
         if rights & RIGHT_WRITE != 0 {
             assert!(self.writers > 0);
             self.writers -= 1;
@@ -161,7 +161,7 @@ impl DisplayState {
         table: &HandleTable,
         handle: u64,
         generation: u64,
-        rights: u8,
+        rights: u32,
     ) -> Result<(), i64> {
         let found = table.lookup(handle).map_err(handle_error)?;
         let Object::Display(open_generation) = found.object else {

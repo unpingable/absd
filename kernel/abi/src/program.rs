@@ -106,6 +106,17 @@ pub const fn durable_replacement_step(step: u64) -> u64 {
 /// the restart right; the worker holds none.
 pub const SERVED_WORKER_RESTART_STATUS: i32 = 98;
 
+/// The exit status with which a file server refuses writable entry because
+/// the storage fence is unclean (`RECOVERY WRITABLE REFUSED
+/// reason=storage_fence`). Init names the refusal in the local maintenance
+/// banner instead of the worker failure that follows from it. The platform's
+/// file server mirrors this value.
+pub const FSD_ENTRY_UNFENCED_STATUS: i32 = 93;
+/// The exit status with which a file server refuses writable entry on any
+/// other guard-assessment refusal (`RECOVERY STATE REFUSED`: a lost,
+/// corrupt or mismatched recovery state, or a storage error reading it).
+pub const FSD_ENTRY_STATE_REFUSED_STATUS: i32 = 92;
+
 /// The `machine_stop` code with which a served boot's init ends a requested
 /// halt that left a live adopted process (QEMU status 71).
 pub const SERVED_UNREAPED_STOP_CODE: u64 = 17;

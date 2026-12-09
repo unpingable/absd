@@ -1,5 +1,5 @@
 .\" ABSD manual page source (mdoc(7)).
-.Dd November 11, 2026
+.Dd December 3, 2026
 .Dt CC 1
 .Os ABSD
 .Sh NAME
@@ -18,8 +18,9 @@
 .Fl o Ar program
 .Sh DESCRIPTION
 .Nm
-is an absd-sh script installed by the optional private native C development
-image profile. It runs the resident LLVM 18 front end, object generator and
+is an absd-sh script installed with the native C toolchain, on an image built
+with the native C materials (the release whose eligibility list names them, or
+a private development image). It runs the resident LLVM 18 front end, object generator and
 linker in sequence, using the installed ABSD headers, startup object and
 libraries. It compiles at optimization level zero and produces a static ABSD
 executable. It does not upload tools or invoke a host compiler.
@@ -57,8 +58,10 @@ Use
 with exactly one C source to produce an object without linking. Without
 .Fl o ,
 the output is the source basename with .c replaced by .o, in the current
-directory. Linking requires an explicit output and accepts one or more .c
-or .o inputs, including a mixture; objects retain command-line order.
+directory. Linking requires an explicit output and accepts one or more
+\&.c, \&.o or \&.a inputs, including a mixture; objects and archives retain
+command-line order. Archives are link inputs only and are never compiled as
+C sources.
 .Pp
 The only other options are repeated
 .Fl I Ar dir
@@ -134,11 +137,14 @@ Reboot persistence of sources, executables and the toolchain has been observed
 on an attached disk with this toolchain; a machine booted from a RAM disk image
 keeps nothing.
 .Pp
-This development composition uses the pinned relinked native tools and
-Picolibc. Picolibc distribution remains on hold; this profile is not an
-approval to publish the toolchain or image. The toolchain directory carries
+This composition uses the pinned relinked native tools and Picolibc.
+The toolchain directory carries a component NOTICE, upstream licence and
+copyright texts under notices/, and one publication marker:
+.Pa RELEASE-ELIGIBLE
+in the one release whose eligibility list names every file, with the
+corresponding sources published beside that release; otherwise
 .Pa NOT-FOR-PUBLICATION ,
-a component NOTICE and upstream licence/copyright texts under notices/.
+and the toolchain and image must not be published.
 .Sh SEE ALSO
 .Xr absd-sh 1 ,
 .Xr ed 1 ,
