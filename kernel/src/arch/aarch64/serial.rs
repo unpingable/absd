@@ -27,7 +27,35 @@ pub fn write(s: &str) {
         byte_out(b);
     }
 }
+// With translation off, RAM has Device attributes. The log lock's exclusive
+// accesses can fault there (including under HVF). Only the boot CPU runs,
+// with interrupts masked. Keep sending UART bytes immediately, then replay
+// the banner, at most four bank lines and the frame count to the log once.
+const EARLY_CAPACITY: usize = 512;
+static mut EARLY_LOG: [u8; EARLY_CAPACITY] = [0; EARLY_CAPACITY];
+static mut EARLY_LEN: usize = 0;
+
+pub(super) fn record_boot_output() {
+    unsafe {
+        for i in 0..EARLY_LEN {
+            absd_kernel::kernel_log::LOG.byte(EARLY_LOG[i], None);
+        }
+        EARLY_LEN = 0;
+    }
+}
+
 pub fn byte_out(b: u8) {
+    if unsafe { crate::BOOT_ROOT == 0 } {
+        unsafe {
+            // A long pre-MMU panic still goes to the UART.
+            if EARLY_LEN < EARLY_CAPACITY {
+                EARLY_LOG[EARLY_LEN] = b;
+                EARLY_LEN += 1;
+            }
+        }
+        tx().push(b, &mut Console);
+        return;
+    }
     absd_kernel::kernel_log::LOG.byte(b, absd_kernel::kernel_log::timestamp(crate::sched::now()));
     display_byte_out(b);
 }
@@ -170,7 +198,6 @@ pub(crate) fn end_output() {
 /// Waits, without an ending, until the queue has left (the first-light timer
 /// mark measures line time). Bounded per byte by the stall limit and in total
 /// by its own count of busy reads (`serial_tx::FATAL_POLLS`).
-#[cfg(feature = "arm64-first-light")]
 pub(crate) fn drain_line() {
     let mut left = absd_kernel::serial_tx::FATAL_POLLS;
     let mut spend = || {

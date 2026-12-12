@@ -1540,20 +1540,27 @@ mod tests {
     }
 
     #[test]
-    fn stack_growth_accepts_data_access_only_with_adjacency_and_rsp_proximity() {
+    fn stack_growth_accepts_data_access_only_with_adjacency_and_sp_proximity() {
         let bottom = USER_STACK_TOP - 2 * PAGE_SIZE;
         let page = bottom - PAGE_SIZE;
-        for error in [0x4, 0x6] {
+        #[cfg(target_arch = "x86_64")]
+        let data = [0x4, 0x6];
+        // ESR_EL1: lower-EL data abort, level 3 translation, read / write.
+        #[cfg(target_arch = "aarch64")]
+        let data = [0x9000_0007, 0x9000_0047];
+        for error in data {
             assert_eq!(
                 stack_growth_page(error, page + 32, page + 32, bottom),
                 Some(page)
             );
-            // A leaf may touch the red zone just below an RSP still in the
-            // mapped page.
+            // x86_64 has a red zone below SP. AArch64 has none.
+            #[cfg(target_arch = "x86_64")]
             assert_eq!(
                 stack_growth_page(error, bottom - 8, bottom + 64, bottom),
                 Some(page)
             );
+            #[cfg(target_arch = "aarch64")]
+            assert_eq!(stack_growth_page(error, bottom - 8, bottom, bottom), None);
             assert_eq!(
                 stack_growth_page(error, page - PAGE_SIZE, page, bottom),
                 None
@@ -1567,7 +1574,17 @@ mod tests {
         }
         // Present/protection, execute, reserved-bit and supervisor faults are
         // never demand-stack growth, whichever data access was attempted.
-        for error in [0x0, 0x2, 0x5, 0x7, 0x14, 0x16, 0x24, 0x26] {
+        #[cfg(target_arch = "x86_64")]
+        let refused = [0x0, 0x2, 0x5, 0x7, 0x14, 0x16, 0x24, 0x26];
+        #[cfg(target_arch = "aarch64")]
+        let refused = [
+            0x9000_000f,
+            0x9000_004f,
+            0x8000_0007,
+            0x9000_0021,
+            0x9400_0007,
+        ];
+        for error in refused {
             assert_eq!(stack_growth_page(error, page, page, bottom), None);
         }
     }
@@ -1985,11 +2002,17 @@ mod tests {
     #[test]
     fn initial_fpu_image_masks_exceptions() {
         let image = FpuState::INITIAL.0;
-        assert_eq!(u16::from_le_bytes([image[0], image[1]]), 0x37f);
-        assert_eq!(
-            u32::from_le_bytes([image[24], image[25], image[26], image[27]]),
-            0x1f80
-        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(u16::from_le_bytes([image[0], image[1]]), 0x37f);
+            assert_eq!(
+                u32::from_le_bytes([image[24], image[25], image[26], image[27]]),
+                0x1f80
+            );
+        }
+        // The ARM initial image clears every SIMD register, FPCR and FPSR.
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(image, [0; 528]);
         assert_eq!(core::mem::align_of::<FpuState>(), 16);
     }
 

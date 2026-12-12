@@ -2,8 +2,8 @@
 use crate::sched::switch_from_frame;
 use crate::sched::{stats, table};
 use absd_abi::foreign::{
-    FOREIGN_REPLY_BYTES, FOREIGN_V2_REPLY_BYTES, FOREIGN_V3_REPLY_BYTES, FOREIGN_WIRE_VERSION_V3,
-    ForeignReply, ForeignReplyV2, ForeignReplyV3,
+    FOREIGN_REPLY_BYTES, FOREIGN_V2_REPLY_BYTES, FOREIGN_WIRE_VERSION_V3, ForeignReply,
+    ForeignReplyV2,
 };
 #[cfg(target_arch = "x86_64")]
 use absd_kernel::arch::linux_syscall::{
@@ -209,6 +209,7 @@ pub(super) fn reply(current: usize, handle: u64, record: u64, reserved: u64) -> 
 /// supervisor built for another version is refused, not misread.
 #[cfg(target_arch = "x86_64")]
 fn reply_v3(current: usize, handle: u64, record: u64, index: usize) -> i64 {
+    use absd_abi::foreign::{FOREIGN_V3_REPLY_BYTES, ForeignReplyV3};
     use absd_kernel::foreign::Applied;
     let table = unsafe { table() };
     let mut version = [0; 8];

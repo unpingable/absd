@@ -4,7 +4,7 @@ use crate::syscall::{PERSONALITY_LINUX, PERSONALITY_NATIVE};
 use absd_abi::foreign::{
     CONVENTION_X64_SYSCALL_SYSV, FOREIGN_WIRE_VERSION_V2, FOREIGN_WIRE_VERSION_V3, ForeignReply,
     ForeignReplyV2, ForeignReplyV3, ForeignRequest, ForeignRequestV2, ForeignRequestV3,
-    REQUEST_KIND_TRAP, VERDICT_END, VERDICT_RESUME_AT,
+    REQUEST_KIND_TRAP, VERDICT_RESUME_AT,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -476,7 +476,7 @@ pub fn reply_call_v3(
     reply: &ForeignReplyV3,
     user: (u64, u64),
 ) -> Result<Applied, ForeignError> {
-    use absd_abi::foreign::{REPLY_SET_CARRY, REPLY_SET_RESULT0, REPLY_SET_RESULT1};
+    use absd_abi::foreign::{REPLY_SET_CARRY, REPLY_SET_RESULT0, REPLY_SET_RESULT1, VERDICT_END};
     validate_reply_v3(process, reply, user)?;
     if reply.verdict == VERDICT_END {
         return Ok(Applied::End(reply.end_status()));
@@ -612,10 +612,12 @@ mod tests {
     }
 
     #[test]
-    fn wrong_replies_leave_rax_and_the_pending_request_unchanged() {
+    fn wrong_replies_leave_the_context_and_the_pending_request_unchanged() {
+        use crate::arch::ExecutionState;
         let mut process = linux_process();
         let request = begin_linux_call(&mut process, 1, [1, 2, 3, 4, 5, 6], b"hi").unwrap();
-        process.task.context[14] = 77;
+        process.task.context.set_result(77);
+        let mut expected_context = process.task.context;
         let correct = ForeignReply::for_request(&request, 3);
         for (index, reply, expected) in [
             (
@@ -649,13 +651,14 @@ mod tests {
                 Err(expected),
                 "case {index}"
             );
-            assert_eq!(process.task.context[14], 77, "case {index}");
+            assert_eq!(process.task.context, expected_context, "case {index}");
             assert_eq!(process.state, ProcessState::Waiting, "case {index}");
             assert_eq!(process.wait_kind, WaitKind::ForeignCall, "case {index}");
             assert_eq!(read_linux_call(&process), Some(request), "case {index}");
         }
         reply_linux_call(&mut process, &correct).unwrap();
-        assert_eq!(process.task.context[14], 3);
+        expected_context.set_result(3);
+        assert_eq!(process.task.context, expected_context);
         assert_eq!(process.state, ProcessState::Runnable);
         assert_eq!(process.wait_kind, WaitKind::None);
         assert_eq!(read_linux_call(&process), None);
@@ -663,7 +666,7 @@ mod tests {
             reply_linux_call(&mut process, &correct),
             Err(ForeignError::Stale)
         );
-        assert_eq!(process.task.context[14], 3);
+        assert_eq!(process.task.context, expected_context);
     }
 
     #[test]

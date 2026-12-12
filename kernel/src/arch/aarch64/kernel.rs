@@ -141,7 +141,11 @@ fn number(n: u64) {
     out(core::str::from_utf8(&b).unwrap());
 }
 fn poweroff() -> ! {
-    serial::end_output();
+    if unsafe { BOOT_ROOT == 0 } {
+        serial::drain_line();
+    } else {
+        serial::end_output();
+    }
     unsafe {
         psci(0x84000008, 0, 0, 0);
     }
@@ -154,6 +158,10 @@ fn poweroff() -> ! {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     use core::fmt::Write;
+    if unsafe { BOOT_ROOT == 0 } {
+        let _ = writeln!(Serial, "ABSD ARM PANIC: {info}");
+        poweroff()
+    }
     let mut serial = serial::panic_writer();
     let _ = write!(serial, "ABSD ARM PANIC: {info}\n");
     poweroff()
@@ -666,6 +674,7 @@ pub extern "C" fn arm_main(dtb: u64) -> ! {
         number(frames.free_frames() as u64);
         out("\n");
         let l1 = mmu(&board);
+        serial::record_boot_output();
         let mmfr2: u64;
         let alignment_sctlr: u64;
         asm!("mrs {}, id_aa64mmfr2_el1", out(reg) mmfr2);
@@ -792,24 +801,19 @@ unsafe fn finish_boot(board: &fdt::Board, l1: u64) -> ! {
         let kernel_creator = absd_kernel::process::KernelCreator::take()
             .expect("the kernel creator is taken once per boot");
         // Init: the one spawn the kernel's root grants go to.
-        let pid = if smp::enabled() {
-            sched::spawn_with_arg(
-                0,
-                kernel_creator.child_right(),
-                9090,
-                absd_kernel::init_entry::RootGrants::Granted,
-            )
-        } else {
-            sched::spawn(
-                0,
-                kernel_creator.child_right(),
-                absd_kernel::init_entry::RootGrants::Granted,
-            )
-        }
+        let pid = sched::spawn_with(
+            0,
+            kernel_creator.child_right(),
+            None,
+            if smp::enabled() { 9090 } else { 0 },
+            absd_kernel::init_entry::RootGrants::Granted,
+            absd_kernel::process::SpawnBinding::Inherit,
+        )
         .expect("portable init");
         assert_eq!(pid, 1);
         let init = sched::table().slot_of(pid).expect("constructed init");
         sched::table().grant_bootstrap_execute_memory(init);
+        sched::activate_spawn(pid);
         out("ARM EL0 ENTER\n");
         smp::start_execution();
         sched::start()

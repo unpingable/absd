@@ -217,15 +217,27 @@ mod tests {
     extern crate std;
     use super::*;
     use std::vec::Vec;
+    #[cfg(target_arch = "x86_64")]
     const HELLO: &[u8] = include_bytes!(env!("ABSD_USER_HELLO_B_ELF"));
+    #[cfg(target_arch = "aarch64")]
+    const HELLO: &[u8] = include_bytes!(env!("ABSD_ARM_INIT_ELF"));
+    #[cfg(target_arch = "x86_64")]
     const EXIT7: &[u8] = include_bytes!(env!("ABSD_USER_EXIT7_ELF"));
+    #[cfg(target_arch = "aarch64")]
+    const EXIT7: &[u8] = include_bytes!(env!("ABSD_ARM_EXIT7_ELF"));
     #[test]
     fn parses_the_separately_built_static_user_programs() {
         let image = parse(HELLO).unwrap();
         assert_eq!(image.entry, crate::layout::USER_IMAGE_MIN);
-        assert_eq!(image.segment_count, 2);
         assert_eq!(image.segments[0].flags, PF_READ | PF_EXECUTE);
-        assert_eq!(image.segments[1].flags, PF_READ | PF_WRITE);
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(image.segment_count, 2);
+            assert_eq!(image.segments[1].flags, PF_READ | PF_WRITE);
+        }
+        // The ARM portability task has no writable segment.
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(image.segment_count, 1);
         // exit7 carries a zero-initialised static, so its data segment has BSS.
         let image = parse(EXIT7).unwrap();
         assert_eq!(image.segment_count, 2);
@@ -270,7 +282,7 @@ mod tests {
         let mut bytes = std::vec![0u8; 0x3000];
         bytes[0..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
         bytes[16..18].copy_from_slice(&2u16.to_le_bytes());
-        bytes[18..20].copy_from_slice(&62u16.to_le_bytes());
+        bytes[18..20].copy_from_slice(&crate::arch::ELF_MACHINE.to_le_bytes());
         bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
         bytes[24..32].copy_from_slice(&0x40_0000u64.to_le_bytes());
         bytes[32..40].copy_from_slice(&64u64.to_le_bytes());

@@ -100,15 +100,15 @@ mod tests {
     }
 
     /// A spelling guard, not a proof: `RootGrants::Granted` is written at
-    /// init's start and nowhere else (the x86_64 start in `main.rs` once, the
-    /// two aarch64 start branches), and `sched` only forwards a caller's
-    /// choice. The guard catches a new literal `RootGrants::Granted`; an
-    /// alias, a macro or a variable would pass it, so a reviewer still reads
+    /// init's start and nowhere else (once per architecture), and
+    /// `sched` only forwards a caller's choice. The guard catches a new
+    /// literal `RootGrants::Granted`. An alias, a macro or a variable would
+    /// pass it, so a reviewer still reads
     /// every parent-0 spawn site when one is added.
     #[test]
     fn granted_is_spelled_only_at_the_init_start_sites() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let expected = [("main.rs", 1), ("arch/aarch64/kernel.rs", 2)];
+        let expected = [("main.rs", 1), ("arch/aarch64/kernel.rs", 1)];
         for (file, count) in expected {
             let text = std::fs::read_to_string(root.join(file)).unwrap();
             assert_eq!(text.matches("RootGrants::Granted").count(), count, "{file}");

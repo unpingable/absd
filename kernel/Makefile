@@ -2012,6 +2012,33 @@ semantic-differential:
 .PHONY: arm64-build arm64-smp-build arm64-weak-memory-test portability-x86-test portability-markers-test
 arm64-build:
 	sh scripts/build-arm64.sh
+
+# Local development loop. Ask for exactly one accelerator, with no fallback.
+ARM64_ACCEL ?= $(if $(filter Darwin-arm64,$(shell uname -s)-$(shell uname -m)),hvf,tcg)
+ARM64_OUT = $(or $(ABSD_ARM_BUILD),$(CURDIR)/build/arm64)
+ARM64_BINS = $(abspath $(ARM64_OUT))/user/aarch64-unknown-none/release
+ARM64_QEMU = qemu-system-aarch64 -machine virt-8.2,gic-version=3 -accel $(ARM64_ACCEL) \
+	-cpu $(if $(filter hvf,$(ARM64_ACCEL)),host,cortex-a72) -smp 1 -m 512M \
+	-kernel "$(ARM64_OUT)/kernel.img" -display none -monitor none -nic none -no-reboot
+
+.PHONY: arm64-run arm64-test arm64-host-test
+arm64-run: arm64-build
+	$(ARM64_QEMU) -serial stdio
+
+# PSCI powers off even on panic. Verify the guest's verdict as well as QEMU's.
+arm64-test: arm64-build
+	python3 -I -c 'import subprocess, sys; subprocess.run(sys.argv[1:], check=True, timeout=120)' \
+	    $(ARM64_QEMU) -serial "file:$(ARM64_OUT)/serial.log"
+	python3 -I scripts/portability-markers.py "$(ARM64_OUT)/serial.log"
+	grep -Fx 'ARM A2 OK' "$(ARM64_OUT)/serial.log"
+	! grep -E 'PANIC|ASSERTION FAILED' "$(ARM64_OUT)/serial.log"
+	tail -1 "$(ARM64_OUT)/serial.log" | grep -Fx 'ARM PSCI POWEROFF'
+
+# The native aarch64 test harness embeds the same freestanding ELFs as QEMU.
+arm64-host-test: arm64-build
+	ABSD_ARM_INIT_ELF="$(ARM64_BINS)/portability" ABSD_ARM_EXIT7_ELF="$(ARM64_BINS)/exit7" \
+	    ABSD_ARM_FAULT_ELF="$(ARM64_BINS)/fault" cargo test --lib
+
 arm64-smp-build:
 	ABSD_ARM_FEATURES=arm64-smp-qualification sh scripts/build-arm64.sh
 arm64-weak-memory-test:

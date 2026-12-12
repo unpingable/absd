@@ -39,7 +39,16 @@ fn counter() -> (u64, u64) {
 
 /// One byte reached the data register.
 pub fn wrote() {
-    if WRITTEN.fetch_add(1, Ordering::Relaxed) + 1 == AFTER {
+    // Before translation only the BSP writes. Avoid an exclusive access
+    // to Device memory, just as the early console does.
+    let written = if unsafe { crate::BOOT_ROOT == 0 } {
+        let next = WRITTEN.load(Ordering::Relaxed) + 1;
+        WRITTEN.store(next, Ordering::Relaxed);
+        next
+    } else {
+        WRITTEN.fetch_add(1, Ordering::Relaxed) + 1
+    };
+    if written == AFTER {
         START.store(counter().0.max(1), Ordering::Relaxed);
     }
 }

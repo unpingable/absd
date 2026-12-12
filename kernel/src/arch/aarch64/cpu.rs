@@ -5,6 +5,10 @@ use core::{arch::asm, mem::offset_of};
 pub const MAX_CPUS: usize = 4;
 pub const NO_TASK: usize = usize::MAX;
 pub const STACK_BYTES: usize = 65536;
+// boot.S installs these stacks directly as SP, including before MMU setup.
+#[repr(C, align(16))]
+struct Stack([u8; STACK_BYTES]);
+
 #[repr(C, align(4096))]
 pub struct CpuLocal {
     current: usize,
@@ -14,8 +18,8 @@ pub struct CpuLocal {
     /// The faulting EL0 context (x0..x30, SP_EL0, ELR, SPSR), copied before
     /// the trap stack is abandoned; zeroed when consumed (#231).
     crash_frame: [u64; absd_kernel::syscall::CRASH_REGS_AARCH64_WORDS],
-    entry_stack: [u8; STACK_BYTES],
-    transition_stack: [u8; STACK_BYTES],
+    entry_stack: Stack,
+    transition_stack: Stack,
 }
 impl CpuLocal {
     const EMPTY: Self = Self {
@@ -24,8 +28,8 @@ impl CpuLocal {
         fp: FpuState::INITIAL,
         fault: (0, 0, 0),
         crash_frame: [0; absd_kernel::syscall::CRASH_REGS_AARCH64_WORDS],
-        entry_stack: [0; STACK_BYTES],
-        transition_stack: [0; STACK_BYTES],
+        entry_stack: Stack([0; STACK_BYTES]),
+        transition_stack: Stack([0; STACK_BYTES]),
     };
 }
 #[unsafe(no_mangle)]
@@ -33,6 +37,7 @@ pub static mut ARM_CPU_LOCAL: [CpuLocal; MAX_CPUS] = [const { CpuLocal::EMPTY };
 pub const LOCAL_BYTES: usize = core::mem::size_of::<CpuLocal>();
 pub const ENTRY_TOP: usize = offset_of!(CpuLocal, entry_stack) + STACK_BYTES;
 pub const TRANSITION_TOP: usize = offset_of!(CpuLocal, transition_stack) + STACK_BYTES;
+const _: () = assert!(ENTRY_TOP.is_multiple_of(16) && TRANSITION_TOP.is_multiple_of(16));
 static COUNT: AtomicUsize = AtomicUsize::new(1);
 pub fn configure(n: usize) {
     assert!(matches!(n, 1 | 2 | 4));
