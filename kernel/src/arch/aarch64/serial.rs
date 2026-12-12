@@ -148,6 +148,8 @@ pub fn tx_dropped() -> u64 {
 /// queued bytes leave at line rate between writes, and a changed loss count
 /// is published to the kernel log ring.
 pub(crate) fn pump() {
+    #[cfg(feature = "arm64-shell")]
+    rx::poll();
     tx().pump(&mut Console);
     report_loss();
 }
@@ -271,20 +273,64 @@ pub fn hex_digits(v: u64, n: u32) {
         byte_out(b"0123456789abcdef"[((v >> (shift * 4)) & 15) as usize]);
     }
 }
+// Only the single-CPU shell receives input. The scheduler calls pump()
+// before scanning blocked readers, including after each idle timer wake.
+#[cfg(feature = "arm64-shell")]
+mod rx {
+    use absd_kernel::console_input::{Input, Source};
+
+    static mut INPUT: Input = Input::new();
+
+    fn with_input<T>(f: impl FnOnce(&mut Input) -> T) -> T {
+        crate::kernel_lock::assert_current_owner();
+        // No UART ISR or second CPU accesses this queue.
+        unsafe { f(&mut *core::ptr::addr_of_mut!(INPUT)) }
+    }
+
+    pub(super) fn poll() {
+        with_input(|input| {
+            // Bound work per scheduler pass even with continuous host input.
+            for _ in 0..64 {
+                let Some(byte) = crate::uart_receive() else {
+                    break;
+                };
+                input.push(Source::Serial, byte);
+            }
+        });
+    }
+
+    pub fn input_available() -> usize {
+        with_input(|input| input.available())
+    }
+    pub fn input_dropped() -> u64 {
+        with_input(|input| input.total_dropped())
+    }
+    pub fn take_input(out: &mut [u8]) -> usize {
+        with_input(|input| {
+            input.report_loss(crate::sched::now(), &absd_kernel::kernel_log::LOG);
+            input.take(out)
+        })
+    }
+}
+#[cfg(feature = "arm64-shell")]
+pub use rx::{input_available, input_dropped, take_input};
+
+#[cfg(not(feature = "arm64-shell"))]
 pub fn input_available() -> usize {
     0
 }
 pub fn input_readable() -> bool {
     input_available() != 0
 }
+#[cfg(not(feature = "arm64-shell"))]
 pub fn input_dropped() -> u64 {
     0
 }
-/// This backend has no input queue: availability and reads remain empty.
-/// No keyboard text can be pending, so the shared focus-cut hook removes none.
+/// Only serial input can be pending. Keyboard focus changes leave it alone.
 pub fn purge_keyboard_input() -> usize {
     0
 }
+#[cfg(not(feature = "arm64-shell"))]
 pub fn take_input(_: &mut [u8]) -> usize {
     0
 }

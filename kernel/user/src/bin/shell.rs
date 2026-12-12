@@ -21,6 +21,9 @@ mod usb_console_test;
 
 const LINE_CAPACITY: usize = 96;
 const MAX_JOBS: usize = 8;
+#[cfg(target_arch = "aarch64")]
+const ARM_HELP: &str = "Programs: hello-b, exit7, sleeper [ticks], trap\n\
+                        Commands: jobs, wait, kill N, help, quit\n";
 
 #[derive(Clone, Copy)]
 struct Job {
@@ -48,8 +51,12 @@ fn main(start: Start) -> i32 {
     let _ = shell
         .console
         .write_str("absd shell: program [argument] [& or |], jobs, wait, kill N, or quit\n");
+    #[cfg(target_arch = "aarch64")]
+    let _ = shell.console.write_str(ARM_HELP);
     let mut line = [0u8; LINE_CAPACITY];
     let mut length = 0;
+    #[cfg(target_arch = "aarch64")]
+    let mut previous_cr = false;
     let _ = shell.console.write_str("> ");
     loop {
         let mut chunk = [0u8; 32];
@@ -57,6 +64,32 @@ fn main(start: Start) -> i32 {
             return 85;
         };
         for &byte in &chunk[..count] {
+            // QEMU stdio gives the guest a raw terminal. Echo only here,
+            // never in the UART driver where other readers would see it.
+            #[cfg(target_arch = "aarch64")]
+            {
+                let crlf = previous_cr && byte == b'\n';
+                previous_cr = byte == b'\r';
+                if crlf {
+                    continue;
+                }
+                match byte {
+                    8 | 127 => {
+                        if length > 0 {
+                            length -= 1;
+                            let _ = shell.console.write_str("\x08 \x08");
+                        }
+                        continue;
+                    }
+                    b'\n' | b'\r' => {
+                        let _ = shell.console.write_str("\n");
+                    }
+                    b' '..=b'~' if length < LINE_CAPACITY => {
+                        let _ = shell.console.write_all(&[byte]);
+                    }
+                    _ => continue,
+                }
+            }
             match byte {
                 b'\n' | b'\r' => {
                     let command = &line[..length];
@@ -87,6 +120,11 @@ impl Shell {
             return;
         };
         match name {
+            #[cfg(target_arch = "aarch64")]
+            b"help" => {
+                let _ = self.console.write_str(ARM_HELP);
+                return;
+            }
             b"jobs" => return self.list_jobs(),
             b"wait" => return self.collect_jobs(),
             b"kill" => {
@@ -104,6 +142,13 @@ impl Shell {
                 b"|" => capture = true,
                 _ => argument = parse_decimal(word),
             }
+        }
+        // The two boot programs are not commands. In particular a captured
+        // nested shell would have a pipe in place of its required console.
+        #[cfg(target_arch = "aarch64")]
+        if matches!(name, b"shell" | b"init") {
+            let _ = self.console.write_str("shell: reserved boot program\n");
+            return;
         }
         let Some(index) = program::NAMES
             .iter()

@@ -17,7 +17,7 @@ fn main(start: Start) -> i32 {
     let _ = console.write_str("user-B: hello from ELF userspace\n");
     yield_now();
     for _ in 0..2_000_000u32 {
-        unsafe { core::arch::asm!("pause", options(nomem, nostack)) };
+        core::hint::spin_loop();
     }
     0
 }

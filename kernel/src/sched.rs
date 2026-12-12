@@ -1801,7 +1801,8 @@ pub extern "C" fn commit_cpu_switch() -> ! {
                     stats().fpu_peer_preempts += 1;
                 }
             }
-            if stats().preempts <= 8 {
+            // Avoid writing scheduler traces through the live ARM prompt.
+            if stats().preempts <= 8 && !cfg!(feature = "arm64-shell") {
                 serial::write("USER PREEMPT pid=");
                 serial::decimal(previous_pid);
                 serial::write(" -> pid=");

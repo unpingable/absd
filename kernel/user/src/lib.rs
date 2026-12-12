@@ -275,6 +275,7 @@ pub use arch::{alignment_check, set_alignment_check};
 #[cfg(target_arch = "aarch64")]
 #[path = "arch/aarch64.rs"]
 mod arch;
+pub use arch::probe_undefined;
 #[cfg(test)]
 mod syscall3_test;
 

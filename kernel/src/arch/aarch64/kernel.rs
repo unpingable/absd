@@ -130,6 +130,13 @@ pub fn uart_write(b: u8) {
     #[cfg(feature = "arm64-serial-stall-fixture")]
     serial_stall::wrote();
 }
+/// Nonblocking PL011 receive. The shell selects the virt UART at boot.
+#[cfg(feature = "arm64-shell")]
+fn uart_receive() -> Option<u8> {
+    let base = unsafe { UART };
+    // FR.RXFE is set when the receive FIFO is empty.
+    (read32(base + 0x18) & (1 << 4) == 0).then(|| read32(base) as u8)
+}
 fn out(s: &str) {
     serial::write(s);
 }
@@ -791,11 +798,21 @@ unsafe fn finish_boot(board: &fdt::Board, l1: u64) -> ! {
         }
         KERNEL_TABLE = l1;
         smp::bring_up();
-        sched::set_boot_mode(if block::sector_count().is_some() || nic::present() {
-            sched::BootMode::Durable
+        let (mode, init_arg) = if cfg!(feature = "arm64-shell") {
+            assert!(!smp::enabled() && matches!(UART_KIND, fdt::Uart::Pl011));
+            (
+                sched::BootMode::Shell,
+                absd_kernel::program::INIT_MODE_SHELL,
+            )
         } else {
-            sched::BootMode::External
-        });
+            let mode = if block::sector_count().is_some() || nic::present() {
+                sched::BootMode::Durable
+            } else {
+                sched::BootMode::External
+            };
+            (mode, if smp::enabled() { 9090 } else { 0 })
+        };
+        sched::set_boot_mode(mode);
         sched::init();
         // B2-F3: the one authority to create kernel children, taken once.
         let kernel_creator = absd_kernel::process::KernelCreator::take()
@@ -805,11 +822,11 @@ unsafe fn finish_boot(board: &fdt::Board, l1: u64) -> ! {
             0,
             kernel_creator.child_right(),
             None,
-            if smp::enabled() { 9090 } else { 0 },
+            init_arg,
             absd_kernel::init_entry::RootGrants::Granted,
             absd_kernel::process::SpawnBinding::Inherit,
         )
-        .expect("portable init");
+        .expect("ARM init");
         assert_eq!(pid, 1);
         let init = sched::table().slot_of(pid).expect("constructed init");
         sched::table().grant_bootstrap_execute_memory(init);

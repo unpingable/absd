@@ -2344,7 +2344,12 @@ unsafe fn console_read(current: usize, address: u64, requested: u64, timeout: u6
         // unconditionally returns Blocked before input can be delivered.
         if stats().console_waits == 1 && crate::sched::boot_mode() == crate::sched::BootMode::Shell
         {
-            serial::write("\nSHELL CONSOLE BLOCKED\n");
+            // Keep the first prompt visible on the interactive ARM terminal.
+            if cfg!(feature = "arm64-shell") {
+                serial::log_only("SHELL CONSOLE BLOCKED\n");
+            } else {
+                serial::write("\nSHELL CONSOLE BLOCKED\n");
+            }
         }
     }
     WaitOutcome::Blocked

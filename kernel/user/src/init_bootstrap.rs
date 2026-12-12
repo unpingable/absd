@@ -17,7 +17,11 @@ pub(super) fn bootstrap_child_arg(
         .pid;
     // The child may print a non-newline prompt before init resumes after
     // spawn. Start a fresh line so this acceptance record stays unambiguous.
-    let _ = console.write_str("\nINIT SPAWN OK\n");
+    // The interactive ARM console echoes keystrokes as they arrive. A late
+    // parent message would split the first command or hide the prompt.
+    if !cfg!(target_arch = "aarch64") || selected != absd_user::program::SHELL {
+        let _ = console.write_str("\nINIT SPAWN OK\n");
+    }
     // Wait-any lets PID 1 drain adopted terminal descendants even while the
     // selected program remains live. The returned PID identifies what was
     // reaped; it is not a process handle and therefore not info/kill authority.

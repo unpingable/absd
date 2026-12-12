@@ -71,6 +71,8 @@ e24-init-census = ["frame-admission-v0"]
 # Private negative controls for construction/publication, never a supported ABI.
 frame-admission-qualification = ["frame-reservation-experiment"]
 arm64 = []
+# Single-vCPU QEMU virt with production init and the console shell.
+arm64-shell = ["arm64"]
 # Optional Linux x86-64 L1 personality and its native test fixture. Private
 # development only. It is also the sole opt-in for the L2 kernel ABI: calls
 # 70-77 and declared LINUX children are compiled out without it

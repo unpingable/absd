@@ -2025,6 +2025,15 @@ ARM64_QEMU = qemu-system-aarch64 -machine virt-8.2,gic-version=3 -accel $(ARM64_
 arm64-run: arm64-build
 	$(ARM64_QEMU) -serial stdio
 
+.PHONY: arm64-shell-build arm64-shell arm64-shell-test
+arm64-shell-build arm64-shell arm64-shell-test: ARM64_OUT = $(CURDIR)/build/arm64-shell
+arm64-shell-build:
+	ABSD_ARM_BUILD="$(ARM64_OUT)" ABSD_ARM_FEATURES=arm64-shell sh scripts/build-arm64.sh
+arm64-shell: arm64-shell-build
+	$(ARM64_QEMU) -serial stdio
+arm64-shell-test: arm64-shell-build
+	python3 -I scripts/arm64-shell-test.py "$(ARM64_OUT)/serial.log" $(ARM64_QEMU) -serial stdio
+
 # PSCI powers off even on panic. Verify the guest's verdict as well as QEMU's.
 arm64-test: arm64-build
 	python3 -I -c 'import subprocess, sys; subprocess.run(sys.argv[1:], check=True, timeout=120)' \

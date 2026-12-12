@@ -24,6 +24,8 @@ with Homebrew coreutils on systems that lack it).
 | `make -C kernel arm64-run` | Stream one guest boot to the terminal. |
 | `make -C kernel arm64-test` | Check a boot within 120 seconds and keep `kernel/build/arm64/serial.log`. |
 | `make -C kernel arm64-host-test` | Build the guest fixtures and run the kernel library tests on the ARM64 host. |
+| `make -C kernel arm64-shell` | Boot production init and the freestanding console shell. |
+| `make -C kernel arm64-shell-test` | Drive the shell and save `kernel/build/arm64-shell/serial.log`. |
 
 The run and test targets use QEMU `virt-8.2`, GICv3, one vCPU, 512 MiB
 and no disks or network. They select HVF with the host CPU on Apple
@@ -31,7 +33,7 @@ Silicon. There is no automatic retry under emulation. On other hosts
 they default to TCG with a Cortex-A72. Use `ARM64_ACCEL=tcg` to request
 that configuration on the Mac.
 
-The guest runs the portability workload automatically. Deliberate user
+The `arm64-run` and `arm64-test` targets run the portability workload. Deliberate user
 faults are part of the test. Look for `ARM A2 OK` followed by
 `ARM PSCI POWEROFF`. A kernel panic can also power off QEMU with a zero
 exit code, so use `arm64-test` for a pass/fail verdict. There is no
@@ -46,6 +48,38 @@ if the guest never starts. The diagnostic suite includes EL2 entry.
 make -C kernel arm64-gic-test ARM64_GIC_ARGS="--accel hvf --full-smp"
 make -C kernel arm64-first-light-test
 ```
+
+## Interactive ARM64 console
+
+Start with `make -C kernel arm64-shell`. At the `> ` prompt try these
+commands, one per line.
+
+```text
+help
+hello-b
+exit7
+hello-b |
+sleeper 60000 &
+jobs
+kill 1
+wait
+trap
+quit
+```
+
+`exit7` returns status 7. A trailing `|` captures a program's output in a
+pipe and reports its size. A trailing `&` starts a background job. The
+argument to `sleeper` is a tick count (about 1 ms per tick). `trap` faults
+only the child and returns control to the shell. Backspace and Delete
+correct typing. Init reaps remaining children before shutdown, so a long
+background sleep can delay `quit`. A clean session ends with
+`ARM SHELL RECLAIM OK` and `ARM PSCI POWEROFF`.
+
+The `arm64-shell` feature has a separate image in `kernel/build/arm64-shell`.
+Production init starts the shell with exactly one console handle. The
+scheduler polls the PL011 receive FIFO on the boot CPU, including on idle
+timer wakes. This profile is single-core and has no filesystem or network
+services. The default test image retains its own init and fault fixtures.
 
 ## Candidate for the first physical boot
 

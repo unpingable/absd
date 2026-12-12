@@ -19,9 +19,10 @@ and at `0258024f` in `platform-kit/`. The kit runs `cc` in the guest.
 
 The [ARM64 development guide](kernel/docs/ARM64.md#apple-silicon-development)
 covers the Rust targets and QEMU setup. From this directory, run
-`make -C kernel arm64-test` for a checked boot or `make -C kernel arm64-run`
-for live serial output. The guest runs a freestanding test workload and
-powers off. The Platform and operator image still target x86-64.
+`make -C kernel arm64-shell` for the interactive console. Type `help` to
+list commands and `quit` to shut down. Use `make -C kernel arm64-shell-test`
+for a scripted session or `make -C kernel arm64-test` for the separate
+portability workload. The Platform and operator image still target x86-64.
 
 ## Check and build the kernel from a source download
 
