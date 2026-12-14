@@ -1,0 +1,14 @@
+# Local OS, editor, secret, and agent artifacts (public remote hygiene)
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
+*.p12
+__pycache__/
+*.py[cod]
+.vscode/
+.idea/
+.claude/
+.codex/
+.gemini/

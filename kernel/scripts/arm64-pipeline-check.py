@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,86 @@ import time
 
 KERNEL_DIR = Path(__file__).resolve().parent.parent
 REPO_ROOT = KERNEL_DIR.parent
+
+
+def sanitize_text(text):
+    """Strip host-specific absolute paths from captured logs and JSON reports."""
+    out = text.replace(str(REPO_ROOT), "<repo>")
+    home = str(Path.home())
+    if home and home != "/":
+        out = out.replace(home, "<home>")
+    return out
+
+
+def check_repo_hygiene():
+    """Verify tracked files contain no secrets, private keys, or host home paths."""
+    started = time.monotonic()
+    print("Running repo_hygiene", flush=True)
+    tracked = (
+        subprocess.check_output(["git", "ls-files", "-z"], cwd=REPO_ROOT)
+        .decode("utf-8", errors="replace")
+        .split("\0")
+    )
+    forbidden_name = re.compile(
+        r"(^|/)(\.DS_Store|\.env(\.|$)|\.(claude|codex|gemini|vscode|idea)(/|$))"
+        r"|\.(pem|key|p12)$"
+    )
+    private_key = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+    secret_token = re.compile(
+        r"\b(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gho_[A-Za-z0-9]{20,}"
+        r"|ghs_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}"
+        r"|xox[baprs]-[0-9A-Za-z-]{10,}|sk-[A-Za-z0-9_-]{20,})\b"
+    )
+    macos_home = re.compile(r"/Users/[A-Za-z0-9_.-]+/")
+    linux_home = re.compile(r"/home/[a-z_][a-z0-9_-]*/")
+
+    key_fixture_allow = {
+        "platform/scripts/test_app_a_vm_runner.py",
+        "platform-kit/scripts/test_app_a_vm_runner.py",
+    }
+    path_scanner_allow = {
+        "kernel/provenance/obligations.toml",
+        "kernel/scripts/provenance.py",
+        "kernel/scripts/test_provenance.py",
+        "kernel/scripts/arm64-pipeline-check.py",
+        "tools/assemble.py",
+    }
+    findings = []
+    for rel in tracked:
+        if not rel or rel.startswith(("platform/vendor/", "platform-kit/vendor/")):
+            continue
+        if forbidden_name.search(rel):
+            findings.append(f"{rel}: forbidden local/secret filename")
+            continue
+        path = REPO_ROOT / rel
+        if not path.is_file():
+            continue
+        raw = path.read_bytes()
+        if b"\x00" in raw[:8192]:
+            continue
+        text = raw.decode("utf-8", errors="ignore")
+        if rel not in key_fixture_allow and private_key.search(text):
+            findings.append(f"{rel}: private key block detected")
+        if rel != "kernel/scripts/arm64-pipeline-check.py" and secret_token.search(text):
+            findings.append(f"{rel}: secret token pattern detected")
+        if rel not in path_scanner_allow:
+            if macos_home.search(text):
+                findings.append(f"{rel}: host /Users/<name>/ path detected")
+            if rel.startswith(("kernel/", ".github/")) or "/" not in rel:
+                for m in linux_home.finditer(text):
+                    if m.group(0) != "/home/operator/":
+                        findings.append(f"{rel}: non-guest home path {m.group(0)}")
+                        break
+
+    duration = round(time.monotonic() - started, 2)
+    return {
+        "name": "repo_hygiene",
+        "ok": not findings,
+        "returncode": 0 if not findings else 1,
+        "duration_s": duration,
+        "detail": "" if not findings else f"{len(findings)} hygiene finding(s)",
+        "tail": "\n".join(findings[:12]),
+    }
 
 
 def default_accel():
@@ -63,13 +144,13 @@ def run_step(name, cmd, cwd, env=None, expect_fail_contains=None, timeout=180):
         else:
             ok = proc.returncode == 0
             detail = "" if ok else f"exit={proc.returncode}"
-        tail = "\n".join(combined.splitlines()[-12:])
+        tail = sanitize_text("\n".join(combined.splitlines()[-12:]))
         return {
             "name": name,
             "ok": ok,
             "returncode": proc.returncode,
             "duration_s": duration,
-            "detail": detail,
+            "detail": sanitize_text(detail),
             "tail": tail,
         }
     except subprocess.TimeoutExpired as exc:
@@ -80,13 +161,15 @@ def run_step(name, cmd, cwd, env=None, expect_fail_contains=None, timeout=180):
             "returncode": None,
             "duration_s": duration,
             "detail": f"timeout after {timeout}s",
-            "tail": ((exc.stdout or b"") + (exc.stderr or b""))[-1200:].decode(errors="replace"),
+            "tail": sanitize_text(
+                ((exc.stdout or b"") + (exc.stderr or b""))[-1200:].decode(errors="replace")
+            ),
         }
     except OSError as exc:
         return {
             "name": name, "ok": False, "returncode": None,
             "duration_s": round(time.monotonic() - started, 2),
-            "detail": str(exc), "tail": "",
+            "detail": sanitize_text(str(exc)), "tail": "",
         }
 
 
@@ -113,6 +196,7 @@ def arm64_shell_elf_env(build_dir):
 
 def check_contracts(accel):
     results = []
+    results.append(check_repo_hygiene())
     default_out = KERNEL_DIR / "build/arm64"
     shell_out = KERNEL_DIR / "build/arm64-shell"
 

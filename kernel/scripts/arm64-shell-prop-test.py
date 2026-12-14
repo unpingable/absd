@@ -368,6 +368,16 @@ def kernel_sha256(qemu_cmd):
     return None
 
 
+def display_path(path):
+    """Return a repo-relative path when possible to avoid leaking host paths."""
+    resolved = Path(path).resolve()
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    try:
+        return str(resolved.relative_to(repo_root))
+    except ValueError:
+        return resolved.name
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log", required=True, help="Path to write serial capture")
@@ -389,18 +399,19 @@ def main():
         parser.error("missing QEMU command after '--'")
 
     sha = kernel_sha256(qemu_cmd)
+    log_label = display_path(args.log)
     try:
         if args.check_terminal_hygiene:
             result = run_terminal_hygiene(qemu_cmd, args.log)
         else:
             result = run_property_session(qemu_cmd, args.log, args.seed, args.steps)
         result["kernel_sha256"] = sha
-        result["serial_log"] = str(args.log)
+        result["serial_log"] = log_label
         if args.json:
             Path(args.json).parent.mkdir(parents=True, exist_ok=True)
             Path(args.json).write_text(json.dumps(result, indent=2) + "\n")
         if args.check_terminal_hygiene:
-            print(f"ARM SHELL TERMINAL HYGIENE OK ({args.log})")
+            print(f"ARM SHELL TERMINAL HYGIENE OK ({log_label})")
         else:
             print(
                 f"ARM SHELL PROP TEST OK seed={args.seed} steps={args.steps} "
@@ -413,7 +424,7 @@ def main():
             "seed": args.seed,
             "steps": args.steps,
             "kernel_sha256": sha,
-            "serial_log": str(args.log),
+            "serial_log": log_label,
             "ok": False,
             "error": str(exc),
         }
