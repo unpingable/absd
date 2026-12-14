@@ -5,6 +5,12 @@
 // B2-F3: the kernel claims processes only with a CreationRight.
 #[cfg(feature = "host-fixture")]
 compile_error!("host-fixture (bare-parent process claims) is for host fixtures only");
+#[cfg(all(feature = "arm64-shell", feature = "arm64-first-light"))]
+compile_error!("arm64-shell conflicts with arm64-first-light");
+#[cfg(all(feature = "arm64-shell", feature = "arm64-smp-qualification"))]
+compile_error!("arm64-shell conflicts with arm64-smp-qualification");
+#[cfg(all(feature = "arm64-shell", feature = "arm64-console-dwapb-rk3568"))]
+compile_error!("arm64-shell conflicts with arm64-console-dwapb-rk3568");
 use absd_kernel::{
     arch::{ExecutionContext, FpuState},
     memory::FrameOwner,
@@ -26,6 +32,8 @@ mod block;
 mod cpu;
 mod kernel_lock;
 mod nic;
+#[cfg(feature = "arm64-shell")]
+mod pl011;
 mod serial;
 #[cfg(feature = "arm64-serial-stall-fixture")]
 mod serial_stall;
@@ -65,6 +73,10 @@ pub static mut ARM_ENTRY_EL: u64 = 0;
 
 /// One PSCI call through the conduit the device tree named. SMCCC 1.0
 /// lets the callee change x1-x3 (results) and x4-x17.
+///
+/// # Safety
+/// The PSCI conduit must be configured and the arguments valid for the
+/// selected function. CPU_ON requires a prepared entry point and CPU state.
 #[inline(never)]
 pub unsafe fn psci(function: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     let result: u64;
@@ -130,12 +142,29 @@ pub fn uart_write(b: u8) {
     #[cfg(feature = "arm64-serial-stall-fixture")]
     serial_stall::wrote();
 }
+/// Only the QEMU virt shell changes FIFO mode. Keep the existing baud and
+/// line format. Refuse a busy transmitter instead of spinning at boot.
+#[cfg(feature = "arm64-shell")]
+fn enable_shell_fifo() {
+    let base = unsafe { UART };
+    let control = read32(base + 0x30);
+    let line = read32(base + 0x2c);
+    const FEN: u32 = 1 << 4;
+    if line & FEN == 0 {
+        assert_eq!(read32(base + 0x18) & (1 << 3), 0, "PL011 busy");
+        write32(base + 0x30, control & !1);
+        write32(base + 0x2c, line | FEN);
+        write32(base + 0x30, control);
+        assert_ne!(read32(base + 0x2c) & FEN, 0, "PL011 FIFO disabled");
+    }
+}
+
 /// Nonblocking PL011 receive. The shell selects the virt UART at boot.
 #[cfg(feature = "arm64-shell")]
-fn uart_receive() -> Option<u8> {
+fn uart_receive() -> Option<u32> {
     let base = unsafe { UART };
     // FR.RXFE is set when the receive FIFO is empty.
-    (read32(base + 0x18) & (1 << 4) == 0).then(|| read32(base) as u8)
+    (read32(base + 0x18) & (1 << 4) == 0).then(|| read32(base))
 }
 fn out(s: &str) {
     serial::write(s);
@@ -170,7 +199,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         poweroff()
     }
     let mut serial = serial::panic_writer();
-    let _ = write!(serial, "ABSD ARM PANIC: {info}\n");
+    let _ = writeln!(serial, "ABSD ARM PANIC: {info}");
     poweroff()
 }
 struct Serial;
@@ -800,6 +829,8 @@ unsafe fn finish_boot(board: &fdt::Board, l1: u64) -> ! {
         smp::bring_up();
         let (mode, init_arg) = if cfg!(feature = "arm64-shell") {
             assert!(!smp::enabled() && matches!(UART_KIND, fdt::Uart::Pl011));
+            #[cfg(feature = "arm64-shell")]
+            enable_shell_fifo();
             (
                 sched::BootMode::Shell,
                 absd_kernel::program::INIT_MODE_SHELL,
@@ -867,7 +898,8 @@ pub unsafe extern "C" fn arm_exception(frame: *mut ExecutionContext, kind: u64) 
             }
             return;
         }
-        if kind == 0 && esr >> 26 == 0x3c && CONTROLLED {
+        let ec = absd_kernel::arch::exception_class(esr);
+        if kind == 0 && ec == 0x3c && CONTROLLED {
             CONTROLLED = false;
             let pc = (*frame).pc() + 4;
             core::ptr::write((frame as *mut u64).add(32), pc);
@@ -876,7 +908,7 @@ pub unsafe extern "C" fn arm_exception(frame: *mut ExecutionContext, kind: u64) 
         if kind == 2 {
             kernel_lock::acquire(cpu::id());
         }
-        if kind == 2 && esr >> 26 == 0x15 {
+        if kind == 2 && ec == 0x15 {
             syscalls::user_syscall_dispatch(frame.cast());
             kernel_lock::release(cpu::id());
             return;
@@ -904,7 +936,7 @@ pub unsafe extern "C" fn arm_exception(frame: *mut ExecutionContext, kind: u64) 
             );
             cpu::set_crash_frame(core::ptr::read(frame.cast()));
             // Abandon the task-owned stack/root before calling the terminal path.
-            cpu::set_fault((esr >> 26, esr, pc));
+            cpu::set_fault((ec, esr, pc));
             arm_depart(BOOT_ROOT, report_fault);
         }
         panic!("unexpected EL1 exception kind {kind} esr={esr:x}");

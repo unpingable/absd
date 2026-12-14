@@ -49,6 +49,29 @@ make -C kernel arm64-gic-test ARM64_GIC_ARGS="--accel hvf --full-smp"
 make -C kernel arm64-first-light-test
 ```
 
+## Automated checks
+
+From the repository root on an ARM64 host, run the following targets.
+
+| Command | Coverage |
+| --- | --- |
+| `make -C kernel arm64-check-fast` | 24 checks covering host tests, guest boots, the interactive shell, build contracts and guest Clippy. |
+| `make -C kernel arm64-check-full` | Adds six first-light boots and, when using HVF, a second boot and shell test with TCG. |
+| `make -C kernel arm64-clippy` | Checks host tests, kernel profiles and shell programs with warnings denied. |
+| `make -C kernel arm64-shell-prop-test ARM64_PROP_SEED=42 ARM64_PROP_STEPS=20` | Replays a seeded sequence of interactive commands. |
+
+The combined suite uses separate default output directories for each profile
+and records its latest results in `kernel/build/arm64-pipeline/result.json`.
+For individual builds, set `ABSD_ARM_BUILD` to select an output directory.
+Use separate directories for the shell and portability images. The build
+script also accepts comma-separated features such as `arm64,arm64-shell`.
+The shell excludes first-light, SMP qualification and the RK3568 UART.
+
+The GitHub Actions workflow runs Clippy and the full suite on an ARM64 Linux
+runner under TCG. This produces 25 checks because the two TCG tests already
+run in the fast suite. Download the run's artifact for JSON results and serial
+logs. HVF coverage requires a local Apple Silicon run.
+
 ## Interactive ARM64 console
 
 Start with `make -C kernel arm64-shell`. At the `> ` prompt try these
@@ -71,15 +94,23 @@ quit
 pipe and reports its size. A trailing `&` starts a background job. The
 argument to `sleeper` is a tick count (about 1 ms per tick). `trap` faults
 only the child and returns control to the shell. Backspace and Delete
-correct typing. Init reaps remaining children before shutdown, so a long
+correct typing. The raw editor ignores CSI and SS3 cursor sequences.
+CR, LF and CRLF submit a line. Adjacent CR and LF count once even across
+reads or a prompt, so send a second LF to submit an empty line.
+Init reaps remaining children before shutdown, so a long
 background sleep can delay `quit`. A clean session ends with
 `ARM SHELL RECLAIM OK` and `ARM PSCI POWEROFF`.
 
 The `arm64-shell` feature has a separate image in `kernel/build/arm64-shell`.
 Production init starts the shell with exactly one console handle. The
-scheduler polls the PL011 receive FIFO on the boot CPU, including on idle
-timer wakes. This profile is single-core and has no filesystem or network
-services. The default test image retains its own init and fault fixtures.
+shell profile enables the PL011 FIFOs. The scheduler reads up to 64 bytes
+per poll on the boot CPU, including on idle timer wakes. The shutdown line
+`ARM SHELL UART` reports hardware overrun events and bytes discarded for
+break, parity or framing errors. One overrun can represent several lost
+bytes. The `dropped` count on `ARM SHELL INPUT` covers software FIFO loss.
+The shell tests require all three counters to be zero. Receive interrupts
+and sustained physical UART traffic remain unqualified. This profile is
+single-core and has no filesystem or network services. The default test image retains its own init and fault fixtures.
 
 ## Candidate for the first physical boot
 

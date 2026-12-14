@@ -57,6 +57,7 @@ pub mod mwm_successor;
 pub mod mwm_terminal;
 pub mod random;
 pub mod semantic_trace;
+pub mod shell_line;
 
 pub use allocator::MapAllocator;
 

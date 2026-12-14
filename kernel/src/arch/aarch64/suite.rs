@@ -38,6 +38,15 @@ pub unsafe fn finish_process_suite() -> ! {
         // A short interactive session can finish without a timer preemption.
         if crate::sched::boot_mode() == crate::sched::BootMode::Shell {
             assert!(stats.console_reads > 0);
+            #[cfg(feature = "arm64-shell")]
+            {
+                let errors = crate::serial::input_errors();
+                crate::out("ARM SHELL UART overruns=");
+                crate::number(errors.overruns);
+                crate::out(" corrupt=");
+                crate::number(errors.corrupt);
+                crate::out("\n");
+            }
             crate::out("ARM SHELL INPUT reads=");
             crate::number(stats.console_reads);
             crate::out(" waits=");

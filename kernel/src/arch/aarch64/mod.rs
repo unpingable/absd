@@ -104,9 +104,15 @@ impl ExecutionContext {
 }
 
 pub const USER_RED_ZONE: u64 = 0;
+
+/// ESR_EL1.EC occupies bits 31:26 even when ISS2 is present above bit 31.
+pub const fn exception_class(esr: u64) -> u64 {
+    (esr >> 26) & 0x3f
+}
+
 pub fn memory_fault(esr: u64) -> crate::arch::MemoryFault {
     use crate::arch::{Access, FaultClass, MemoryFault};
-    let ec = esr >> 26;
+    let ec = exception_class(esr);
     let fsc = esr & 63;
     MemoryFault {
         class: match fsc {

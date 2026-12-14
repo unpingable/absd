@@ -2026,7 +2026,8 @@ arm64-run: arm64-build
 	$(ARM64_QEMU) -serial stdio
 
 .PHONY: arm64-shell-build arm64-shell arm64-shell-test
-arm64-shell-build arm64-shell arm64-shell-test: ARM64_OUT = $(CURDIR)/build/arm64-shell
+ARM64_SHELL_OUT = $(or $(ABSD_ARM_BUILD),$(CURDIR)/build/arm64-shell)
+arm64-shell-build arm64-shell arm64-shell-test arm64-shell-prop-test: ARM64_OUT = $(ARM64_SHELL_OUT)
 arm64-shell-build:
 	ABSD_ARM_BUILD="$(ARM64_OUT)" ABSD_ARM_FEATURES=arm64-shell sh scripts/build-arm64.sh
 arm64-shell: arm64-shell-build
@@ -2047,6 +2048,55 @@ arm64-test: arm64-build
 arm64-host-test: arm64-build
 	ABSD_ARM_INIT_ELF="$(ARM64_BINS)/portability" ABSD_ARM_EXIT7_ELF="$(ARM64_BINS)/exit7" \
 	    ABSD_ARM_FAULT_ELF="$(ARM64_BINS)/fault" cargo test --lib
+
+# Property tests, negative verdict controls, and tiered ARM64 pipeline gates
+# (see docs/ARM64-REVIEW-NOTES.md).
+ARM64_PROP_SEED ?= 42
+ARM64_PROP_STEPS ?= 20
+.PHONY: arm64-shell-prop-test arm64-prop-test arm64-shell-verdict-test arm64-clippy arm64-contracts arm64-check-fast arm64-check-full
+arm64-shell-prop-test: arm64-shell-build
+	python3 -I scripts/arm64-shell-prop-test.py \
+	    --seed "$(ARM64_PROP_SEED)" --steps "$(ARM64_PROP_STEPS)" \
+	    --log "$(ARM64_OUT)/prop.serial.log" --json "$(ARM64_OUT)/prop.result.json" \
+	    -- $(ARM64_QEMU) -serial stdio
+
+arm64-prop-test: arm64-build
+	ABSD_ARM_INIT_ELF="$(ARM64_BINS)/portability" ABSD_ARM_EXIT7_ELF="$(ARM64_BINS)/exit7" \
+	    ABSD_ARM_FAULT_ELF="$(ARM64_BINS)/fault" cargo test --lib arm64_prop_tests
+	$(MAKE) arm64-shell-prop-test ARM64_ACCEL="$(ARM64_ACCEL)"
+
+arm64-shell-verdict-test:
+	python3 -I scripts/test-arm64-shell-verdict.py
+
+arm64-clippy: arm64-build arm64-shell-build
+	ABSD_ARM_INIT_ELF="$(ARM64_BINS)/portability" ABSD_ARM_EXIT7_ELF="$(ARM64_BINS)/exit7" \
+	    ABSD_ARM_FAULT_ELF="$(ARM64_BINS)/fault" cargo clippy --lib --tests -- -D warnings
+	ABSD_ARM_INIT_ELF="$(ARM64_BINS)/portability" ABSD_ARM_EXIT7_ELF="$(ARM64_BINS)/exit7" \
+	    ABSD_ARM_FAULT_ELF="$(ARM64_BINS)/fault" cargo clippy \
+	    --target aarch64-unknown-none-softfloat --target-dir "$(ARM64_OUT)/kernel" \
+	    --features arm64 --bin absd-arm64 -- -D warnings
+	ABSD_ARM_INIT_ELF="$(abspath $(ARM64_SHELL_OUT))/user/aarch64-unknown-none/release/init" \
+	    ABSD_ARM_SHELL_ELF="$(abspath $(ARM64_SHELL_OUT))/user/aarch64-unknown-none/release/shell" \
+	    ABSD_ARM_HELLO_B_ELF="$(abspath $(ARM64_SHELL_OUT))/user/aarch64-unknown-none/release/hello_b" \
+	    ABSD_ARM_SLEEPER_ELF="$(abspath $(ARM64_SHELL_OUT))/user/aarch64-unknown-none/release/sleeper" \
+	    ABSD_ARM_TRAP_ELF="$(abspath $(ARM64_SHELL_OUT))/user/aarch64-unknown-none/release/trap" \
+	    ABSD_ARM_EXIT7_ELF="$(abspath $(ARM64_SHELL_OUT))/user/aarch64-unknown-none/release/exit7" \
+	    cargo clippy --target aarch64-unknown-none-softfloat \
+	    --target-dir "$(ARM64_SHELL_OUT)/kernel" \
+	    --features arm64-shell --bin absd-arm64 -- -D warnings
+	RUSTFLAGS="-C relocation-model=static -C code-model=large -C link-arg=-T$(CURDIR)/user/arch-aarch64.ld" \
+	    cargo clippy --manifest-path user/Cargo.toml --target aarch64-unknown-none \
+	    --target-dir "$(abspath $(ARM64_SHELL_OUT))/user" --release \
+	    --bin init --bin shell --bin hello_b --bin sleeper --bin trap --bin exit7 -- -D warnings
+
+arm64-contracts:
+	python3 -I scripts/arm64-pipeline-check.py --mode contracts --accel "$(ARM64_ACCEL)"
+
+arm64-check-fast:
+	python3 -I scripts/arm64-pipeline-check.py --mode fast --accel "$(ARM64_ACCEL)"
+
+arm64-check-full:
+	python3 -I scripts/arm64-pipeline-check.py --mode full --accel "$(ARM64_ACCEL)"
 
 arm64-smp-build:
 	ABSD_ARM_FEATURES=arm64-smp-qualification sh scripts/build-arm64.sh

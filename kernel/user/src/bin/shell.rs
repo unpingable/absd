@@ -19,7 +19,7 @@ absd_user::entry!(main);
 #[path = "../usb_console_test.rs"]
 mod usb_console_test;
 
-const LINE_CAPACITY: usize = 96;
+use absd_user::shell_line::{Edit, Line};
 const MAX_JOBS: usize = 8;
 #[cfg(target_arch = "aarch64")]
 const ARM_HELP: &str = "Programs: hello-b, exit7, sleeper [ticks], trap\n\
@@ -53,10 +53,7 @@ fn main(start: Start) -> i32 {
         .write_str("absd shell: program [argument] [& or |], jobs, wait, kill N, or quit\n");
     #[cfg(target_arch = "aarch64")]
     let _ = shell.console.write_str(ARM_HELP);
-    let mut line = [0u8; LINE_CAPACITY];
-    let mut length = 0;
-    #[cfg(target_arch = "aarch64")]
-    let mut previous_cr = false;
+    let mut line = Line::new(cfg!(target_arch = "aarch64"));
     let _ = shell.console.write_str("> ");
     loop {
         let mut chunk = [0u8; 32];
@@ -64,36 +61,17 @@ fn main(start: Start) -> i32 {
             return 85;
         };
         for &byte in &chunk[..count] {
-            // QEMU stdio gives the guest a raw terminal. Echo only here,
-            // never in the UART driver where other readers would see it.
-            #[cfg(target_arch = "aarch64")]
-            {
-                let crlf = previous_cr && byte == b'\n';
-                previous_cr = byte == b'\r';
-                if crlf {
-                    continue;
+            match line.push(byte) {
+                Edit::Ignore => {}
+                Edit::Echo(b) => {
+                    let _ = shell.console.write_all(&[b]);
                 }
-                match byte {
-                    8 | 127 => {
-                        if length > 0 {
-                            length -= 1;
-                            let _ = shell.console.write_str("\x08 \x08");
-                        }
-                        continue;
-                    }
-                    b'\n' | b'\r' => {
-                        let _ = shell.console.write_str("\n");
-                    }
-                    b' '..=b'~' if length < LINE_CAPACITY => {
-                        let _ = shell.console.write_all(&[byte]);
-                    }
-                    _ => continue,
+                Edit::Erase => {
+                    let _ = shell.console.write_str("\x08 \x08");
                 }
-            }
-            match byte {
-                b'\n' | b'\r' => {
-                    let command = &line[..length];
-                    length = 0;
+                Edit::Submit(command) => {
+                    #[cfg(target_arch = "aarch64")]
+                    let _ = shell.console.write_str("\n");
                     if command == b"quit" {
                         let _ = shell.console.write_str("shell: bye\n");
                         return 0;
@@ -101,11 +79,6 @@ fn main(start: Start) -> i32 {
                     shell.run(command);
                     let _ = shell.console.write_str("> ");
                 }
-                _ if length < LINE_CAPACITY => {
-                    line[length] = byte;
-                    length += 1;
-                }
-                _ => {}
             }
         }
     }

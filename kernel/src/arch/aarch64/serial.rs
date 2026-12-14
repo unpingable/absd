@@ -37,8 +37,10 @@ static mut EARLY_LEN: usize = 0;
 
 pub(super) fn record_boot_output() {
     unsafe {
-        for i in 0..EARLY_LEN {
-            absd_kernel::kernel_log::LOG.byte(EARLY_LOG[i], None);
+        // The BSP has finished early output and no other CPU is active.
+        let log = &*core::ptr::addr_of!(EARLY_LOG);
+        for &byte in &log[..EARLY_LEN] {
+            absd_kernel::kernel_log::LOG.byte(byte, None);
         }
         EARLY_LEN = 0;
     }
@@ -280,6 +282,12 @@ mod rx {
     use absd_kernel::console_input::{Input, Source};
 
     static mut INPUT: Input = Input::new();
+    static mut ERRORS: crate::pl011::Errors = crate::pl011::Errors::new();
+
+    pub fn input_errors() -> crate::pl011::Errors {
+        crate::kernel_lock::assert_current_owner();
+        unsafe { ERRORS }
+    }
 
     fn with_input<T>(f: impl FnOnce(&mut Input) -> T) -> T {
         crate::kernel_lock::assert_current_owner();
@@ -291,10 +299,14 @@ mod rx {
         with_input(|input| {
             // Bound work per scheduler pass even with continuous host input.
             for _ in 0..64 {
-                let Some(byte) = crate::uart_receive() else {
+                let Some(word) = crate::uart_receive() else {
                     break;
                 };
-                input.push(Source::Serial, byte);
+                // Same BSP and lock as INPUT. No interrupt handler reads DR.
+                let errors = unsafe { &mut *core::ptr::addr_of_mut!(ERRORS) };
+                if let Some(byte) = errors.receive(word) {
+                    input.push(Source::Serial, byte);
+                }
             }
         });
     }
@@ -313,7 +325,7 @@ mod rx {
     }
 }
 #[cfg(feature = "arm64-shell")]
-pub use rx::{input_available, input_dropped, take_input};
+pub use rx::{input_available, input_dropped, input_errors, take_input};
 
 #[cfg(not(feature = "arm64-shell"))]
 pub fn input_available() -> usize {

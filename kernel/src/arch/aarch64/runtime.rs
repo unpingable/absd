@@ -72,14 +72,10 @@ pub(crate) unsafe fn assert_departed(index: usize) {
         );
     }
 }
-pub(crate) fn fault_address(_: u64, pc: u64) -> u64 {
-    let esr: u64;
-    let address: u64;
-    unsafe {
-        asm!("mrs {}, esr_el1",out(reg)esr);
-        asm!("mrs {}, far_el1",out(reg)address);
-    }
-    if matches!(esr >> 26, 0x20 | 0x24) {
+pub(crate) fn fault_address(vector: u64, pc: u64) -> u64 {
+    if matches!(vector, 0x20 | 0x24) {
+        let address: u64;
+        unsafe { asm!("mrs {}, far_el1", out(reg) address) };
         address
     } else {
         pc

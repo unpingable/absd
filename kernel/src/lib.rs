@@ -177,6 +177,11 @@ pub mod sound_protocol;
 mod arm64_fdt;
 #[cfg(test)]
 mod arm64_fdt_tests;
+#[cfg(test)]
+mod arm64_prop_tests;
+#[cfg(test)]
+#[path = "arch/aarch64/pl011.rs"]
+mod pl011;
 
 pub mod pci_selection;
 
