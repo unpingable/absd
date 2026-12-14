@@ -131,4 +131,75 @@ mod tests {
         assert!(matches!(line.push(b'\r'), Edit::Submit(b"ab\x08")));
         assert!(matches!(line.push(b'\n'), Edit::Submit(b"")));
     }
+
+    #[test]
+    fn raw_editor_randomized_streams_hold_chunk_and_bound_invariants() {
+        let mut state = 0x5eed_54e1_1001u64;
+        let mut next = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let alphabet = [
+            b'a', b'b', b' ', b'7', b'|', b'&', b'\r', b'\n', 8, 127, 0x1b, b'[', b'O', b'1', b';',
+            b'5', b'A', b'D', b'~', 0x00, 0x03, 0x04, 0x7e, 0x80, 0xff,
+        ];
+
+        for seed in 0..120usize {
+            let len = 1 + (next() as usize % 260);
+            let mut stream = Vec::with_capacity(len);
+            for _ in 0..len {
+                stream.push(alphabet[next() as usize % alphabet.len()]);
+            }
+
+            let run = |chunks: &[&[u8]]| {
+                let mut editor = Line::new(true);
+                let mut visible_len = 0usize;
+                let mut echo = Vec::new();
+                let mut submitted = Vec::new();
+                for chunk in chunks {
+                    for &byte in *chunk {
+                        match editor.push(byte) {
+                            Edit::Ignore => {}
+                            Edit::Echo(b) => {
+                                assert!((b' '..=b'~').contains(&b), "seed {seed}: non-ASCII echo");
+                                visible_len += 1;
+                                assert!(visible_len <= 96, "seed {seed}: echo past capacity");
+                                echo.push(b);
+                            }
+                            Edit::Erase => {
+                                assert!(visible_len > 0, "seed {seed}: erase underflow");
+                                visible_len -= 1;
+                                echo.extend_from_slice(b"\x08 \x08");
+                            }
+                            Edit::Submit(cmd) => {
+                                assert_eq!(cmd.len(), visible_len, "seed {seed}: len mismatch");
+                                assert!(cmd.len() <= 96, "seed {seed}: submit past capacity");
+                                assert!(
+                                    cmd.iter().all(|b| (b' '..=b'~').contains(b)),
+                                    "seed {seed}: non-printable byte in submitted command"
+                                );
+                                submitted.push(cmd.to_vec());
+                                visible_len = 0;
+                            }
+                        }
+                    }
+                }
+                (echo, submitted)
+            };
+
+            let baseline = run(&[stream.as_slice()]);
+            let mut chunks = Vec::new();
+            let mut pos = 0;
+            while pos < stream.len() {
+                let step = 1 + (next() as usize % 11);
+                let end = (pos + step).min(stream.len());
+                chunks.push(&stream[pos..end]);
+                pos = end;
+            }
+            assert_eq!(run(&chunks), baseline, "seed {seed}: chunk split diverged");
+        }
+    }
 }

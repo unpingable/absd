@@ -283,6 +283,12 @@ def run_property_session(command, log_path, seed, steps):
     serial = Path(log_path).read_bytes()
     if b"PANIC" in serial or b"ASSERTION FAILED" in serial or b"ARM A2 OK" in serial:
         raise RuntimeError("panic or incorrect boot profile in serial log")
+    um = re.search(rb"^ARM SHELL UART overruns=(\d+) corrupt=(\d+)$", serial, re.M)
+    if not um:
+        raise RuntimeError("missing ARM SHELL UART accounting line")
+    overruns, corrupt = (int(um.group(1)), int(um.group(2)))
+    if overruns != 0 or corrupt != 0:
+        raise RuntimeError(f"UART hardware errors: overruns={overruns} corrupt={corrupt}")
     m = re.search(rb"^ARM SHELL INPUT reads=(\d+) waits=(\d+) dropped=(\d+)$", serial, re.M)
     if not m:
         raise RuntimeError("missing ARM SHELL INPUT accounting line")
@@ -295,6 +301,8 @@ def run_property_session(command, log_path, seed, steps):
         "seed": seed,
         "steps": steps,
         "duration_s": round(time.monotonic() - started, 2),
+        "overruns": overruns,
+        "corrupt": corrupt,
         "reads": reads,
         "waits": waits,
         "dropped": dropped,
@@ -334,6 +342,14 @@ def run_terminal_hygiene(command, log_path):
         if guest.expect(b"\n> "):
             raise AssertionError("unexpected output for an empty line")
         guest.finish_and_check()
+
+    serial = Path(log_path).read_bytes()
+    if b"PANIC" in serial or b"ASSERTION FAILED" in serial or b"ARM A2 OK" in serial:
+        raise RuntimeError("panic or incorrect boot profile in serial log")
+    if not re.search(rb"^ARM SHELL UART overruns=0 corrupt=0$", serial, re.M):
+        raise RuntimeError("UART errors or missing UART accounting")
+    if not re.search(rb"^ARM SHELL INPUT reads=[1-9]\d* waits=[1-9]\d* dropped=0$", serial, re.M):
+        raise RuntimeError("missing blocked console read or lost input")
 
     return {
         "mode": "terminal-hygiene",
