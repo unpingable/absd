@@ -2045,7 +2045,10 @@ arm64-test: arm64-build
 	tail -1 "$(ARM64_OUT)/serial.log" | grep -Fx 'ARM PSCI POWEROFF'
 
 # The native aarch64 test harness embeds the same freestanding ELFs as QEMU.
+# ProcessTable fixtures can overflow the Linux libtest thread stack. Match
+# the host frame-peak and region-observer harnesses, leaving guest stacks alone.
 arm64-host-test: arm64-build
+	RUST_MIN_STACK="$(or $(RUST_MIN_STACK),16777216)" \
 	ABSD_ARM_INIT_ELF="$(ARM64_BINS)/portability" ABSD_ARM_EXIT7_ELF="$(ARM64_BINS)/exit7" \
 	    ABSD_ARM_FAULT_ELF="$(ARM64_BINS)/fault" cargo test --lib
 
